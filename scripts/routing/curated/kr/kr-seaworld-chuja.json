@@ -1,0 +1,106 @@
+{
+ "id": "kr-seaworld-chuja",
+ "country": "KR",
+ "timezone": "Asia/Seoul",
+ "agency": {
+  "name": "씨월드고속훼리 (산타모니카호)",
+  "url": "https://www.seaferry.co.kr/"
+ },
+ "source": {
+  "url": "https://www.seaferry.co.kr/bbs/content.php?co_id=p703",
+  "checked": "2026-11-28",
+  "level": "OPERATOR_WEB"
+ },
+ "valid": {
+  "from": "2026-11-22",
+  "to": "2026-12-19"
+ },
+ "stops": [
+  {
+   "id": "jindo",
+   "name": "진도항 (팽목)",
+   "lat": 34.374,
+   "lon": 126.1342
+  },
+  {
+   "id": "chuja",
+   "name": "상추자도항",
+   "lat": 33.9624,
+   "lon": 126.2954
+  },
+  {
+   "id": "jeju",
+   "name": "제주항",
+   "lat": 33.5192,
+   "lon": 126.5352
+  }
+ ],
+ "routes": [
+  {
+   "id": "jeju-chuja",
+   "name": "제주－추자 산타모니카",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 15600,
+    "currency": "KRW",
+    "note": "이코노미, 제주→추자 15,600 / 추자→제주 14,100; weekday; holidays and special transport periods +10%; fuel surcharge NOT included"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "chuja",
+      "jeju"
+     ],
+     "times": [
+      "09:10-10:00"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "jeju",
+      "chuja"
+     ],
+     "times": [
+      "16:20-17:10"
+     ]
+    }
+   ],
+   "seasonal": "One round trip a day (진도 08:00 → 추자 → 제주 10:00; 제주 16:20 → 추자 17:35 → 진도). The schedule gives 추자→제주 as 50 min; 제주→추자 arrival 17:10 is departure + that 50 min, not a published time. Scheduled 정기휴항 about 2 days per 4 weeks and occasional weather cancellations or 추자 미경유 sailings. 송림블루오션 also links 제주－하추자(신양항)－완도 (제주 08:00, 신양 16:40 → 제주 per koreacharts) but arrival times were not available."
+  },
+  {
+   "id": "jindo-chuja",
+   "name": "진도－추자 산타모니카",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 40200,
+    "currency": "KRW",
+    "note": "이코노미, 진도→추자 40,200 / 추자→진도 38,700; 진도↔제주 through 44,100; holidays +10%; fuel surcharge NOT included"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "jindo",
+      "chuja"
+     ],
+     "times": [
+      "08:00-08:45"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "chuja",
+      "jindo"
+     ],
+     "times": [
+      "17:35-18:20"
+     ]
+    }
+   ],
+   "seasonal": "Same vessel as jeju-chuja; 진도↔추자 is 45 min per the operator schedule."
+  }
+ ]
+}

@@ -15,14 +15,22 @@ public interface ScheduleVerifier {
         UNKNOWN
     }
 
-    /** @param fare 공식 시간표가 준 그 편의 어른 운임. 주지 않으면 null이다 */
-    record Check(Verdict verdict, Fare fare) {}
+    /**
+     * @param fare        공식 시간표가 준 그 편(또는 같은 구간·등급)의 어른 운임. 주지 않으면 null이다. 시각을 확인하지 못해도
+     *                    구간 운임만 확인했으면 줄 수 있다
+     * @param trainNumber 공식 시간표의 편명·열차 번호. 모르면 null
+     */
+    record Check(Verdict verdict, Fare fare, String trainNumber) {
+        public Check(Verdict verdict, Fare fare) {
+            this(verdict, fare, null);
+        }
+    }
 
     String id();
 
     Verdict verify(RouteLeg leg);
 
     default Check check(RouteLeg leg) {
-        return new Check(verify(leg), null);
+        return new Check(verify(leg), null, null);
     }
 }

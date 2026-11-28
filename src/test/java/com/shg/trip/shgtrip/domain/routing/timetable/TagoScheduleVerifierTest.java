@@ -125,4 +125,99 @@ class TagoScheduleVerifierTest {
         assertThat(verifier.verify(leg(LegMode.BUS, "서울역", "경복궁", "1711", "KTDB", 8)))
                 .isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
     }
+
+    private TagoScheduleVerifier at(String instant) {
+        RoutingProperties props = new RoutingProperties(true, 4, Map.of(),
+                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "k", Duration.ofSeconds(5), 9000),
+                null, null, null, null, false, null, null, null);
+        return new TagoScheduleVerifier(props, trains, http, new ObjectMapper(), budget,
+                Clock.fixed(java.time.Instant.parse(instant), java.time.ZoneOffset.UTC));
+    }
+
+    private void suburbs(String rows) {
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetSuberbsBusTrminlList")), anyMap(), any()))
+                .thenReturn(ok("{\"terminalId\":\"NAI0511601\",\"terminalNm\":\"동서울\"},"
+                        + "{\"terminalId\":\"NAI2613201\",\"terminalNm\":\"정선\"}"));
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetStrtpntAlocFndSuberbsBusInfo")), anyMap(), any()))
+                .thenReturn(ok(rows));
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetStrtpntAlocFndExpbusInfo")), anyMap(), any()))
+                .thenReturn(ok(""));
+    }
+
+    @Test
+    void 이름의_도시_꼬리표와_종류_꼬리표와_공항_낱말을_뗀다() {
+        assertThat(TagoScheduleVerifier.normalize("강릉<고속>[강릉]")).isEqualTo("강릉");
+        assertThat(TagoScheduleVerifier.airport("김포[국제]")).isEqualTo("김포");
+        assertThat(TagoScheduleVerifier.airport("김포국제공항")).isEqualTo("김포");
+        assertThat(TagoScheduleVerifier.airport("포항.경주")).isEqualTo(TagoScheduleVerifier.airport("포항경주공항"));
+    }
+
+    @Test
+    void 시외버스는_시각표가_있는_날이면_같은_출발_편을_확정하고_운임을_붙인다() {
+        suburbs("{\"depPlandTime\":20261127092800,\"arrPlandTime\":20261127115800,\"charge\":30800,\"gradeNm\":\"우등\"}");
+
+        ScheduleVerifier.Check c = at("2026-11-26T15:00:00Z")
+                .check(leg(LegMode.BUS, "동서울[서울]", "정선[정선]", "동서울[서울]-정선[정선]_01", "KTDB", 150));
+
+        assertThat(c.verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+        assertThat(c.fare().amount()).isEqualByComparingTo("30800");
+        assertThat(c.fare().kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_OFFICIAL);
+    }
+
+    @Test
+    void 시외버스_시각표_범위_밖_날짜는_시각을_확정하지_않고_가까운_날_같은_구간_운임만_쓴다() {
+        suburbs("{\"depPlandTime\":20261121092800,\"arrPlandTime\":20261121115800,\"charge\":30800}");
+
+        ScheduleVerifier.Check sameTime = at("2026-11-20T00:00:00Z")
+                .check(leg(LegMode.BUS, "동서울[서울]", "정선[정선]", "동서울[서울]-정선[정선]_01", "KTDB", 150));
+
+        assertThat(sameTime.verdict()).isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+        assertThat(sameTime.fare().amount()).isEqualByComparingTo("30800");
+        assertThat(sameTime.fare().kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE);
+    }
+
+    @Test
+    void 시외버스_범위_밖_날짜에_같은_시각_편이_없으면_가장_싼_운임을_추정으로_쓴다() {
+        suburbs("{\"depPlandTime\":20261121070000,\"charge\":30800},{\"depPlandTime\":20261121150000,\"charge\":23000}");
+
+        ScheduleVerifier.Check c = at("2026-11-20T00:00:00Z")
+                .check(leg(LegMode.BUS, "동서울[서울]", "정선[정선]", "동서울[서울]-정선[정선]_01", "KTDB", 150));
+
+        assertThat(c.verdict()).isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+        assertThat(c.fare().amount()).isEqualByComparingTo("23000");
+        assertThat(c.fare().kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_ESTIMATE);
+    }
+
+    @Test
+    void 국내선은_같은_날_같은_출발_편이_있으면_확정하고_편명과_공시_운임을_붙인다() {
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetArprtList")), anyMap(), any()))
+                .thenReturn(ok("{\"airportId\":\"NAARKSS\",\"airportNm\":\"김포국제공항\"},"
+                        + "{\"airportId\":\"NAARKPC\",\"airportNm\":\"제주국제공항\"}"));
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetFlightOpratInfoList")), anyMap(), any()))
+                .thenReturn(ok("{\"depPlandTime\":202611270928,\"arrPlandTime\":202611271040,"
+                        + "\"economyCharge\":61900,\"vihicleId\":\"OZ8911\"}"));
+
+        ScheduleVerifier.Check hit = verifier.check(leg(LegMode.AIR, "김포[국제]", "제주[국제]", "김포-제주", "KTDB", 70));
+        ScheduleVerifier.Check miss = verifier.check(leg(LegMode.AIR, "김포[국제]", "제주[국제]", "김포-제주", "KTDB", 140));
+
+        assertThat(hit.verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+        assertThat(hit.trainNumber()).isEqualTo("OZ8911");
+        assertThat(hit.fare().amount()).isEqualByComparingTo("61900");
+        assertThat(hit.fare().kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE);
+        assertThat(miss.verdict()).as("도착 시각이 15분 넘게 다른 편").isEqualTo(ScheduleVerifier.Verdict.NOT_IN_OFFICIAL);
+    }
+
+    @Test
+    void 괄호_없는_KTDB_시외버스_노선도_노선_종류로_가려_대조한다() {
+        suburbs("{\"depPlandTime\":20261127092800,\"arrPlandTime\":20261127115800,\"charge\":30800}");
+        RouteLeg coach = leg(LegMode.BUS, "동서울[서울]", "정선[정선]", "동서울-정선", "KTDB", 150)
+                .withBoarding(new RouteLeg.Boarding(null, null, null, null, 200, null, null, null, null, null, null, null));
+        RouteLeg cityBus = leg(LegMode.BUS, "동서울[서울]", "정선[정선]", "동서울-정선", "KTDB", 150)
+                .withBoarding(new RouteLeg.Boarding(null, null, null, null, 3, null, null, null, null, null, null, null));
+
+        TagoScheduleVerifier v = at("2026-11-26T15:00:00Z");
+
+        assertThat(v.check(coach).verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+        assertThat(v.check(cityBus).verdict()).as("시내버스 종류는 다루지 않는다").isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+    }
 }

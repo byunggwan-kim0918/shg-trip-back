@@ -1,0 +1,14 @@
+group,window_minutes,rule
+jr,120,DISTANCE_SUM
+kr-capital,30,DISTANCE_SUM
+kr-busan,30,MAX_FARE
+kr-daegu,30,MAX_FARE
+kr-ulsan,40,MAX_FARE
+kr-changwon,25,MAX_FARE
+kr-gwangju,30,MAX_FARE
+kr-chungcheong,60,MAX_FARE
+kr-jeju,40,MAX_FARE
+kr-chuncheon,60,MAX_FARE
+kr-cheonan-asan,45,MAX_FARE
+kr-jeonju,40,MAX_FARE
+kr-jeonnam,40,MAX_FARE

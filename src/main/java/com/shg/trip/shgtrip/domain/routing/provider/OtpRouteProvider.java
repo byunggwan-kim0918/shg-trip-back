@@ -55,12 +55,13 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                 edges { node {
                   start end duration numberOfTransfers
                   legs {
-                    mode duration distance realTime transitLeg
+                    mode duration distance realTime transitLeg headsign serviceDate
                     start { scheduledTime estimated { time } }
                     end { scheduledTime estimated { time } }
-                    from { name lat lon }
-                    to { name lat lon }
-                    route { gtfsId shortName longName agency { name } }
+                    from { name lat lon stop { gtfsId platformCode } }
+                    to { name lat lon stop { gtfsId platformCode } }
+                    route { gtfsId shortName longName type agency { gtfsId name url } }
+                    trip { gtfsId tripHeadsign }
                     fareProducts { id product { riderCategory { id } medium { id }
                       ... on DefaultFareProduct { price { amount currency { code } } } } }
                   }
@@ -71,7 +72,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private static final String STOPS_IN_BBOX = """
             query Stops($minLat: Float!, $minLon: Float!, $maxLat: Float!, $maxLon: Float!) {
               stopsByBbox(minLat: $minLat, minLon: $minLon, maxLat: $maxLat, maxLon: $maxLon) {
-                gtfsId name lat lon vehicleMode
+                gtfsId name lat lon vehicleMode parentStation { gtfsId }
               }
             }""";
 
@@ -92,6 +93,8 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private static final String WIDE_SEARCH_WINDOW = "PT6H";
     /** OTP 기본 보행 속도. 출발지를 정류장으로 옮기면 그만큼 걸어간 뒤 떠나는 편을 고른다. */
     private static final double WALK_METERS_PER_SECOND = 1.33;
+    /** 걸어서 닿는 시각과 출발 시각을 견줄 때 봐주는 시간(초). 좌표·시간표 분 단위 반올림 차이다. */
+    private static final int BOARDING_SLACK_SECONDS = 60;
     /** 한 질의 안에서 끝점 옮기기·수단별 재조회로 여러 번 부를 때 전체가 이 배수의 제한시간을 넘지 않게 한다. */
     private static final int CALL_DEADLINE_TIMEOUTS = 3;
     /** 운행 기간 조회가 실패하면 그동안 다시 묻지 않는다. 느린 서버에서 질의마다 제한시간을 더 쓰지 않게 한다. */
@@ -260,7 +263,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         if (from.isEmpty() || to.isEmpty()) {
             return status(RouteStatus.NOT_COVERED, "no stop within " + settings.snapToStopMeters() + "m");
         }
-        if (from.get().id().equals(to.get().id())) return status(RouteStatus.NOT_COVERED, "same stop");
+        if (from.get().boardingId().equals(to.get().boardingId())) return status(RouteStatus.NOT_COVERED, "same stop");
         RouteResult result = plan(q, stop(from.get()), stop(to.get()));
         if (result.status() != RouteStatus.FOUND) return result;
         int gap = meters(q.origin(), from.get().point()) + meters(q.destination(), to.get().point());
@@ -279,13 +282,15 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         for (String mode : MODE_PREFERENCE) {
             NamedStop a = from.get(mode);
             NamedStop b = to.get(mode);
-            if (a == null || b == null || a.id().equals(b.id())) continue;
+            if (a == null || b == null || a.boardingId().equals(b.boardingId())) continue;
             if (tried++ >= MAX_MODE_PAIRS) break;
             RouteResult r = plan(afterWalk(q, meters(q.origin(), a.point())), stop(a), stop(b));
             if (r.status() != RouteStatus.FOUND) continue;
-            int gap = meters(q.origin(), a.point()) + meters(q.destination(), b.point());
-            return new RouteResult(RouteStatus.FOUND, r.itineraries().stream().map(it -> it.withEndpointGap(gap)).toList(),
-                    id, "stops " + a.name() + " → " + b.name() + " (" + mode + ")", List.of());
+            List<RouteItinerary> boardable = boardable(q, r.itineraries(), true,
+                    new int[]{meters(q.origin(), a.point()), meters(q.destination(), b.point())});
+            if (boardable.isEmpty()) continue;
+            return new RouteResult(RouteStatus.FOUND, boardable, id,
+                    "stops " + a.name() + " → " + b.name() + " (" + mode + ")", List.of());
         }
         return status(RouteStatus.NO_CONNECTION, "no connection between nearby stops");
     }
@@ -293,8 +298,10 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private RouteResult coordinates(RouteQuery q) throws IOException {
         RouteQuery current = q;
         List<String> snaps = new ArrayList<>();
-        int gapMeters = 0;
-        RouteResult result = plan(current, coordinate(current.origin()), coordinate(current.destination()));
+        int[] snapped = {0, 0};
+        ObjectNode originNode = coordinate(current.origin());
+        ObjectNode destinationNode = coordinate(current.destination());
+        RouteResult result = plan(current, originNode, destinationNode);
         while (snaps.size() < MAX_SNAPS && settings.snapToStopMeters() > 0 && unlinkedEndpoint(result) != null) {
             boolean origin = "FROM".equals(unlinkedEndpoint(result));
             GeoPoint from = origin ? current.origin() : current.destination();
@@ -305,17 +312,29 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     ? afterWalk(new RouteQuery(stop.get().point(), current.destination(), current.departAt(),
                             current.mode()), meters)
                     : new RouteQuery(current.origin(), stop.get().point(), current.departAt(), current.mode());
-            gapMeters += meters;
+            // 정류장 좌표로 다시 물으면 둘레에 길이 없는 선착장·추출 밖 항구에서 같은 오류가 나서 정류장 id로 묻는다.
+            ObjectNode node = stop.get().id() == null || stop.get().id().isBlank() ? coordinate(stop.get().point()) : stop(stop.get());
+            if (origin) originNode = node;
+            else destinationNode = node;
+            snapped[origin ? 0 : 1] = meters;
             snaps.add((origin ? "origin" : "destination") + " snapped to " + stop.get().name() + " " + meters + "m");
-            result = plan(current, coordinate(current.origin()), coordinate(current.destination()));
+            result = plan(current, originNode, destinationNode);
         }
         if (result.status() == RouteStatus.FOUND && !snaps.isEmpty()) {
-            int gap = gapMeters;
+            boolean originMoved = !current.origin().equals(q.origin());
+            List<RouteItinerary> withTransit = boardable(q, result.itineraries(), originMoved, snapped);
+            // 역으로 물으면 가장 가까운 정류장이 아닌 같은 역의 다른 승강장·선착장에서 탈 수 있다. 그곳까지 걸어서 못 타면 다시 묻는다.
+            if (withTransit.isEmpty() && originMoved && result.itineraries().stream().anyMatch(RouteItinerary::usesTransit)) {
+                int farthest = result.itineraries().stream().filter(RouteItinerary::usesTransit)
+                        .mapToInt(it -> meters(q.origin(), it.legs().getFirst().from())).max().orElse(0);
+                RouteResult again = plan(afterWalk(new RouteQuery(current.origin(), current.destination(), q.departAt(),
+                        q.mode()), farthest), originNode, destinationNode);
+                if (again.status() == RouteStatus.FOUND) withTransit = boardable(q, again.itineraries(), true, snapped);
+            }
             // 옮긴 끝점까지 걷기만 하는 경로는 원래 목적지에 닿은 것이 아니다(물 건너 정류장으로 옮긴 경우 등).
-            List<RouteItinerary> withTransit = result.itineraries().stream().filter(RouteItinerary::usesTransit)
-                    .map(it -> it.withEndpointGap(gap)).toList();
             if (withTransit.isEmpty()) {
-                return status(RouteStatus.NOT_COVERED, "unlinked endpoint; " + String.join("; ", snaps) + " gives walking only");
+                return status(RouteStatus.NOT_COVERED, "unlinked endpoint; " + String.join("; ", snaps)
+                        + " gives walking only or no catchable departure");
             }
             return new RouteResult(RouteStatus.FOUND, withTransit, id, String.join("; ", snaps), List.of());
         }
@@ -325,6 +344,27 @@ public class OtpRouteProvider extends AbstractRouteProvider {
             if (viaStops.status() == RouteStatus.FOUND && arrivesEarlier(viaStops, result)) return viaStops;
         }
         return result;
+    }
+
+    /**
+     * 끝점을 옮긴 경로 중 대중교통을 타고, 요청 좌표에서 실제로 처음 탄 곳까지 걸어가 탈 수 있는 것. 끝점 간격은 실제로 탄 곳과
+     * 내린 곳까지의 거리다(역으로 물으면 가장 가까운 정류장보다 멀 수 있다).
+     *
+     * @param snapped 출발지·도착지를 옮긴 정류장까지의 거리(m). 옮기지 않았으면 0
+     */
+    private List<RouteItinerary> boardable(RouteQuery q, List<RouteItinerary> itineraries, boolean originMoved,
+                                           int[] snapped) {
+        List<RouteItinerary> out = new ArrayList<>();
+        for (RouteItinerary it : itineraries) {
+            if (!it.usesTransit() || it.legs().isEmpty()) continue;
+            int start = Math.max(snapped[0], meters(q.origin(), it.legs().getFirst().from()));
+            int end = Math.max(snapped[1], meters(it.legs().getLast().to(), q.destination()));
+            long walkSeconds = Math.round(start / WALK_METERS_PER_SECOND);
+            if (originMoved && it.departure().isBefore(q.departAt().toOffsetDateTime().plusSeconds(walkSeconds)
+                    .minusSeconds(BOARDING_SLACK_SECONDS))) continue;
+            out.add(it.withEndpointGap(start + end));
+        }
+        return out;
     }
 
     /** 옮긴 정류장까지 걸어간 뒤에 떠나는 편만 탈 수 있다. 걷는 시간은 호출부가 끝점 간격으로 더한다. */
@@ -381,7 +421,16 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                 && Set.of("FROM", "TO").contains(codeAndField[1]) ? codeAndField[1] : null;
     }
 
-    record NamedStop(String id, String name, GeoPoint point, String mode) {}
+    /** @param station 상위 역 id. 있으면 그 역의 모든 승강장·선착장에서 탈 수 있게 역으로 묻는다 */
+    record NamedStop(String id, String name, GeoPoint point, String mode, String station) {
+        NamedStop(String id, String name, GeoPoint point, String mode) {
+            this(id, name, point, mode, null);
+        }
+
+        String boardingId() {
+            return station != null && !station.isBlank() ? station : id;
+        }
+    }
 
     private ObjectNode coordinate(GeoPoint p) {
         ObjectNode n = mapper.createObjectNode();
@@ -391,7 +440,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     private ObjectNode stop(NamedStop s) {
         ObjectNode n = mapper.createObjectNode();
-        n.putObject("location").putObject("stopLocation").put("stopLocationId", s.id());
+        n.putObject("location").putObject("stopLocation").put("stopLocationId", s.boardingId());
         return n;
     }
 
@@ -430,7 +479,8 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         for (JsonNode s : json(r.body()).path("data").path("stopsByBbox")) {
             GeoPoint at = new GeoPoint(s.path("lat").asDouble(), s.path("lon").asDouble());
             if (meters(p, at) <= radius) {
-                out.add(new NamedStop(s.path("gtfsId").asText(), s.path("name").asText(), at, s.path("vehicleMode").asText()));
+                out.add(new NamedStop(s.path("gtfsId").asText(), s.path("name").asText(), at, s.path("vehicleMode").asText(),
+                        s.path("parentStation").path("gtfsId").asText(null)));
             }
         }
         out.sort(java.util.Comparator.comparingInt(x -> meters(p, x.point())));
@@ -501,28 +551,53 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     l.path("distance").isNumber() ? (int) Math.round(l.path("distance").asDouble()) : null,
                     route.isMissingNode() || route.isNull() ? null
                             : firstNonBlank(text(route.path("shortName")), text(route.path("longName"))),
-                    operator, rt, transitLeg && unverified(route.path("gtfsId").asText(""), operator)));
+                    operator, rt, transitLeg && unverified(route.path("gtfsId").asText(""), operator),
+                    transitLeg ? boarding(l) : null, null));
         }
+        legs = withLegFares(legs, n.path("legs"));
         RouteBasis basis = realtime ? RouteBasis.REALTIME : transit ? RouteBasis.GTFS_SCHEDULE : RouteBasis.ROAD_NETWORK;
         if (legs.stream().anyMatch(RouteLeg::unverifiedSchedule)) basis = RouteBasis.UNVERIFIED_SCHEDULE;
         return new RouteItinerary(OffsetDateTime.parse(n.path("start").asText()),
                 OffsetDateTime.parse(n.path("end").asText()), n.path("duration").asInt(),
-                n.path("numberOfTransfers").asInt(0), legs, fares(n.path("legs")), source(basis));
+                n.path("numberOfTransfers").asInt(0), legs, List.of(), source(basis));
+    }
+
+    static RouteLeg.Boarding boarding(JsonNode l) {
+        JsonNode route = l.path("route");
+        JsonNode agency = route.path("agency");
+        JsonNode trip = l.path("trip");
+        return new RouteLeg.Boarding(text(route.path("gtfsId")), text(trip.path("gtfsId")), text(agency.path("gtfsId")),
+                text(agency.path("url")), route.path("type").isNumber() ? route.path("type").asInt() : null,
+                firstNonBlank(text(l.path("headsign")), text(trip.path("tripHeadsign"))),
+                text(l.path("from").path("stop").path("gtfsId")), text(l.path("to").path("stop").path("gtfsId")),
+                text(l.path("from").path("stop").path("platformCode")),
+                text(l.path("to").path("stop").path("platformCode")), text(l.path("serviceDate")), null);
+    }
+
+    /** 탈 것마다 GTFS 요금을 붙인다. 요금이 없는 탈 것은 비워 두어 요금표가 채우게 한다. */
+    static List<RouteLeg> withLegFares(List<RouteLeg> legs, JsonNode raw) {
+        List<com.shg.trip.shgtrip.domain.routing.Fare> fares = fares(raw);
+        List<RouteLeg> out = new ArrayList<>(legs.size());
+        for (int i = 0; i < legs.size(); i++) out.add(fares.get(i) == null ? legs.get(i) : legs.get(i).withFare(fares.get(i)));
+        return out;
     }
 
     /**
-     * GTFS 요금(fare_attributes)으로 OTP가 낸 승차권 합. 같은 사용 id는 갈아타기를 한 장으로 덮는 표라 한 번만 센다.
-     * 탈 것 하나라도 요금이 없으면 일부만 더한 금액이 되어 요금을 모르는 것으로 둔다. 매체가 여럿이면 현금처럼 매체를 가리지
-     * 않는 상품, 없으면 가장 비싼 상품을 쓴다(교통카드 할인은 여행자가 카드를 가졌는지 모른다).
+     * GTFS 요금(fare_attributes)으로 OTP가 낸 탈 것별 승차권. 같은 사용 id는 갈아타기를 한 장으로 덮는 표라 처음 탄 구간에만
+     * 금액을 두고 뒤 구간은 0이다. 매체가 여럿이면 현금처럼 매체를 가리지 않는 상품, 없으면 가장 비싼 상품을 쓴다(교통카드
+     * 할인은 여행자가 카드를 가졌는지 모른다).
+     *
+     * @return 구간 순서대로, 요금이 없거나 대중교통이 아닌 구간은 null
      */
     static List<com.shg.trip.shgtrip.domain.routing.Fare> fares(JsonNode legs) {
-        Map<String, java.math.BigDecimal> byUse = new java.util.LinkedHashMap<>();
-        String currency = null;
+        java.util.Set<String> uses = new java.util.HashSet<>();
+        List<com.shg.trip.shgtrip.domain.routing.Fare> out = new ArrayList<>();
         for (JsonNode l : legs) {
-            if (!l.path("transitLeg").asBoolean(false)) continue;
             JsonNode chosen = null;
             String useId = null;
-            for (JsonNode use : l.path("fareProducts")) {
+            JsonNode products = l.path("transitLeg").asBoolean(false) ? l.path("fareProducts")
+                    : com.fasterxml.jackson.databind.node.MissingNode.getInstance();
+            for (JsonNode use : products) {
                 JsonNode product = use.path("product");
                 JsonNode price = product.path("price");
                 if (!price.path("amount").isNumber() || !product.path("riderCategory").isNull()
@@ -536,16 +611,18 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     useId = use.path("id").asText();
                 }
             }
-            if (chosen == null) return List.of();
-            String code = chosen.path("price").path("currency").path("code").asText(null);
-            if (code == null || currency != null && !currency.equals(code)) return List.of();
-            currency = code;
-            byUse.putIfAbsent(useId, java.math.BigDecimal.valueOf(chosen.path("price").path("amount").asDouble()));
+            String code = chosen == null ? null : chosen.path("price").path("currency").path("code").asText(null);
+            if (code == null) {
+                out.add(null);
+                continue;
+            }
+            java.math.BigDecimal amount = uses.add(useId)
+                    ? java.math.BigDecimal.valueOf(chosen.path("price").path("amount").asDouble())
+                    : java.math.BigDecimal.ZERO;
+            out.add(new com.shg.trip.shgtrip.domain.routing.Fare(amount, code,
+                    com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET, "gtfs-fares"));
         }
-        if (byUse.isEmpty()) return List.of();
-        java.math.BigDecimal total = byUse.values().stream().reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
-        return List.of(new com.shg.trip.shgtrip.domain.routing.Fare(total, currency,
-                com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET));
+        return out;
     }
 
     /** OTP 노선 id는 "피드id:노선id"다. */

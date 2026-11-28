@@ -173,6 +173,37 @@ class FeedLifecycleTest(unittest.TestCase):
         self.assertEqual(calls, [("jp-rail.gtfs.zip", None), ("atlas-bus.gtfs.zip", ("20261023", "20270228"))])
         self.assertIn("calendar_window=20261023-20270228", report[1])
 
+    def test_보조_피드는_지역_운행_기간을_정하지_않는다(self):
+        calls = []
+
+        def fake_clip(src, dst, bbox, feed=None, window=None):
+            calls.append((os.path.basename(dst), window))
+            return {"jp-rail.gtfs.zip": "trips=9 service_days=20261023-20270228",
+                    "jp-curated.gtfs.zip": "trips=4 service_days=20261128-20261231"}[os.path.basename(dst)], None
+        original = otp_region.clip
+        otp_region.clip = fake_clip
+        try:
+            otp_region.clip_feeds("g", {"bbox": [0, 0, 1, 1], "feeds": ["jp-rail", "jp-curated"]},
+                                  {"feeds": {"jp-curated": {"supplementary": True}}},
+                                  [("jp-rail", "r.zip"), ("jp-curated", "c.zip")])
+        finally:
+            otp_region.clip = original
+        self.assertEqual(calls, [("jp-rail.gtfs.zip", None), ("jp-curated.gtfs.zip", ("20261023", "20270228"))])
+
+    def test_보조_피드가_빠져도_빌드를_막지_않는다(self):
+        graph = os.path.join(otp_region.ROOT, "r", "graph")
+        os.makedirs(graph, exist_ok=True)
+        with open(os.path.join(graph, "feeds-manifest.json"), "w", encoding="utf-8") as f:
+            json.dump({"jp-rail": {"trips": 9}, "jp-curated": {"trips": 4}}, f)
+        original = (otp_region.regions, otp_region.config)
+        otp_region.regions = lambda: {"r": {"feeds": ["jp-rail", "jp-curated"]}}
+        otp_region.config = lambda: {"feeds": {"jp-curated": {"supplementary": True}}}
+        try:
+            self.assertEqual(otp_region.missing_core_feeds("r", {"jp-rail"}), [])
+            self.assertEqual(otp_region.missing_core_feeds("r", {"jp-curated"}), ["jp-rail"])
+        finally:
+            otp_region.regions, otp_region.config = original
+
     def test_대표_시각표는_실제_달력_피드를_자른_뒤_그_기간으로_자른다(self):
         report, calls = self.clip_with({"kr-korail.gtfs.zip": "trips=9 service_days=20261101-20271101",
                                         "kr-ktdb.gtfs.zip": "trips=5 service_days=20170101-20301231"})
@@ -405,6 +436,29 @@ class FeedLifecycleTest(unittest.TestCase):
         self.assertEqual(otp_region.mdb_feeds("JP", ["Tokyo"]), [("mdb-9", "https://files.example/latest.zip")])
         self.assertEqual(otp_region.ORIGINS["mdb-9"]["source"], "https://op.example/gtfs.zip")
         self.assertEqual(otp_region.ORIGINS["mdb-9"]["catalog"], "mobility-database")
+
+    def test_GTFS데이터리포지토리는_MDB에_없는_운행_중_피드만_더한다(self):
+        listing = os.path.join(self.root, "jbda.json")
+        today = datetime.date.today()
+        with open(listing, "w", encoding="utf-8") as f:
+            json.dump({"body": [
+                {"organization_id": "hakubavalley", "feed_id": "bus", "feed_pref_id": 20,
+                 "latest_feed_end_date": (today + datetime.timedelta(days=90)).isoformat(), "feed_license_url": "cc"},
+                {"organization_id": "agematsutown", "feed_id": "agematu", "feed_pref_id": 20,
+                 "latest_feed_end_date": (today + datetime.timedelta(days=90)).isoformat()},
+                {"organization_id": "old", "feed_id": "x", "feed_pref_id": 20,
+                 "latest_feed_end_date": (today - datetime.timedelta(days=1)).isoformat()},
+                {"organization_id": "tokyo", "feed_id": "y", "feed_pref_id": 13,
+                 "latest_feed_end_date": (today + datetime.timedelta(days=90)).isoformat()}]}, f)
+        otp_region.fetch = lambda *a, **k: listing
+        otp_region.config = lambda: {"catalogRefreshDays": 7}
+        cfg = {"url": "https://api.example/feeds", "prefectures": {"Nagano": 20, "Tokyo": 13},
+               "download": "https://api.example/{org}/{feed}.zip"}
+
+        got = otp_region.jbda_feeds(["Nagano"], cfg, {"jbda-agematsutown-agematu"})
+
+        self.assertEqual(got, [("jbda-hakubavalley-bus", "https://api.example/hakubavalley/bus.zip")])
+        self.assertEqual(otp_region.ORIGINS["jbda-hakubavalley-bus"]["catalog"], "gtfs-data-jp")
 
     def test_판_쿼리만_다른_주소는_같은_피드이고_다른_쿼리는_다른_피드다(self):
         k = otp_region.source_key

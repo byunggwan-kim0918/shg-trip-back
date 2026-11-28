@@ -1,0 +1,226 @@
+{
+ "id": "jp-shodoshima-ferry",
+ "country": "JP",
+ "timezone": "Asia/Tokyo",
+ "agency": {
+  "name": "小豆島フェリー（四国フェリーグループ）",
+  "url": "https://www.shikokuferry.com/"
+ },
+ "source": {
+  "url": "https://www.shikokuferry.com/route2/",
+  "also": [
+   "https://www.shikokuferry.com/route4/",
+   "https://www.shikokuferry.com/route1/"
+  ],
+  "checked": "2026-11-28",
+  "level": "OPERATOR_WEB"
+ },
+ "valid": {
+  "from": null,
+  "to": null
+ },
+ "stops": [
+  {
+   "id": "takamatsu",
+   "name": "高松港 旅客ターミナル",
+   "lat": 34.3527,
+   "lon": 134.0482
+  },
+  {
+   "id": "tonosho",
+   "name": "土庄港フェリーターミナル",
+   "lat": 34.4893,
+   "lon": 134.1718
+  },
+  {
+   "id": "himeji",
+   "name": "姫路港 ポートセンター",
+   "lat": 34.7849,
+   "lon": 134.6629
+  },
+  {
+   "id": "fukuda",
+   "name": "福田港（小豆島）",
+   "lat": 34.5428,
+   "lon": 134.3443
+  }
+ ],
+ "routes": [
+  {
+   "id": "takamatsu-tonosho-ferry",
+   "name": "高松－土庄 フェリー",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 700,
+    "child": 350,
+    "currency": "JPY",
+    "vehicle_from": 3630,
+    "note": "vehicle under 3m incl. driver; child = elementary school"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "takamatsu",
+      "tonosho"
+     ],
+     "times": [
+      "06:25-07:25",
+      "07:20-08:20",
+      "08:02-09:02",
+      "09:00-10:00",
+      "10:00-11:00",
+      "10:40-11:40",
+      "11:35-12:35",
+      "12:45-13:45",
+      "13:40-14:40",
+      "16:10-17:10",
+      "17:20-18:20",
+      "17:50-18:50",
+      "18:50-19:50",
+      "20:20-21:20"
+     ]
+    },
+    {
+     "days": "weekends_holidays",
+     "stops": [
+      "takamatsu",
+      "tonosho"
+     ],
+     "times": [
+      "15:10-16:10"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "tonosho",
+      "takamatsu"
+     ],
+     "times": [
+      "06:36-07:36",
+      "07:35-08:35",
+      "08:35-09:35",
+      "09:25-10:25",
+      "10:20-11:20",
+      "11:25-12:25",
+      "12:20-13:20",
+      "13:55-14:55",
+      "14:45-15:45",
+      "15:45-16:45",
+      "16:30-17:30",
+      "17:30-18:30",
+      "18:40-19:40",
+      "20:10-21:10"
+     ]
+    },
+    {
+     "days": "weekends_holidays",
+     "stops": [
+      "tonosho",
+      "takamatsu"
+     ],
+     "times": [
+      "19:30-20:30"
+     ]
+    }
+   ],
+   "seasonal": "15 trips each way. On weekdays (not Sat/Sun/holidays) Takamatsu 15:10 and Tonosho 19:30 carry hazardous-goods vehicles only and take no general passengers, so they are listed as weekends_holidays; on 3+ day holiday runs some days also become restricted. Takamatsu 06:25/07:20 take no reservations."
+  },
+  {
+   "id": "takamatsu-tonosho-highspeed",
+   "name": "高松－土庄 高速艇",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 1400,
+    "child": 700,
+    "currency": "JPY",
+    "note": "passengers only, no bicycles"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "takamatsu",
+      "tonosho"
+     ],
+     "times": [
+      "07:40-08:15",
+      "09:10-09:45",
+      "10:40-11:15",
+      "13:00-13:35",
+      "14:20-14:55",
+      "15:50-16:25",
+      "17:10-17:45",
+      "18:30-19:05"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "tonosho",
+      "takamatsu"
+     ],
+     "times": [
+      "07:00-07:35",
+      "08:20-08:55",
+      "10:00-10:35",
+      "11:20-11:55",
+      "13:40-14:15",
+      "15:10-15:45",
+      "16:30-17:05",
+      "17:50-18:25"
+     ]
+    }
+   ],
+   "seasonal": "8 trips each way, about 35 min. Departs Takamatsu berth 3."
+  },
+  {
+   "id": "himeji-fukuda-ferry",
+   "name": "姫路－福田 フェリー",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 2100,
+    "child": 1050,
+    "currency": "JPY",
+    "vehicle_from": 7000,
+    "note": "vehicle under 3m incl. driver"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "himeji",
+      "fukuda"
+     ],
+     "times": [
+      "07:15-08:55",
+      "09:45-11:25",
+      "11:15-12:55",
+      "13:35-15:15",
+      "15:10-16:50",
+      "17:25-19:05",
+      "19:30-21:10"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "fukuda",
+      "himeji"
+     ],
+     "times": [
+      "07:50-09:30",
+      "09:20-11:00",
+      "11:40-13:20",
+      "13:15-14:55",
+      "15:30-17:10",
+      "17:15-18:55",
+      "19:30-21:10"
+     ]
+    }
+   ],
+   "seasonal": "7 trips each way, about 100 min. The 新岡山－土庄 route is run jointly with 国際両備フェリー and is stored only in jp-ryobi-ferry.yaml to avoid duplicate trips. 高松－草壁 (内海フェリー, ferry and high-speed) is shown as 運休中 by the Kagawa Takamatsu port office (page dated 2026-05-20), so it is not included."
+  }
+ ]
+}

@@ -68,19 +68,10 @@ public class TripRoutes {
     static final int MAX_ROUNDS = 3;
     /** 앱 전체에서 동시에 묻는 구간 수. 일정 여러 개를 함께 지어도 로컬 OTP 한 대가 느려지지 않는 정도다. */
     static final int PARALLEL = 8;
-    /** 수단 제한이 없는 여행에서 대중교통이 이보다 오래 걸리면 택시와 견준다. 배차가 드문 지방 버스·긴 도보 환승 구간이다. */
-    static final int LONG_TRANSIT_MINUTES = 60;
     /** 타기까지·갈아타기 기다림이 이보다 길면 그 시각에는 운행이 끊긴 것으로 본다(막차 뒤 첫차까지). */
     static final int NO_SERVICE_WAIT_MINUTES = 120;
-    /** 택시가 이 배 넘게 빠르고 아래만큼 시간을 아낄 때만 택시로 간다. 조금 빠른 정도로는 요금을 더 쓰지 않는다. */
-    static final int TAXI_FASTER_FACTOR = 2;
-    static final int TAXI_MIN_MINUTES_SAVED = 30;
     /** 택시가 대중교통보다 더 드는 금액(일행 전체)이 여행 하루 예산의 이 몫을 넘으면 택시로 가지 않는다. */
     static final double TAXI_DAY_BUDGET_SHARE = 0.15;
-    /** 대중교통 부담을 잴 때 갈아타기 한 번을 이만큼 더 걸린 것으로 본다. 환승 수요 분석의 통상 환승 저항 값이다. */
-    static final int TRANSFER_PENALTY_MINUTES = 10;
-    /** 대중교통 경로 안 걷기가 이보다 길면 넘는 만큼을 부담으로 더한다. */
-    static final int WALK_COMFORT_MINUTES = 15;
     /** 택시 한 대에 타는 여행자 수(중형 승용 정원). */
     static final int TAXI_SEATS = 4;
     /** 렌터카·자가용 한 대에 타는 여행자 수. */
@@ -90,6 +81,11 @@ public class TripRoutes {
     static final int NIGHT_FARE_UNTIL_MIN = 5 * 60;
     /** 대중교통으로 물었는데 걷기만 이보다 오래 나오면 이을 탈 것을 못 찾은 것이다(밤늦은 도착이거나 노선 데이터 공백). */
     static final int WALK_ONLY_MAX_MINUTES = 45;
+    /** 이 직선거리(km) 안이면 대중교통 경로를 걷기와 견준다. 도보 추정이 대중교통을 고르는 1km 경계보다 조금 넓다. */
+    static final double WALK_CANDIDATE_KM = 1.6;
+    /** 택시를 물을지 미리 볼 때 쓰는 도로 평균 속도(km/h)와 출발 전 시간(분). 시외 간선 속도라 이길 택시를 놓치지 않는다. */
+    static final double SCREENING_TAXI_KMH = 50;
+    static final int SCREENING_TAXI_START_MINUTES = 3;
     /**
      * 대중교통 경로가 거리 추정의 이 배 이상이고 아래만큼 더 걸리면 노선 데이터가 빠져 크게 돌아간 경로로 본다. 배차가 드문
      * 지방 버스는 기다림이 길어도 이만큼 벌어지지 않는다.
@@ -156,7 +152,8 @@ public class TripRoutes {
      */
     public Session session(String country, BigDecimal dayBudgetWon, int dayCount, Integer partySize) {
         return engine.enabled()
-                ? new Session(this, country, TRIP_BUDGET, EXTERNAL_CALLS, taxiCap(dayBudgetWon), dayCount, partySize)
+                ? new Session(this, country, TRIP_BUDGET, EXTERNAL_CALLS, taxiCap(dayBudgetWon), dayBudgetWon, dayCount,
+                partySize)
                 : estimatesOnly(country);
     }
 
@@ -166,7 +163,7 @@ public class TripRoutes {
 
     /** 편집은 저장된 여행 조건이 없어 수단을 바꾸지 않는다(택시 대안 없음). */
     public Session editSession(String country) {
-        return engine.enabled() ? new Session(this, country, EDIT_BUDGET, EDIT_EXTERNAL_CALLS, 0, 1, null)
+        return engine.enabled() ? new Session(this, country, EDIT_BUDGET, EDIT_EXTERNAL_CALLS, 0, null, 1, null)
                 : estimatesOnly(country);
     }
 
@@ -182,7 +179,38 @@ public class TripRoutes {
 
     /** 거리 추정만 쓰는 묶음. 경로 엔진이 꺼져 있으면 생성·편집이 모두 이것을 쓴다. */
     public static Session estimatesOnly(String country) {
-        return new Session(null, country, Duration.ZERO, 0, 0, 1, null);
+        return new Session(null, country, Duration.ZERO, 0, 0, null, 1, null);
+    }
+
+    /**
+     * 구간 하나를 가는 조건. 수단을 견줄지와 견줄 때의 부담을 정한다.
+     *
+     * @param pref         여행 이동 방법(walk·car·transit·taxi·any). 모르면 null
+     * @param burdened     짐을 들었거나 느린 동행이 있다
+     * @param timeCritical 늦으면 안 되는 구간(출발 허브로 가는 구간)
+     * @param compare      다른 수단과 견줄지. 편집처럼 조건을 모르면 false다
+     */
+    record Need(String pref, boolean burdened, boolean timeCritical, boolean compare) {
+        static final Need FIXED = new Need(null, false, false, false);
+
+        static Need of(DayBuilder.Frame f, DayBuilder.Hop h) {
+            boolean toHub = h.to() == f.endAt() && f.endIsHub();
+            boolean luggage = toHub || f.arrivalHub() != null && h.from() == f.arrivalHub();
+            return new Need(f.modeFrom(h.from()), f.slowWalk() || luggage, toHub, true);
+        }
+
+        boolean taxiAllowed() {
+            return compare && Session.unrestricted(pref);
+        }
+
+        /** 도보는 대중교통·상관없음·택시 여행에서만 대안이다. 자동차 여행은 차를 지킨다. */
+        boolean walkAllowed() {
+            return compare && !"car".equals(pref);
+        }
+
+        String key() {
+            return compare ? pref + ":" + burdened + ":" + timeCritical : "fixed";
+        }
     }
 
     /** 조회 한 묶음(하루·편집 한 번)의 기한과 호출 수. */
@@ -205,6 +233,7 @@ public class TripRoutes {
         private volatile Batch batch;
         /** 택시로 바꿀 때 대중교통보다 더 드는 금액 상한(원, 일행 전체). 0이면 바꾸지 않고, Long.MAX_VALUE면 예산을 모른다. */
         private final long taxiFareCapWon;
+        private final BigDecimal dayBudgetWon;
         private final int dayCount;
         private final Integer partySize;
         private final java.util.concurrent.atomic.AtomicInteger daysRouted = new java.util.concurrent.atomic.AtomicInteger();
@@ -215,12 +244,13 @@ public class TripRoutes {
         private final List<String> notes = java.util.Collections.synchronizedList(new ArrayList<>());
 
         private Session(TripRoutes owner, String country, Duration budget, int externalCalls, long taxiFareCapWon,
-                        int dayCount, Integer partySize) {
+                        BigDecimal dayBudgetWon, int dayCount, Integer partySize) {
             this.owner = owner;
             this.zone = ZoneOffset.ofTotalSeconds(TripCalendar.utcOffsetMinutes(country) * 60);
             this.budget = budget;
             this.allowance = CallAllowance.of(externalCalls);
             this.taxiFareCapWon = taxiFareCapWon;
+            this.dayBudgetWon = dayBudgetWon;
             this.dayCount = Math.max(1, dayCount);
             this.partySize = partySize;
             this.batch = new Batch(Instant.MIN, allowance);
@@ -370,7 +400,7 @@ public class TripRoutes {
                     .toList();
             for (DayBuilder.Hop h : ordered) {
                 pending.put(h, leg(f.dayNumber(), f.date(), h.from(), h.to(), h.departMin(), estimateOf(h), null,
-                        unrestricted(f.modeFrom(h.from()))));
+                        Need.of(f, h)));
             }
             Map<DayBuilder.Hop, TransportLeg> out = new LinkedHashMap<>();
             pending.forEach((h, future) -> out.put(h, await(future)));
@@ -422,7 +452,7 @@ public class TripRoutes {
                     ? modeHint : est.mode());
             Instant began = begin();
             try {
-                TransportLeg r = await(leg(0, date, from, to, depart, est, mode, false));
+                TransportLeg r = await(leg(0, date, from, to, depart, est, mode, Need.FIXED));
                 return r == null ? est : r;
             } finally {
                 end(began);
@@ -431,11 +461,11 @@ public class TripRoutes {
 
         /** 일정기가 한 구간을 고르는 방식 그대로 묻는다. 비교 러너가 쓴다. */
         TransportLeg legAt(LocalDate date, PlaceCandidate from, PlaceCandidate to, int departMin,
-                           TransportLeg estimate, boolean taxiAllowed) {
+                           TransportLeg estimate, Need need) {
             if (!enabled()) return estimate;
             Instant began = begin();
             try {
-                TransportLeg r = await(leg(0, date, from, to, departMin, estimate, null, taxiAllowed));
+                TransportLeg r = await(leg(0, date, from, to, departMin, estimate, null, need));
                 return r == null ? estimate : r;
             } finally {
                 end(began);
@@ -464,18 +494,18 @@ public class TripRoutes {
          *
          * @param estimate    거리 추정. 경로를 받지 못하면 이것을 근거와 함께 돌려준다. null이면 앞서 본 추정을 쓴다
          * @param askAs       물을 수단. null이면 거리 추정의 수단이다
-         * @param taxiAllowed 대중교통이 없거나 너무 오래 걸릴 때 택시로 바꿔도 되는지. 수단을 정한 여행은 false다
+         * @param need        수단을 견줄지와 그 조건
          * @return 묻지 않는 구간(좌표 없음·비행기)이면 null
          */
         private CompletableFuture<TransportLeg> leg(int dayNumber, LocalDate date, PlaceCandidate from,
                                                     PlaceCandidate to, int departMin, TransportLeg estimate,
-                                                    TravelMode askAs, boolean taxiAllowed) {
+                                                    TravelMode askAs, Need need) {
             String key = DayBuilder.hopKey(from, to);
             if (key != null && estimate != null) estimates.putIfAbsent(key, estimate);
             TransportLeg base = key == null ? null : estimates.get(key);
             TravelMode mode = base == null ? null : askAs != null ? askAs : travelMode(base.mode());
             if (mode == null || !enabled()) return CompletableFuture.completedFuture(null);
-            String memoKey = mode + "|" + taxiAllowed + "|" + key + "|" + date + "|"
+            String memoKey = mode + "|" + need.key() + "|" + key + "|" + date + "|"
                     + (mode == TravelMode.TRANSIT ? departMin : 0);
             ZonedDateTime departAt = date.atStartOfDay(zone).plusMinutes(departMin);
             CompletableFuture<TransportLeg> known = memo.get(memoKey);
@@ -490,7 +520,7 @@ public class TripRoutes {
             String where = (dayNumber > 0 ? dayNumber + "일차 " : "") + from.name() + " → " + to.name();
             Batch issued = batch;
             CompletableFuture<TransportLeg> asked = memo.computeIfAbsent(memoKey, k -> CompletableFuture.supplyAsync(
-                    () -> ask(a, b, fromId, toId, departAt, mode, base, where, taxiAllowed, issued), owner.executor));
+                    () -> ask(a, b, fromId, toId, departAt, mode, base, where, need, issued), owner.executor));
             // 상한·공급자 장애로 받지 못한 답은 기억하지 않아 다음 묶음(뒷날 몫·편집 뒤 다시 짓기)에서 다시 묻는다.
             asked.thenAccept(l -> {
                 if (unanswered(l)) memo.remove(memoKey, asked);
@@ -510,9 +540,8 @@ public class TripRoutes {
             Duration shift = Duration.between(OffsetDateTime.parse(r.departAt()), departAt.toOffsetDateTime());
             if (shift.isZero()) return leg;
             String arrive = departAt.plusMinutes(leg.durationMin()).toOffsetDateTime().toString();
-            List<TransportRoute.Leg> moved = !legs ? r.legs() : r.legs().stream().map(l -> new TransportRoute.Leg(
-                    l.mode(), l.line(), l.operator(), l.from(), l.to(), plus(l.departAt(), shift),
-                    plus(l.arriveAt(), shift), l.minutes())).toList();
+            List<TransportRoute.Leg> moved = !legs ? r.legs() : r.legs().stream()
+                    .map(l -> l.movedTo(plus(l.departAt(), shift), plus(l.arriveAt(), shift))).toList();
             return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(),
                     r.movedTo(departAt.toOffsetDateTime().toString(), r.arriveAt() == null ? null : arrive, moved));
         }
@@ -526,7 +555,7 @@ public class TripRoutes {
         }
 
         private TransportLeg ask(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
-                                 TravelMode mode, TransportLeg estimate, String where, boolean taxiAllowed,
+                                 TravelMode mode, TransportLeg estimate, String where, Need need,
                                  Batch issued) {
             if (owner.clock.instant().isAfter(issued.until())) {
                 stats.budgetSkips.incrementAndGet();
@@ -534,7 +563,7 @@ public class TripRoutes {
             }
             RouteResult r = call(new RouteQuery(a, b, departAt, mode), issued);
             boolean intercity = ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode());
-            boolean taxiInCity = taxiAllowed && mode == TravelMode.TRANSIT && !intercity;
+            boolean taxiInCity = need.taxiAllowed() && mode == TravelMode.TRANSIT && !intercity;
             if (r.status() == RouteStatus.FOUND) {
                 TransportLeg leg = found(r, estimate, mode, fromId, toId, departAt);
                 if (mode != TravelMode.TRANSIT && !plausibleRoad(leg, a, b)) {
@@ -562,8 +591,12 @@ public class TripRoutes {
                     notes.add(where + ": 경로가 거리 추정보다 크게 돌아가 노선 데이터가 빠진 것으로 보고 추정 시간으로 둠");
                     return unconfirmed(estimate, RouteStatus.NOT_COVERED, r.providerId(), gap, fromId, toId, departAt);
                 }
-                if (!taxiInCity || burden(leg) < LONG_TRANSIT_MINUTES) return leg;
-                return fasterOf(leg, a, b, fromId, toId, departAt, estimate, issued);
+                if (intercity) return leg;
+                if (mode == TravelMode.TAXI && need.taxiAllowed()) {
+                    return chosenOverTaxi(leg, a, b, fromId, toId, departAt, estimate, need, issued);
+                }
+                if (mode != TravelMode.TRANSIT) return leg;
+                return chosen(leg, a, b, fromId, toId, departAt, estimate, need, taxiInCity, issued);
             }
             if (r.status() == RouteStatus.NO_CONNECTION && mode == TravelMode.TRANSIT) {
                 return noTransit(a, b, fromId, toId, departAt, estimate, where, r.providerId(),
@@ -596,48 +629,120 @@ public class TripRoutes {
             return null;
         }
 
-        /** 대중교통 부담(분). 갈아타기와 긴 걷기를 시간으로 더한다. */
-        static int burden(TransportLeg transit) {
-            if (transit.route() == null) return transit.durationMin();
-            int walk = transit.route().legs().stream().filter(l -> "WALK".equals(l.mode()))
-                    .mapToInt(TransportRoute.Leg::minutes).sum();
-            int transfers = transit.route().transfers() == null ? 0 : transit.route().transfers();
-            return transit.durationMin() + transfers * TRANSFER_PENALTY_MINUTES + Math.max(0, walk - WALK_COMFORT_MINUTES);
+        /**
+         * 대중교통 경로와 견줄 만한 다른 수단(수단을 정하지 않은 여행의 택시, 가까운 거리의 도보)을 물어 여행자 조건에 맞는
+         * 것을 고른다. 택시는 거리 추정으로도 이길 여지가 없으면 묻지 않는다.
+         */
+        private TransportLeg chosen(TransportLeg transit, GeoPoint a, GeoPoint b, Long fromId, Long toId,
+                                    ZonedDateTime departAt, TransportLeg estimate, Need need, boolean taxiInCity,
+                                    Batch issued) {
+            if (!need.compare() || transit.route() == null) return transit;
+            ModeChooser.Traveler t = traveler(need);
+            List<ModeChooser.Candidate> options = new ArrayList<>();
+            options.add(new ModeChooser.Candidate("TRANSIT", transit, 1, null));
+            if (taxiInCity) {
+                TransportLeg guess = screeningTaxi(estimate);
+                if (ModeChooser.worthAsking(options.getFirst(),
+                        new ModeChooser.Candidate("TAXI", guess, TAXI_SEATS, guess.cost()), t)) {
+                    TransportLeg byCar = byTaxi(a, b, fromId, toId, departAt, estimate, issued);
+                    if (byCar != null) options.add(new ModeChooser.Candidate("TAXI", byCar, TAXI_SEATS, guess.cost()));
+                }
+            }
+            if (transit.route().legs().stream().anyMatch(l -> !"WALK".equals(l.mode()))) {
+                addWalk(options, a, b, fromId, toId, departAt, estimate, need, issued);
+            }
+            return decided(options, t);
         }
 
         /**
-         * 오래 걸리는 대중교통과 택시 중 하나. 택시가 대중교통 부담의 절반보다 빠르고 30분 넘게 아끼며, 일행 전체로 더 드는
-         * 금액이 하루 예산 몫 안일 때만 택시다. 예산이 있는데 택시 요금을 모르면 예산을 지킨다고 볼 수 없어 바꾸지 않는다.
+         * 수단을 정하지 않은 여행이 택시로 잡은 가까운 구간. 혼자·둘이 다니면 대중교통이, 아주 가까우면 걷기가 나을 수 있어
+         * 거리 추정으로 이길 여지가 있을 때만 대중교통을 묻는다. 택시를 고른 여행은 걷기와만 견준다.
          */
-        private TransportLeg fasterOf(TransportLeg transit, GeoPoint a, GeoPoint b, Long fromId, Long toId,
-                                      ZonedDateTime departAt, TransportLeg estimate, Batch issued) {
-            RouteResult taxi = call(new RouteQuery(a, b, departAt, TravelMode.TAXI), issued);
-            if (taxi.status() != RouteStatus.FOUND) return transit;
-            TransportLeg byCar = found(taxi, DayBuilder.taxiLeg(estimate.distanceKm()), TravelMode.TAXI, fromId, toId,
-                    departAt);
-            if (crossesWater(byCar) || !plausibleRoad(byCar, a, b)) return transit;
-            int burden = burden(transit);
-            int saved = burden - byCar.durationMin();
-            if (byCar.durationMin() * TAXI_FASTER_FACTOR > burden || saved < TAXI_MIN_MINUTES_SAVED
-                    || !affordable(byCar, transit)) {
-                return transit;
+        private TransportLeg chosenOverTaxi(TransportLeg taxi, GeoPoint a, GeoPoint b, Long fromId, Long toId,
+                                            ZonedDateTime departAt, TransportLeg estimate, Need need, Batch issued) {
+            if (taxi.route() == null) return taxi;
+            ModeChooser.Traveler t = traveler(need);
+            List<ModeChooser.Candidate> options = new ArrayList<>();
+            options.add(new ModeChooser.Candidate("TAXI", taxi, TAXI_SEATS, estimate.cost()));
+            if (!t.prefersTaxi()) {
+                double km = estimate.distanceKm() == null ? 0 : estimate.distanceKm().doubleValue();
+                TransportLeg guess = DayBuilder.busLeg(km, estimate.distanceKm());
+                if (ModeChooser.worthAsking(options.getFirst(),
+                        new ModeChooser.Candidate("TRANSIT", guess, 1, guess.cost()), t)) {
+                    TransportLeg transit = usableTransit(a, b, fromId, toId, departAt, guess, issued);
+                    if (transit != null) options.add(new ModeChooser.Candidate("TRANSIT", transit, 1, null));
+                }
             }
-            stats.taxiAlternatives.incrementAndGet();
-            return new TransportLeg("TAXI", byCar.durationMin(), byCar.distanceKm(), byCar.cost(),
-                    byCar.route().withNote("transit " + transit.durationMin() + " min (burden " + burden
-                            + " with transfers and walking); taxi saves " + saved + " min"));
+            addWalk(options, a, b, fromId, toId, departAt, estimate, need, issued);
+            return decided(options, t);
         }
 
-        /** 일행 전체로 택시가 대중교통보다 더 드는 금액이 상한 안인지. 대중교통 요금을 모르면 0원으로 보고 더 엄하게 잰다. */
-        private boolean affordable(TransportLeg byCar, TransportLeg transit) {
-            if (taxiFareCapWon == Long.MAX_VALUE) return true;
-            TransportRoute.Fare taxiFare = byCar.route().fare();
-            if (taxiFare == null || taxiFare.forParty(partySize, TAXI_SEATS).totalWon() == null) return false;
-            BigDecimal taxiWon = taxiFare.forParty(partySize, TAXI_SEATS).totalWon();
-            TransportRoute.Fare transitFare = transit.route() == null ? null : transit.route().fare();
-            BigDecimal transitWon = transitFare == null ? null : transitFare.forParty(partySize, 1).totalWon();
-            BigDecimal extra = taxiWon.subtract(transitWon == null ? BigDecimal.ZERO : transitWon);
-            return extra.compareTo(BigDecimal.valueOf(taxiFareCapWon)) <= 0;
+        private ModeChooser.Traveler traveler(Need need) {
+            return new ModeChooser.Traveler(partySize, dayBudgetWon, taxiFareCapWon, need.burdened(),
+                    need.timeCritical(), "taxi".equals(need.pref()));
+        }
+
+        private void addWalk(List<ModeChooser.Candidate> options, GeoPoint a, GeoPoint b, Long fromId, Long toId,
+                             ZonedDateTime departAt, TransportLeg estimate, Need need, Batch issued) {
+            if (!need.walkAllowed() || GeoUtils.haversine(a.lat(), a.lng(), b.lat(), b.lng()) > WALK_CANDIDATE_KM) return;
+            TransportLeg walk = onFoot(a, b, fromId, toId, departAt, estimate, issued);
+            if (walk != null) options.add(new ModeChooser.Candidate("WALK", walk, 1, null));
+        }
+
+        private TransportLeg decided(List<ModeChooser.Candidate> options, ModeChooser.Traveler t) {
+            TransportLeg base = options.getFirst().leg();
+            if (options.size() == 1) return base;
+            ModeChooser.Decision d = ModeChooser.choose(options, t);
+            TransportLeg pick = d.chosen().leg();
+            if (d.chosen() != options.getFirst()) {
+                if ("TAXI".equals(d.chosen().mode())) stats.taxiAlternatives.incrementAndGet();
+                if ("WALK".equals(d.chosen().mode())) stats.walkAlternatives.incrementAndGet();
+                if ("TRANSIT".equals(d.chosen().mode())) stats.transitAlternatives.incrementAndGet();
+            }
+            return new TransportLeg(pick.mode(), pick.durationMin(), pick.distanceKm(), pick.cost(),
+                    pick.route().withChoice(new TransportRoute.Choice(d.reasons(), d.alternatives())));
+        }
+
+        /** 대중교통 경로가 쓸 만할 때만(그 시각 운행이 있고, 걷기만이 아니며, 데이터 공백으로 돌아가지 않을 때) 돌려준다. */
+        private TransportLeg usableTransit(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
+                                           TransportLeg guess, Batch issued) {
+            RouteResult r = call(new RouteQuery(a, b, departAt, TravelMode.TRANSIT), issued);
+            if (r.status() != RouteStatus.FOUND) return null;
+            TransportLeg leg = found(r, guess, TravelMode.TRANSIT, fromId, toId, departAt);
+            Integer wait = leg.route().waitMinutes();
+            boolean walkOnly = leg.route().legs().stream().allMatch(l -> "WALK".equals(l.mode()));
+            if (crossesWater(leg) || walkOnly || wait != null && wait > NO_SERVICE_WAIT_MINUTES
+                    || dataGap(leg, guess) != null) return null;
+            return leg;
+        }
+
+        /**
+         * 택시를 물을지 미리 볼 때 쓰는 낙관적 추정. 시외 구간까지 시내 속도로 잡으면 이길 택시를 묻지도 않는다. 요금은 거리 요금
+         * 추정 그대로다.
+         */
+        static TransportLeg screeningTaxi(TransportLeg estimate) {
+            TransportLeg base = DayBuilder.taxiLeg(estimate.distanceKm());
+            double km = estimate.distanceKm() == null ? 0 : estimate.distanceKm().doubleValue();
+            int optimistic = (int) Math.ceil(SCREENING_TAXI_START_MINUTES + km / SCREENING_TAXI_KMH * 60);
+            return new TransportLeg("TAXI", optimistic, base.distanceKm(), base.cost());
+        }
+
+        private TransportLeg byTaxi(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
+                                    TransportLeg estimate, Batch issued) {
+            RouteResult taxi = call(new RouteQuery(a, b, departAt, TravelMode.TAXI), issued);
+            if (taxi.status() != RouteStatus.FOUND) return null;
+            TransportLeg byCar = found(taxi, DayBuilder.taxiLeg(estimate.distanceKm()), TravelMode.TAXI, fromId, toId,
+                    departAt);
+            return crossesWater(byCar) || !plausibleRoad(byCar, a, b) ? null : byCar;
+        }
+
+        private TransportLeg onFoot(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
+                                    TransportLeg estimate, Batch issued) {
+            RouteResult walk = call(new RouteQuery(a, b, departAt, TravelMode.WALK), issued);
+            if (walk.status() != RouteStatus.FOUND) return null;
+            TransportLeg guess = new TransportLeg("WALK", estimate.durationMin(), estimate.distanceKm(), BigDecimal.ZERO);
+            TransportLeg leg = found(walk, guess, TravelMode.WALK, fromId, toId, departAt);
+            return crossesWater(leg) ? null : leg;
         }
 
         /**
@@ -665,7 +770,8 @@ public class TripRoutes {
             notes.add(where + ": 그 시각 대중교통이 이어지지 않아 택시로 계산");
             if (byCar != null) {
                 return new TransportLeg("TAXI", byCar.durationMin(), byCar.distanceKm(), byCar.cost(),
-                        byCar.route().withNote(clip(why)));
+                        byCar.route().withNote(clip(why)).withChoice(new TransportRoute.Choice(
+                                List.of("NO_TRANSIT_SERVICE"), List.of())));
             }
             return unconfirmed(guess, RouteStatus.NO_CONNECTION, transitProvider, why, fromId, toId, departAt);
         }
@@ -779,16 +885,17 @@ public class TripRoutes {
             String validUntil = best.source().validity() != null && best.source().validity().until() != null
                     ? best.source().validity().until().toString() : null;
             if (asked == TravelMode.TRANSIT) {
-                // 이어 붙인 경로는 토막마다 승차권이 따로 온다. 통화가 섞이면 한 금액으로 더할 수 없어 모르는 것으로 둔다.
-                boolean oneCurrency = tickets.stream().map(Fare::currency).distinct().count() == 1;
-                Fare ticket = !oneCurrency ? null : new Fare(tickets.stream().map(Fare::amount)
-                        .reduce(BigDecimal.ZERO, BigDecimal::add), tickets.getFirst().currency(), Fare.Kind.TICKET);
-                if (ticket != null) {
+                // 경로 전체 요금을 한 번에 주는 공급자(TfL)는 운영기관 자료면 확정 운임이다. 통화가 섞이면 더하지 않는다.
+                if (!tickets.isEmpty() && tickets.stream().map(Fare::currency).distinct().count() == 1) {
+                    Fare whole = new Fare(tickets.stream().map(Fare::amount).reduce(BigDecimal.ZERO, BigDecimal::add),
+                            tickets.getFirst().currency(), Fare.Kind.TICKET);
                     boolean confirmed = best.source().officialData() && (best.source().basis() == RouteBasis.REALTIME
                             || best.source().basis() == RouteBasis.OFFICIAL_SCHEDULE);
-                    return TransportRoute.Fare.of(ticket.amount(), ticket.currency(), TransportRoute.Fare.PERSON,
+                    return TransportRoute.Fare.of(whole.amount(), whole.currency(), TransportRoute.Fare.PERSON,
                             confirmed ? "CONFIRMED" : "PUBLIC_DATA", provider, checkedAt, validUntil, List.of());
                 }
+                TransportRoute.Fare rides = rideFares(best, provider, checkedAt, validUntil);
+                if (rides != null) return rides;
                 // 도시 간 이동은 대표 요금표 추정(IntercityLegs)이 있어 그 근거로 남긴다.
                 if (ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode()) && estimate.cost() != null) {
                     return estimatedFare(estimate, checkedAt);
@@ -820,6 +927,23 @@ public class TripRoutes {
                     checkedAt, null, excludes);
         }
 
+        /**
+         * 탈 것마다 붙은 승차권의 합. 일부 탈 것만 요금을 알면 아는 금액을 쓰고 빠진 항목(UNPRICED_RIDE)으로 적어 전체 요금이
+         * 아님을 남긴다. 통화가 섞이면 한 금액으로 더할 수 없어 모르는 것으로 둔다. 아는 탈 것이 없으면 null이다.
+         */
+        static TransportRoute.Fare rideFares(RouteItinerary best, String provider, String checkedAt, String validUntil) {
+            List<Fare> known = best.legs().stream().filter(l -> l.mode().isTransit() && l.fare() != null)
+                    .map(RouteLeg::fare).toList();
+            if (known.isEmpty() || known.stream().map(Fare::currency).distinct().count() != 1) return null;
+            long rides = best.legs().stream().filter(l -> l.mode().isTransit()).count();
+            String basis = known.stream().map(f -> basisOf(f.kind())).reduce("CONFIRMED", Session::weakest);
+            List<String> sources = known.stream().map(Fare::source).filter(Objects::nonNull).distinct().toList();
+            BigDecimal amount = known.stream().map(Fare::amount).reduce(BigDecimal.ZERO, BigDecimal::add);
+            List<String> excludes = known.size() < rides ? List.of("UNPRICED_RIDE") : List.of();
+            return TransportRoute.Fare.of(amount, known.getFirst().currency(), TransportRoute.Fare.PERSON, basis,
+                    sources.isEmpty() ? provider : String.join("+", sources), checkedAt, validUntil, excludes);
+        }
+
         /** 통행료를 같은 통화일 때만 더한다. 다른 통화 통행료는 금액에서 빼고 빠진 항목으로 적는다. */
         private static BigDecimal plusSameCurrency(Fare base, List<Fare> tolls, List<String> excludes) {
             BigDecimal amount = base.amount();
@@ -845,10 +969,35 @@ public class TripRoutes {
         }
 
         private static TransportRoute.Leg legOf(RouteLeg l) {
+            RouteLeg.Boarding b = l.boarding();
+            Fare f = l.fare();
             return new TransportRoute.Leg(l.mode().name(), l.line(), l.operator(), l.fromName(), l.toName(),
                     l.departure() == null ? null : l.departure().toString(),
                     l.arrival() == null ? null : l.arrival().toString(),
-                    (int) Math.round(l.durationSeconds() / 60.0));
+                    (int) Math.round(l.durationSeconds() / 60.0),
+                    b == null ? null : b.headsign(), b == null ? null : b.routeId(), b == null ? null : b.tripId(),
+                    b == null ? null : b.agencyId(), b == null ? null : b.agencyUrl(),
+                    b == null ? null : b.fromStopId(), b == null ? null : b.toStopId(),
+                    b == null ? null : b.fromPlatform(), b == null ? null : b.serviceDate(),
+                    b == null ? null : b.trainNumber(), l.distanceMeters(),
+                    f == null ? null : f.amount(), f == null ? null : f.currency(), f == null ? null : basisOf(f.kind()));
+        }
+
+        /** 승차권 종류를 요금 근거 이름으로. 여러 토막이면 가장 약한 근거가 경로 전체 근거다. */
+        static String basisOf(Fare.Kind kind) {
+            return switch (kind) {
+                case TICKET_OFFICIAL -> "CONFIRMED";
+                case TICKET_TABLE, TAXI_TABLE -> "OFFICIAL_TABLE";
+                case TICKET -> "PUBLIC_DATA";
+                default -> "ESTIMATED";
+            };
+        }
+
+        private static final List<String> BASIS_STRENGTH = List.of("CONFIRMED", "OFFICIAL_TABLE", "PUBLIC_DATA",
+                "ESTIMATED");
+
+        static String weakest(String a, String b) {
+            return BASIS_STRENGTH.indexOf(a) >= BASIS_STRENGTH.indexOf(b) ? a : b;
         }
 
         private static GeoPoint point(PlaceCandidate c) {
@@ -931,6 +1080,8 @@ public class TripRoutes {
         final AtomicLong budgetSkips = new AtomicLong();
         final AtomicLong taxiFallbacks = new AtomicLong();
         final AtomicLong taxiAlternatives = new AtomicLong();
+        final AtomicLong walkAlternatives = new AtomicLong();
+        final AtomicLong transitAlternatives = new AtomicLong();
         final AtomicLong unreachable = new AtomicLong();
         final AtomicLong suspectDetours = new AtomicLong();
         final AtomicLong retimes = new AtomicLong();
@@ -962,6 +1113,8 @@ public class TripRoutes {
             out.put("budgetSkips", budgetSkips.get());
             out.put("taxiFallbacks", taxiFallbacks.get());
             out.put("taxiAlternatives", taxiAlternatives.get());
+            out.put("walkAlternatives", walkAlternatives.get());
+            out.put("transitAlternatives", transitAlternatives.get());
             out.put("unreachable", unreachable.get());
             out.put("suspectDetours", suspectDetours.get());
             out.put("retimes", retimes.get());

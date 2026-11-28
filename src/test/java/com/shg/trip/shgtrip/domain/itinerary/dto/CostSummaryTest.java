@@ -63,4 +63,37 @@ class CostSummaryTest {
         assertThat(complete.perPerson()).as("인원을 모르면 인당 금액을 내지 않는다").isNull();
         assertThat(partial.overBudget()).isNull();
     }
+
+    private static TransportRoute.Fare won(String amount, String basis) {
+        return TransportRoute.Fare.of(new BigDecimal(amount), "KRW", TransportRoute.Fare.PERSON, basis, "t", null, null,
+                List.of());
+    }
+
+    @Test
+    void 추정_운임이_하나라도_있으면_금액을_다_알아도_교통비를_확정으로_보이지_않는다() {
+        ItineraryResponse.CostSummary estimated = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "BUS", "1500", "10000", won("1500", "OFFICIAL_TABLE")),
+                step(1, "SUBWAY", "1750", null, won("1750", "ESTIMATED"))), new BigDecimal("50000"));
+        ItineraryResponse.CostSummary firm = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "BUS", "1500", "10000", won("1500", "OFFICIAL_TABLE")),
+                step(1, "TRAIN", "23700", null, won("23700", "CONFIRMED")),
+                step(1, "WALK", "0", null, TransportRoute.Fare.of(BigDecimal.ZERO, null, TransportRoute.Fare.PERSON,
+                        "FREE", "walk", null, null, List.of()))), new BigDecimal("50000"));
+
+        assertThat(estimated.complete()).isTrue();
+        assertThat(estimated.transportConfirmed()).isFalse();
+        assertThat(firm.transportConfirmed()).isTrue();
+    }
+
+    @Test
+    void 근거_없는_옛_구간이나_빠진_항목이_있으면_교통비를_확정하지_않는다() {
+        ItineraryResponse.CostSummary legacy = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "BUS", "1500", null, null)), null);
+        ItineraryResponse.CostSummary taxi = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "TAXI", "8000", null, TransportRoute.Fare.of(new BigDecimal("8000"), "KRW",
+                        TransportRoute.Fare.VEHICLE, "OFFICIAL_TABLE", "t", null, null, List.of("TIME_CHARGE")))), null);
+
+        assertThat(legacy.transportConfirmed()).isFalse();
+        assertThat(taxi.transportConfirmed()).isFalse();
+    }
 }

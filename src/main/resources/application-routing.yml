@@ -63,6 +63,9 @@ routing:
       base-url: ${ROUTING_OTP_JP_SHIKOKU_URL:http://127.0.0.1:8107}
       feed-coverage-file: jp-shikoku/serving/feeds-coverage.json
       coverage-areas: [JP-36, JP-37, JP-38, JP-39]
+      # 오카야마 항구(우노·신오카야마)와 나오시마·쇼도시마를 잇는 배는 시코쿠 그래프에만 양 끝이 있다.
+      coverage:
+        - { min-lat: 34.40, min-lng: 133.85, max-lat: 34.65, max-lng: 134.45 }
     otp-jp-kyushu:
       <<: *otp-jp
       base-url: ${ROUTING_OTP_JP_KYUSHU_URL:http://127.0.0.1:8108}

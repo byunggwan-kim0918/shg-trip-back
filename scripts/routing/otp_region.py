@@ -38,6 +38,7 @@ sys.dont_write_bytecode = True
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import feed_compare  # noqa: E402
+import curated_gtfs  # noqa: E402
 import feed_versions  # noqa: E402
 import gtfs_clip  # noqa: E402
 
@@ -240,6 +241,31 @@ def mdb_feeds(country, subdivisions, bbox=None):
                             "official": {"True": True, "False": False}.get(r.get("is_official", "")),
                             "realtime": realtime.get(r["id"]) or None, "replaces": replaces.get(r["id"]) or None}
         out.append((r["id"], r["urls.latest"]))
+    return out
+
+
+def jbda_feeds(subdivisions, cfg, known_ids):
+    """GTFSデータリポジトリ 목록에서 MDB에 아직 오르지 않은 운행 중 피드. MDB 사본과 피드 id(jbda-<기관>-<피드>)가 같아
+    이미 받은 피드와 겹치지 않는다. 새 지자체 피드가 MDB에 오르기 전에 실린다."""
+    try:
+        path = fetch(cfg["url"], os.path.join(SOURCES, "catalog", "jbda-feeds.json"), max_age_days=catalog_refresh_days())
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f).get("body") or []
+    except (OSError, ValueError, urllib.error.URLError) as e:
+        # 목록을 못 받아도 MDB로 찾은 피드로 짓는다.
+        print(f"warn jbda catalog unavailable: {type(e).__name__}")
+        return []
+    prefs = {cfg["prefectures"][s] for s in subdivisions if s in cfg["prefectures"]}
+    today = datetime.date.today().isoformat()
+    out = []
+    for f in body:
+        fid = f"jbda-{f['organization_id']}-{f['feed_id']}"
+        if fid in known_ids or f.get("feed_pref_id") not in prefs or (f.get("latest_feed_end_date") or "") < today:
+            continue
+        url = cfg["download"].format(org=urllib.parse.quote(f["organization_id"]), feed=urllib.parse.quote(f["feed_id"]))
+        ORIGINS[fid] = {"source": url, "catalog": "gtfs-data-jp", "license": f.get("feed_license_url") or None,
+                        "official": None, "realtime": None, "replaces": None}
+        out.append((fid, url))
     return out
 
 
@@ -560,6 +586,8 @@ def collect(name, region, cfg):
     sources = [(fid, cfg["feeds"][fid].get("url")) for fid in region.get("feeds", [])]
     if region.get("mdb"):
         sources += mdb_feeds(region["mdb"], region.get("subdivisions", []), bbox)
+    if region.get("jbda") and cfg.get("jbda"):
+        sources += jbda_feeds(region.get("subdivisions", []), cfg["jbda"], {fid for fid, _ in sources})
     aliases = cfg.get("sourceHostAliases", {})
     known = mdb_known_sources(region["mdb"], aliases)[0] if region.get("mdb") else set()
     downloaded, origins = [], {}
@@ -568,6 +596,17 @@ def collect(name, region, cfg):
         src = os.path.join(SOURCES, "gtfs", fid + ".gtfs.zip")
         feed = cfg["feeds"].get(fid, {})
         local = os.environ.get(feed.get("pathEnv", ""), "")
+        if feed.get("curated"):
+            # 웹·PDF 시간표에서 옮긴 노선은 저장소의 원본에서 매번 다시 만든다. 같은 원본이면 같은 해시라 판이 늘지 않는다.
+            try:
+                for line in curated_gtfs.build(os.path.join(HERE, feed["curated"]), src, feed.get("country")):
+                    report.append(f"curated {fid}: {line}")
+            except (ValueError, KeyError, SystemExit) as e:
+                report.append(f"skip {fid}: curated build {type(e).__name__} {tail(str(e), 120)}")
+                continue
+            origins[fid] = "curated " + feed["curated"]
+            downloaded.append((fid, src))
+            continue
         if not local and not url:
             # 신청해서 받는 자료는 공개 주소가 없어, 경로가 없으면 이전 파일로 짓지 않고 빼서 회귀 검사가 교체를 막게 한다.
             report.append(f"skip {fid}: needs {feed.get('pathEnv') or 'url or pathEnv'}")
@@ -996,7 +1035,10 @@ def clip_feeds(graph, region, cfg, downloaded, windows=None, versions=None):
     source = lambda fid: versions.get(fid, {}).get("feed", fid)
     settings = lambda fid: cfg["feeds"].get(source(fid))
     representative = lambda fid: (settings(fid) or {}).get("representativeCalendar")
-    core = [(fid, src) for fid, src in downloaded if source(fid) in region.get("feeds", []) and not representative(fid)]
+    # 보조 피드(수집 시간표)는 노선이 몇 개뿐이고 기간도 운영사마다 달라 지역 운행 기간을 정하지 않는다.
+    supplementary = lambda fid: (settings(fid) or {}).get("supplementary")
+    core = [(fid, src) for fid, src in downloaded
+            if source(fid) in region.get("feeds", []) and not representative(fid) and not supplementary(fid)]
     clipped = {}
     for fid, src in core:
         clipped[fid], reason = clip(src, os.path.join(graph, fid + ".gtfs.zip"), bbox, settings(fid), windows.get(fid))
@@ -1042,7 +1084,10 @@ def missing_core_feeds(name, used_ids):
     if not os.path.exists(current):
         return []
     old = json.load(open(current, encoding="utf-8"))
-    return [fid for fid in regions()[name].get("feeds", []) if old.get(fid, {}).get("trips") and fid not in used_ids]
+    feeds = config().get("feeds", {})
+    # 보조 피드(수집 시간표)는 시간표가 끝나 빠지는 것이 정상이라 빌드를 막지 않는다.
+    return [fid for fid in regions()[name].get("feeds", [])
+            if old.get(fid, {}).get("trips") and fid not in used_ids and not feeds.get(fid, {}).get("supplementary")]
 
 
 def build_lock():
@@ -1552,6 +1597,11 @@ def lifecycle_report(today=None, prefetch=False):
                                          "daysLeft": status.get("daysLeft"), "versions": len(idx["versions"])})
             if prefetch:
                 out["prefetch"] += prefetch_next(fid, store, source, rules, today)
+    # 수집 시간표는 다시 받을 주소가 없어 사람이 운영사 시간표를 다시 확인해야 한다.
+    for fid, feed in config().get("feeds", {}).items():
+        if feed.get("curated"):
+            rows = curated_gtfs.status(os.path.join(HERE, feed["curated"]), today)
+            out.setdefault("curated", {})[fid] = [r for r in rows if r["state"] != "ok"]
     return out
 
 
@@ -1800,6 +1850,9 @@ USAGE = """usage:
 def main():
     args = sys.argv[1:]
     command = args[0] if args else ""
+    # 로컬 입력(수집 시간표·지역 설정)만 바꿔 다시 지을 때는 받아 둔 사본만 쓴다. 정기 갱신은 끄지 않는다.
+    if os.environ.get("OTP_REGION_OFFLINE") == "1" and command in ("build", "check"):
+        OFFLINE[0] = True
     regions_cfg = config()["regions"]
     if command in ("build", "check", "serve", "rollback", "restart", "stop", "release"):
         if len(args) != 2 or args[1] not in regions_cfg:

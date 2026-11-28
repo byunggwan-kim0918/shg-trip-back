@@ -1,0 +1,223 @@
+{
+ "id": "jp-tykousoku",
+ "country": "JP",
+ "timezone": "Asia/Tokyo",
+ "agency": {
+  "name": "種子屋久高速船（トッピー＆ロケット）",
+  "url": "https://www.tykousoku.jp/"
+ },
+ "source": {
+  "url": "https://www.tykousoku.jp/etc/2026%E5%B9%B410%E6%9C%88%EF%BD%9E2%E6%9C%88%E3%83%80%E3%82%A4%E3%83%A4%EF%BC%88%E7%94%B3%E8%AB%8BOK%EF%BC%89.pdf",
+  "also": [
+   "https://www.tykousoku.jp/fare_time/",
+   "https://www.tykousoku.jp/etc/%E6%8C%87%E5%AE%BF%E5%AF%84%E6%B8%AF%E5%81%9C%E6%AD%A2%E3%81%AE%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B%EF%BC%88%E5%85%AC%E7%A4%BA%E7%94%A8%EF%BC%89%20%E4%BF%AE%E6%AD%A3.pdf"
+  ],
+  "checked": "2026-11-28",
+  "level": "OPERATOR_PDF"
+ },
+ "valid": {
+  "from": "2026-10-01",
+  "to": "2027-02-28"
+ },
+ "stops": [
+  {
+   "id": "kagoshima",
+   "name": "鹿児島本港南埠頭 高速船旅客ターミナル",
+   "lat": 31.5904,
+   "lon": 130.5634
+  },
+  {
+   "id": "nishinoomote",
+   "name": "西之表港（種子島） トッピー＆ロケット待合所",
+   "lat": 30.7316,
+   "lon": 130.9899
+  },
+  {
+   "id": "miyanoura",
+   "name": "宮之浦港（屋久島）",
+   "lat": 30.4324,
+   "lon": 130.5724
+  },
+  {
+   "id": "anbo",
+   "name": "安房港（屋久島） トッピーターミナル",
+   "lat": 30.3171,
+   "lon": 130.6592
+  }
+ ],
+ "routes": [
+  {
+   "id": "kagoshima-tanegashima",
+   "name": "鹿児島－種子島（西之表） 高速船",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 12000,
+    "child": 6000,
+    "currency": "JPY",
+    "note": "one way, from 2026-05-11, includes fuel surcharge"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "kagoshima",
+      "nishinoomote"
+     ],
+     "times": [
+      "07:30-09:05",
+      "10:00-11:35",
+      "13:00-14:35",
+      "14:45-16:20"
+     ]
+    },
+    {
+     "days": "dates:2026-11-29,2026-12-03,2026-12-04,2026-12-06,2026-12-10,2026-12-11,2026-12-13,2026-12-17,2026-12-18,2026-12-20,2026-12-24,2026-12-25,2026-12-27,2027-01-03,2027-01-07,2027-01-08,2027-01-10,2027-01-11,2027-01-14,2027-01-15,2027-01-17,2027-01-21,2027-01-22,2027-01-24,2027-01-28,2027-01-29,2027-01-31,2027-02-04,2027-02-05,2027-02-07,2027-02-11,2027-02-12,2027-02-14,2027-02-18,2027-02-19,2027-02-21,2027-02-25,2027-02-26,2027-02-28",
+     "stops": [
+      "kagoshima",
+      "nishinoomote"
+     ],
+     "times": [
+      "15:45-17:20"
+     ]
+    },
+    {
+     "days": "dates:2026-12-29,2026-12-30,2027-01-02,2027-01-03",
+     "stops": [
+      "kagoshima",
+      "nishinoomote"
+     ],
+     "times": [
+      "11:30-13:05"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "nishinoomote",
+      "kagoshima"
+     ],
+     "times": [
+      "08:00-09:40",
+      "11:10-12:50",
+      "14:00-15:35",
+      "16:40-18:20"
+     ]
+    },
+    {
+     "days": "dates:2026-11-28,2026-11-30,2026-12-04,2026-12-05,2026-12-07,2026-12-11,2026-12-12,2026-12-14,2026-12-18,2026-12-19,2026-12-21,2026-12-25,2026-12-26,2026-12-28,2027-01-04,2027-01-08,2027-01-09,2027-01-11,2027-01-12,2027-01-15,2027-01-16,2027-01-18,2027-01-22,2027-01-23,2027-01-25,2027-01-29,2027-01-30,2027-02-01,2027-02-05,2027-02-06,2027-02-08,2027-02-12,2027-02-13,2027-02-15,2027-02-19,2027-02-20,2027-02-22,2027-02-26,2027-02-27",
+     "stops": [
+      "nishinoomote",
+      "kagoshima"
+     ],
+     "times": [
+      "07:00-08:40"
+     ]
+    },
+    {
+     "days": "dates:2026-12-29,2026-12-30,2027-01-02,2027-01-03",
+     "stops": [
+      "nishinoomote",
+      "kagoshima"
+     ],
+     "times": [
+      "13:30-15:10"
+     ]
+    }
+   ],
+   "seasonal": "Flights 111/114/127/118 south and 121/112/128/117 north are daily. 119 (Kagoshima 15:45) runs Thu/Fri/Sun plus 1/11, not 12/31 or 1/1; 120 (Nishinoomote 07:00) runs Fri/Sat/Mon plus 1/12, not 1/1 or 1/2; both enumerated as dates through 2027-02-28. 113 runs only 12/29, 12/30, 1/2, 1/3. Through trips via the other island are stored as segments: e.g. 112 Kagoshima 08:00→Miyanoura 09:50, then Miyanoura 10:05→Nishinoomote 10:55. Ibusuki calls ended 2026-03-31."
+  },
+  {
+   "id": "kagoshima-yakushima-direct",
+   "name": "鹿児島－屋久島 高速船（直行便）",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 14000,
+    "child": 7000,
+    "currency": "JPY",
+    "note": "Kagoshima-Yakushima fare, also applies to trips via Nishinoomote"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "kagoshima",
+      "miyanoura"
+     ],
+     "times": [
+      "08:00-09:50",
+      "13:30-15:20"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "kagoshima"
+     ],
+     "times": [
+      "10:40-12:30",
+      "16:00-17:50"
+     ]
+    }
+   ],
+   "seasonal": "Direct legs of flights 112/117 (south) and 111/127 (north). Kagoshima-Yakushima trips via Nishinoomote (111, 114, 127, 118 south; 121, 112, 128, 117 north) are the Kagoshima-Tanegashima and Tanegashima-Yakushima segments with a 5-25 min stop."
+  },
+  {
+   "id": "tanegashima-yakushima",
+   "name": "種子島（西之表）－屋久島 高速船",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 6200,
+    "child": 3100,
+    "currency": "JPY"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "nishinoomote",
+      "miyanoura"
+     ],
+     "times": [
+      "09:30-10:20",
+      "14:40-15:30"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "nishinoomote",
+      "anbo"
+     ],
+     "times": [
+      "11:45-12:40",
+      "16:25-17:20"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "anbo",
+      "nishinoomote"
+     ],
+     "times": [
+      "07:00-07:50",
+      "12:55-13:50"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "nishinoomote"
+     ],
+     "times": [
+      "10:05-10:55",
+      "15:45-16:30"
+     ]
+    }
+   ],
+   "seasonal": "Yakushima port alternates by flight: 111/127 Miyanoura, 114/118 Anbo southbound; 121/128 from Anbo, 112/117 from Miyanoura northbound."
+  }
+ ]
+}

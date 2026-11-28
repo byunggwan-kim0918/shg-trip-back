@@ -26,6 +26,7 @@ import java.util.List;
  * @param note        다른 수단으로 바꾼 이유나 조회하지 못한 이유. 여행자에게 그대로 보이지 않는다
  * @param attribution 경로를 낸 공급자의 데이터 출처 표기. 화면이 저작권·출처를 함께 보인다
  * @param unreachable 여행자가 고른 수단으로는 그 시각에 이어지는 편이 없다. 시간은 거리 추정이고 일정이 이 구간과 충돌한다
+ * @param choice      수단을 고른 이유와 견준 대안. 견주지 않았으면 null
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record TransportRoute(
@@ -46,7 +47,8 @@ public record TransportRoute(
         String validUntil,
         String note,
         String attribution,
-        boolean unreachable
+        boolean unreachable,
+        Choice choice
 ) {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -59,19 +61,27 @@ public record TransportRoute(
                           Integer transfers, List<Leg> legs, Fare fare, String checkedAt, String validUntil,
                           String note) {
         this(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt, arriveAt, waitMinutes,
-                transfers, legs, fare, checkedAt, validUntil, note, null, false);
+                transfers, legs, fare, checkedAt, validUntil, note, null, false, null);
+    }
+
+    public TransportRoute(String confidence, String basis, String status, String provider, String dataVersion,
+                          Long fromPlaceId, Long toPlaceId, String departAt, String arriveAt, Integer waitMinutes,
+                          Integer transfers, List<Leg> legs, Fare fare, String checkedAt, String validUntil,
+                          String note, String attribution, boolean unreachable) {
+        this(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt, arriveAt, waitMinutes,
+                transfers, legs, fare, checkedAt, validUntil, note, attribution, unreachable, null);
     }
 
     public TransportRoute withNote(String newNote) {
         return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt,
                 arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, newNote, attribution,
-                unreachable);
+                unreachable, choice);
     }
 
     /** 확인한 시각과 일정의 출발 시각이 다른 근거. 그 시각 그 편을 확정하지 않고, 갈 수 없다는 판정도 옮기지 않는다. */
     public TransportRoute downgraded(String newNote) {
         return new TransportRoute("ESTIMATED", basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt,
-                arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, newNote, attribution, false);
+                arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, newNote, attribution, false, choice);
     }
 
     /** 화면에 보낼 근거. 조회 실패 사유 같은 내부 메모는 뺀다. */
@@ -82,19 +92,53 @@ public record TransportRoute(
     /** 고른 수단으로는 그 시각에 갈 수 없다고 표시한다. */
     public TransportRoute markedUnreachable() {
         return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt,
-                arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, note, attribution, true);
+                arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, note, attribution, true, choice);
     }
 
     public TransportRoute movedTo(String newDepartAt, String newArriveAt, List<Leg> newLegs) {
         return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, newDepartAt,
                 newArriveAt, waitMinutes, transfers, newLegs, fare, checkedAt, validUntil, note, attribution,
-                unreachable);
+                unreachable, choice);
     }
 
     public TransportRoute withFare(Fare newFare) {
         return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt,
-                arriveAt, waitMinutes, transfers, legs, newFare, checkedAt, validUntil, note, attribution, unreachable);
+                arriveAt, waitMinutes, transfers, legs, newFare, checkedAt, validUntil, note, attribution, unreachable,
+                choice);
     }
+
+    public TransportRoute withChoice(Choice newChoice) {
+        return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, departAt,
+                arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, note, attribution, unreachable,
+                newChoice);
+    }
+
+    /**
+     * 이 구간 수단을 고른 근거. 여행자에게 보이는 이유 코드와, 견준 수단마다 시간·일행 전체 요금·부담을 남긴다.
+     *
+     * @param reason       고른 이유 코드(FASTEST·CHEAPEST·LESS_WALKING·FEWER_TRANSFERS·SHORT_WALK·PARTY_SHARES_VEHICLE·
+     *                     LUGGAGE_OR_COMPANION·TIME_CRITICAL·BEST_BALANCE·ONLY_FEASIBLE·ONLY_OPTION·NO_TRANSIT_SERVICE)
+     * @param alternatives 고르지 않은 수단. 고른 수단은 넣지 않는다
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Choice(List<String> reason, List<Option> alternatives) {
+        public Choice {
+            reason = reason == null ? List.of() : List.copyOf(reason);
+            alternatives = alternatives == null ? List.of() : List.copyOf(alternatives);
+        }
+    }
+
+    /**
+     * 견준 수단 하나.
+     *
+     * @param partyWon    일행 전체 요금(원). 모르면 null
+     * @param fareBasis   요금 근거(Fare.basis). 요금을 모르면 UNKNOWN
+     * @param why         고르지 않은 이유 코드(SLOWER·COSTLIER·MORE_WALKING·MORE_TRANSFERS·HIGHER_BURDEN·NO_SERVICE·
+     *                    OVER_BUDGET·FARE_UNKNOWN)
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Option(String mode, int minutes, Integer transfers, Integer walkMinutes, BigDecimal partyWon,
+                         String fareBasis, String why) {}
 
     /**
      * 구간 요금 한 건. 금액은 현지 통화로 두고 원화는 따로 적어 통화가 다른 금액을 섞어 더하지 않는다.
@@ -168,10 +212,31 @@ public record TransportRoute(
         }
     }
 
-    /** 경로 한 토막. 시각은 ISO-8601이다. */
+    /**
+     * 경로 한 토막. 시각은 ISO-8601이다. 탑승 상세(id·행선지·승강장·운행일·편명)는 공급자가 준 것만 있고 모르면 null이다.
+     *
+     * @param fare         이 탈 것의 한 사람 요금(현지 통화). 앞 토막 승차권이 덮으면 0이고 모르면 null
+     * @param fareBasis    그 요금의 근거(Fare.basis 값)
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Leg(String mode, String line, String operator, String from, String to, String departAt,
-                      String arriveAt, int minutes) {}
+                      String arriveAt, int minutes, String headsign, String routeId, String tripId, String agencyId,
+                      String agencyUrl, String fromStopId, String toStopId, String fromPlatform, String serviceDate,
+                      String trainNumber, Integer distanceMeters, BigDecimal fare, String fareCurrency,
+                      String fareBasis) {
+
+        public Leg(String mode, String line, String operator, String from, String to, String departAt,
+                   String arriveAt, int minutes) {
+            this(mode, line, operator, from, to, departAt, arriveAt, minutes, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null);
+        }
+
+        public Leg movedTo(String newDepartAt, String newArriveAt) {
+            return new Leg(mode, line, operator, from, to, newDepartAt, newArriveAt, minutes, headsign, routeId,
+                    tripId, agencyId, agencyUrl, fromStopId, toStopId, fromPlatform, serviceDate, trainNumber,
+                    distanceMeters, fare, fareCurrency, fareBasis);
+        }
+    }
 
     /** 스텝 transportation_route 열에 넣는 JSON. */
     public String toJson() {

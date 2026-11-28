@@ -284,7 +284,7 @@ class TripRoutesTest {
     }
 
     @Test
-    void 대중교통이_택시보다_두_배_넘게_걸리면_택시로_가고_대중교통만_다니는_여행은_그대로_둔다() {
+    void 대중교통이_택시보다_크게_느리면_택시로_가고_대중교통만_다니는_여행은_그대로_둔다() {
         answer = q -> q.mode() == TravelMode.TRANSIT ? bus(q, 40, 70, 10, null) : taxi(q, 25, 18000);
         DayBuilder.Frame any = new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15,
                 hotel, null, null, false, false, null, false, "any", List.of(), List.of(), Integer.MAX_VALUE, 1.0,
@@ -296,8 +296,12 @@ class TripRoutesTest {
 
         assertThat(taxiStep.transportationMode()).isEqualTo("TAXI");
         assertThat(taxiStep.transportationDuration()).isEqualTo(25);
-        assertThat(taxiStep.transportationRoute().note())
-                .isEqualTo("transit 120 min (burden 120 with transfers and walking); taxi saves 95 min");
+        assertThat(taxiStep.transportationRoute().choice().reason()).contains("FASTEST");
+        assertThat(taxiStep.transportationRoute().choice().alternatives()).singleElement().satisfies(o -> {
+            assertThat(o.mode()).isEqualTo("TRANSIT");
+            assertThat(o.minutes()).isEqualTo(120);
+            assertThat(o.why()).isEqualTo("SLOWER");
+        });
         assertThat(busStep.transportationMode()).as("대중교통만 다니는 여행").isEqualTo("BUS");
         assertThat(busStep.transportationDuration()).isEqualTo(120);
     }
@@ -598,7 +602,7 @@ class TripRoutesTest {
         TransportLeg estimate = new TransportLeg("BUS", 45, BigDecimal.valueOf(13), BigDecimal.valueOf(1500));
 
         TransportLeg late = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, hotel, market, 23 * 60,
-                estimate, true);
+                estimate, new TripRoutes.Need("any", false, false, true));
 
         assertThat(late.mode()).isEqualTo("TAXI");
         TransportRoute.Fare fare = late.route().fare();
@@ -623,7 +627,7 @@ class TripRoutesTest {
         TransportLeg estimate = new TransportLeg("BUS", 40, BigDecimal.valueOf(13), BigDecimal.valueOf(1500));
 
         TransportLeg leg = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, hotel, market, 10 * 60,
-                estimate, false);
+                estimate, new TripRoutes.Need("transit", false, false, true));
 
         assertThat(leg.durationMin()).isEqualTo(40);
         assertThat(leg.route().status()).isEqualTo("NOT_COVERED");
@@ -675,7 +679,7 @@ class TripRoutesTest {
         TransportLeg estimate = new TransportLeg("BUS", 40, BigDecimal.valueOf(13), BigDecimal.valueOf(1500));
 
         TransportLeg leg = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, hotel, market, 10 * 60,
-                estimate, false);
+                estimate, new TripRoutes.Need("transit", false, false, true));
 
         assertThat(leg.route().fare().amount()).isEqualByComparingTo("560");
         assertThat(leg.route().fare().currency()).isEqualTo("JPY");
@@ -704,11 +708,85 @@ class TripRoutesTest {
         TransportLeg estimate = new TransportLeg("BUS", 40, BigDecimal.valueOf(13), BigDecimal.valueOf(1500));
         TripRoutes.Session session = new TripRoutes(engine, clock).session("KR");
 
-        TransportLeg first = session.legAt(WEDNESDAY, hotel, market, 10 * 60, estimate, false);
-        TransportLeg again = session.legAt(WEDNESDAY, hotel, market, 10 * 60, estimate, false);
+        TransportLeg first = session.legAt(WEDNESDAY, hotel, market, 10 * 60, estimate, new TripRoutes.Need("transit", false, false, true));
+        TransportLeg again = session.legAt(WEDNESDAY, hotel, market, 10 * 60, estimate, new TripRoutes.Need("transit", false, false, true));
 
         assertThat(first.route().status()).isEqualTo("UNAVAILABLE");
         assertThat(again.route().status()).isEqualTo("FOUND");
         assertThat(asked).hasSize(2);
+    }
+
+    private final PlaceCandidate pier = place("영도 선착장", "Retail > Market", "SIGHT", 35.1000, 129.0300, null);
+    private final PlaceCandidate nearPier = place("영도 카페", "Retail > Market", "SIGHT", 35.1080, 129.0300, null);
+    private final PlaceCandidate farFromPier = place("남포동", "Retail > Market", "SIGHT", 35.1250, 129.0300, null);
+
+    private static RouteResult taxiWithoutFare(RouteQuery q, int minutes) {
+        OffsetDateTime at = q.departAt().toOffsetDateTime();
+        RouteLeg leg = new RouteLeg(LegMode.TAXI, null, null, q.origin(), q.destination(), at, at.plusMinutes(minutes),
+                minutes * 60, 2800, null, null, false);
+        return RouteResult.found("valhalla", List.of(new RouteItinerary(at, at.plusMinutes(minutes), minutes * 60, 0,
+                List.of(leg), List.of(), new RouteSource("valhalla", RouteBasis.ROAD_NETWORK, false, "OSM", null, null))));
+    }
+
+    @Test
+    void 수단을_정하지_않은_혼자_여행은_택시로_잡은_가까운_구간도_대중교통이_나으면_대중교통이다() {
+        answer = q -> q.mode() == TravelMode.TRANSIT ? bus(q, 3, 10, 3, 1500) : taxi(q, 14, 9000);
+        TransportLeg estimate = new TransportLeg("TAXI", 14, BigDecimal.valueOf(3.0), BigDecimal.valueOf(9000));
+
+        TransportLeg leg = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, pier, farFromPier, 10 * 60,
+                estimate, new TripRoutes.Need("any", false, false, true));
+
+        assertThat(leg.mode()).isEqualTo("BUS");
+        assertThat(leg.route().choice().alternatives()).extracting(TransportRoute.Option::mode).containsExactly("TAXI");
+        assertThat(asked).extracting(RouteQuery::mode).doesNotContain(TravelMode.WALK);
+    }
+
+    @Test
+    void 대중교통_여행도_가까운_구간은_기다리고_내는_대중교통보다_걷는다() {
+        answer = q -> q.mode() == TravelMode.WALK ? walk(q, 11) : bus(q, 8, 4, 2, 1500);
+        TransportLeg estimate = new TransportLeg("BUS", 14, BigDecimal.valueOf(1.1), BigDecimal.valueOf(1500));
+
+        TransportLeg leg = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, pier, nearPier, 10 * 60,
+                estimate, new TripRoutes.Need("transit", false, false, true));
+
+        assertThat(leg.mode()).isEqualTo("WALK");
+        assertThat(leg.route().choice().reason()).contains("SHORT_WALK");
+        assertThat(asked).extracting(RouteQuery::mode).doesNotContain(TravelMode.TAXI);
+    }
+
+    @Test
+    void 자동차_여행은_다른_수단과_견주지_않는다() {
+        answer = q -> taxi(q, 6, 5000);
+        TransportLeg estimate = new TransportLeg("CAR", 6, BigDecimal.valueOf(1.1), BigDecimal.valueOf(330));
+
+        TransportLeg leg = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, pier, nearPier, 10 * 60,
+                estimate, new TripRoutes.Need("car", false, false, true));
+
+        assertThat(leg.mode()).isEqualTo("CAR");
+        assertThat(leg.route().choice()).isNull();
+        assertThat(asked).extracting(RouteQuery::mode).containsOnly(TravelMode.CAR);
+    }
+
+    @Test
+    void 예산이_있는데_택시_요금을_모르면_택시로_잡은_구간도_대중교통으로_간다() {
+        answer = q -> q.mode() == TravelMode.TRANSIT ? bus(q, 5, 15, 3, 1500) : taxiWithoutFare(q, 12);
+        TransportLeg estimate = new TransportLeg("TAXI", 12, BigDecimal.valueOf(3.0), BigDecimal.valueOf(9000));
+
+        TransportLeg leg = new TripRoutes(engine, clock).session("KR", BigDecimal.valueOf(300_000), 1, 2)
+                .legAt(WEDNESDAY, pier, farFromPier, 10 * 60, estimate, new TripRoutes.Need("any", false, false, true));
+
+        assertThat(leg.mode()).isEqualTo("BUS");
+        assertThat(leg.route().choice().alternatives()).singleElement()
+                .satisfies(o -> assertThat(o.why()).isEqualTo("FARE_UNKNOWN"));
+    }
+
+    @Test
+    void 택시를_물을지_미리_볼_때는_시외_구간을_시내_속도로_잡지_않는다() {
+        TransportLeg far = TripRoutes.Session.screeningTaxi(new TransportLeg("BUS", 111, BigDecimal.valueOf(45), null));
+        TransportLeg near = TripRoutes.Session.screeningTaxi(new TransportLeg("BUS", 20, BigDecimal.valueOf(2), null));
+
+        assertThat(far.durationMin()).isEqualTo(57);
+        assertThat(near.durationMin()).isEqualTo(6);
+        assertThat(far.cost()).isEqualByComparingTo(DayBuilder.taxiLeg(BigDecimal.valueOf(45)).cost());
     }
 }

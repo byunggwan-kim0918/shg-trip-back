@@ -115,13 +115,20 @@ def summarize(trips):
     out["unreachable"] = sum(1 for s in all_legs if (s.get("route") or {}).get("unreachable"))
     out["modes"] = collections.Counter(s["mode"] for s in all_legs)
     subst = collections.Counter()
+    chosen, reasons = collections.Counter(), collections.Counter()
     for t in trips.values():
         pref = t["request"].get("transportPref") or "any"
         for s in legs(t):
-            note = (s.get("route") or {}).get("note") or ""
-            if s["mode"] == "TAXI" and SUBSTITUTION.search(note):
+            route = s.get("route") or {}
+            choice = route.get("choice") or {}
+            others = {o["mode"] for o in choice.get("alternatives", [])}
+            if choice:
+                chosen[s["mode"]] += 1
+                reasons.update(choice.get("reason", []))
+            switched = SUBSTITUTION.search(route.get("note") or "") or "TRANSIT" in others
+            if s["mode"] == "TAXI" and switched:
                 subst["any" if pref in ("any", "taxi") else "restricted"] += 1
-    out["subst"] = subst
+    out["subst"], out["chosen"], out["reasons"] = subst, chosen, reasons
     wants = sum(t["intent"]["wants"] for t in trips.values())
     met = sum(t["intent"]["wantsMet"] for t in trips.values())
     out["wants"] = (met, wants)
@@ -148,6 +155,15 @@ def summarize(trips):
     for t in trips.values():
         fares.update(fare_checks(t))
     out["fares"] = fares
+    def fare_of(s):
+        return (s.get("route") or {}).get("fare") or {}
+    out["settled"] = sum(1 for t in trips.values() if all(
+        fare_of(s).get("amount") is not None and not fare_of(s).get("excludes") for s in legs(t)))
+    out["confirmed"] = sum(1 for t in trips.values() if all(
+        fare_of(s).get("amount") is not None and not fare_of(s).get("excludes")
+        and fare_of(s).get("basis") not in ("ESTIMATED", "UNKNOWN", None) for s in legs(t)))
+    out["partialRides"] = sum(1 for t in trips.values() for s in legs(t)
+                              if "UNPRICED_RIDE" in (((s.get("route") or {}).get("fare") or {}).get("excludes") or []))
     over = incomplete = complete = 0
     transport = 0.0
     for t in trips.values():
@@ -197,7 +213,12 @@ def report(runs):
     row("요금 인원·대수 반영 오류", lambda a: a["fares"]["units_wrong"])
     row("요금과 이동 비용 불일치(이중 합산)", lambda a: a["fares"]["cost_mismatch"])
     row("현지 통화를 원화로 바꾼 구간", lambda a: a["fares"]["converted"])
-    row("교통비를 모두 아는 일정", lambda a: pct(a["costComplete"], a["trips"]))
+    row("교통비를 모두 아는 일정(금액 기준)", lambda a: pct(a["costComplete"], a["trips"]))
+    row("교통비 빠진 항목 없는 일정(추정 포함)", lambda a: pct(a["settled"], a["trips"]))
+    row("교통비 확정 일정(추정·빠진 항목 없음)", lambda a: pct(a["confirmed"], a["trips"]))
+    row("일부 탈 것만 요금을 아는 구간", lambda a: a["partialRides"])
+    row("견준 구간의 고른 수단", lambda a: dict(a["chosen"]))
+    row("고른 이유", lambda a: dict(a["reasons"].most_common(6)))
     row("아는 교통비 합(원)", lambda a: f"{a['transportWon']:,}")
     row("예산 초과(아는 금액만으로) / 판단 못 함", lambda a: f"{a['budgetOver']} / {a['budgetUnknown']}")
     print()

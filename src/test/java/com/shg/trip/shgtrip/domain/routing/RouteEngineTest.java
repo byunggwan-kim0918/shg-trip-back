@@ -424,7 +424,7 @@ class RouteEngineTest {
     }
 
     @Test
-    void 탈_것마다_공식_운임을_받으면_그_합을_경로_요금으로_두고_하나라도_없으면_두지_않는다() {
+    void 공식_운임은_그_탈_것에_붙이고_받지_못한_탈_것은_비워_둔다() {
         RouteResult all = engineWith(List.of(fareVerifier(l -> l.mode() == LegMode.RAIL ? BigDecimal.valueOf(23700)
                         : BigDecimal.valueOf(4700))), cache, budget,
                 verified(twoLegs(RouteBasis.UNVERIFIED_SCHEDULE, "코레일"))).route(query(TravelMode.TRANSIT));
@@ -432,9 +432,11 @@ class RouteEngineTest {
                         : null)), cache, budget,
                 verified(twoLegs(RouteBasis.UNVERIFIED_SCHEDULE, "코레일"))).route(query(TravelMode.TRANSIT));
 
-        assertThat(all.itineraries().getFirst().fares()).singleElement()
-                .satisfies(f -> assertThat(f.amount()).isEqualByComparingTo("28400"));
-        assertThat(partial.itineraries().getFirst().fares()).isEmpty();
+        List<RouteLeg> allLegs = all.itineraries().getFirst().legs().stream().filter(l -> l.mode().isTransit()).toList();
+        assertThat(allLegs).extracting(l -> l.fare().amount().intValue()).containsExactly(23700, 4700);
+        List<RouteLeg> partLegs = partial.itineraries().getFirst().legs().stream().filter(l -> l.mode().isTransit()).toList();
+        assertThat(partLegs.get(0).fare().amount()).isEqualByComparingTo("23700");
+        assertThat(partLegs.get(1).fare()).isNull();
     }
 
     @Test

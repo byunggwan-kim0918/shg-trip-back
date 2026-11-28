@@ -1,0 +1,124 @@
+{
+ "id": "jp-sadokisen",
+ "country": "JP",
+ "timezone": "Asia/Tokyo",
+ "agency": {
+  "name": "佐渡汽船",
+  "url": "https://www.sadokisen.co.jp/"
+ },
+ "source": {
+  "url": "https://www.sadokisen.co.jp/timetable/wp-content/uploads/sites/15/2026/01/timetable_2026.pdf",
+  "also": [
+   "https://www.sadokisen.co.jp/reservation/timetables/?route=1",
+   "https://www.sadokisen.co.jp/faretables/",
+   "https://www.sadokisen.co.jp/faretables/niigata_jetfoil?ym=202611"
+  ],
+  "checked": "2026-11-28",
+  "level": "OPERATOR_PDF"
+ },
+ "valid": {
+  "from": "2026-10-13",
+  "to": "2026-12-31"
+ },
+ "stops": [
+  {
+   "id": "niigata",
+   "name": "新潟港 佐渡汽船ターミナル",
+   "lat": 37.9298,
+   "lon": 139.0622
+  },
+  {
+   "id": "ryotsu",
+   "name": "両津港 佐渡汽船ターミナル",
+   "lat": 38.0817,
+   "lon": 138.4381
+  }
+ ],
+ "routes": [
+  {
+   "id": "niigata-ryotsu-carferry",
+   "name": "新潟－両津 カーフェリー",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 3630,
+    "child": 1820,
+    "currency": "JPY",
+    "vehicle_from": 13990,
+    "note": "2等, includes fuel surcharge (adult 340 / car 1210) for 2026-10-01..2026-12-31; vehicle under 3m includes driver's 2等 fare"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "niigata",
+      "ryotsu"
+     ],
+     "times": [
+      "06:00-08:30",
+      "09:25-11:55",
+      "12:35-15:05",
+      "16:05-18:35",
+      "19:30-22:00"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "ryotsu",
+      "niigata"
+     ],
+     "times": [
+      "05:30-08:00",
+      "09:15-11:45",
+      "12:45-15:15",
+      "16:05-18:35",
+      "19:30-22:00"
+     ]
+    }
+   ],
+   "seasonal": "2h30. The 2026 PDF has other periods: Jan 5-Feb 8 and Feb 9-27 drop some ferry trips and add a 22:40 Ryotsu departure; summer adds 2:10/22:50 overnight trips. For Jan 2027 onward use the 2027 timetable (not yet read)."
+  },
+  {
+   "id": "niigata-ryotsu-jetfoil",
+   "name": "新潟－両津 ジェットフォイル",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 8310,
+    "child": 4160,
+    "currency": "JPY",
+    "note": "includes express/seat charges and fuel surcharge, 2026-10-01..2026-12-31"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "niigata",
+      "ryotsu"
+     ],
+     "times": [
+      "07:55-09:02",
+      "09:40-10:47",
+      "11:30-12:37",
+      "13:35-14:42",
+      "15:30-16:37"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "ryotsu",
+      "niigata"
+     ],
+     "times": [
+      "07:20-08:27",
+      "09:40-10:47",
+      "11:15-12:22",
+      "13:45-14:52",
+      "15:30-16:37"
+     ]
+    }
+   ],
+   "seasonal": "1h07. Oct 13-Dec 31 2026 block: 5 trips each way daily. In Jan 5-Feb 27 2026 the same five-trip pattern ran with small changes (Feb 9-27 replaced 15:30 with 16:20/16:25)."
+  }
+ ]
+}
