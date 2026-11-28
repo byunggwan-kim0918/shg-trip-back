@@ -28,8 +28,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
- * 한국 TAGO 공식 시간표로 열차(코레일)·고속버스 구간을 대조한다. SRT는 TAGO에 없어 다루지 않는다.
- * 역·터미널은 이름으로 TAGO id를 찾는다. 이름이 TAGO 목록과 다르면 확인하지 못한 것으로 둔다.
+ * 한국 TAGO 공식 시간표로 열차(코레일)·고속버스·시외버스·국내선 항공 구간을 대조한다. SRT는 TAGO에 없어 다루지 않는다.
+ * 역·터미널·공항은 이름으로 TAGO id를 찾는다. 이름이 TAGO 목록과 다르면 확인하지 못한 것으로 둔다.
+ * 시외버스는 TAGO가 오늘부터 며칠치만 주므로, 그 뒤 날짜는 가장 가까운 날 같은 구간 운임만 쓰고 시각은 확정하지 않는다.
  */
 @Component
 public class TagoScheduleVerifier implements ScheduleVerifier {
@@ -40,9 +41,17 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
     private static final DateTimeFormatter MINUTE = DateTimeFormatter.ofPattern("yyyyMMddHHmm");
     /** 코레일이 TAGO에 내는 열차 등급. SRT는 SR 운행이라 TAGO 열차 정보에 없다. */
     private static final Pattern KORAIL_GRADE = Pattern.compile("KTX|ITX|새마을|무궁화|누리로|통근");
-    /** KTDB 고속·시외버스 노선 이름은 "출발터미널[도시]-도착터미널[도시]_번호"다. */
+    /** KTDB 고속·시외버스 노선 이름은 판마다 "출발[도시]-도착[도시]_번호" 또는 "출발-도착"이라 노선 종류로 먼저 가린다. */
     private static final Pattern INTERCITY_BUS_LINE = Pattern.compile("\\]-.*\\[");
-    private static final Pattern CITY_TAG = Pattern.compile("\\[[^\\]]*\\]");
+    /** GTFS 확장 노선 종류 200(시외·고속버스). KTDB 시외버스 종류를 이 값으로 바꿔 싣는다. */
+    private static final int COACH_ROUTE_TYPE = 200;
+    private static final Pattern CITY_TAG = Pattern.compile("\\[[^\\]]*\\]|<[^>]*>");
+    /** 공항 이름은 TAGO가 "김포국제공항", KTDB가 "김포[국제]"·"포항.경주"로 적는다. */
+    private static final Pattern AIRPORT_WORDS = Pattern.compile("국제공항|공항|국제|[.·]");
+    /** 국내선 도착 시각은 시간표 판마다 몇 분씩 다르다. */
+    private static final long FLIGHT_ARRIVAL_TOLERANCE_MINUTES = 15;
+    /** 시외버스 시각표를 오늘부터 이 날수만큼 본다. 그 뒤는 운임만 쓴다. */
+    private static final int SUBURB_HORIZON_DAYS = 2;
     /** 열차 도착 시각은 시간표 반올림 차이로 1분 어긋날 수 있다. */
     private static final long ARRIVAL_TOLERANCE_MINUTES = 2;
     private static final Duration CACHE_TTL = Duration.ofHours(6);
@@ -64,6 +73,8 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
     private final Clock clock;
     private final Map<String, Cached<Map<String, String>>> names = new ConcurrentHashMap<>();
     private final Map<String, Cached<List<String[]>>> timetables = new ConcurrentHashMap<>();
+    private final Map<String, Cached<List<String[]>>> suburbTimetables = new ConcurrentHashMap<>();
+    private final Map<String, Cached<List<String[]>>> flightTimetables = new ConcurrentHashMap<>();
     private final Map<String, Cached<TagoTrainTimetable.Result>> trainTimetables = new ConcurrentHashMap<>();
 
     public TagoScheduleVerifier(RoutingProperties properties, TagoTrainTimetable trains, RoutingHttp http,
@@ -93,7 +104,15 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         }
         String line = leg.line() == null ? "" : leg.line();
         if (leg.mode() == LegMode.RAIL && KORAIL_GRADE.matcher(line).find()) return verifyTrain(leg);
-        if (leg.mode() == LegMode.BUS && INTERCITY_BUS_LINE.matcher(line).find()) return verifyExpressBus(leg);
+        boolean coach = leg.routeType() != null ? leg.routeType() == COACH_ROUTE_TYPE : INTERCITY_BUS_LINE.matcher(line).find();
+        if (leg.mode() == LegMode.BUS && coach) {
+            // 고속·시외가 함께 서는 터미널 쌍은 고속 시간표에 없는 편이 시외 편일 수 있다.
+            Check express = verifyExpressBus(leg);
+            if (express.verdict() == Verdict.CONFIRMED) return express;
+            Check suburb = verifySuburbBus(leg);
+            return suburb.verdict() != Verdict.UNKNOWN || suburb.fare() != null ? suburb : express;
+        }
+        if (leg.mode() == LegMode.AIR) return verifyFlight(leg);
         return UNKNOWN;
     }
 
@@ -124,14 +143,90 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
         String dep = leg.departure().atZoneSameInstant(KOREA).format(MINUTE);
         return rows.get().stream().filter(r -> r[0].equals(dep)).findFirst()
-                .map(r -> new Check(Verdict.CONFIRMED, won(r[2].isBlank() || "0".equals(r[2]) ? null
-                        : new java.math.BigDecimal(r[2]))))
+                .map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
     }
 
     private static com.shg.trip.shgtrip.domain.routing.Fare won(java.math.BigDecimal amount) {
-        return amount == null ? null : new com.shg.trip.shgtrip.domain.routing.Fare(amount, "KRW",
-                com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET);
+        return won(amount, com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_OFFICIAL);
+    }
+
+    private static com.shg.trip.shgtrip.domain.routing.Fare won(java.math.BigDecimal amount,
+                                                                 com.shg.trip.shgtrip.domain.routing.Fare.Kind kind) {
+        return amount == null || amount.signum() <= 0 ? null
+                : new com.shg.trip.shgtrip.domain.routing.Fare(amount, "KRW", kind, ID);
+    }
+
+    /**
+     * 시외버스. 시각표가 있는 날이면 같은 출발 시각 편을 찾는다. 그 뒤 날짜는 가장 가까운 날 같은 출발 시각 편의 운임을,
+     * 없으면 그 구간 가장 싼 운임을 추정으로 쓴다(등급을 모른다).
+     */
+    private Check verifySuburbBus(RouteLeg leg) {
+        Optional<String> from = id("suburb", normalize(leg.fromName()));
+        Optional<String> to = id("suburb", normalize(leg.toName()));
+        if (from.isEmpty() || to.isEmpty()) return UNKNOWN;
+        LocalDate day = leg.departure().atZoneSameInstant(KOREA).toLocalDate();
+        LocalDate today = LocalDate.now(clock.withZone(KOREA));
+        String minute = leg.departure().atZoneSameInstant(KOREA).format(DateTimeFormatter.ofPattern("HHmm"));
+        boolean inHorizon = !day.isBefore(today) && !day.isAfter(today.plusDays(SUBURB_HORIZON_DAYS));
+        LocalDate asked = inHorizon ? day : today.plusDays(1);
+        Optional<List<String[]>> rows = suburbRows(from.get(), to.get(), asked.format(DAY));
+        if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
+        Optional<String[]> same = rows.get().stream().filter(r -> r[0].length() >= 12 && r[0].substring(8, 12)
+                .equals(minute)).findFirst();
+        if (inHorizon) {
+            return same.map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
+                    .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
+        }
+        if (same.isPresent()) {
+            return new Check(Verdict.UNKNOWN, won(decimal(same.get()[2]),
+                    com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE));
+        }
+        return rows.get().stream().map(r -> decimal(r[2])).filter(java.util.Objects::nonNull)
+                .min(java.math.BigDecimal::compareTo)
+                .map(f -> new Check(Verdict.UNKNOWN, won(f, com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_ESTIMATE)))
+                .orElse(UNKNOWN);
+    }
+
+    /** 국내선 항공. 같은 날 같은 출발 시각 편이 있으면 확정하고 편명·공시 운임(일반석 정상 운임, 할인 전)을 붙인다. */
+    private Check verifyFlight(RouteLeg leg) {
+        Optional<String> from = id("airport", airport(leg.fromName()));
+        Optional<String> to = id("airport", airport(leg.toName()));
+        if (from.isEmpty() || to.isEmpty()) return UNKNOWN;
+        String day = leg.departure().atZoneSameInstant(KOREA).format(DAY);
+        Optional<List<String[]>> rows = flightRows(from.get(), to.get(), day);
+        if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
+        String dep = leg.departure().atZoneSameInstant(KOREA).format(MINUTE);
+        String arr = leg.arrival().atZoneSameInstant(KOREA).format(MINUTE);
+        return rows.get().stream().filter(r -> r[0].equals(dep) && minutesApart(r[1], arr) <= FLIGHT_ARRIVAL_TOLERANCE_MINUTES)
+                .findFirst()
+                .map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]),
+                        com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE), r[3].isBlank() ? null : r[3]))
+                .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
+    }
+
+    private static long minutesApart(String a, String b) {
+        try {
+            var x = java.time.LocalDateTime.parse(a, MINUTE);
+            var y = java.time.LocalDateTime.parse(b, MINUTE);
+            return Math.abs(Duration.between(x, y).toMinutes());
+        } catch (java.time.format.DateTimeParseException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private static java.math.BigDecimal decimal(String s) {
+        if (s == null || s.isBlank()) return null;
+        try {
+            java.math.BigDecimal d = new java.math.BigDecimal(s);
+            return d.signum() > 0 ? d : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    static String airport(String name) {
+        return AIRPORT_WORDS.matcher(normalize(name)).replaceAll("").trim();
     }
 
     static String normalize(String stopName) {
@@ -148,7 +243,12 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         Cached<Map<String, String>> c = names.get(kind);
         Instant now = clock.instant();
         if (c == null || !c.expiresAt().isAfter(now)) {
-            Names loaded = "train".equals(kind) ? loadStations() : loadTerminals();
+            Names loaded = switch (kind) {
+                case "train" -> loadStations();
+                case "suburb" -> loadSuburbTerminals();
+                case "airport" -> loadAirports();
+                default -> loadTerminals();
+            };
             c = new Cached<>(loaded.ids(), now.plus(loaded.complete() ? CACHE_TTL : LIST_RETRY));
             names.put(kind, c);
         }
@@ -178,6 +278,49 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
             rows.forEach(t -> out.putIfAbsent(t.path("terminalNm").asText(), t.path("terminalId").asText()));
             if (rows.size() < LIST_ROWS) return new Names(out, !out.isEmpty());
         }
+    }
+
+    private Names loadSuburbTerminals() {
+        Optional<JsonNode> j = call("/1613000/SuburbsBusInfo/GetSuberbsBusTrminlList", Map.of());
+        if (j.isEmpty()) return new Names(new HashMap<>(), false);
+        Map<String, String> out = new HashMap<>();
+        items(j.get()).forEach(t -> out.putIfAbsent(normalize(t.path("terminalNm").asText()), t.path("terminalId").asText()));
+        int total = j.get().path("response").path("body").path("totalCount").asInt(0);
+        return new Names(out, !out.isEmpty() && total <= LIST_ROWS);
+    }
+
+    private Names loadAirports() {
+        Optional<JsonNode> j = call("/1613000/DmstcFlightNvgInfo/GetArprtList", Map.of());
+        if (j.isEmpty()) return new Names(new HashMap<>(), false);
+        Map<String, String> out = new HashMap<>();
+        items(j.get()).forEach(a -> out.putIfAbsent(airport(a.path("airportNm").asText()), a.path("airportId").asText()));
+        return new Names(out, !out.isEmpty());
+    }
+
+    private Optional<List<String[]>> suburbRows(String from, String to, String day) {
+        return rows(suburbTimetables, from + ":" + to + ":" + day, "/1613000/SuburbsBusInfo/GetStrtpntAlocFndSuberbsBusInfo",
+                Map.of("depTerminalId", from, "arrTerminalId", to, "depPlandTime", day),
+                r -> new String[]{r.path("depPlandTime").asText(), r.path("arrPlandTime").asText(),
+                        r.path("charge").asText("")});
+    }
+
+    private Optional<List<String[]>> flightRows(String from, String to, String day) {
+        return rows(flightTimetables, from + ":" + to + ":" + day, "/1613000/DmstcFlightNvgInfo/GetFlightOpratInfoList",
+                Map.of("depAirportId", from, "arrAirportId", to, "depPlandTime", day),
+                r -> new String[]{r.path("depPlandTime").asText(), r.path("arrPlandTime").asText(),
+                        r.path("economyCharge").asText(""), r.path("vihicleId").asText("")});
+    }
+
+    private Optional<List<String[]>> rows(Map<String, Cached<List<String[]>>> cache, String key, String path,
+                                          Map<String, String> params,
+                                          java.util.function.Function<JsonNode, String[]> row) {
+        Cached<List<String[]>> c = cache.get(key);
+        if (c != null && c.expiresAt().isAfter(clock.instant())) return Optional.of(c.value());
+        Optional<JsonNode> j = call(path, params);
+        if (j.isEmpty()) return Optional.empty();
+        List<String[]> rows = items(j.get()).stream().map(row).toList();
+        put(cache, key, rows);
+        return Optional.of(rows);
     }
 
     /** 캐시된 경로에도 검증은 매번 돌므로 시간표를 캐시하지 않으면 TAGO 한도를 구간마다 쓴다. */

@@ -91,7 +91,7 @@ public class TaxiFareTable {
         return out;
     }
 
-    private static List<String> split(String line) {
+    static List<String> split(String line) {
         List<String> cells = new ArrayList<>();
         StringBuilder cell = new StringBuilder();
         boolean quoted = false;

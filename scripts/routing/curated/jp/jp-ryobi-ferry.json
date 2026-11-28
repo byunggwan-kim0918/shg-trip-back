@@ -1,0 +1,154 @@
+{
+ "id": "jp-ryobi-ferry",
+ "country": "JP",
+ "timezone": "Asia/Tokyo",
+ "agency": {
+  "name": "国際両備フェリー",
+  "url": "https://ryobi-shodoshima.jp/"
+ },
+ "source": {
+  "url": "https://ryobi-shodoshima.jp/timetable/timetable_takamatsu/",
+  "also": [
+   "https://ryobi-shodoshima.jp/time/ryobi_ferry/",
+   "https://ryobi-shodoshima.jp/wp-content/uploads/2026/09/ferry_timetable_Takamatsu.pdf"
+  ],
+  "checked": "2026-11-28",
+  "level": "OPERATOR_WEB"
+ },
+ "valid": {
+  "from": null,
+  "to": null
+ },
+ "stops": [
+  {
+   "id": "takamatsu",
+   "name": "高松港 旅客ターミナル",
+   "lat": 34.3527,
+   "lon": 134.0482
+  },
+  {
+   "id": "ikeda",
+   "name": "池田港（小豆島）",
+   "lat": 34.4793,
+   "lon": 134.2259
+  },
+  {
+   "id": "shinokayama",
+   "name": "新岡山港",
+   "lat": 34.6048,
+   "lon": 133.986
+  },
+  {
+   "id": "tonosho",
+   "name": "土庄港フェリーターミナル",
+   "lat": 34.4893,
+   "lon": 134.1718
+  }
+ ],
+ "routes": [
+  {
+   "id": "takamatsu-ikeda-ferry",
+   "name": "高松－池田 フェリー",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 700,
+    "child": 350,
+    "currency": "JPY",
+    "vehicle_from": 5030,
+    "note": "smallest listed class is 3m-4m, incl. driver"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "takamatsu",
+      "ikeda"
+     ],
+     "times": [
+      "06:50-07:50",
+      "08:32-09:32",
+      "09:30-10:30",
+      "11:10-12:10",
+      "12:10-13:10",
+      "14:10-15:10",
+      "14:48-15:48",
+      "16:47-17:47",
+      "17:40-18:40",
+      "19:30-20:30",
+      "20:30-21:30"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "ikeda",
+      "takamatsu"
+     ],
+     "times": [
+      "05:30-06:30",
+      "07:10-08:10",
+      "08:10-09:10",
+      "09:50-10:50",
+      "11:00-12:00",
+      "13:00-14:00",
+      "13:40-14:40",
+      "15:30-16:30",
+      "16:25-17:25",
+      "18:00-19:00",
+      "19:00-20:00"
+     ]
+    }
+   ],
+   "seasonal": "11 trips each way, about 60 min."
+  },
+  {
+   "id": "shinokayama-tonosho-ferry",
+   "name": "新岡山－土庄 フェリー（小豆島フェリー共同運航）",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 1300,
+    "child": 650,
+    "currency": "JPY",
+    "vehicle_from": 5120,
+    "note": "includes fuel surcharge for Oct-Dec 2026 (base 1200/600); vehicle under 3m from the 小豆島フェリー route page, Ryobi lists 3m-4m 7030"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "shinokayama",
+      "tonosho"
+     ],
+     "times": [
+      "06:20-07:30",
+      "08:40-09:50",
+      "10:10-11:20",
+      "11:40-12:50",
+      "14:00-15:10",
+      "15:40-16:50",
+      "17:00-18:10",
+      "18:30-19:40"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "tonosho",
+      "shinokayama"
+     ],
+     "times": [
+      "07:00-08:10",
+      "08:40-09:50",
+      "10:10-11:20",
+      "11:40-12:50",
+      "14:00-15:10",
+      "15:40-16:50",
+      "17:00-18:10",
+      "18:30-19:40"
+     ]
+    }
+   ],
+   "seasonal": "Joint operation of 国際両備フェリー and 小豆島フェリー (same list on both operators' pages, https://www.shikokuferry.com/route3/). Fuel surcharge changes quarterly; the Jan-Mar 2027 surcharge was not yet announced. Shin-Okayama 06:20 tickets from vending machine only."
+  }
+ ]
+}

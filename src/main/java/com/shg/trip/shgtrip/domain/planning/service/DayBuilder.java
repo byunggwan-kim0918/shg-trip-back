@@ -955,10 +955,14 @@ final class DayBuilder {
         }
         // 대중교통으로만 다니는 지역은 가까운 구간도 택시로 잇지 않는다. 택시로 다니는 지역은 먼 구간도 택시다.
         if ("taxi".equals(pref) || km <= TAXI_KM && !"transit".equals(pref)) return taxiLeg(km, distance);
-        // 먼 구간은 정류장이 드문 급행·간선이라 시내 구간보다 빠르다.
+        return busLeg(km, distance);
+    }
+
+    /** 도로 km로 낸 시내 대중교통 구간 추정. 먼 구간은 정류장이 드문 급행·간선이라 시내 구간보다 빠르다. */
+    static TransportLeg busLeg(double km, BigDecimal shownKm) {
         double hours = km <= BUS_CITY_KM ? km / 20 : BUS_CITY_KM / 20 + (km - BUS_CITY_KM) / 35;
         int minutes = (int) Math.ceil(12 + hours * 60);
-        return new TransportLeg("BUS", minutes, distance, BigDecimal.valueOf(1500));
+        return new TransportLeg("BUS", minutes, shownKm, BigDecimal.valueOf(1500));
     }
 
     /** 도로 km로 낸 택시 구간 추정. */

@@ -1,0 +1,329 @@
+{
+ "id": "jp-shikokukisen",
+ "country": "JP",
+ "timezone": "Asia/Tokyo",
+ "agency": {
+  "name": "四国汽船",
+  "url": "https://shikokukisen.com/"
+ },
+ "source": {
+  "url": "https://shikokukisen.com/uno-miyanoura/",
+  "also": [
+   "https://shikokukisen.com/takamatsu-miyanoura/",
+   "https://shikokukisen.com/uno-honmura/",
+   "https://shikokukisen.com/miyanoura-ieura-inujima/"
+  ],
+  "checked": "2026-11-28",
+  "level": "OPERATOR_WEB"
+ },
+ "valid": {
+  "from": null,
+  "to": null
+ },
+ "stops": [
+  {
+   "id": "uno_ferry",
+   "name": "宇野港 フェリー乗り場",
+   "lat": 34.493,
+   "lon": 133.9523
+  },
+  {
+   "id": "uno_passenger",
+   "name": "宇野港 旅客船乗り場",
+   "lat": 34.4916,
+   "lon": 133.955
+  },
+  {
+   "id": "miyanoura",
+   "name": "宮浦港（直島） 海の駅なおしま",
+   "lat": 34.457,
+   "lon": 133.9745
+  },
+  {
+   "id": "honmura",
+   "name": "本村港（直島）",
+   "lat": 34.4603,
+   "lon": 133.9952
+  },
+  {
+   "id": "takamatsu",
+   "name": "高松港 旅客ターミナル",
+   "lat": 34.3527,
+   "lon": 134.0482
+  },
+  {
+   "id": "ieura",
+   "name": "家浦港（豊島）",
+   "lat": 34.4897,
+   "lon": 134.0611
+  },
+  {
+   "id": "inujima",
+   "name": "犬島港",
+   "lat": 34.5668,
+   "lon": 134.1041
+  }
+ ],
+ "routes": [
+  {
+   "id": "uno-miyanoura-ferry",
+   "name": "宇野－宮浦（直島） フェリー",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 370,
+    "child": 190,
+    "currency": "JPY",
+    "vehicle_from": 1860,
+    "note": "vehicle under 3m (width under 2.5m); child 6-12"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "uno_ferry",
+      "miyanoura"
+     ],
+     "times": [
+      "06:10-06:30",
+      "06:30-06:50",
+      "07:20-07:40",
+      "08:22-08:42",
+      "09:22-09:42",
+      "11:00-11:20",
+      "12:15-12:35",
+      "14:25-14:45",
+      "15:30-15:50",
+      "16:30-16:50",
+      "17:05-17:25",
+      "18:53-19:13",
+      "20:25-20:45"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "uno_ferry"
+     ],
+     "times": [
+      "06:00-06:20",
+      "06:40-07:00",
+      "07:50-08:10",
+      "08:52-09:12",
+      "09:52-10:12",
+      "11:10-11:30",
+      "12:45-13:05",
+      "14:55-15:15",
+      "16:02-16:22",
+      "16:35-16:55",
+      "17:35-17:55",
+      "19:02-19:22",
+      "20:25-20:45"
+     ]
+    }
+   ],
+   "seasonal": "No validity period printed; same list every day. 13 trips each way."
+  },
+  {
+   "id": "uno-miyanoura-passenger",
+   "name": "宇野－宮浦（直島） 旅客船",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 370,
+    "child": 190,
+    "currency": "JPY",
+    "note": "late-night trip (00:35 Uno / 00:15 Miyanoura) adult 730, child 370; cash only"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "uno_passenger",
+      "miyanoura"
+     ],
+     "times": [
+      "13:30-13:45",
+      "22:30-22:45",
+      "24:35-24:50"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "uno_passenger"
+     ],
+     "times": [
+      "13:55-14:10",
+      "21:15-21:30",
+      "24:15-24:30"
+     ]
+    }
+   ],
+   "seasonal": "Passenger-only boat, no bicycles/cars. The 00:35 and 00:15 trips are the late-night trips after the service day."
+  },
+  {
+   "id": "uno-honmura-passenger",
+   "name": "宇野－本村（直島） 旅客船",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 370,
+    "child": 190,
+    "currency": "JPY",
+    "note": "cash only"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "uno_passenger",
+      "honmura"
+     ],
+     "times": [
+      "07:25-07:45",
+      "11:55-12:15",
+      "16:50-17:10",
+      "17:45-18:05",
+      "18:35-18:55"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "honmura",
+      "uno_passenger"
+     ],
+     "times": [
+      "06:45-07:05",
+      "07:55-08:15",
+      "13:00-13:20",
+      "17:20-17:40",
+      "18:10-18:30"
+     ]
+    }
+   ],
+   "seasonal": "No validity period printed."
+  },
+  {
+   "id": "takamatsu-miyanoura-ferry",
+   "name": "高松－宮浦（直島） フェリー",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 680,
+    "child": 340,
+    "currency": "JPY",
+    "vehicle_from": 4280,
+    "note": "vehicle under 3m (width under 2.5m)"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "takamatsu",
+      "miyanoura"
+     ],
+     "times": [
+      "08:12-09:02",
+      "10:14-11:04",
+      "12:40-13:30",
+      "15:35-16:25",
+      "18:05-18:55"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "takamatsu"
+     ],
+     "times": [
+      "07:00-08:00",
+      "09:07-10:07",
+      "11:30-12:30",
+      "14:20-15:20",
+      "17:00-18:00"
+     ]
+    }
+   ],
+   "seasonal": "No validity period printed."
+  },
+  {
+   "id": "takamatsu-miyanoura-express",
+   "name": "高松－宮浦（直島） 高速旅客船",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 1590,
+    "child": 800,
+    "currency": "JPY",
+    "note": "cash only, sold at counter"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "takamatsu",
+      "miyanoura"
+     ],
+     "times": [
+      "07:20-07:50",
+      "09:20-09:50",
+      "20:30-21:00"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "takamatsu"
+     ],
+     "times": [
+      "06:45-07:15",
+      "08:40-09:10",
+      "19:45-20:15"
+     ]
+    }
+   ],
+   "seasonal": "Frequently cancelled in strong wind (planned suspensions posted on the homepage)."
+  },
+  {
+   "id": "miyanoura-ieura-inujima-express",
+   "name": "宮浦（直島）－家浦（豊島）－犬島 高速旅客船",
+   "mode": "FERRY",
+   "fare": {
+    "adult": 2450,
+    "child": 1230,
+    "currency": "JPY",
+    "note": "Miyanoura-Inujima end to end. Miyanoura-Ieura 820/410, Ieura-Inujima 1630/820; cash only"
+   },
+   "trips": [
+    {
+     "days": "daily",
+     "stops": [
+      "miyanoura",
+      "ieura",
+      "inujima"
+     ],
+     "times": [
+      "09:20,09:50,10:15",
+      "12:10,12:40,13:05",
+      "14:50,15:17,15:42"
+     ]
+    },
+    {
+     "days": "daily",
+     "stops": [
+      "inujima",
+      "ieura",
+      "miyanoura"
+     ],
+     "times": [
+      "10:25,10:55,11:17",
+      "13:10,13:40,14:02",
+      "15:47,16:17,16:39"
+     ]
+    }
+   ],
+   "seasonal": "Middle time is the Ieura departure (arrivals at Ieura: 09:42, 12:32, 15:12 eastbound; 10:50, 13:35, 16:12 westbound). Runs only on days the Teshima Art Museum / Inujima Seirensho Art Museum are open, and does not call at an island whose museum is closed; the museum closing days are not listed on this page."
+  }
+ ]
+}

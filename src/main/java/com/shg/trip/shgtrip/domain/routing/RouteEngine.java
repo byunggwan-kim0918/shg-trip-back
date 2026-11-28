@@ -115,7 +115,7 @@ public class RouteEngine {
                     r = connect(q, p, r, c);
                     if (r.status() != RouteStatus.FOUND) return r.withAttempts(attempts);
                 }
-                return verify(p, r).withAttempts(attempts);
+                return priced(verify(p, r)).withAttempts(attempts);
             }
         }
         return summarize(attempts);
@@ -311,7 +311,7 @@ public class RouteEngine {
         RouteItinerary first = parts[0].legs().isEmpty() ? parts[1] : parts[0];
         RouteItinerary last = parts[parts.length - 1].legs().isEmpty() ? parts[parts.length - 2] : parts[parts.length - 1];
         RouteSource s = parts[1].source();
-        // 요금을 모르는 탈 것이 하나라도 있으면 아는 토막만 더한 금액은 전체 요금이 아니다.
+        // 경로 전체 요금(TfL)은 토막마다 있어야 전체 요금이다. 탈 것별 승차권은 구간에 붙어 있다.
         boolean faresComplete = Arrays.stream(parts).filter(RouteItinerary::usesTransit).noneMatch(p -> p.fares().isEmpty());
         if (!faresComplete) fares.clear();
         var departure = first.departure();
@@ -344,21 +344,30 @@ public class RouteEngine {
             int confirmed = 0;
             boolean rejected = false;
             boolean unverifiedLeft = false;
-            List<Fare> officialFares = new ArrayList<>();
+            List<RouteLeg> legs = new ArrayList<>(it.legs().size());
             for (RouteLeg leg : it.legs()) {
-                if (!leg.mode().isTransit()) continue;
+                if (!leg.mode().isTransit()) {
+                    legs.add(leg);
+                    continue;
+                }
                 transit++;
                 ScheduleVerifier.Check check = vs.stream().map(x -> x.check(leg))
-                        .filter(x -> x.verdict() != ScheduleVerifier.Verdict.UNKNOWN).findFirst()
+                        .filter(x -> x.verdict() != ScheduleVerifier.Verdict.UNKNOWN || x.fare() != null).findFirst()
                         .orElse(new ScheduleVerifier.Check(ScheduleVerifier.Verdict.UNKNOWN, null));
                 ScheduleVerifier.Verdict v = check.verdict();
                 if (v == ScheduleVerifier.Verdict.CONFIRMED) confirmed++;
-                if (check.fare() != null) officialFares.add(check.fare());
                 if (v == ScheduleVerifier.Verdict.NOT_IN_OFFICIAL) {
                     rejected = true;
                     itNotes.add("not in official timetable: " + leg.line());
                 }
                 if (v != ScheduleVerifier.Verdict.CONFIRMED && leg.unverifiedSchedule()) unverifiedLeft = true;
+                RouteLeg checked = check.fare() == null ? leg : leg.withFare(check.fare());
+                if (check.trainNumber() != null) {
+                    RouteLeg.Boarding b = checked.boarding() == null ? new RouteLeg.Boarding(null, null, null, null,
+                            null, null, null, null, null, null, null, null) : checked.boarding();
+                    checked = checked.withBoarding(b.withTrainNumber(check.trainNumber()));
+                }
+                legs.add(checked);
             }
             // 구간 표시 없이 미검증인 근거는 어디서 왔는지 몰라 올리지 않는다.
             boolean unverifiedLegsConfirmed = !unverifiedLeft && it.legs().stream().anyMatch(RouteLeg::unverifiedSchedule);
@@ -368,18 +377,25 @@ public class RouteEngine {
                     ? RouteBasis.GTFS_SCHEDULE : it.source().basis();
             if (confirmed > 0) itNotes.add("official timetable confirmed " + confirmed + "/" + transit + " transit legs");
             RouteSource s = it.source();
-            // 탈 것마다 공식 운임을 받았을 때만 운임으로 쓴다. 일부만 더하면 전체 요금이 아니다.
-            boolean oneCurrency = officialFares.stream().map(Fare::currency).distinct().count() == 1;
-            List<Fare> fares = it.fares().isEmpty() && officialFares.size() == transit && oneCurrency
-                    ? List.of(new Fare(officialFares.stream().map(Fare::amount).reduce(java.math.BigDecimal.ZERO,
-                    java.math.BigDecimal::add), officialFares.getFirst().currency(), Fare.Kind.TICKET)) : it.fares();
-            out.add(new RouteItinerary(it.departure(), it.arrival(), it.durationSeconds(), it.transfers(), it.legs(),
-                    fares, new RouteSource(s.providerId(), basis, s.officialData() || confirmed == transit,
+            out.add(new RouteItinerary(it.departure(), it.arrival(), it.durationSeconds(), it.transfers(), legs,
+                    it.fares(), new RouteSource(s.providerId(), basis, s.officialData() || confirmed == transit,
                     s.attribution(), s.observedAt(), s.expiresAt(), s.validity()), it.endpointGapMeters()));
         }
         String reason = java.util.stream.Stream.concat(java.util.stream.Stream.ofNullable(r.reason()),
                 notes.stream().distinct()).collect(java.util.stream.Collectors.joining("; "));
         return new RouteResult(r.status(), out, r.providerId(), reason.isEmpty() ? null : reason, r.attempts());
+    }
+
+    /** 공급자·공식 대조가 요금을 주지 않은 탈 것을 공시 요금표로 채운다. 캐시된 경로에도 매번 지금 표를 쓴다. */
+    RouteResult priced(RouteResult r) {
+        TransitFareTable table = registry.transitFares();
+        if (table.isEmpty() || r.status() != RouteStatus.FOUND) return r;
+        List<RouteItinerary> out = r.itineraries().stream().map(it -> {
+            List<RouteLeg> legs = table.priced(it.legs());
+            return legs == it.legs() ? it : new RouteItinerary(it.departure(), it.arrival(), it.durationSeconds(),
+                    it.transfers(), legs, it.fares(), it.source(), it.endpointGapMeters());
+        }).toList();
+        return new RouteResult(r.status(), out, r.providerId(), r.reason(), r.attempts());
     }
 
     private static RouteResult callSafely(RouteProvider p, RouteQuery q) {

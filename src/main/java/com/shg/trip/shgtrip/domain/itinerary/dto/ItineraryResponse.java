@@ -69,8 +69,10 @@ public record ItineraryResponse(
 
     /**
      * 비용 합계(원). 요금을 모르는 이동은 0원으로 더하지 않고 unknownTransportLegs로 센다. 금액에 넣지 못한 항목
-     * (통행료·주차비 등)이 있어도 합계가 모자란다. 이 둘 중 하나라도 있으면 complete는 false이고 total은 확정 비용이 아니다.
+     * (통행료·주차비 등)이 있어도 합계가 모자란다. 이 둘 중 하나라도 있으면 complete는 false다. complete는 금액이 빠짐없이
+     * 매겨졌다는 뜻이고 추정 운임을 포함할 수 있어, 화면은 transportConfirmed일 때만 교통비를 확정으로 보인다.
      *
+     * @param transportConfirmed 교통비가 빠짐없이 매겨졌고 추정(ESTIMATED)이나 근거 없는 요금이 없다. 장소 비용은 늘 추정이라 보지 않는다
      * @param travellers  요금에 반영한 여행 인원. 모르면 null이고 perPerson도 null이다
      * @param overBudget  예산을 넘는지. 아는 금액만으로 넘으면 true, 모든 금액을 알고 안 넘으면 false, 그 밖은 null
      * @param fareBasis   요금 근거별 이동 수. 근거 없이 추정만 한 옛 구간은 NONE이다
@@ -79,9 +81,12 @@ public record ItineraryResponse(
     public record CostSummary(BigDecimal placeCost, BigDecimal transportCost, int unknownTransportLegs,
                               BigDecimal total, boolean complete, Integer travellers, BigDecimal perPerson,
                               List<Day> days, java.util.Map<String, Integer> fareBasis, Boolean overBudget,
-                              List<String> excludes) {
+                              List<String> excludes, boolean transportConfirmed) {
 
         public record Day(int dayNumber, BigDecimal placeCost, BigDecimal transportCost, int unknownTransportLegs) {}
+
+        /** 금액이 있어도 확정 운임이 아닌 근거. */
+        private static final java.util.Set<String> UNCONFIRMED_BASES = java.util.Set.of("ESTIMATED", "UNKNOWN", "NONE");
 
         static CostSummary of(List<ItineraryStepResponse> steps, BigDecimal budget) {
             java.util.Map<Integer, BigDecimal[]> byDay = new java.util.TreeMap<>();
@@ -119,8 +124,9 @@ public record ItineraryResponse(
                     : total.divide(BigDecimal.valueOf(travellers), 0, java.math.RoundingMode.HALF_UP);
             Boolean over = budget == null ? null : total.compareTo(budget) > 0 ? Boolean.TRUE
                     : complete ? Boolean.FALSE : null;
+            boolean confirmed = complete && basis.keySet().stream().noneMatch(UNCONFIRMED_BASES::contains);
             return new CostSummary(places, transport, unknown, total, complete, travellers, perPerson, days, basis,
-                    over, List.copyOf(excludes));
+                    over, List.copyOf(excludes), confirmed);
         }
     }
 

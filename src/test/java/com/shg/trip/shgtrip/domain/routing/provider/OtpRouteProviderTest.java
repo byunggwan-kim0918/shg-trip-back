@@ -145,7 +145,7 @@ class OtpRouteProviderTest {
         when(http.postJson(any(), argThat(b -> b != null && b.contains("stopsByBbox")), anyMap(), any()))
                 .thenReturn(new RoutingHttp.Response(200,
                         "{\"data\":{\"stopsByBbox\":[{\"gtfsId\":\"1:X\",\"name\":\"対岸\",\"lat\":43.1975759,\"lon\":140.9933746,\"vehicleMode\":\"BUS\"}]}}"));
-        when(http.postJson(any(), argThat(b -> b != null && b.contains("planConnection") && b.contains("140.9933746")), anyMap(), any()))
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("planConnection") && b.contains("\"1:X\"")), anyMap(), any()))
                 .thenReturn(new RoutingHttp.Response(200, walkOnly));
 
         RouteResult r = provider(2000).route(query(TravelMode.TRANSIT));
@@ -512,7 +512,7 @@ class OtpRouteProviderTest {
     }
 
     @Test
-    void GTFS_요금은_같은_사용_id를_한_번만_세고_매체를_가리지_않는_상품을_쓴다() throws Exception {
+    void GTFS_요금은_탈_것마다_두고_같은_사용_id는_처음_탄_구간에만_금액을_둔다() throws Exception {
         var legs = mapper.readTree("""
                 [{"transitLeg": false},
                  {"transitLeg": true, "fareProducts": [
@@ -529,21 +529,82 @@ class OtpRouteProviderTest {
                    {"id": "u2", "product": {"riderCategory": null, "medium": null,
                      "price": {"amount": 300.0, "currency": {"code": "JPY"}}}}]}]""");
 
-        assertThat(OtpRouteProvider.fares(legs)).singleElement().satisfies(f -> {
-            assertThat(f.amount()).isEqualByComparingTo("520");
-            assertThat(f.currency()).isEqualTo("JPY");
-            assertThat(f.kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET);
-        });
+        var fares = OtpRouteProvider.fares(legs);
+        assertThat(fares).hasSize(4);
+        assertThat(fares.get(0)).isNull();
+        assertThat(fares.get(1).amount()).isEqualByComparingTo("220");
+        assertThat(fares.get(2).amount()).isEqualByComparingTo("0");
+        assertThat(fares.get(3).amount()).isEqualByComparingTo("300");
+        assertThat(fares.get(1).currency()).isEqualTo("JPY");
+        assertThat(fares.get(1).kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET);
     }
 
     @Test
-    void 요금이_없는_탈_것이_하나라도_있으면_요금을_모르는_것으로_둔다() throws Exception {
+    void 요금이_없는_탈_것은_비워_둔다() throws Exception {
         var legs = mapper.readTree("""
                 [{"transitLeg": true, "fareProducts": [
                    {"id": "u1", "product": {"riderCategory": null, "medium": null,
                      "price": {"amount": 220.0, "currency": {"code": "JPY"}}}}]},
                  {"transitLeg": true, "fareProducts": []}]""");
 
-        assertThat(OtpRouteProvider.fares(legs)).isEmpty();
+        var fares = OtpRouteProvider.fares(legs);
+        assertThat(fares.get(0).amount()).isEqualByComparingTo("220");
+        assertThat(fares.get(1)).isNull();
+    }
+
+    @Test
+    void 탑승_상세를_노선_운행_정류장_id와_승강장_운행일로_읽는다() throws Exception {
+        var leg = mapper.readTree("""
+                {"transitLeg": true, "headsign": null, "serviceDate": "2026-12-09",
+                 "from": {"stop": {"gtfsId": "jp-rail:1130101", "platformCode": "14"}},
+                 "to": {"stop": {"gtfsId": "jp-rail:1130202", "platformCode": null}},
+                 "route": {"gtfsId": "jp-rail:100042051", "type": 101,
+                           "agency": {"gtfsId": "jp-rail:JR", "url": "https://www.jr.cyberstation.ne.jp/"}},
+                 "trip": {"gtfsId": "jp-rail:t1", "tripHeadsign": "新大阪"}}""");
+
+        var b = OtpRouteProvider.boarding(leg);
+
+        assertThat(b.routeId()).isEqualTo("jp-rail:100042051");
+        assertThat(b.tripId()).isEqualTo("jp-rail:t1");
+        assertThat(b.routeType()).isEqualTo(101);
+        assertThat(b.headsign()).as("구간 행선지가 없으면 운행 행선지").isEqualTo("新大阪");
+        assertThat(b.fromStopId()).isEqualTo("jp-rail:1130101");
+        assertThat(b.fromPlatform()).isEqualTo("14");
+        assertThat(b.toPlatform()).isNull();
+        assertThat(b.serviceDate()).isEqualTo("2026-12-09");
+        assertThat(b.agencyUrl()).isEqualTo("https://www.jr.cyberstation.ne.jp/");
+    }
+
+    @Test
+    void 옮긴_끝점은_정류장_id로_묻는다() throws IOException {
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("planConnection") && b.contains("141.3508")),
+                anyMap(), any())).thenReturn(new RoutingHttp.Response(200, noItinerary("LOCATION_NOT_FOUND", "FROM")));
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("stopsByBbox")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, "{\"data\":{\"stopsByBbox\":[{\"gtfsId\":\"jp:pier\","
+                        + "\"name\":\"港\",\"lat\":43.0686,\"lon\":141.3509,\"vehicleMode\":\"FERRY\"}]}}"));
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("stopLocationId")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, new String(fixture("otp-sapporo-otaru.json"), StandardCharsets.UTF_8)));
+
+        assertThat(provider(2000).route(query(TravelMode.TRANSIT)).status()).isEqualTo(RouteStatus.FOUND);
+    }
+
+    @Test
+    void 같은_역의_먼_승강장에서_떠나는_편은_걸어서_닿지_못하면_버린다() throws IOException {
+        // 가장 가까운 정류장은 1m 밖이지만 응답의 첫 구간은 1.3km 떨어진 승강장에서 9분 뒤 떠난다(걸어서 16분).
+        String far = new String(fixture("otp-sapporo-otaru.json"), StandardCharsets.UTF_8)
+                .replaceFirst("\"lat\": 43.0687", "\"lat\": 43.0570");
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("planConnection") && b.contains("141.3508")),
+                anyMap(), any())).thenReturn(new RoutingHttp.Response(200, noItinerary("LOCATION_NOT_FOUND", "FROM")));
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("stopsByBbox")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, "{\"data\":{\"stopsByBbox\":[{\"gtfsId\":\"jp:pier\","
+                        + "\"name\":\"港\",\"lat\":43.0687,\"lon\":141.35081,\"vehicleMode\":\"FERRY\","
+                        + "\"parentStation\":{\"gtfsId\":\"jp:station\"}}]}}"));
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("\"jp:station\"")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, far));
+
+        RouteResult r = provider(2000).route(query(TravelMode.TRANSIT));
+
+        assertThat(r.status()).isEqualTo(RouteStatus.NOT_COVERED);
+        assertThat(r.reason()).contains("no catchable departure");
     }
 }

@@ -108,7 +108,8 @@ class RouteCompareRunner implements CommandLineRunner {
         String transfers = "-";
         String basis = "-";
         String expected = expectation(c, null);
-        String legs = r.reason() == null ? "-" : r.reason();
+        String legs = (r.reason() == null ? "-" : r.reason()) + " [" + r.attempts().stream()
+                .map(a -> a.providerId() + ":" + a.status()).collect(java.util.stream.Collectors.joining(", ")) + "]";
         if (r.status() == RouteStatus.FOUND) {
             RouteItinerary best = r.earliestArrival().orElseThrow();
             long untilArrival = Duration.between(departAt.toInstant(), best.arrival().toInstant()).toMinutes();
@@ -133,12 +134,22 @@ class RouteCompareRunner implements CommandLineRunner {
         TripRoutes.Session session = tripRoutes.session(c.path("from").path("country").asText("KR"),
                 c.has("dayBudget") ? BigDecimal.valueOf(c.path("dayBudget").asLong()) : null, 1, party);
         int departMin = departAt.getHour() * 60 + departAt.getMinute();
-        TransportLeg leg = session.legAt(departAt.toLocalDate(), from, to, departMin, estimate,
-                TripRoutes.Session.unrestricted(c.path("pref").asText("any")));
+        TripRoutes.Need need = new TripRoutes.Need(c.path("pref").asText("any"), c.path("burdened").asBoolean(false),
+                c.path("timeCritical").asBoolean(false), true);
+        TransportLeg leg = session.legAt(departAt.toLocalDate(), from, to, departMin, estimate, need);
         var route = leg.route();
         return leg.mode() + " " + leg.durationMin() + "분" + (route == null ? " (추정)"
                 : " " + route.confidence() + "/" + route.status() + (route.unreachable() ? " 그 시각 갈 수 없음" : "")
-                + (route.note() == null ? "" : " " + route.note()) + " / 요금 " + fare(route, leg.mode(), party));
+                + (route.note() == null ? "" : " " + route.note()) + " / 요금 " + fare(route, leg.mode(), party)
+                + choice(route));
+    }
+
+    /** 고른 이유와 견준 대안(수단 시간 일행 요금 왜 안 골랐는지). */
+    private static String choice(com.shg.trip.shgtrip.domain.planning.dto.TransportRoute route) {
+        if (route.choice() == null) return "";
+        return " / 선택 " + String.join(",", route.choice().reason()) + route.choice().alternatives().stream()
+                .map(o -> " [" + o.mode() + " " + o.minutes() + "분 " + (o.partyWon() == null ? "요금?" : o.partyWon()
+                        .toPlainString() + "원") + " " + o.why() + "]").collect(java.util.stream.Collectors.joining());
     }
 
     /** 인원을 반영한 요금. 근거·단위·곱한 수·현지 금액·원화·빠진 항목. */

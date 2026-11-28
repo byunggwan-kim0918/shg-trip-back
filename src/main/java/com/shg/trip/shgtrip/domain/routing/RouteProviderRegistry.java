@@ -20,13 +20,20 @@ import java.util.Map;
 @Component
 public class RouteProviderRegistry {
 
+    /** 대중교통 요금표. 나라를 더하면 행만 더한다. */
+    static final String TRANSIT_FARES = "routing/transit-fares.csv";
+    static final String TRANSIT_FARE_BANDS = "routing/transit-fare-bands.csv";
+    static final String TRANSIT_FARE_GROUPS = "routing/transit-fare-groups.csv";
+
     private final List<RouteProvider> providers;
     private final AdminAreas areas;
+    private final TransitFareTable transitFares;
 
     @Autowired
     public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock) {
         TaxiFareTable taxiFares = taxiFares(properties);
         this.areas = adminAreas(properties, mapper);
+        this.transitFares = transitFares(areas);
         this.providers = properties.providers().entrySet().stream()
                 .filter(e -> e.getValue().enabled())
                 .filter(e -> e.getValue().commercialUse() || properties.allowNonCommercial())
@@ -53,11 +60,32 @@ public class RouteProviderRegistry {
         }
     }
 
+    private static TransitFareTable transitFares(AdminAreas areas) {
+        var rules = new ClassPathResource(TRANSIT_FARES);
+        if (!rules.exists()) return TransitFareTable.empty();
+        try (var r = rules.getInputStream(); var b = new ClassPathResource(TRANSIT_FARE_BANDS).getInputStream();
+             var g = new ClassPathResource(TRANSIT_FARE_GROUPS).getInputStream()) {
+            return new TransitFareTable(TransitFareTable.readRules(r), TransitFareTable.readBands(b),
+                    TransitFareTable.readGroups(g), areas);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("대중교통 요금표를 읽지 못했다: " + TRANSIT_FARES, e);
+        }
+    }
+
     RouteProviderRegistry(List<RouteProvider> providers) {
+        this(providers, TransitFareTable.empty());
+    }
+
+    RouteProviderRegistry(List<RouteProvider> providers, TransitFareTable transitFares) {
+        this.transitFares = transitFares;
         this.areas = AdminAreas.empty();
         this.providers = providers.stream()
                 .sorted(Comparator.comparingInt((RouteProvider p) -> p.settings().priority()).thenComparing(RouteProvider::id))
                 .toList();
+    }
+
+    public TransitFareTable transitFares() {
+        return transitFares;
     }
 
     /** 켜진 공급자 전체(우선순위 순). */

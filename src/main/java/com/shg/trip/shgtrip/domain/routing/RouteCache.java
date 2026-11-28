@@ -20,7 +20,7 @@ import java.util.Optional;
 @Component
 public class RouteCache {
 
-    private static final String PREFIX = "route:v2:";
+    private static final String PREFIX = "route:v3:";
     /**
      * 요청 시각 칸에 없으면 앞 칸 몇 개도 본다. 일정을 다시 맞추면 출발이 수십 분 늦어지는데, 앞서 물은 시각의 가장 빨리 닿는
      * 편이 요청 시각 뒤에 떠나면 그 시각에 다시 물어도 같은 편이라 그대로 쓸 수 있다({@link #fitTo}).
