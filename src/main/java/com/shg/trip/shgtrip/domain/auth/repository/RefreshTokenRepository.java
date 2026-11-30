@@ -12,5 +12,8 @@ public interface RefreshTokenRepository extends CrudRepository<RefreshToken, Str
 
     List<RefreshToken> findByUserId(Long userId);
 
-    void deleteByUserId(Long userId);
+    /** Redis 저장소는 파생 delete 쿼리를 실행하지 않고 조용히 넘어가므로 찾은 토큰을 직접 지운다. */
+    default void deleteByUserId(Long userId) {
+        deleteAll(findByUserId(userId));
+    }
 }

@@ -39,11 +39,37 @@ public class User extends BaseTimeEntity {
     @Column(name = "deleted_at")
     private OffsetDateTime deletedAt;
 
+    @Column(name = "merged_into_user_id")
+    private Long mergedIntoUserId;
+
+    @Column(name = "last_active_at")
+    private OffsetDateTime lastActiveAt;
+
     @Builder
     public User(String email, String nickname, String profileImage) {
         this.email = email;
         this.nickname = nickname;
         this.profileImage = profileImage;
+    }
+
+    /** email은 NOT NULL이라 식별 불가능한 값으로 둔다. */
+    public static User guest(String handle, OffsetDateTime now) {
+        User user = new User("guest-" + handle + "@invalid", null, null);
+        user.role = UserRole.GUEST;
+        user.lastActiveAt = now;
+        return user;
+    }
+
+    public boolean isGuest() {
+        return role == UserRole.GUEST;
+    }
+
+    public void markMergedInto(Long memberId) {
+        this.mergedIntoUserId = memberId;
+    }
+
+    public void touch(OffsetDateTime now) {
+        this.lastActiveAt = now;
     }
 
     public void updateNickname(String nickname) {
@@ -64,6 +90,6 @@ public class User extends BaseTimeEntity {
     }
 
     public boolean isNewUser() {
-        return this.nickname == null || this.nickname.isBlank();
+        return !isGuest() && (this.nickname == null || this.nickname.isBlank());
     }
 }

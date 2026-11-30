@@ -4,6 +4,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.dto.GenerateJobResponse;
 import com.shg.trip.shgtrip.domain.planning.dto.GenerationQuotaResponse;
 import com.shg.trip.shgtrip.domain.planning.service.GenerationPolicyService;
+import com.shg.trip.shgtrip.domain.planning.service.GenerationRequester;
 import com.shg.trip.shgtrip.domain.planning.service.GenerationStream;
 import com.shg.trip.shgtrip.domain.planning.service.TravelPlannerService;
 import com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard;
@@ -11,6 +12,8 @@ import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.response.ApiResponse;
 import com.shg.trip.shgtrip.global.security.UserPrincipal;
+import com.shg.trip.shgtrip.global.util.ClientIp;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -31,12 +34,15 @@ public class PlanningController {
     @PostMapping("/generate")
     public ApiResponse<GenerateJobResponse> generateItinerary(
             @Valid @RequestBody ItineraryGenerateRequest request,
-            @AuthenticationPrincipal UserPrincipal principal) {
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @AuthenticationPrincipal UserPrincipal principal,
+            HttpServletRequest httpRequest) {
         if (principal == null) {
             throw new BusinessException(ErrorCode.INVALID_TOKEN, "인증 정보가 없습니다.");
         }
         activeUserGuard.requireActive(principal.id());
-        return ApiResponse.success(travelPlannerService.startGeneration(request, principal.id()));
+        return ApiResponse.success(travelPlannerService.startGeneration(request,
+                GenerationRequester.of(principal, ClientIp.resolve(httpRequest)), idempotencyKey));
     }
 
     @GetMapping(value = "/generate/{jobId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -67,7 +73,7 @@ public class PlanningController {
         if (principal == null) {
             throw new BusinessException(ErrorCode.INVALID_TOKEN, "인증 정보가 없습니다.");
         }
-        return ApiResponse.success(generationPolicyService.getStatus(principal.id()));
+        return ApiResponse.success(generationPolicyService.getStatus(principal.id(), principal.guest()));
     }
 
     @GetMapping("/generate/{jobId}/result")

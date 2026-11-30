@@ -127,7 +127,7 @@ class TripGenerationExecutorTest {
         int stepStream = indexOf("event:step-stream");
         assertThat(stepStream).isGreaterThan(indexOf("stage=OPTIMIZING")).isLessThan(indexOf("event:complete"));
         verify(resultStore).save("job", 7L, 1L);
-        verify(generationPolicyService).recordSuccess(1L);
+        verify(generationPolicyService).recordSuccess(eq(1L), anyString());
         verify(generationPolicyService, never()).recordUnbilled(anyLong());
         verify(storyGenerationService).generateAndAttach(eq("job"), eq(stream), eq(7L), any(), eq("부산 1박 2일"),
                 eq(input), eq("바다 여행"));
@@ -188,7 +188,7 @@ class TripGenerationExecutorTest {
         executor.execute("job", request, 1L, stream);
 
         assertThat(lastEvent()).contains("event:error").contains(ErrorCode.AI_SERVICE_ERROR.getCode());
-        verify(generationPolicyService, never()).recordSuccess(anyLong());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
         verify(generationPolicyService, never()).recordUnbilled(anyLong());
         verifyNoInteractions(saveHelper);
     }
@@ -206,7 +206,7 @@ class TripGenerationExecutorTest {
                 notNull());
         assertThat(run.getValue().draft()).isEqualTo(drafted.plan());
         verifyNoInteractions(saveHelper);
-        verify(generationPolicyService, never()).recordSuccess(anyLong());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
     }
 
     @Test
@@ -221,7 +221,7 @@ class TripGenerationExecutorTest {
 
         assertThat(lastEvent()).contains("event:error").contains(ErrorCode.QUALITY_GATE_FAILED.getCode());
         verify(generationPolicyService).recordUnbilled(1L);
-        verify(generationPolicyService, never()).recordSuccess(anyLong());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
         verify(traceRecorder).recordTrip(isNull(), eq(1L), eq("job"), eq(request), eq(input), any(), eq(hard),
                 isNull());
         verifyNoInteractions(resultStore, storyGenerationService);
@@ -236,7 +236,7 @@ class TripGenerationExecutorTest {
 
         assertThat(lastEvent()).contains(ErrorCode.INSUFFICIENT_PLACE_DATA.getCode());
         verifyNoInteractions(saveHelper);
-        verify(generationPolicyService, never()).recordSuccess(anyLong());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
     }
 
     @Test
@@ -252,7 +252,7 @@ class TripGenerationExecutorTest {
         assertThat(lastEvent()).contains(ErrorCode.QUALITY_GATE_FAILED.getCode());
         verifyNoInteractions(saveHelper);
         verify(generationPolicyService).recordUnbilled(1L);
-        verify(generationPolicyService, never()).recordSuccess(anyLong());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
     }
 
     @Test

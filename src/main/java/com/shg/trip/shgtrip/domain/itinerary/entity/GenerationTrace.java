@@ -109,6 +109,10 @@ public class GenerationTrace {
         this.dayPicks = dayPicks;
     }
 
+    public void assignOwner(Long userId) {
+        this.userId = userId;
+    }
+
     public void updateScore(String scoreJson) {
         this.score = scoreJson;
     }

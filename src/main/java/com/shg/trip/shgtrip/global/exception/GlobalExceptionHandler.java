@@ -30,9 +30,11 @@ public class GlobalExceptionHandler {
                                                                      HttpServletResponse response) {
         log.warn("Business exception: {}", e.getMessage());
         resetEventStreamContentType(response);
-        return ResponseEntity
-                .status(e.getErrorCode().getHttpStatus())
-                .body(ApiResponse.error(e.getErrorCode(), e.userMessage()));
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(e.getErrorCode().getHttpStatus());
+        if (e instanceof RateLimitedException limited) {
+            builder.header(HttpHeaders.RETRY_AFTER, String.valueOf(limited.getRetryAfterSeconds()));
+        }
+        return builder.body(ApiResponse.error(e.getErrorCode(), e.userMessage()));
     }
 
     @ExceptionHandler(ResponseStatusException.class)

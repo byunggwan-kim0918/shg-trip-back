@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.tripchat.repository;
 
+import org.springframework.data.repository.query.Param;
 import com.shg.trip.shgtrip.domain.tripchat.entity.TripChatSession;
 import com.shg.trip.shgtrip.domain.tripchat.entity.TripChatStatus;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -32,4 +33,8 @@ public interface TripChatSessionRepository extends JpaRepository<TripChatSession
     @Modifying
     @Query("DELETE FROM TripChatSession s WHERE s.expiresAt < :now OR (s.status = :archived AND s.updatedAt < :archivedBefore)")
     int deleteExpired(OffsetDateTime now, OffsetDateTime archivedBefore, TripChatStatus archived);
+
+    @Modifying
+    @Query("UPDATE TripChatSession s SET s.userId = :to, s.version = s.version + 1 WHERE s.userId = :from")
+    int reassignOwner(@Param("from") Long from, @Param("to") Long to);
 }

@@ -78,4 +78,8 @@ public interface ItineraryRepository extends JpaRepository<Itinerary, Long> {
     @Modifying
     @Query("DELETE FROM Itinerary i WHERE i.userId = :userId")
     int deleteAllByUserId(@Param("userId") Long userId);
+
+    @Modifying
+    @Query("UPDATE Itinerary i SET i.userId = :to, i.version = i.version + 1 WHERE i.userId = :from")
+    int reassignOwner(@Param("from") Long from, @Param("to") Long to);
 }

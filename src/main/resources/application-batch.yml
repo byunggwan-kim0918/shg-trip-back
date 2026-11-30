@@ -236,3 +236,8 @@ logging:
     "[com.shg.trip]": INFO
     "[com.shg.trip.shgtrip.domain.place.batch]": DEBUG
     "[org.springframework.boot]": INFO
+
+# 배치 보강의 LLM 비용은 서비스 생성 상한과 따로 센다
+llm:
+  budget:
+    scope: batch

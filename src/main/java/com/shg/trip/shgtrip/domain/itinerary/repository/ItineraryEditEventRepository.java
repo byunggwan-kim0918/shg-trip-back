@@ -11,4 +11,8 @@ public interface ItineraryEditEventRepository extends JpaRepository<ItineraryEdi
     @Modifying
     @Query("DELETE FROM ItineraryEditEvent e WHERE e.userId = :userId")
     int deleteAllByUserId(@Param("userId") Long userId);
+
+    @Modifying
+    @Query("UPDATE ItineraryEditEvent e SET e.userId = :to WHERE e.userId = :from")
+    int reassignOwner(@Param("from") Long from, @Param("to") Long to);
 }

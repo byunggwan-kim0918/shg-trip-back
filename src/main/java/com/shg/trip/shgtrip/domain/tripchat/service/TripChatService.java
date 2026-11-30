@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.service.GenerationPolicyService;
 import com.shg.trip.shgtrip.domain.planning.service.PlanningCountries;
+import com.shg.trip.shgtrip.domain.planning.service.GenerationRequester;
 import com.shg.trip.shgtrip.domain.planning.service.TravelPlannerService;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatAnswerRequest;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatResponse;
@@ -286,7 +287,8 @@ public class TripChatService {
     /**
      * 확인한 조건으로 기존 생성 작업을 시작한다. 같은 버전으로 다시 오면(중복 클릭·다른 탭) 같은 작업을 돌려준다.
      */
-    public TripChatResponse confirm(Long userId, UUID id, long expectedVersion) {
+    public TripChatResponse confirm(GenerationRequester requester, UUID id, long expectedVersion) {
+        Long userId = requester.userId();
         Confirming c = inTx(() -> {
             TripChatSession session = loadActive(userId, id);
             ChatState st = readOrConflict(session);
@@ -321,7 +323,7 @@ public class TripChatService {
         String jobId;
         try {
             activeUserGuard.requireActive(userId);
-            jobId = travelPlannerService.startGeneration(c.request(), userId).jobId();
+            jobId = travelPlannerService.startGeneration(c.request(), requester).jobId();
         } catch (RuntimeException e) {
             releasePending(userId, id, CONFIRM_TURN, false);
             throw e;

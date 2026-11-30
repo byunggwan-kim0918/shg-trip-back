@@ -2,6 +2,11 @@ package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.dto.GenerateJobResponse;
+import com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard;
+import com.shg.trip.shgtrip.global.exception.BusinessException;
+import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.exception.RateLimitedException;
+import com.shg.trip.shgtrip.global.ratelimit.AbuseSignals;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -20,6 +25,7 @@ import java.time.LocalDate;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -56,6 +62,15 @@ class TravelPlannerServiceTest {
     @Mock
     private GenerationStreamRelay relay;
 
+    @Mock
+    private GenerationAdmission admission;
+
+    @Mock
+    private ActiveUserGuard activeUserGuard;
+
+    @Mock
+    private AbuseSignals abuseSignals;
+
     private TravelPlannerService service;
 
     @BeforeEach
@@ -63,7 +78,9 @@ class TravelPlannerServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         service = new TravelPlannerService(
                 tripGenerationExecutor, resultStore, cancellationRegistry, redisTemplate,
-                generationPolicyService, eventLog, relay);
+                generationPolicyService, eventLog, relay, admission, activeUserGuard, abuseSignals);
+        when(activeUserGuard.sameOwner(any(), any()))
+                .thenAnswer(inv -> inv.getArgument(0) != null && inv.getArgument(0).equals(inv.getArgument(1)));
         when(eventLog.mirrorFor(anyString())).thenReturn(GenerationStream.Mirror.NONE);
     }
 
@@ -77,7 +94,7 @@ class TravelPlannerServiceTest {
         Long userId = 1L;
 
         // when
-        GenerateJobResponse response = service.startGeneration(request, userId);
+        GenerateJobResponse response = service.startGeneration(request, member(userId));
 
         // then
         assertThat(response.jobId()).isNotNull();
@@ -100,7 +117,7 @@ class TravelPlannerServiceTest {
         Long userId = 1L;
 
         // when
-        GenerateJobResponse response = service.startGeneration(request, userId);
+        GenerateJobResponse response = service.startGeneration(request, member(userId));
 
         // then
         assertThat(response.jobId()).isNotEqualTo(existingJobId);
@@ -117,7 +134,7 @@ class TravelPlannerServiceTest {
                 .thenAnswer(inv -> inv.getArgument(1)); // 방금 쓴 값과 동일
 
         // when
-        GenerateJobResponse response = service.startGeneration(createRequest(), 1L);
+        GenerateJobResponse response = service.startGeneration(createRequest(), member(1L));
 
         // then — 자기 자신을 취소하지 않는다
         verify(cancellationRegistry, never()).cancel(response.jobId());
@@ -126,7 +143,7 @@ class TravelPlannerServiceTest {
     @Test
     @DisplayName("진행 중 작업에 다시 연결하면 매번 새 emitter를 붙이고, 작업 출력은 같은 스트림으로 유지된다")
     void openStream_reattachesFreshEmitter() {
-        GenerateJobResponse response = service.startGeneration(createRequest(), 1L);
+        GenerateJobResponse response = service.startGeneration(createRequest(), member(1L));
         ArgumentCaptor<GenerationStream> captor = ArgumentCaptor.forClass(GenerationStream.class);
         verify(tripGenerationExecutor).execute(eq(response.jobId()), any(), eq(1L), captor.capture());
 
@@ -140,7 +157,7 @@ class TravelPlannerServiceTest {
     @Test
     @DisplayName("없는 jobId·남의 jobId 스트림은 예외 없이 error 이벤트 스트림을 돌려주고 작업에 붙지 않는다")
     void openStream_unknownOrForeignJob_returnsRejectedStream() {
-        GenerateJobResponse response = service.startGeneration(createRequest(), 1L);
+        GenerateJobResponse response = service.startGeneration(createRequest(), member(1L));
         when(resultStore.findForOwner(anyString(), anyLong())).thenReturn(null);
 
         assertThat(service.openStream("no-such-job", 1L)).isNotNull();
@@ -163,7 +180,7 @@ class TravelPlannerServiceTest {
     @Test
     @DisplayName("작업을 시작하면 소유자를 기록하고 이벤트를 Redis에도 남긴다")
     void startGeneration_registersOwnerAndMirror() {
-        GenerateJobResponse response = service.startGeneration(createRequest(), 1L);
+        GenerateJobResponse response = service.startGeneration(createRequest(), member(1L));
 
         verify(eventLog).register(response.jobId(), 1L);
         verify(eventLog).mirrorFor(response.jobId());
@@ -178,6 +195,90 @@ class TravelPlannerServiceTest {
         assertThat(service.getResult("job", 1L)).isEqualTo(42L);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.getResult("job", 2L))
                 .isInstanceOf(com.shg.trip.shgtrip.global.exception.BusinessException.class);
+    }
+
+    private static GenerationRequester member(Long userId) {
+        return new GenerationRequester(userId, false, "203.0.113.7");
+    }
+
+    @Test
+    @DisplayName("입장 관문이 거부하면 작업을 띄우지 않고 멱등 키도 풀어 같은 키로 다시 요청할 수 있다")
+    void startGeneration_admissionRejected_doesNotLaunch() {
+        when(valueOperations.setIfAbsent(startsWith("generation:idem:1:"), anyString(), any())).thenReturn(true);
+        doThrow(new RateLimitedException(ErrorCode.GENERATION_TOO_FREQUENT, 20))
+                .when(admission).admit(anyString(), eq(1L), eq(false), anyString());
+
+        assertThatThrownBy(() -> service.startGeneration(createRequest(), member(1L), "click-0001"))
+                .isInstanceOf(RateLimitedException.class);
+
+        verify(tripGenerationExecutor, never()).execute(any(), any(), any(), any());
+        verify(redisTemplate).execute(any(), eq(List.of("generation:idem:1:click-0001")), anyString());
+        verify(abuseSignals).recordRejection("203.0.113.7");
+    }
+
+    @Test
+    @DisplayName("같은 멱등 키로 다시 오면 입장 판정 없이 처음 작업의 jobId를 돌려준다")
+    void startGeneration_sameIdempotencyKey_returnsEarlierJob() {
+        when(valueOperations.setIfAbsent(eq("generation:idem:1:click-0002"), anyString(), any())).thenReturn(false);
+        when(valueOperations.get("generation:idem:1:click-0002")).thenReturn("earlier-job");
+
+        GenerateJobResponse response = service.startGeneration(createRequest(), member(1L), "click-0002");
+
+        assertThat(response.jobId()).isEqualTo("earlier-job");
+        verify(admission, never()).admit(anyString(), anyLong(), anyBoolean(), any());
+        verify(tripGenerationExecutor, never()).execute(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("작업을 띄우다 실패하면 예약과 간격 제한을 되돌린다")
+    void startGeneration_launchFails_abortsAdmission() {
+        doThrow(new IllegalStateException("pool full"))
+                .when(tripGenerationExecutor).execute(anyString(), any(), anyLong(), any());
+
+        assertThatThrownBy(() -> service.startGeneration(createRequest(), member(1L)))
+                .isInstanceOf(IllegalStateException.class);
+
+        verify(admission).abort(anyString(), eq(1L));
+    }
+
+    @Test
+    @DisplayName("자동화로 표시된 IP의 비회원은 입장 판정 전에 막고, 회원은 막지 않는다")
+    void startGeneration_suspiciousGuestIp_rejected() {
+        when(abuseSignals.isSuspicious("198.51.100.9")).thenReturn(true);
+        when(abuseSignals.suspicionSeconds("198.51.100.9")).thenReturn(600L);
+
+        assertThatThrownBy(() -> service.startGeneration(createRequest(),
+                new GenerationRequester(5L, true, "198.51.100.9")))
+                .isInstanceOf(RateLimitedException.class);
+        verify(admission, never()).admit(anyString(), eq(5L), anyBoolean(), any());
+
+        service.startGeneration(createRequest(), new GenerationRequester(6L, false, "198.51.100.9"));
+        verify(admission).admit(anyString(), eq(6L), eq(false), eq("198.51.100.9"));
+    }
+
+    @Test
+    @DisplayName("생성 중 로그인으로 회원에 합쳐진 비회원 작업은 회원이 이어 받는다")
+    void openStream_mergedGuestJob_attachesForMember() {
+        GenerateJobResponse response = service.startGeneration(createRequest(),
+                new GenerationRequester(7L, true, "203.0.113.7"));
+        when(activeUserGuard.sameOwner(7L, 8L)).thenReturn(true);
+        when(resultStore.findForOwner(anyString(), anyLong())).thenReturn(null);
+        when(resultStore.ownerOf("done-job")).thenReturn(7L);
+        when(resultStore.findForOwner("done-job", 7L)).thenReturn(99L);
+
+        assertThat(service.openStream(response.jobId(), 8L)).isNotNull();
+        assertThat(service.getResult("done-job", 8L)).isEqualTo(99L);
+        assertThatThrownBy(() -> service.getResult("done-job", 9L)).isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    @DisplayName("작업이 끝나거나 취소되면 비회원 예약을 반환한다")
+    void cancelActiveJob_settlesReservation() {
+        when(valueOperations.getAndDelete("active:user:1")).thenReturn("job-x");
+
+        service.cancelActiveJob(1L);
+
+        verify(admission).settle("job-x", false);
     }
 
     private ItineraryGenerateRequest createRequest() {

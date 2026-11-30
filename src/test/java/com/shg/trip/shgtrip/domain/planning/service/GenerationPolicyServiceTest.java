@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.lenient;
@@ -34,17 +36,18 @@ class GenerationPolicyServiceTest {
 
     @Mock private StringRedisTemplate redisTemplate;
     @Mock private ValueOperations<String, String> valueOps;
+    @Mock private GenerationAdmission admission;
+    @Mock private com.shg.trip.shgtrip.global.llm.LlmUsageMeter llmUsageMeter;
 
     private GenerationPolicyService service;
 
     private static final Long USER = 100L;
     private static final String FAIL_KEY = "generation:fail:100";
-    private static final String QUOTA_KEY = "generation:quota:100";
     private static final String UNBILLED_KEY = "generation:unbilled:100";
 
     @BeforeEach
     void setUp() {
-        service = new GenerationPolicyService(redisTemplate);
+        service = new GenerationPolicyService(redisTemplate, admission, llmUsageMeter);
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOps);
     }
 
@@ -52,7 +55,6 @@ class GenerationPolicyServiceTest {
     @DisplayName("한도 미만이면 통과")
     void allowsUnderLimits() {
         when(valueOps.get(FAIL_KEY)).thenReturn("2");
-        when(valueOps.get(QUOTA_KEY)).thenReturn("3");
         assertThatCode(() -> service.checkAllowed(USER)).doesNotThrowAnyException();
     }
 
@@ -60,7 +62,6 @@ class GenerationPolicyServiceTest {
     @DisplayName("키가 없으면(=0) 통과")
     void allowsWhenNoKeys() {
         when(valueOps.get(FAIL_KEY)).thenReturn(null);
-        when(valueOps.get(QUOTA_KEY)).thenReturn(null);
         assertThatCode(() -> service.checkAllowed(USER)).doesNotThrowAnyException();
     }
 
@@ -75,14 +76,10 @@ class GenerationPolicyServiceTest {
     }
 
     @Test
-    @DisplayName("쿼터 5회 소진 시 GENERATION_QUOTA_EXCEEDED (실패는 0)")
-    void blocksAtQuotaExhausted() {
-        when(valueOps.get(FAIL_KEY)).thenReturn("0");
-        when(valueOps.get(QUOTA_KEY)).thenReturn("5");
-        when(redisTemplate.getExpire(QUOTA_KEY, TimeUnit.SECONDS)).thenReturn(86400L);
-        assertThatThrownBy(() -> service.checkAllowed(USER))
-                .isInstanceOf(BusinessException.class)
-                .extracting("errorCode").isEqualTo(ErrorCode.GENERATION_QUOTA_EXCEEDED);
+    @DisplayName("회원은 성공 생성이 몇 번이어도 총횟수로 막지 않는다")
+    void memberHasNoTotalQuota() {
+        lenient().when(valueOps.get("generation:quota:100")).thenReturn("50");
+        assertThatCode(() -> service.checkAllowed(USER)).doesNotThrowAnyException();
     }
 
     @Test
@@ -100,7 +97,6 @@ class GenerationPolicyServiceTest {
     @DisplayName("쿼터를 쓰지 않은 생성이 24시간에 3번 쌓이면 GENERATION_UNBILLED_LIMIT로 막는다")
     void blocksAtUnbilledLimit() {
         when(valueOps.get(FAIL_KEY)).thenReturn(null);
-        when(valueOps.get(QUOTA_KEY)).thenReturn("1");
         when(valueOps.get(UNBILLED_KEY)).thenReturn("3");
         when(redisTemplate.getExpire(UNBILLED_KEY, TimeUnit.SECONDS)).thenReturn(7200L);
         assertThatThrownBy(() -> service.checkAllowed(USER))
@@ -118,17 +114,15 @@ class GenerationPolicyServiceTest {
         verify(redisTemplate).delete(FAIL_KEY);
         verify(valueOps).setIfAbsent(UNBILLED_KEY, "0", Duration.ofHours(24));
         verify(valueOps).increment(UNBILLED_KEY);
-        verify(valueOps, never()).increment(QUOTA_KEY);
     }
 
     @Test
     @DisplayName("쿼터 조회에 미차감 사용 수·한도·리셋 시각이 들어간다")
     void statusIncludesUnbilled() {
         when(valueOps.get(FAIL_KEY)).thenReturn(null);
-        when(valueOps.get(QUOTA_KEY)).thenReturn(null);
         when(valueOps.get(UNBILLED_KEY)).thenReturn("1");
         lenient().when(redisTemplate.getExpire(UNBILLED_KEY, TimeUnit.SECONDS)).thenReturn(600L);
-        var status = service.getStatus(USER);
+        var status = service.getStatus(USER, false);
         assertThat(status.unbilledUsed()).isEqualTo(1);
         assertThat(status.unbilledLimit()).isEqualTo(3);
         assertThat(status.unbilledResetAt()).isNotNull();
@@ -164,51 +158,47 @@ class GenerationPolicyServiceTest {
     }
 
     @Test
-    @DisplayName("성공 시 실패 리셋(DEL) + 쿼터 창 원자 시드(SET NX EX 30d) 후 INCR")
-    void recordsSuccessSeedsWindowThenIncrements() {
-        when(valueOps.increment(QUOTA_KEY)).thenReturn(1L);
-        service.recordSuccess(USER);
+    @DisplayName("성공하면 실패 횟수를 지우고 그 작업의 비회원 예약을 확정한다")
+    void recordsSuccessSettlesReservation() {
+        service.recordSuccess(USER, "job-1");
         verify(redisTemplate).delete(FAIL_KEY);
-        verify(valueOps).setIfAbsent(QUOTA_KEY, "0", Duration.ofDays(30)); // 원자 시드
-        verify(valueOps).increment(QUOTA_KEY);
-        // 별도 expire 호출 없음(TTL은 시드가 담당) → INCR/EXPIRE 분리로 인한 영구 잠금 제거
-        verify(redisTemplate, never()).expire(eq(QUOTA_KEY), org.mockito.ArgumentMatchers.any(Duration.class));
+        verify(admission).settle("job-1", true);
     }
 
-    @Test
-    @DisplayName("성공 반복: 시드는 NX라 기존 창을 덮지 않고 INCR만(고정 창 유지)")
-    void recordsSuccessKeepsWindow() {
-        when(valueOps.increment(QUOTA_KEY)).thenReturn(2L);
-        service.recordSuccess(USER);
-        verify(redisTemplate).delete(FAIL_KEY);
-        verify(valueOps).setIfAbsent(QUOTA_KEY, "0", Duration.ofDays(30)); // 호출되나 Redis NX가 no-op 보장
-        verify(valueOps).increment(QUOTA_KEY);
-        verify(redisTemplate, never()).expire(eq(QUOTA_KEY), org.mockito.ArgumentMatchers.any(Duration.class));
-    }
 
     @Test
-    @DisplayName("잔여 조회: 사용량·리셋시각 반환, 차단 아니면 blockedUntil=null")
-    void statusNotBlocked() {
-        when(valueOps.get(QUOTA_KEY)).thenReturn("3");
-        when(redisTemplate.getExpire(QUOTA_KEY, TimeUnit.SECONDS)).thenReturn(100000L);
+    @DisplayName("회원 상태: 총횟수 한도 없음(null), 차단 아니면 blockedUntil=null")
+    void memberStatusHasNoLimit() {
         when(valueOps.get(FAIL_KEY)).thenReturn("2");
 
-        GenerationQuotaResponse status = service.getStatus(USER);
+        GenerationQuotaResponse status = service.getStatus(USER, false);
+        assertThat(status.guest()).isFalse();
+        assertThat(status.limit()).isNull();
+        assertThat(status.remaining()).isNull();
+        assertThat(status.blockedUntil()).isNull();
+    }
+
+    @Test
+    @DisplayName("비회원 상태: 누적 사용·한도·진행 중 예약을 뺀 남은 횟수")
+    void guestStatusShowsRemaining() {
+        when(admission.guestUsage(USER)).thenReturn(new GenerationAdmission.GuestUsage(3, 1, 5));
+        when(admission.secondsUntilNextAllowed(USER)).thenReturn(12L);
+
+        GenerationQuotaResponse status = service.getStatus(USER, true);
+        assertThat(status.guest()).isTrue();
         assertThat(status.used()).isEqualTo(3);
         assertThat(status.limit()).isEqualTo(5);
-        assertThat(status.resetAt()).isNotNull();
-        assertThat(status.blockedUntil()).isNull();
+        assertThat(status.remaining()).isEqualTo(1);
+        assertThat(status.nextAllowedAt()).isNotNull();
     }
 
     @Test
     @DisplayName("잔여 조회: 실패 5회면 blockedUntil 채워짐")
     void statusBlocked() {
-        when(valueOps.get(QUOTA_KEY)).thenReturn("1");
-        when(redisTemplate.getExpire(QUOTA_KEY, TimeUnit.SECONDS)).thenReturn(100000L);
         when(valueOps.get(FAIL_KEY)).thenReturn("5");
         when(redisTemplate.getExpire(FAIL_KEY, TimeUnit.SECONDS)).thenReturn(3600L);
 
-        GenerationQuotaResponse status = service.getStatus(USER);
+        GenerationQuotaResponse status = service.getStatus(USER, false);
         assertThat(status.blockedUntil()).isNotNull();
     }
 
@@ -237,27 +227,27 @@ class GenerationPolicyServiceTest {
     @Test
     @DisplayName("탈퇴 시 남은 TTL 그대로 카운터를 식별 해시로 옮기고 원래 키는 지운다")
     void parksCountersWithRemainingTtl() {
-        when(valueOps.get(QUOTA_KEY)).thenReturn("4");
-        when(redisTemplate.getExpire(QUOTA_KEY, TimeUnit.SECONDS)).thenReturn(1000L);
+        when(valueOps.get(UNBILLED_KEY)).thenReturn("2");
+        when(redisTemplate.getExpire(UNBILLED_KEY, TimeUnit.SECONDS)).thenReturn(1000L);
 
         service.parkCountersForWithdrawal(USER, java.util.List.of("h1", "h2"));
 
-        verify(valueOps).set("generation:quota:ident:h1", "4", Duration.ofSeconds(1000));
-        verify(valueOps).set("generation:quota:ident:h2", "4", Duration.ofSeconds(1000));
-        verify(redisTemplate).delete(QUOTA_KEY);
+        verify(valueOps).set("generation:unbilled:ident:h1", "2", Duration.ofSeconds(1000));
+        verify(valueOps).set("generation:unbilled:ident:h2", "2", Duration.ofSeconds(1000));
+        verify(redisTemplate).delete(UNBILLED_KEY);
         verify(redisTemplate, never()).delete(FAIL_KEY);
     }
 
     @Test
     @DisplayName("재가입 시 식별 해시의 카운터를 새 사용자로 되돌린다")
     void restoresCountersOnSignup() {
-        when(valueOps.get("generation:quota:ident:h1")).thenReturn("5");
-        when(redisTemplate.getExpire("generation:quota:ident:h1", TimeUnit.SECONDS)).thenReturn(600L);
+        when(valueOps.get("generation:unbilled:ident:h1")).thenReturn("3");
+        when(redisTemplate.getExpire("generation:unbilled:ident:h1", TimeUnit.SECONDS)).thenReturn(600L);
 
         service.restoreCountersOnSignup("h1", 200L);
 
-        verify(valueOps).set("generation:quota:200", "5", Duration.ofSeconds(600));
-        verify(redisTemplate).delete("generation:quota:ident:h1");
+        verify(valueOps).set("generation:unbilled:200", "3", Duration.ofSeconds(600));
+        verify(redisTemplate).delete("generation:unbilled:ident:h1");
     }
 
     @Test
@@ -306,5 +296,23 @@ class GenerationPolicyServiceTest {
 
         assertThat(service.tripChatAbuseCount(USER)).isZero();
         assertThat(service.recordTripChatAbuse(USER, "t1")).isZero();
+    }
+
+    @Test
+    @DisplayName("비회원이 로그인하면 반복 실패 차단을 회원 쪽으로 옮기고, 회원 쪽이 더 크면 그대로 둔다")
+    void carriesGuestCountersToMember() {
+        when(valueOps.get("generation:fail:7")).thenReturn("5");
+        when(redisTemplate.getExpire("generation:fail:7", TimeUnit.SECONDS)).thenReturn(900L);
+        when(valueOps.get("generation:fail:8")).thenReturn("1");
+        when(valueOps.get("generation:unbilled:7")).thenReturn("1");
+        when(redisTemplate.getExpire("generation:unbilled:7", TimeUnit.SECONDS)).thenReturn(900L);
+        when(valueOps.get("generation:unbilled:8")).thenReturn("3");
+
+        service.carryGuestCounters(7L, 8L);
+
+        verify(valueOps).set("generation:fail:8", "5", Duration.ofSeconds(900));
+        verify(valueOps, never()).set(eq("generation:unbilled:8"), anyString(), any(Duration.class));
+        verify(redisTemplate).delete("generation:fail:7");
+        verify(redisTemplate).delete("generation:unbilled:7");
     }
 }

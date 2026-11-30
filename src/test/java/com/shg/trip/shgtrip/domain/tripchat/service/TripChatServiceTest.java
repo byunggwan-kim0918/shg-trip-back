@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.dto.GenerateJobResponse;
 import com.shg.trip.shgtrip.domain.planning.service.GenerationPolicyService;
+import com.shg.trip.shgtrip.domain.planning.service.GenerationRequester;
 import com.shg.trip.shgtrip.domain.planning.service.TravelPlannerService;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatAnswerRequest;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatResponse;
@@ -63,6 +64,8 @@ import static org.mockito.Mockito.verify;
 class TripChatServiceTest {
 
     private static final Long USER = 7L;
+
+    private static final GenerationRequester REQUESTER = new GenerationRequester(USER, false, null);
     private static final String ENOUGH = "그거면 충분해";
     private static final String BUSAN_ALL = "부산 11월 20일부터 25일까지 남자친구랑 둘이, 바다 보면서 느긋하게 쉬고 싶고 "
             + "자동차 이용할 거임. 정해둔 건 없어";
@@ -400,13 +403,13 @@ class TripChatServiceTest {
     @DisplayName("확인하면 기존 생성 작업을 한 번만 시작하고, 같은 버전의 중복 확인은 같은 작업을 돌려준다")
     void confirmStartsGenerationOnce() {
         TripChatResponse review = toReview();
-        given(travelPlannerService.startGeneration(any(), eq(USER))).willReturn(new GenerateJobResponse("job-1"));
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER))).willReturn(new GenerateJobResponse("job-1"));
 
-        TripChatResponse confirmed = service.confirm(USER, id(review), review.version());
-        TripChatResponse again = service.confirm(USER, id(review), review.version());
+        TripChatResponse confirmed = service.confirm(REQUESTER, id(review), review.version());
+        TripChatResponse again = service.confirm(REQUESTER, id(review), review.version());
 
         ArgumentCaptor<ItineraryGenerateRequest> captor = ArgumentCaptor.forClass(ItineraryGenerateRequest.class);
-        verify(travelPlannerService, times(1)).startGeneration(captor.capture(), eq(USER));
+        verify(travelPlannerService, times(1)).startGeneration(captor.capture(), eq(REQUESTER));
         assertThat(captor.getValue().destination()).isEqualTo("부산");
         assertThat(captor.getValue().transportPref()).isEqualTo("car");
         assertThat(confirmed.status()).isEqualTo("CONFIRMED");
@@ -419,14 +422,14 @@ class TripChatServiceTest {
     @DisplayName("생성이 끝난 뒤 다시 불러온 확인 화면에서 확인하면 새 작업을 시작한다")
     void reconfirmAfterReloadStartsNewJob() {
         TripChatResponse review = toReview();
-        given(travelPlannerService.startGeneration(any(), eq(USER)))
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER)))
                 .willReturn(new GenerateJobResponse("job-1"), new GenerateJobResponse("job-2"));
-        service.confirm(USER, id(review), review.version());
+        service.confirm(REQUESTER, id(review), review.version());
 
         TripChatResponse reloaded = service.current(USER);
-        TripChatResponse retried = service.confirm(USER, id(reloaded), reloaded.version());
+        TripChatResponse retried = service.confirm(REQUESTER, id(reloaded), reloaded.version());
 
-        verify(travelPlannerService, times(2)).startGeneration(any(), eq(USER));
+        verify(travelPlannerService, times(2)).startGeneration(any(), eq(REQUESTER));
         assertThat(reloaded.jobId()).isEqualTo("job-1");
         assertThat(retried.jobId()).isEqualTo("job-2");
     }
@@ -440,20 +443,20 @@ class TripChatServiceTest {
         assertThat(review.summary().ready()).isFalse();
         assertThat(review.summary().fixes()).extracting(TripChatResponse.Fix::questionId)
                 .containsExactly("fix:dates_missing");
-        assertThatThrownBy(() -> service.confirm(USER, id(review), review.version()))
+        assertThatThrownBy(() -> service.confirm(REQUESTER, id(review), review.version()))
                 .isInstanceOf(BusinessException.class)
                 .extracting("errorCode").isEqualTo(ErrorCode.VALIDATION_FAILED);
-        verify(travelPlannerService, never()).startGeneration(any(), anyLong());
+        verify(travelPlannerService, never()).startGeneration(any(), any(GenerationRequester.class));
     }
 
     @Test
     @DisplayName("생성 한도 초과면 확인 화면에서 바로 알리고 처리 중 표시를 지운다")
     void quotaErrorSurfacesOnReview() {
         TripChatResponse review = toReview();
-        given(travelPlannerService.startGeneration(any(), eq(USER)))
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER)))
                 .willThrow(new BusinessException(ErrorCode.GENERATION_QUOTA_EXCEEDED));
 
-        assertThatThrownBy(() -> service.confirm(USER, id(review), review.version()))
+        assertThatThrownBy(() -> service.confirm(REQUESTER, id(review), review.version()))
                 .isInstanceOf(BusinessException.class)
                 .extracting("errorCode").isEqualTo(ErrorCode.GENERATION_QUOTA_EXCEEDED);
         TripChatResponse current = service.current(USER);
@@ -678,11 +681,11 @@ class TripChatServiceTest {
                     .willReturn(result(new Interpretation(List.of(), "none", null, "answer", null)));
             next = answer(next, ENOUGH);
         }
-        given(travelPlannerService.startGeneration(any(), eq(USER))).willReturn(new GenerateJobResponse("job-1"));
-        service.confirm(USER, id(next), next.version());
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER))).willReturn(new GenerateJobResponse("job-1"));
+        service.confirm(REQUESTER, id(next), next.version());
 
         ArgumentCaptor<ItineraryGenerateRequest> captor = ArgumentCaptor.forClass(ItineraryGenerateRequest.class);
-        verify(travelPlannerService).startGeneration(captor.capture(), eq(USER));
+        verify(travelPlannerService).startGeneration(captor.capture(), eq(REQUESTER));
         assertThat(captor.getValue().acceptedUnmet()).containsExactly("나카스 야타이");
     }
 
@@ -714,12 +717,12 @@ class TripChatServiceTest {
             if (missing) askedLeads.add(next.question().lead());
             next = answer(next, missing ? "그대로 둘게" : ENOUGH);
         }
-        given(travelPlannerService.startGeneration(any(), eq(USER))).willReturn(new GenerateJobResponse("job-1"));
-        service.confirm(USER, id(next), next.version());
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER))).willReturn(new GenerateJobResponse("job-1"));
+        service.confirm(REQUESTER, id(next), next.version());
 
         assertThat(askedLeads).hasSize(2);
         ArgumentCaptor<ItineraryGenerateRequest> captor = ArgumentCaptor.forClass(ItineraryGenerateRequest.class);
-        verify(travelPlannerService).startGeneration(captor.capture(), eq(USER));
+        verify(travelPlannerService).startGeneration(captor.capture(), eq(REQUESTER));
         assertThat(captor.getValue().acceptedUnmet()).containsExactlyInAnyOrder("나카스 야타이", "흰여울 폭포");
     }
 

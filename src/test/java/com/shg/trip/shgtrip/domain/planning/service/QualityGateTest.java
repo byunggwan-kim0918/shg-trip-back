@@ -93,7 +93,7 @@ class QualityGateTest {
                 .isInstanceOfSatisfying(QualityGate.Rejected.class, e -> {
                     assertThat(e.getErrorCode()).isEqualTo(ErrorCode.QUALITY_GATE_FAILED);
                     assertThat(e.userMessage()).isEqualTo(
-                            "2일차 일정을 채우지 못해 저장하지 않았어요. 다시 만들어 주세요. 30일 생성 횟수는 차감되지 않았어요.");
+                            "2일차 일정을 채우지 못해 저장하지 않았어요. 다시 만들어 주세요. 생성 횟수는 차감되지 않았어요.");
                     assertThat(e.verdict().violations()).extracting(ItineraryRules.Violation::rule)
                             .contains(ItineraryRules.Rule.DAY_MISSING);
                 });
@@ -108,7 +108,7 @@ class QualityGateTest {
         assertThatThrownBy(() -> gate.admit(itinerary(fullDay(), null), ctx))
                 .isInstanceOfSatisfying(QualityGate.Rejected.class, e -> assertThat(e.userMessage()).isEqualTo(
                         "마지막 날 출발 시각이 일러 그날 일정을 넣지 못해 저장하지 않았어요. 출발 시간을 확인한 뒤 다시 만들어 주세요."
-                                + " 30일 생성 횟수는 차감되지 않았어요."));
+                                + " 생성 횟수는 차감되지 않았어요."));
     }
 
     @Test
@@ -140,7 +140,7 @@ class QualityGateTest {
     void rejectionMessageMatchesDefault() {
         assertThat(QualityGate.rejectionMessage(null, null)).isEqualTo(ErrorCode.QUALITY_GATE_FAILED.getMessage());
         assertThat(QualityGate.rejectionMessage(new QualityNotices.Rejection("원인.", "할 일."), "한도 안내."))
-                .isEqualTo("원인. 한도 안내. 30일 생성 횟수는 차감되지 않았어요.");
+                .isEqualTo("원인. 한도 안내. 생성 횟수는 차감되지 않았어요.");
     }
 
     @Test

@@ -26,6 +26,14 @@ public class GenerationResultStore {
         redisTemplate.opsForValue().set(KEY_PREFIX + jobId, itineraryId + ":" + userId, TTL);
     }
 
+    /** 결과를 만든 사용자. 결과가 없으면 null. */
+    public Long ownerOf(String jobId) {
+        String value = redisTemplate.opsForValue().get(KEY_PREFIX + jobId);
+        if (value == null) return null;
+        int sep = value.indexOf(':');
+        return sep < 0 ? null : Long.parseLong(value.substring(sep + 1));
+    }
+
     /** 결과가 없거나 owner가 다르면 null. */
     public Long findForOwner(String jobId, Long userId) {
         String value = redisTemplate.opsForValue().get(KEY_PREFIX + jobId);

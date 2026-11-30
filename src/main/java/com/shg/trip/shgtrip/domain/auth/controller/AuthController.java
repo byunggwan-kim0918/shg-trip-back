@@ -2,8 +2,11 @@ package com.shg.trip.shgtrip.domain.auth.controller;
 
 import com.shg.trip.shgtrip.domain.auth.dto.*;
 import com.shg.trip.shgtrip.domain.auth.service.AuthService;
+import com.shg.trip.shgtrip.domain.auth.service.GuestAccountService;
 import com.shg.trip.shgtrip.global.config.CookieProperties;
 import com.shg.trip.shgtrip.global.response.ApiResponse;
+import com.shg.trip.shgtrip.global.util.ClientIp;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -18,6 +21,7 @@ import org.springframework.web.bind.annotation.*;
 public class AuthController {
 
     private final AuthService authService;
+    private final GuestAccountService guestAccountService;
     private final CookieProperties cookieProperties;
 
     @PostMapping("/oauth/callback")
@@ -34,6 +38,15 @@ public class AuthController {
                 result.profile()
         );
         return ResponseEntity.ok(ApiResponse.success(body));
+    }
+
+    /** 로그인 없이 쓰는 비회원 세션을 만든다. BFF가 세션 쿠키가 없을 때만 부른다. */
+    @PostMapping("/guest")
+    public ResponseEntity<ApiResponse<TokenRefreshResponse>> issueGuest(HttpServletRequest request,
+                                                                        HttpServletResponse response) {
+        OAuthLoginResult result = guestAccountService.issue(ClientIp.resolve(request));
+        addRefreshTokenCookie(response, result.refreshToken(), result.refreshMaxAge());
+        return ResponseEntity.ok(ApiResponse.success(new TokenRefreshResponse(result.accessToken())));
     }
 
     @PostMapping("/refresh")

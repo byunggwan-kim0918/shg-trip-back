@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.tripchat.controller;
 
+import com.shg.trip.shgtrip.domain.planning.service.GenerationRequester;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatAnswerRequest;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatResponse;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
@@ -90,7 +91,7 @@ class TripChatControllerTest {
         when(service.create(7L, "req")).thenReturn(sample());
         when(service.edit(7L, id, 3L, Slot.DATES)).thenReturn(sample());
         when(service.cancelEdit(7L, id, 3L)).thenReturn(sample());
-        when(service.confirm(7L, id, 3L)).thenReturn(sample());
+        when(service.confirm(any(GenerationRequester.class), eq(id), eq(3L))).thenReturn(sample());
 
         mvc.perform(post("/api/trip-chats").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"clientRequestId\":\"req\"}")).andExpect(status().isOk());
