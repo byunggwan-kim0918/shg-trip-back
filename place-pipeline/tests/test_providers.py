@@ -163,6 +163,8 @@ def _pdf(text):
 
 
 def test_pdf_text_becomes_page_lines_for_the_same_extractors():
+    import pytest
+    pytest.importorskip("pypdf")  # requirements-web.txt 전용 의존성이라 기본 설치(requirements.txt)에는 없다.
     from pipeline.web import fetch, run
     response = fetch.Response("https://x.jp/menu.pdf", "https://x.jp/menu.pdf", 200, fetch.PDF_TYPE, _pdf("Open 9:00-17:00"))
     page = run.page_of(response)
