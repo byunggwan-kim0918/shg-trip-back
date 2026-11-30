@@ -14,6 +14,8 @@ build/
 .springBeans
 .sts4-cache
 bin/
+# 장소 수집 운영 스크립트는 빌드 산출물이 아니다.
+!place-pipeline/ops/bin/
 !**/src/main/**/bin/
 !**/src/test/**/bin/
 

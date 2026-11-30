@@ -964,3 +964,36 @@ def test_refusing_host_is_asked_again_only_after_retry_after():
     assert 20 < f.next_slot("slow.jp") - time.monotonic() <= fetch.REFUSAL_BACKOFF_SECONDS
     f._back_off("huge.jp", "99999")
     assert f.next_slot("huge.jp") - time.monotonic() <= fetch.MAX_BACKOFF_SECONDS
+
+
+def test_links_with_spaces_or_local_script_paths_are_requested_percent_encoded():
+    from pipeline.web.fetch import request_url
+    assert request_url("https://a.jp/guide/fee list.html ") == "https://a.jp/guide/fee%20list.html"
+    assert request_url("https://a.jp/ご利用案内.html?q=料金") == \
+        "https://a.jp/%E3%81%94%E5%88%A9%E7%94%A8%E6%A1%88%E5%86%85.html?q=%E6%96%99%E9%87%91"
+    assert request_url("https://a.jp/a%20b.html") == "https://a.jp/a%20b.html"
+
+
+def test_source_homepage_value_that_is_not_a_host_is_dropped():
+    from pipeline.web.hosts import canonical
+    assert canonical("영업시간 문의는 전화로 " * 20) is None
+    assert canonical("www.example.jp") == "http://www.example.jp/"
+
+
+def test_image_values_outside_column_ranges_are_dropped():
+    from pipeline.web.store import _int4
+    assert _int4(2**31) is None and _int4(-1) is None and _int4(1200) == 1200 and _int4(None) is None
+
+
+def test_robots_that_could_not_be_read_blocks_instead_of_allowing_everything():
+    from pipeline.web.fetch import BACKING_OFF, Fetcher, Response
+    for response in (Response("r", "r", 200, error="응답이 기한 안에 끝나지 않았다", outcome="FAILED"),
+                     Response("r", "r", 429, error=BACKING_OFF, outcome="HTTP_ERROR"),
+                     Response("r", "r", 429, error="HTTP 429", outcome="HTTP_ERROR")):
+        fetcher = Fetcher()
+        fetcher._get = lambda *a, r=response, **k: r
+        assert not fetcher.allowed("https://x.example/menu")
+        assert fetcher.robots_unavailable("https://x.example/menu")
+    fetcher = Fetcher()
+    fetcher._get = lambda *a, **k: Response("r", "r", 404, error="HTTP 404", outcome="HTTP_ERROR")
+    assert fetcher.allowed("https://x.example/menu")

@@ -15,7 +15,8 @@
 | `languages`·`local_script`·`timezone`·`currency` | 현지어 라벨(로마자 이름 검색어), 좌표 지명 표기, 금액 규칙(`facts.py CURRENCIES`) |
 | `database` | 장소 DB DSN 환경변수 이름, 배치 jar 실행 명령 환경변수 이름 |
 | `admin` | 행정구역 사전(GeoNames 덤프). 주소에 시·구가 없는 장소에 좌표로 시·구 이름을 붙인다 |
-| `sources`·`catalog` | 원천 스냅샷(Overture·FSQ·OSM)과 전국 카탈로그 Parquet |
+| `sources`·`catalog` | 원천 스냅샷(Overture·FSQ·OSM·All The Places·Wikivoyage) 경로(`build/sources/`, 수집기 전용)와 전국 카탈로그 Parquet |
+| `releases` | 원천별 새 판을 받을 범위: Overture `where`·`scope`, OSM Geofabrik `pbf_url`·`min_age`, FSQ `where`·`min_age`, ATP 거미 접미사 |
 | `public_apis` | 장소 하나에 답이 하나인 공개 API(카카오 로컬 전화, 네이버 지역·이미지)와 하루·실행당 상한 |
 | `search` | 검색 공급자 순서, 질의마다 합칠 공급자 수, 실행당 질의 상한, 빠진 사실별 검색 낱말 |
 | `sites` | 사이트 단위 목록 수집 어댑터(`pipeline/web/sites.py SITES`) |
@@ -34,10 +35,11 @@
 |---|---|---|
 | `sources` | 배치 jar: 관광공사 변경 목록·상세·행사(한국), Wikidata 매칭 | 한국 1일, 일본 7일 |
 | `opendata` | 지자체 오픈데이터(CKAN) 표준 세트마다 최신 CSV 하나를 3초 간격으로 받아 이름·거리로 맞춘다. 403·429가 3번 이어지면 멈추고 실패로 남긴다 | 일본 30일 |
+| `releases` | 원천 새 판 확인 → 받기 → 검증 → 교체(`pipeline/releases.py`). Overture는 S3 릴리스 목록, OSM은 Geofabrik md5(지금 판이 30일 넘었을 때), FSQ는 토큰이 있고 30일 넘었을 때, ATP는 최신 실행 id로 새 판을 안다. 행 수가 20% 넘게 줄거나 읽던 열이 빠지면 바꾸지 않고, 바꾸면 직전 판을 `.prev`로 남긴다. ATP는 여행 업종 지점이 절반 넘는 거미만 남겨 새 브랜드가 자동으로 들어온다(`atp.TRAVEL_KINDS`). 받을 수 있는 호스트는 네 곳뿐이다 | 1일(새 판이 없으면 네트워크 확인만) |
 | `snapshots` | 원천 스냅샷 판(매니페스트 지문)이 바뀌면 모든 장소를 그 판과 다시 맞춘다(네트워크 없음). 전화·OSM 영업시간 사실과 홈페이지 후보를 남기고, 새 주소가 생긴 장소는 URL_FOUND로 앞에 둔다. 2만 곳 묶음마다 커서(`batch_cursors snapshots:<코드>`). 판을 다 돌면 All The Places(CC0) 체인 지점 영업시간·전화를 브랜드+지점명·거리로 맞춰 남긴다(`atp.py`) | 1일(판이 그대로면 건너뜀) |
 | `revalidate` | 판정 규칙 판(`revalidate.fingerprint`: subject 낱말표·판정 코드·호스트 표)이 바뀌면 확정한 검색·사이트 연결을 저장된 제목·발췌로 다시 판정한다. 제목 주체가 다른 대상·유형이면 거절하고 사유·판(`reject_reason`·`rules_version`)을 남긴다. 사실은 대체됨으로 둔다. 묶음 글은 후보로 내리고, 발췌로 확정할 수 없는 판정(제목에 이름 없음·주소 충돌)은 판정을 비워 다음 수집이 원문으로 다시 판정한다. 예전 판으로 거절한 연결도 지금 규칙으로 다시 보고, 거절 사유가 없어졌으면 다시 받게 한다. 받지 않는 종류로 바뀐 호스트(api_only)의 사실도 거둔다 | 1일(판이 그대로면 건너뜀) |
 | `hotpepper` | 일본 음식점: 좌표 칸(반경 3km, 1,000곳 넘으면 넷으로 나눔) 목록으로 가게를 받아 이름·거리로 잇고, 이어 둔 가게를 20개씩 다시 받는다 | 12시간 |
-| `crawl` | 증분 대기열에서 장소를 맡아 주소 모으기(원천·OSM·Wikidata) → 검색(빠진 사실만) → 받기·하위 페이지·렌더링 → 추출 → 장소 상태 | 1일 |
+| `crawl` | 증분 대기열에서 장소를 맡아 주소 모으기(원천·OSM·Wikidata) → 검색(빠진 사실만) → 받기·하위 페이지·렌더링 → 추출 → 장소 상태. 실행당 `limits.places_per_run`곳(2,000)이라 한 실행이 몇 시간 안에 끝나고, 다음 호출이 이어 맡는다 | 1시간 |
 | `phones` | 전화번호 없는 장소를 공개 API에. 못 찾은 장소는 90일 뒤 다시 묻는다 | 1일 |
 | `sites` | 전문 사이트 지역 목록. 지역 커서(`batch_cursors site:<이름>`)로 실행마다 limits.site_areas_per_run곳씩 이어서 돌아 한 바퀴에 약 일주일 | 일본 1일(300곳) |
 | `apply` | 배치 jar: 사실·사진 반영, 공용 사진, 역할, 보강(Haiku), 임베딩. 반영한 장소에 `applied_at` | 1일 |
@@ -111,6 +113,18 @@
 실제 일정이 쓴 장소의 같은 수치, 상태별 대기·미룸 수(다음 실행 대상), 오늘 공급자별 요청·성공·실패·한도 소진, 반영 대기 장소,
 보강 토큰·견적 비용(실제 청구는 공급처 콘솔), 웹 LLM 호출 수(항상 0).
 
+## 책임 경계
+
+| 책임 | 위치 | 하지 않는 일 |
+|---|---|---|
+| 스케줄 | launchd(`place-pipeline/ops/launchd`) → `ops/bin/cycle.sh`·`ops.sh` | 작업 판단. 30분마다 부르기만 하고 무엇을 돌릴지는 cycle이 정한다 |
+| 실행 관리 | `pipeline/cycle.py`: 주기·실패 백오프·나라 잠금(DB advisory + 파일)·실행 기록(`batch_runs`) | 수집·추출 규칙 |
+| 원천 관리 | `pipeline/releases.py`: 새 판 확인·받기·무결성(md5·행 수·열)·교체 | 장소 매칭 |
+| 수집·추출 | `pipeline/web/*`: 주소 모으기·검색·받기·그리기·규칙 추출(LLM 없음) | places 반영 |
+| 검증 | `web/subject.py`·`revalidate.py`(연결 판정), `releases` 검증, `queue`(상태) | 값 쓰기 |
+| DB 반영·보강 | 배치 jar(`PlaceWebFactJob`·보강·임베딩). 유료 단계는 `pipeline/llm_budget.py`가 예산 안에서만 켠다 | 수집 |
+| 운영 점검 | `pipeline/ops.py`: 상태 문서·알림·Hot Pepper 원문 정리 | 수집·반영 |
+
 ## 로컬 실행
 
 ```bash
@@ -121,5 +135,63 @@ export PLACE_BATCH_JAVA_KR="java -jar shg-trip.jar --spring.profiles.active=batc
 .venv/bin/python -m pipeline.cycle --country JP --task crawl --force --places 200 --queries 100   # 검증용 상한
 ```
 
-하루 한 번 cron·launchd로 `--country all`을 부르면 작업별 주기는 설정이 정한다. Phase 6에서 같은 명령을 운영 스케줄러
-(EventBridge → Step Functions·ECS 작업)에 잇는다. 운영 환경 변경은 별도 승인 뒤에 한다.
+주기가 짧은 작업(crawl 1시간)이 있어 스케줄러는 30분마다 나라별로 부른다. 앞 실행이 아직 돌고 있으면 나라 잠금으로 건너뛴다.
+실행당 장소 수를 작게 두는 것은 긴 수집이 같은 나라의 다른 작업(Hot Pepper 12시간 갱신·반영)을 하루 넘게 막지 않게 하려는 것이다.
+Phase 6에서 같은 명령을 운영 스케줄러(EventBridge → Step Functions·ECS 작업)에 잇는다. 운영 환경 변경은 별도 승인 뒤에 한다.
+
+### 로컬 상시 실행(launchd)
+
+원본은 `place-pipeline/ops/`(스크립트·launchd 템플릿·실행기 소스)에 있고 `ops/install.sh`가 `~/shg-collector`와 사용자 LaunchAgent로
+설치한다. 내용이 바뀐 작업만 다시 올려 돌고 있는 수집을 끊지 않는다. Claude·터미널 세션과 상관없이 로그인 상태면 돈다.
+
+| LaunchAgent | 하는 일 | 간격 |
+|---|---|---|
+| `com.shgtrip.collect.kr`·`.jp` | `cycle.sh <코드>`: Docker·DB·Valkey를 띄우고 확인한 뒤 `pipeline.cycle --country <코드>` | 30분, 로드할 때 바로 |
+| `com.shgtrip.collect.ops` | `ops.sh`: Hot Pepper 원문 22시간 지난 행 삭제 → 상태 문서 `~/shg-collector/status.md` → 이상 알림 | 30분 |
+| `com.shgtrip.collect.awake` | `caffeinate -i -s`로 유휴 잠자기 방지(전원 연결 중이면 시스템 잠자기도) | 상시 |
+
+- 비밀값은 저장소 `.env`에서만 읽는다(`bin/env.sh`). 배치 jar는 `jar/current.jar`이고 `ops/update-jar.sh`가 main을 빌드해 바꾼다.
+- launchd 작업은 `~/Documents` 접근이 막혀 있어 서명한 실행기 `~/shg-collector/shg-collector`(bin 아래 스크립트만 실행)를 거친다.
+  `install.sh`는 실행기가 있으면 다시 만들지 않는다. 다시 만들면 macOS가 준 Documents 접근 허용이 풀려 다시 허용해야 한다.
+- 잠자기·재부팅: 잠든 동안은 멈추고, 깨어나면 밀린 호출이 한 번 돈다. 끝나지 못한 작업은 잠금을 잡은 다음 실행이 FAILED로 닫고
+  다시 돈다(장소 처리는 2,000곳 묶음 단위로 이어서). 같은 작업이 세 번 이어 중단되면 실패로 세어 백오프한다. 재부팅 뒤에는
+  로그인하면 다시 돈다. 컨테이너는 `restart: unless-stopped`다. 덮개를 닫으면 외부 화면 없이는 잠든다.
+- 멈춤 방지: 배치 jar는 26시간, 그리기 결과가 15분 없으면 남은 그리기를 버린다. 실패 재시도 간격은 끝난 시각부터 잰다.
+- 로그는 `~/shg-collector/logs/cycle-<코드>-<날짜>.log`(30일)·`ops.log`, 실행 요약은 `place-pipeline/build/cycles/`와 `batch_runs`에 남는다.
+- 멈추기: `launchctl bootout gui/$(id -u)/com.shgtrip.collect.<kr|jp|ops|awake>`, 다시 켜기: `place-pipeline/ops/install.sh`.
+
+### 운영 점검
+
+`python -m pipeline.ops status`(또는 `~/shg-collector/status.md`)가 한 화면에 보여 준다.
+
+- 나라·작업별 마지막 실행·상태·소요·다음 실행·연속 실패·실패 원인
+- 수집 대기 장소(상태별), 마지막 수집 성공, Hot Pepper 원문 행 수와 가장 오래된 나이
+- 확보율(마지막 실행 뒤 전체·일정 장소의 영업시간·휴무·홈페이지·전화·사진·메뉴·입장료)
+- 원천별 판과 받은 날
+- 공급자별 오늘·이번 달 호출 수와 한도(Valkey), 유료 모델 오늘·이번 달 금액과 상한
+
+알림(macOS 알림 센터, 같은 이상은 6시간에 한 번):
+- 작업 3회 연속 실패
+- 수집 성공 6시간 없음
+- Hot Pepper 원문 24시간 도달
+- 유료 모델 월 상한 80%
+- Valkey·DB 못 읽음
+- launchd 작업 빠짐
+- 디스크 20GB 미만
+
+### 유료 모델 비용 상한
+
+보강(Haiku Batch)과 임베딩(OpenAI)은 `countries/apis.json`의 `llm_enrich`·`llm_embedding`(일간·월간 USD) 안에서만 돈다.
+- 배치 jar를 부르기 전에 공용 Valkey 장부의 남은 금액으로 이번 보강 요청 수(`BATCH_ENRICH_MAX_REQUESTS`)를 정한다. 남은 금액으로 임베딩 대기를 다 못 하면 그날은 끈다.
+- 돌린 뒤 로그의 실제 토큰·처리 수로 금액을 장부에 더한다.
+- 장부를 못 읽으면 두 단계를 끈다.
+- 요청 상한에 닿아 남은 보강 대상은 실패가 아니라 다음 날 예산으로 잇는다.
+- 단가는 jar 견적(`EnrichEstimate`)과 같고 실제 청구는 공급처 콘솔이 기준이다.
+
+### 평가 DB·Flyway·Phase 5 분리
+
+- 수집은 워크트리 `shg-trip-back-identity`(main 기준 브랜치)와 평가 DB `trip_enrich_kr`(5432)·`trip_jp_enrich`(5544)만 쓴다.
+  Phase 5 개발은 다른 작업 폴더와 DB를 쓴다. 원천 파일도 수집기 전용 `place-pipeline/build/sources/`에 둔다.
+- 평가 DB의 Flyway 이력은 main과 같다(V76, 검증 켬). 수집 쪽은 마이그레이션을 만들지 않는다. 스키마가 필요하면 main에 먼저 넣고
+  `update-jar.sh`로 jar를 바꾸면 다음 배치 jar 실행이 적용한다.
+- 일정 생성 개발용 고정본은 `shg_trip/place-data-snapshots/<날짜>/`(pg_dump, Hot Pepper 원문 행 제외)다.

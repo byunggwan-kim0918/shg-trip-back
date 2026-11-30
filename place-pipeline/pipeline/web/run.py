@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import collections
 import heapq
+import http.client
 import itertools
 import json
 import os
@@ -389,7 +390,16 @@ def _fetch_round(store, fetcher, by_id, chain_hosts, stats, args, log, lap=None)
     render_q, render_thread, rendered = queue_module.SimpleQueue(), None, set()
     fetching, rendering = len(threads), 0
     while fetching or rendering:
-        result = done.get()
+        try:
+            result = done.get(timeout=RENDER_STALL_SECONDS)
+        except queue_module.Empty:
+            if fetching:
+                continue
+            # 받기는 모두 끝났는데 브라우저가 응답하지 않는다(시간 제한 없는 page.content 등). 무인 실행이 끝나지 않는 것보다
+            # 남은 그리기를 버리는 편이 낫다. 버린 페이지는 상태를 남기지 않아 다음 실행이 다시 맡는다.
+            stats["render.stalled"] += 1
+            log(f"그리기 결과가 {RENDER_STALL_SECONDS}초 동안 없어 남은 그리기를 버린다")
+            break
         if result is None:
             fetching -= 1
             if not fetching and render_thread is not None:
@@ -420,6 +430,10 @@ def _fetch_round(store, fetcher, by_id, chain_hosts, stats, args, log, lap=None)
 
 
 _RENDER_DONE = object()
+
+
+# 받기가 끝난 뒤 그리기 결과를 기다리는 상한. 페이지 하나의 그리기 기한(goto·글 대기·하위 요청)을 넉넉히 넘는다.
+RENDER_STALL_SECONDS = 900
 
 
 def _render_worker(render_q, done, fetcher, stats, log):
@@ -795,9 +809,10 @@ def _render_pages(items, fetcher, stats, emit):
         # 서비스 워커를 거친 요청은 route를 지나지 않는다.
         context = browser.new_context(service_workers="block")
         context.route_web_socket("**/*", lambda ws: ws.close())
-        page = context.new_page()
         # 그리는 동안 페이지가 부르는 하위 요청도 공인 주소·robots.txt를 확인하고, 리다이렉트는 직접 받아 대상 주소를 다시 확인한다.
-        page.route("**/*", _public_only)
+        # page.route는 window.open 팝업의 요청을 거치지 않아 컨텍스트에 건다.
+        context.route("**/*", _public_only)
+        page = context.new_page()
         stats["render.launches"] += 1
         stats["time.render.launch"] += time.monotonic() - launch_started
         try:
@@ -1150,7 +1165,7 @@ def _kakao_local(store, targets, by_id, stats, budget, log, daily_limit):
             status = "OK" if hit else "EMPTY"
         except urllib.error.HTTPError as e:
             hit, status = None, "QUOTA" if e.code == 429 else "BLOCKED" if e.code in (401, 403) else "ERROR"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException):
             hit, status = None, "ERROR"
         store.record_provider("kakao_local", status, search.BLOCK_COOLDOWN_HOURS, f"{t.get('country')}:kakao_local", "Asia/Seoul")
         if status in ("OK", "EMPTY"):

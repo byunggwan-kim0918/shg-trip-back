@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from ..names import exact_key
 from ..wikidata import USER_AGENT
-from .fetch import MAX_INLINE_WAIT_SECONDS, BlockedHost, UnknownHost, check_public, pinned_opener, read_limited
+from .fetch import MAX_INLINE_WAIT_SECONDS, BlockedHost, UnknownHost, check_public, pinned_opener, read_limited, request_url
 from .match import name_keys
 
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
@@ -198,7 +198,7 @@ def probe(url, opener=None, resolve=check_public, fetcher=None):
         if fetcher.next_slot(host) - time.monotonic() > MAX_INLINE_WAIT_SECONDS:
             return "BROKEN", None, None, None, None, "host backing off"
         fetcher._wait_turn(host)
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": f"bytes=0-{PROBE_BYTES - 1}"})
+    request = urllib.request.Request(request_url(url), headers={"User-Agent": USER_AGENT, "Range": f"bytes=0-{PROBE_BYTES - 1}"})
     try:
         with (opener or pinned_opener(_PublicRedirects())).open(request, timeout=15) as r:
             content_type = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()

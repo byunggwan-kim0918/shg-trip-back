@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 COUNTRIES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "countries")
-TASKS = ("sources", "opendata", "snapshots", "revalidate", "hotpepper", "sites", "crawl", "phones", "apply")
+TASKS = ("sources", "opendata", "releases", "snapshots", "revalidate", "hotpepper", "sites", "crawl", "phones", "apply")
 _DURATION = re.compile(r"^(\d+)([hd])$")
 
 
@@ -79,6 +79,16 @@ def validate(country):
         raise ValueError(f"{country.code}: 모르는 작업 {sorted(unknown)}")
     for value in country.cadence.values():
         duration(value)
+    releases = country.raw.get("releases", {})
+    from .releases import REFRESHERS
+    unknown = set(releases) - set(REFRESHERS)
+    if unknown:
+        raise ValueError(f"{country.code}: 갱신할 수 없는 원천 {sorted(unknown)}(pipeline/releases.py REFRESHERS)")
+    no_path = set(releases) - set(country.sources)
+    if no_path:
+        raise ValueError(f"{country.code}: releases에 있지만 sources 경로가 없는 원천 {sorted(no_path)}")
+    for spec in releases.values():
+        duration(spec.get("min_age", "1d"))
     for key in ("complete", "temp_failed", "quota_wait"):
         duration(country.refresh.get(key, "1d"))
     for value in country.refresh.get("needs_more", []):

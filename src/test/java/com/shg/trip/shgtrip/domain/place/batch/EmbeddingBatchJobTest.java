@@ -101,6 +101,24 @@ class EmbeddingBatchJobTest {
     }
 
     @Test
+    @DisplayName("실행당 상한이 있으면 그만큼만 임베딩하고 남은 장소는 다음 실행으로 넘긴다")
+    void execute_stopsAtMaxPlaces() {
+        ReflectionTestUtils.setField(embeddingBatchJob, "maxPlaces", 1L);
+        Place place1 = createPlace(1L, "센소지", "관광");
+        Place place2 = createPlace(2L, "메이지신궁", "관광");
+        when(placeRepository.findByEmbeddingIsNullAndActiveTrue(any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(place1, place2), PageRequest.of(0, 100), 2))
+                .thenReturn(new PageImpl<>(List.of(place2), PageRequest.of(0, 100), 1));
+        when(embeddingService.embedBatch(anyList())).thenReturn(List.of(new float[]{0.1f}));
+
+        embeddingBatchJob.execute();
+
+        ArgumentCaptor<List<String>> texts = ArgumentCaptor.forClass(List.class);
+        verify(embeddingService, times(1)).embedBatch(texts.capture());
+        assertThat(texts.getValue()).hasSize(1);
+    }
+
+    @Test
     @DisplayName("미임베딩 장소를 조회하여 임베딩을 생성하고 저장한다")
     void execute_processesUnembeddedPlaces() {
         Place place1 = createPlace(1L, "센소지", "관광");

@@ -12,13 +12,26 @@
     "java_command_env": "PLACE_BATCH_JAVA_KR"
   },
   "admin": {
-    "geonames": "build/geonames/KR.txt"
+    "geonames": "build/sources/geonames/KR.txt"
   },
   "sources": {
-    "osm": "build/country/raw/osm-kr/korea-pois.parquet",
-    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet",
-    "overture": "build/country/raw/overture-kr/korea.parquet",
-    "atp": "build/country/raw/atp-2026-11-21/*_kr.geojson"
+    "osm": "build/sources/osm/korea.parquet",
+    "wikivoyage": "build/sources/wikivoyage/en-listings.parquet",
+    "overture": "build/sources/overture/korea.parquet",
+    "atp": "build/sources/atp-kr/*_kr.geojson"
+  },
+  "releases": {
+    "overture": {
+      "scope": "korea",
+      "where": "bbox.xmin BETWEEN 124.5 AND 131.95 AND bbox.ymin BETWEEN 33.0 AND 38.65 AND addresses[1].country = 'KR'"
+    },
+    "osm": {
+      "pbf_url": "https://download.geofabrik.de/asia/south-korea/south-korea-latest.osm.pbf",
+      "min_age": "30d"
+    },
+    "atp": {
+      "suffix": "_kr"
+    }
   },
   "catalog": null,
   "public_apis": {
@@ -63,7 +76,7 @@
   "sites": [],
   "limits": {
     "workers": 12,
-    "places_per_run": 30000
+    "places_per_run": 2000
   },
   "java_stages": {
     "sources": {
@@ -86,10 +99,11 @@
   "cadence": {
     "snapshots": "1d",
     "sources": "1d",
-    "crawl": "1d",
+    "crawl": "1h",
     "phones": "1d",
     "apply": "1d",
-    "revalidate": "1d"
+    "revalidate": "1d",
+    "releases": "1d"
   },
   "refresh": {
     "complete": "30d",

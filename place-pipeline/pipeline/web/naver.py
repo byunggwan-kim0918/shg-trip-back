@@ -9,6 +9,7 @@ NAVER API HUB 지역·이미지 검색. 웹문서·블로그 검색은 search.Ro
 """
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import re
@@ -56,7 +57,7 @@ class HubCall:
             status = "OK" if items else "EMPTY"
         except urllib.error.HTTPError as e:
             items, status = None, "QUOTA" if e.code == 429 else "AUTH_REQUIRED" if e.code in (401, 403) else "ERROR"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException):
             items, status = None, "ERROR"
         self.store.record_provider(self.name, status, BLOCK_COOLDOWN_HOURS, self.share, "Asia/Seoul")
         if status in ("QUOTA", "AUTH_REQUIRED"):
@@ -102,7 +103,7 @@ def image_candidates(items, site_pages):
             width, height = int(item.get("sizewidth") or 0), int(item.get("sizeheight") or 0)
         except ValueError:
             width = height = 0
-        out.append(ImageCandidate(url, "official_site", "PREVIEW", "naver_image_official_host", site_pages[site],
+        out.append(ImageCandidate(url, "official_site", "PREVIEW", "naver_image_official", site_pages[site],
                                   license=PREVIEW_LICENSE, credit=site, width=width or None, height=height or None))
     return out
 

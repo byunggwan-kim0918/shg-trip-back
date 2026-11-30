@@ -13,6 +13,8 @@ Phase 4-B가 만든 장소 데이터의 위치, 값의 신뢰 수준, 일정 생
 | 일본 일정(383곳) | 383 | 155 | 91 | 185 | 183 | 36 | 11 / 44 | 311 |
 
 `python -m pipeline.cycle_metrics --country <코드> [--itinerary-ids <파일>]`이 같은 기준으로 다시 잰다.
+- 평가 DB는 자동 수집이 계속 바꾼다. 개발·평가는 고정본 `shg_trip/place-data-snapshots/<날짜>/`(pg_dump, README에 복원법)을 별도 DB로
+  복원해 쓴다. 최신 상태·확보율은 `~/shg-collector/status.md`다.
 - "일정 장소"는 운영에서는 `itinerary_steps`가 참조한 장소다. 평가 DB에서는 재생 평가에 쓴 장소 목록 파일을 쓴다.
 - 두 집합은 서로 다르다. 수집 대기열은 `itinerary_steps`를 먼저 맡는다.
 

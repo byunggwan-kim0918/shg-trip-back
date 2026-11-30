@@ -1,6 +1,8 @@
 """NAVER API HUB 지역·이미지 판정, Hot Pepper 칸 조회·매칭, 공용 한도에서 멈추기."""
 import json
 
+import pytest
+
 from pipeline.web import hotpepper, naver, search
 
 
@@ -35,6 +37,8 @@ def test_naver_image_keeps_only_pictures_on_the_place_own_site():
     found = naver.image_candidates(items, {"museum.example.kr": "https://museum.example.kr/"})
     assert [c.url for c in found] == ["https://img.museum.example.kr/main.jpg"] and found[0].width == 1200
     assert found[0].credit == "museum.example.kr" and found[0].page_url == "https://museum.example.kr/"
+    # place_images.match_basis는 VARCHAR(24)라 넘으면 수집 묶음 전체가 실패한다.
+    assert len(found[0].match_basis) <= 24
 
 
 class FakeClient:
@@ -119,8 +123,17 @@ def test_opendata_takes_the_newest_version_of_each_table_and_lists_older_ones():
         {"format": "CSV", "url": "https://x/473502_culture.csv", "last_modified": "2021-01-01T00:00:00"},
         {"format": "PDF", "url": "https://x/a.pdf", "last_modified": "2025-01-01T00:00:00"}]}]}}
     current, older = opendata.catalog_resources("https://c", ["観光施設一覧"], lambda u: page)
-    assert current == ["https://x/473502_tourism.csv", "https://x/473502_culture.csv"]
-    assert older == ["https://x/473502_tourism_20221228.csv"]
+    assert current == ["https://x/473502_culture.csv", "https://x/473502_tourism.csv"]
+    assert older == {"https://x/473502_tourism_20221228.csv": "https://x/473502_tourism.csv"}
+
+
+def test_opendata_file_without_the_standard_columns_is_not_counted_as_read():
+    from pipeline.web import opendata
+    with pytest.raises(ValueError):
+        opendata.read_csv("<html>メンテナンス中</html>".encode())
+    with pytest.raises(ValueError):
+        opendata.read_csv("名前,住所\nA,B\n".encode())
+    assert opendata.read_csv("名称,緯度,経度\n城,35.0,135.0\n".encode())[0]["名称"] == "城"
 
 
 def test_opendata_stops_after_repeated_refusals_and_keeps_the_task_failed(monkeypatch):

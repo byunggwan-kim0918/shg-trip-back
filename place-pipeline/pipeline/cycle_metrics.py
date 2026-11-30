@@ -205,8 +205,8 @@ def delta(before, after):
 
 
 def brief(summary):
-    if "delta" not in summary:
-        return summary
+    if "delta" not in summary or "error" in summary.get("after", {}):
+        return {k: v for k, v in summary.items() if k not in ("before", "after")}
     return {"seconds": summary["seconds"], "delta": summary["delta"],
             "tasks": {t: (v if isinstance(v, str) else {k: v[k] for k in list(v)[:6]}) for t, v in summary["tasks"].items()},
             "due_next": sum(v["due"] for v in summary["after"]["queue"].values()), "llm": summary["llm"]}

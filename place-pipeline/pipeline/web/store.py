@@ -18,6 +18,26 @@ SEARCH_AGAIN_AFTER = timedelta(days=180)
 DISCOVER_AGAIN_AFTER = timedelta(days=90)
 
 
+def jsonb(value, sort_keys=False):
+    """jsonb 매개변수 글. PostgreSQL은 NUL(\\u0000)이 든 jsonb·text를 받지 않아, JSON-LD 이스케이프로 들어온 NUL 하나가 페이지 저장 전체를 막는다."""
+    return json.dumps(without_nul(value), ensure_ascii=False, sort_keys=sort_keys, default=str)
+
+
+def _int4(value):
+    """INTEGER 열 값. 깨진 사진 머리·2GB 넘는 Content-Length가 범위를 넘으면 행 저장 전체가 실패해 값을 버린다."""
+    return value if isinstance(value, int) and 0 < value < 2**31 else None
+
+
+def without_nul(value):
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {without_nul(k): without_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_nul(v) for v in value]
+    return value
+
+
 class Store:
     def __init__(self, conn):
         self.conn = conn
@@ -52,18 +72,20 @@ class Store:
 
     def demote_shared_search_hosts(self, min_places):
         """검색으로 찾은 공식 후보 호스트가 서로 다른 장소 min_places곳 이상에 나오면 가게마다 페이지를 둔 안내 사이트다."""
-        rows = self.conn.execute("""
-            WITH shared AS (
-                SELECT w.host FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
-                WHERE s.discovered_by LIKE 'search:%%' AND s.kind = 'OFFICIAL'
-                GROUP BY 1 HAVING count(DISTINCT s.place_id) >= %s)
-            UPDATE place_web_sources s SET kind = 'LISTING'
-            FROM web_pages w WHERE w.id = s.page_id AND s.kind = 'OFFICIAL' AND s.discovered_by LIKE 'search:%%'
-              AND w.host IN (SELECT host FROM shared)
-            RETURNING s.place_id, s.page_id""", (min_places,)).fetchall()
-        for place_id, page_id in rows:
-            self._retag_claims(place_id, page_id, "LISTING")
-        return len(rows)
+        # 연결 종류와 그 사실의 출처 수준을 함께 바꾼다. 도중에 멈추면 LISTING 연결의 사실이 OFFICIAL로 남는다.
+        with self.conn.transaction():
+            rows = self.conn.execute("""
+                WITH shared AS (
+                    SELECT w.host FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
+                    WHERE s.discovered_by LIKE 'search:%%' AND s.kind = 'OFFICIAL'
+                    GROUP BY 1 HAVING count(DISTINCT s.place_id) >= %s)
+                UPDATE place_web_sources s SET kind = 'LISTING'
+                FROM web_pages w WHERE w.id = s.page_id AND s.kind = 'OFFICIAL' AND s.discovered_by LIKE 'search:%%'
+                  AND w.host IN (SELECT host FROM shared)
+                RETURNING s.place_id, s.page_id""", (min_places,)).fetchall()
+            for place_id, page_id in rows:
+                self._retag_claims(place_id, page_id, "LISTING")
+            return len(rows)
 
     def reclassify(self, host_kinds, place_ids):
         """호스트 표가 바뀌면 이번에 맡은 장소의 연결 종류도 지금 표로 맞춘다(나머지 장소는 맡는 실행이 맞춘다)."""
@@ -73,9 +95,10 @@ class Store:
         for place_id, page_id, kind, url in rows:
             new = host_kinds.kind(url)
             if new and new != kind and not (new == "OFFICIAL" and kind == "LISTING"):
-                self.conn.execute("UPDATE place_web_sources SET kind = %s WHERE place_id = %s AND page_id = %s",
-                                  (new, place_id, page_id))
-                self._retag_claims(place_id, page_id, new)
+                with self.conn.transaction():
+                    self.conn.execute("UPDATE place_web_sources SET kind = %s WHERE place_id = %s AND page_id = %s",
+                                      (new, place_id, page_id))
+                    self._retag_claims(place_id, page_id, new)
                 changed += 1
         return changed
 
@@ -187,9 +210,9 @@ class Store:
                 WHERE id = %(id)s""", {
                 "status": response.status, "final_url": response.final_url, "etag": response.etag,
                 "last_modified": response.last_modified, "hash": response.content_hash,
-                "content_type": response.content_type[:100], "rendered": rendered, "title": (title or "")[:500],
-                "excerpt": text_excerpt, "structured": json.dumps(structured, ensure_ascii=False) if structured else None,
-                "pending": render_pending, "error": (response.error or "")[:300] or None, "render_retry": list(RETRY_RENDER), "render_steps": len(RETRY_RENDER),
+                "content_type": response.content_type[:100], "rendered": rendered, "title": without_nul(title or "")[:500],
+                "excerpt": without_nul(text_excerpt) if text_excerpt else text_excerpt, "structured": jsonb(structured) if structured else None,
+                "pending": render_pending, "error": without_nul(response.error or "")[:300] or None, "render_retry": list(RETRY_RENDER), "render_steps": len(RETRY_RENDER),
                 "refetch": REFETCH_FACT_PAGE if has_facts else REFETCH_OTHER_PAGE, "id": page_id})
             return
         fails = self.conn.execute("SELECT fail_count FROM web_pages WHERE id = %s", (page_id,)).fetchone()[0]
@@ -201,7 +224,7 @@ class Store:
             UPDATE web_pages SET status = %s, http_status = %s, final_url = %s, fail_count = fail_count + 1,
                 last_error = %s, next_fetch_at = now() + %s WHERE id = %s""",
                           (response.outcome, response.status or None, response.final_url,
-                           (response.error or "")[:300], delay, page_id))
+                           without_nul(response.error or "")[:300], delay, page_id))
 
     def mark_rejection(self, place_id, page_id, reason, rules_version):
         """판정 규칙으로 거절·후보로 내린 연결의 사유와 규칙 판. 규칙이 바뀌면 revalidate가 이 행만 골라 다시 판정한다."""
@@ -210,25 +233,27 @@ class Store:
 
     def set_link_status(self, place_id, page_id, status, score):
         """확정이 아니면 그 페이지와, 그 페이지에서 따라간 같은 사이트 하위 페이지의 사실을 이 장소에서 거둔다."""
-        self.conn.execute("UPDATE place_web_sources SET status = %s, match_score = %s, last_seen_at = now() "
-                          "WHERE place_id = %s AND page_id = %s", (status, score, place_id, page_id))
-        if status == "CONFIRMED":
-            return
-        # 같은 사이트의 다른 페이지가 이 장소로 확인돼 있으면 그 페이지에서 따라간 하위 페이지는 그대로 둔다.
-        self.conn.execute("""
-            UPDATE place_web_sources s SET status = 'CANDIDATE'
-            FROM web_pages w, web_pages parent
-            WHERE s.place_id = %s AND s.discovered_by = 'link' AND s.status = 'CONFIRMED' AND w.id = s.page_id
-              AND parent.id = %s AND w.host = parent.host
-              AND NOT EXISTS (SELECT 1 FROM place_web_sources o JOIN web_pages ow ON ow.id = o.page_id
-                              WHERE o.place_id = s.place_id AND o.status = 'CONFIRMED' AND o.discovered_by <> 'link'
-                                AND o.page_id <> parent.id AND ow.host = parent.host)""", (place_id, page_id))
-        self.conn.execute("""
-            UPDATE place_fact_claims c SET superseded_at = now()
-            WHERE c.place_id = %s AND c.superseded_at IS NULL AND c.source_ref LIKE 'http%%'
-              AND NOT EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
-                              WHERE s.place_id = c.place_id AND s.status = 'CONFIRMED'
-                                AND c.source_ref IN (w.url, w.final_url))""", (place_id,))
+        # 연결 상태와 사실 회수를 함께 남긴다. 도중에 멈추면 거절한 연결의 사실이 남는다.
+        with self.conn.transaction():
+            self.conn.execute("UPDATE place_web_sources SET status = %s, match_score = %s, last_seen_at = now() "
+                              "WHERE place_id = %s AND page_id = %s", (status, score, place_id, page_id))
+            if status == "CONFIRMED":
+                return
+            # 같은 사이트의 다른 페이지가 이 장소로 확인돼 있으면 그 페이지에서 따라간 하위 페이지는 그대로 둔다.
+            self.conn.execute("""
+                UPDATE place_web_sources s SET status = 'CANDIDATE'
+                FROM web_pages w, web_pages parent
+                WHERE s.place_id = %s AND s.discovered_by = 'link' AND s.status = 'CONFIRMED' AND w.id = s.page_id
+                  AND parent.id = %s AND w.host = parent.host
+                  AND NOT EXISTS (SELECT 1 FROM place_web_sources o JOIN web_pages ow ON ow.id = o.page_id
+                                  WHERE o.place_id = s.place_id AND o.status = 'CONFIRMED' AND o.discovered_by <> 'link'
+                                    AND o.page_id <> parent.id AND ow.host = parent.host)""", (place_id, page_id))
+            self.conn.execute("""
+                UPDATE place_fact_claims c SET superseded_at = now()
+                WHERE c.place_id = %s AND c.superseded_at IS NULL AND c.source_ref LIKE 'http%%'
+                  AND NOT EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
+                                  WHERE s.place_id = c.place_id AND s.status = 'CONFIRMED'
+                                    AND c.source_ref IN (w.url, w.final_url))""", (place_id,))
 
     def replace_rule_claims(self, place_id, claims, source_kind, source_ref):
         """한 페이지를 다시 읽은 결과로 그 페이지의 규칙 추출 값을 바꾼다. 이번에 읽히지 않은 필드는 대체됨으로 둔다."""
@@ -242,14 +267,14 @@ class Store:
     def add_claims(self, place_id, claims, source_kind, source_ref):
         """같은 장소·필드·출처·방법은 한 행이다. 새 관측이 값을 바꾸고 대체 표시를 지운다."""
         for c in claims:
-            value = json.dumps(c.value, ensure_ascii=False, sort_keys=True)
+            value = jsonb(c.value, sort_keys=True)
             self.conn.execute("""
                 INSERT INTO place_fact_claims (place_id, field, value, source_kind, source_ref, method, evidence)
                 VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s)
                 ON CONFLICT (place_id, field, source_ref, method) DO UPDATE SET
                     value = EXCLUDED.value, evidence = EXCLUDED.evidence, source_kind = EXCLUDED.source_kind,
                     observed_at = now(), superseded_at = NULL
-                """, (place_id, c.field, value, source_kind, source_ref[:2000], c.method, (c.evidence or "")[:500]))
+                """, (place_id, c.field, value, source_kind, source_ref[:2000], c.method, without_nul(c.evidence or "")[:500]))
 
     def add_image(self, place_id, c, status=None, content_type=None, size=None):
         self.conn.execute("""
@@ -261,8 +286,8 @@ class Store:
                 match_basis = EXCLUDED.match_basis,
                 width = coalesce(EXCLUDED.width, place_images.width), height = coalesce(EXCLUDED.height, place_images.height),
                 bytes = coalesce(EXCLUDED.bytes, place_images.bytes), score = EXCLUDED.score
-            """, (place_id, c.url[:2000], c.source, c.page_url, c.usage, c.license, c.credit, c.width, c.height, size,
-                  content_type, c.match_basis, c.score, status or "UNCHECKED", status))
+            """, (place_id, c.url[:2000], c.source, c.page_url, c.usage, c.license, c.credit, _int4(c.width), _int4(c.height),
+                  _int4(size), (content_type or "")[:60] or None, c.match_basis, c.score, status or "UNCHECKED", status))
 
     def cached_search(self, provider, query):
         row = self.conn.execute("SELECT status, results FROM web_search_results WHERE provider = %s AND query = %s "
@@ -274,7 +299,7 @@ class Store:
         self.conn.execute("""
             INSERT INTO web_search_results (provider, query, status, results) VALUES (%s, %s, %s, %s::jsonb)
             ON CONFLICT (provider, query) DO UPDATE SET status = EXCLUDED.status, results = EXCLUDED.results,
-                searched_at = now()""", (provider, query, status, json.dumps(results, ensure_ascii=False)))
+                searched_at = now()""", (provider, query, status, jsonb(results)))
 
     def provider_usable(self, provider, daily_limit, usage_key=None, zone="UTC"):
         """쉬는 중이 아니고 오늘(공급처 시간대) 상한 안이면 True. 쉬는 시간이 지난 공급자는 다음 질의가 시험 질의가 된다.
