@@ -47,8 +47,8 @@ public class ItinerarySaveHelper {
     @Transactional
     public Saved save(ItineraryData data, EnrichedInput input, Long userId,
                       List<double[]> referenceCenters, QualityGate.PlanContext planContext) {
-        activeUserGuard.lockActive(userId);
-        Itinerary itinerary = itineraryDataMapper.toEntity(data, input, userId, referenceCenters);
+        Long ownerId = activeUserGuard.lockOwner(userId);
+        Itinerary itinerary = itineraryDataMapper.toEntity(data, input, ownerId, referenceCenters);
         // 매퍼는 DB에서 못 찾은 장소의 스텝을 버린다. 전부 버려지면 제목만 있는 빈 일정이 저장되고
         // 성공으로 집계돼 쿼터까지 깎이므로, 저장 전에 실패로 돌린다.
         if (itinerary.getSteps().isEmpty()) {

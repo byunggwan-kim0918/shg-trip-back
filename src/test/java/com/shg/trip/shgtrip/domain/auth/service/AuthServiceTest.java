@@ -45,6 +45,7 @@ class AuthServiceTest {
     @Mock private OAuthProviderStrategy oAuthProviderStrategy;
     @Mock private WithdrawnIdentityHasher identityHasher;
     @Mock private GenerationPolicyService generationPolicyService;
+    @Mock private GuestAccountService guestAccountService;
 
     @Test
     @DisplayName("신규 가입이 탈퇴한 소셜 계정이면 남은 생성 카운터를 이어받는다")
@@ -232,5 +233,27 @@ class AuthServiceTest {
 
         // then
         verify(refreshTokenRepository).delete(token);
+    }
+
+    @Test
+    @DisplayName("비회원 refresh 토큰을 함께 보내면 로그인한 회원으로 비회원 데이터를 옮긴다")
+    void processOAuthCallback_withGuestToken_mergesGuest() {
+        OAuthCallbackRequest request = new OAuthCallbackRequest("kakao", "auth-code", "guest-refresh");
+        OAuthUserInfo userInfo = new OAuthUserInfo("kakao-123", "test@email.com", "테스터", null);
+        User member = User.builder().email("test@email.com").nickname("테스터").build();
+        org.springframework.test.util.ReflectionTestUtils.setField(member, "id", 9L);
+        UserAuthProvider link = UserAuthProvider.builder().userId(9L).provider(OAuthProvider.KAKAO)
+                .providerId("kakao-123").build();
+        given(oAuthStrategyFactory.getStrategy(OAuthProvider.KAKAO)).willReturn(oAuthProviderStrategy);
+        given(oAuthProviderStrategy.getUserInfo("auth-code")).willReturn(userInfo);
+        given(authProviderRepository.findByProviderAndProviderId(OAuthProvider.KAKAO, "kakao-123"))
+                .willReturn(Optional.of(link));
+        given(userRepository.findById(9L)).willReturn(Optional.of(member));
+        given(jwtTokenProvider.createAccessToken(any(), any())).willReturn("access");
+        given(jwtTokenProvider.createRefreshToken()).willReturn("refresh");
+
+        authService.processOAuthCallback(request);
+
+        verify(guestAccountService).mergeInto("guest-refresh", 9L);
     }
 }

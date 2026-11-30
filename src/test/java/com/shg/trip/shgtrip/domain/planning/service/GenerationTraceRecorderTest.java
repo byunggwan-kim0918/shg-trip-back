@@ -53,6 +53,7 @@ class GenerationTraceRecorderTest {
     void recordsRejectedWithoutItinerary() {
         var repository = mock(com.shg.trip.shgtrip.domain.itinerary.repository.GenerationTraceRepository.class);
         var guard = mock(com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard.class);
+        org.mockito.Mockito.when(guard.lockOwner(7L)).thenReturn(7L);
         var tx = mock(org.springframework.transaction.support.TransactionTemplate.class);
         doAnswer(inv -> {
             inv.<java.util.function.Consumer<org.springframework.transaction.TransactionStatus>>getArgument(0).accept(null);
@@ -73,7 +74,7 @@ class GenerationTraceRecorderTest {
 
         var saved = org.mockito.ArgumentCaptor.forClass(com.shg.trip.shgtrip.domain.itinerary.entity.GenerationTrace.class);
         verify(repository, org.mockito.Mockito.times(3)).save(saved.capture());
-        verify(guard, org.mockito.Mockito.times(3)).lockActive(7L);
+        verify(guard, org.mockito.Mockito.times(3)).lockOwner(7L);
         var byRules = saved.getAllValues().get(0);
         assertThat(byRules.getItineraryId()).isNull();
         assertThat(byRules.getUserId()).isEqualTo(7L);

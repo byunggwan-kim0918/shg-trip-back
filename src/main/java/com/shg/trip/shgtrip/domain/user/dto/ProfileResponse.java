@@ -9,7 +9,8 @@ public record ProfileResponse(
         String email,
         String nickname,
         String profileImage,
-        OAuthProvider provider
+        OAuthProvider provider,
+        boolean guest
 ) {
     public static ProfileResponse from(User user) {
         return from(user, null);
@@ -23,7 +24,8 @@ public record ProfileResponse(
                 user.getNickname(),
                 // 이미 http://로 저장된 기존 가입자 행
                 OAuthUserInfo.toHttps(user.getProfileImage()),
-                provider
+                provider,
+                user.isGuest()
         );
     }
 }

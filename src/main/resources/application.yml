@@ -23,3 +23,31 @@ cloud:
       cloud-front-domain: ${CLOUDFRONT_DOMAIN:}
 withdrawal:
   identity-hmac-key: ${WITHDRAWAL_IDENTITY_HMAC_KEY:}
+
+# 생성 입장 제한. 초기 검증용 값이라 운영 이용 패턴을 보고 환경변수로 바꾼다
+planning:
+  limits:
+    min-interval: ${GENERATION_MIN_INTERVAL:30s}
+    guest-total: ${GUEST_GENERATION_LIMIT:5}
+    guest-per-ip-daily: ${GUEST_GENERATION_PER_IP_DAILY:15}
+    # 0이면 회원 일일 상한을 두지 않는다. 회원 악용은 간격·동시 생성·비용 상한·자동화 신호로 막는다
+    member-daily: ${MEMBER_GENERATION_DAILY:0}
+    global-concurrent: ${GENERATION_GLOBAL_CONCURRENT:12}
+    global-guest-daily: ${GUEST_GENERATION_GLOBAL_DAILY:500}
+
+guest:
+  session-ttl: ${GUEST_SESSION_TTL:30d}
+  issue-per-ip-hour: ${GUEST_ISSUE_PER_IP_HOUR:5}
+  retention: ${GUEST_RETENTION:30d}
+
+rate-limit:
+  user-per-minute: ${RATE_LIMIT_USER_PER_MINUTE:240}
+  anonymous-per-minute: ${RATE_LIMIT_ANONYMOUS_PER_MINUTE:120}
+  photo-per-minute: ${RATE_LIMIT_PHOTO_PER_MINUTE:600}
+  guest-chat-per-ip-daily: ${RATE_LIMIT_GUEST_CHAT_PER_IP_DAILY:300}
+
+# 서비스 전체 LLM 비용 상한(하루, KST). 상한의 guest-share를 쓰면 비회원 생성을, 상한에 닿으면 새 생성·대화 해석을 멈춘다
+llm:
+  budget:
+    daily-usd-limit: ${LLM_DAILY_USD_LIMIT:10}
+    guest-share: ${LLM_GUEST_SHARE:0.5}

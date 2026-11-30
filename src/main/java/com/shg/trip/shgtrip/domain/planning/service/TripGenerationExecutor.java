@@ -186,7 +186,7 @@ public class TripGenerationExecutor {
                 null);
 
         resultStore.save(jobId, itinerary.getId(), userId);
-        generationPolicyService.recordSuccess(userId);
+        generationPolicyService.recordSuccess(userId, jobId);
         sendProgress(emitter, "COMPLETE", 100, "일정 생성이 완료되었습니다.");
         sendCompleteKeepOpen(emitter, itinerary.getId());
         log.info("일정 생성 완료: jobId={}, itineraryId={}, days={}, 편집={}건, sonnet in/out={}/{}, {}ms",

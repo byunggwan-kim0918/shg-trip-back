@@ -38,8 +38,9 @@ public class AuthService {
     private final JwtTokenProvider jwtTokenProvider;
     private final WithdrawnIdentityHasher identityHasher;
     private final GenerationPolicyService generationPolicyService;
+    private final GuestAccountService guestAccountService;
 
-    private static final long REUSE_GRACE_MS = 10_000;
+    static final long REUSE_GRACE_MS = 10_000;
 
     @Transactional
     public OAuthLoginResult processOAuthCallback(OAuthCallbackRequest request) {
@@ -84,6 +85,7 @@ public class AuthService {
             Long newUserId = user.getId();
             identityHasher.hash(provider, userInfo.providerId()).ifPresent(hash -> restoreCountersAfterCommit(hash, newUserId));
         }
+        guestAccountService.mergeInto(request.guestRefreshToken(), user.getId());
 
         String accessToken = jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name());
         String refreshToken = jwtTokenProvider.createRefreshToken();
@@ -125,10 +127,16 @@ public class AuthService {
             refreshTokenRepository.deleteByUserId(user.getId());
             throw new BusinessException(ErrorCode.USER_WITHDRAWN);
         }
+        // 회원에 합친 비회원 토큰은 커밋 뒤 정리가 실패해 남아 있어도 더 쓰지 않는다.
+        if (user.getMergedIntoUserId() != null) {
+            refreshTokenRepository.deleteByUserId(user.getId());
+            throw new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+        }
 
+        guestAccountService.recordActivity(user);
         String newAccessToken = jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name());
         String newRefreshToken = jwtTokenProvider.createRefreshToken();
-        long refreshExpirationMs = jwtTokenProvider.getRefreshExpiration();
+        long refreshExpirationMs = guestAccountService.refreshLifetimeMs(user);
 
         try {
             refreshTokenRepository.save(RefreshToken.builder()
@@ -163,7 +171,7 @@ public class AuthService {
                 .filter(user -> !user.isWithdrawn())
                 .map(user -> new OAuthLoginResult(
                         jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name()),
-                        revoked.getReplacedBy(), false, jwtTokenProvider.getRefreshExpiration(),
+                        revoked.getReplacedBy(), false, guestAccountService.refreshLifetimeMs(user),
                         ProfileResponse.from(user)));
     }
 

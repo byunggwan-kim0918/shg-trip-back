@@ -88,7 +88,7 @@ public class QualityGate {
     public static String rejectionMessage(QualityNotices.Rejection reason, String limitNotice) {
         String cause = reason == null ? "이번에는 조건에 맞는 일정을 완성하지 못해 저장하지 않았어요." : reason.cause();
         String next = limitNotice != null ? limitNotice : reason == null ? "다시 만들어 주세요." : reason.action();
-        return cause + " " + next + " 30일 생성 횟수는 차감되지 않았어요.";
+        return cause + " " + next + " 생성 횟수는 차감되지 않았어요.";
     }
 
     private final ObjectMapper objectMapper;

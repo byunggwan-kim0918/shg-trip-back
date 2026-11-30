@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.tripchat.controller;
 
+import com.shg.trip.shgtrip.domain.planning.service.GenerationRequester;
 import com.shg.trip.shgtrip.domain.tripchat.dto.CreateTripChatRequest;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatAnswerRequest;
 import com.shg.trip.shgtrip.domain.tripchat.dto.TripChatEditRequest;
@@ -10,6 +11,8 @@ import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.response.ApiResponse;
 import com.shg.trip.shgtrip.global.security.UserPrincipal;
+import com.shg.trip.shgtrip.global.util.ClientIp;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -72,8 +75,11 @@ public class TripChatController {
     @PostMapping("/{id}/confirm")
     public ApiResponse<TripChatResponse> confirm(@PathVariable UUID id,
                                                  @Valid @RequestBody TripChatVersionRequest request,
-                                                 @AuthenticationPrincipal UserPrincipal principal) {
-        return ApiResponse.success(tripChatService.confirm(userId(principal), id, request.expectedVersion()));
+                                                 @AuthenticationPrincipal UserPrincipal principal,
+                                                 HttpServletRequest httpRequest) {
+        userId(principal);
+        return ApiResponse.success(tripChatService.confirm(
+                GenerationRequester.of(principal, ClientIp.resolve(httpRequest)), id, request.expectedVersion()));
     }
 
     private static Long userId(UserPrincipal principal) {

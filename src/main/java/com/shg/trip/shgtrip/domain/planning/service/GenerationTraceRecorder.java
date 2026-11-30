@@ -94,7 +94,7 @@ public class GenerationTraceRecorder {
                     .build();
             // 요청 문장이 들어 있어 탈퇴가 trace를 지운 뒤에 들어가면 안 된다.
             transactionTemplate.executeWithoutResult(status -> {
-                activeUserGuard.lockActive(userId);
+                trace.assignOwner(activeUserGuard.lockOwner(userId));
                 traceRepository.save(trace);
             });
         } catch (Exception e) {

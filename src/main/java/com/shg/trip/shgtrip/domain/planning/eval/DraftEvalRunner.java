@@ -4,9 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
-import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
-import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichmentResult;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftEdit;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
@@ -29,7 +27,6 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -364,21 +361,7 @@ class DraftEvalRunner implements CommandLineRunner {
     }
 
     private VectorEnrichedInput unenriched(ItineraryGenerateRequest r) {
-        List<String> regions = new ArrayList<>();
-        String country = "KR";
-        for (String name : r.destination().split(",")) {
-            Destination city = DomesticCities.find(name.trim()).or(() -> destinations.findByName(name.trim()))
-                    .orElseThrow(() -> new IllegalArgumentException("모르는 여행지: " + name));
-            regions.add(city.name());
-            country = city.country();
-        }
-        List<PlaceRestriction> restrictions = r.restrictions() == null || r.restrictions().isEmpty() ? null
-                : r.restrictions();
-        return new VectorEnrichedInput(r.destination(), r.themes(), r.categories(),
-                r.pace() == null ? "normal" : r.pace(), r.transportPref() == null ? "any" : r.transportPref(),
-                r.budget() == null ? BigDecimal.valueOf(1_000_000) : r.budget(), r.startDate(), r.endDate(),
-                r.description(), List.of(), r.destination(), country, regions, List.of(), Map.of(), null, null, null,
-                null, Map.of(), VectorEnrichedInput.companionOf(r.companion()), r.partySize(), List.of(), restrictions);
+        return UnenrichedInput.of(r, destinations);
     }
 
     /** 이보다 긴 빈 시간은 자유 시간으로 보인다. 빈칸으로 두면 일정이 끊긴 것처럼 읽힌다. */

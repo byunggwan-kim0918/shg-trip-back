@@ -32,8 +32,34 @@ public class ActiveUserGuard {
         check(userRepository.findByIdForShare(userId).orElse(null));
     }
 
+    /**
+     * {@link #lockActive}와 같지만, 로그인으로 회원에 합쳐진 비회원이면 그 회원을 잠그고 회원 id를 돌려준다.
+     * 전환 중에 끝난 생성 작업의 일정이 더는 쓰지 않는 비회원 계정에 저장되지 않게 한다.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Long lockOwner(Long userId) {
+        User user = userRepository.findByIdForShare(userId).orElse(null);
+        if (user != null && user.getMergedIntoUserId() != null) {
+            return lockOwner(user.getMergedIntoUserId());
+        }
+        check(user);
+        return userId;
+    }
+
+    /** 생성 작업을 시작한 사람이 지금 이 사용자인지. 시작한 뒤 로그인으로 합쳐진 비회원도 같은 사람으로 본다. */
+    @Transactional(readOnly = true)
+    public boolean sameOwner(Long startedBy, Long current) {
+        if (startedBy == null || current == null) return false;
+        if (startedBy.equals(current)) return true;
+        return userRepository.findById(startedBy)
+                .map(User::getMergedIntoUserId)
+                .filter(current::equals)
+                .isPresent();
+    }
+
+    /** 회원에 합친 비회원은 더 쓰지 않는 계정이라 탈퇴처럼 거부한다. 생성 저장만 {@link #lockOwner}가 회원으로 돌린다. */
     private static void check(User user) {
-        if (user == null || user.isWithdrawn()) {
+        if (user == null || user.isWithdrawn() || user.getMergedIntoUserId() != null) {
             throw new BusinessException(ErrorCode.USER_WITHDRAWN);
         }
     }

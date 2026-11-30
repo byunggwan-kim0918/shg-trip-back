@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.itinerary.repository;
 
+import org.springframework.data.repository.query.Param;
 import com.shg.trip.shgtrip.domain.itinerary.entity.GenerationTrace;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
@@ -29,4 +30,8 @@ public interface GenerationTraceRepository extends JpaRepository<GenerationTrace
     @Modifying
     @Query("DELETE FROM GenerationTrace t WHERE t.itineraryId IS NULL AND t.createdAt < :before")
     int deleteFailedBefore(OffsetDateTime before);
+
+    @Modifying
+    @Query("UPDATE GenerationTrace t SET t.userId = :to WHERE t.userId = :from")
+    int reassignOwner(@Param("from") Long from, @Param("to") Long to);
 }

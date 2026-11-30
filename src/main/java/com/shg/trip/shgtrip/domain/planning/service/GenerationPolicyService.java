@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.shg.trip.shgtrip.domain.planning.dto.GenerationQuotaResponse;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.llm.LlmUsageMeter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -17,17 +18,15 @@ import java.util.concurrent.TimeUnit;
 /**
  * 생성 정책(rate-limit·쿼터)을 다중 인스턴스 전역에서 Redis 카운터로 관리한다.
  *
- * <p>두 정책은 세는 대상이 달라 중복이 아니다:
+ * <p>정책마다 세는 대상이 달라 중복이 아니다. 간격·동시 생성·비회원 누적 횟수는 {@link GenerationAdmission}이 맡는다:
  * <ul>
  *   <li><b>실패 rate-limit</b>: enrich valid:false(비현실 입력)만 세고 5회면 24h 차단한다.
  *       서버 오류·AI 출력 문제는 사용자 책임이 아니라 세지 않는다.</li>
- *   <li><b>생성 쿼터</b>: 30일 창 성공 5회. 서버 실패로 소모되지 않게 성공 시에만 센다.</li>
  *   <li><b>미차감 한도</b>: 쿼터를 쓰지 않고 끝난 생성(판정 거부)을 24h 창에서 3회까지만 허용한다.
  *       같은 조건의 재시도가 LLM 비용만 쓰며 끝없이 반복되지 않게 한다.</li>
  * </ul>
  *
  * <p>차단 체크는 진입부(동기)에서, INCR/DEL은 executor 스레드에서 일어난다.
- * 진입부 체크와 카운트 사이의 동시 초과는 유저당 활성 job 1개 제약이 대부분 막는다.
  */
 @Slf4j
 @Service
@@ -35,13 +34,10 @@ import java.util.concurrent.TimeUnit;
 public class GenerationPolicyService {
 
     private static final String FAIL_KEY_PREFIX = "generation:fail:";
-    private static final String QUOTA_KEY_PREFIX = "generation:quota:";
     private static final String UNBILLED_KEY_PREFIX = "generation:unbilled:";
     static final int MAX_FAILURES = 5;
-    static final int MAX_QUOTA = 5;
     static final int MAX_UNBILLED = 3;
     private static final Duration FAIL_TTL = Duration.ofHours(24);
-    private static final Duration QUOTA_TTL = Duration.ofDays(30);
     private static final Duration UNBILLED_TTL = Duration.ofHours(24);
     private static final String IDENTITY_SUFFIX = "ident:";
 
@@ -66,6 +62,8 @@ public class GenerationPolicyService {
             "UNREALISTIC_BUDGET", "CONFLICTING_THEMES", "INVALID_DESTINATION", "INVALID_DATE_RANGE");
 
     private final StringRedisTemplate redisTemplate;
+    private final GenerationAdmission admission;
+    private final LlmUsageMeter llmUsageMeter;
 
     /**
      * 차단이면 SSE 시작 전에 BusinessException(TOO_MANY_REQUESTS)을 던진다.
@@ -75,11 +73,6 @@ public class GenerationPolicyService {
         if (fails >= MAX_FAILURES) {
             throw new BusinessException(ErrorCode.GENERATION_BLOCKED,
                     blockMessage(getTtlSeconds(FAIL_KEY_PREFIX + userId)));
-        }
-        long quota = getCount(QUOTA_KEY_PREFIX + userId);
-        if (quota >= MAX_QUOTA) {
-            throw new BusinessException(ErrorCode.GENERATION_QUOTA_EXCEEDED,
-                    quotaMessage(getTtlSeconds(QUOTA_KEY_PREFIX + userId)));
         }
         if (getCount(UNBILLED_KEY_PREFIX + userId) >= MAX_UNBILLED) {
             throw new BusinessException(ErrorCode.GENERATION_UNBILLED_LIMIT,
@@ -111,17 +104,11 @@ public class GenerationPolicyService {
         }
     }
 
-    /** best-effort라 Redis 오류가 critical path를 깨지 않는다. */
-    public void recordSuccess(Long userId) {
+    /** 일정을 저장한 생성. 비회원 예약을 확정한다. best-effort라 Redis 오류가 critical path를 깨지 않는다. */
+    public void recordSuccess(Long userId, String jobId) {
+        admission.settle(jobId, true);
         try {
             redisTemplate.delete(FAIL_KEY_PREFIX + userId);
-            String key = QUOTA_KEY_PREFIX + userId;
-            // INCR/EXPIRE를 나누면 크래시 때 TTL이 빠져 영구 잠금되므로 창을 NX로 먼저 시드한다.
-            // 키가 이미 있으면 NX가 no-op이라 고정 창이 유지된다.
-            redisTemplate.opsForValue().setIfAbsent(key, "0", QUOTA_TTL);
-            Long count = redisTemplate.opsForValue().increment(key);
-            restoreTtlIfMissing(key, QUOTA_TTL);
-            log.info("Generation success for user {} — quota used={}", userId, count);
         } catch (Exception e) {
             log.warn("recordSuccess best-effort 실패 (user {}): {}", userId, e.getMessage());
         }
@@ -159,6 +146,7 @@ public class GenerationPolicyService {
      * @return 지금까지 센 부적절 표현 횟수. 해석 맥락의 경고 문구에 쓴다
      */
     public int checkTripChatAllowed(Long userId) {
+        llmUsageMeter.requireOpen(false);
         int abuse = tripChatAbuseCount(userId);
         if (abuse >= MAX_TRIP_CHAT_ABUSE) throw new BusinessException(ErrorCode.TRIP_CHAT_LOCKED);
         long perMinute;
@@ -231,7 +219,7 @@ public class GenerationPolicyService {
         }
     }
 
-    /** 탈퇴 직전 카운터를 소셜 계정 식별 해시로 옮긴다. 재가입으로 쿼터·차단이 초기화되지 않게 한다. */
+    /** 탈퇴 직전 카운터를 소셜 계정 식별 해시로 옮긴다. 재가입으로 차단이 초기화되지 않게 한다. */
     public void parkCountersForWithdrawal(Long userId, List<String> identityHashes) {
         moveCounters(String.valueOf(userId), identityHashes.stream().map(h -> IDENTITY_SUFFIX + h).toList());
     }
@@ -240,9 +228,27 @@ public class GenerationPolicyService {
         moveCounters(IDENTITY_SUFFIX + identityHash, List.of(String.valueOf(newUserId)));
     }
 
+    /** 비회원이 로그인해도 반복 실패·부적절 표현 차단이 풀리지 않게 회원 쪽으로 옮긴다. 회원 쪽이 더 크면 그대로 둔다. */
+    public void carryGuestCounters(Long guestId, Long memberId) {
+        for (String prefix : List.of(FAIL_KEY_PREFIX, UNBILLED_KEY_PREFIX, TRIP_CHAT_ABUSE_KEY_PREFIX)) {
+            String from = prefix + guestId;
+            try {
+                long guestCount = getCount(from);
+                Long ttl = getTtlSeconds(from);
+                if (guestCount == 0 || ttl == null) continue;
+                if (getCount(prefix + memberId) < guestCount) {
+                    redisTemplate.opsForValue().set(prefix + memberId, String.valueOf(guestCount), Duration.ofSeconds(ttl));
+                }
+                redisTemplate.delete(from);
+            } catch (Exception e) {
+                log.warn("비회원 카운터 이전 실패 ({}): {}", from, e.getMessage());
+            }
+        }
+    }
+
     private void moveCounters(String fromSuffix, List<String> toSuffixes) {
         if (toSuffixes.isEmpty()) return;
-        for (String prefix : List.of(FAIL_KEY_PREFIX, QUOTA_KEY_PREFIX, UNBILLED_KEY_PREFIX, TRIP_CHAT_ABUSE_KEY_PREFIX)) {
+        for (String prefix : List.of(FAIL_KEY_PREFIX, UNBILLED_KEY_PREFIX, TRIP_CHAT_ABUSE_KEY_PREFIX)) {
             String from = prefix + fromSuffix;
             try {
                 String value = redisTemplate.opsForValue().get(from);
@@ -258,23 +264,32 @@ public class GenerationPolicyService {
         }
     }
 
-    /** Redis 장애 시 배지가 UI를 500으로 깨지 않게 기본값을 돌려준다(fail-open). */
-    public GenerationQuotaResponse getStatus(Long userId) {
+    /**
+     * Redis 장애 시 배지가 UI를 500으로 깨지 않게 기본값을 돌려준다(fail-open).
+     * 비회원 남은 횟수는 진행 중 예약을 뺀 값이라 동시에 연 두 탭이 같은 횟수를 보지 않는다.
+     */
+    public GenerationQuotaResponse getStatus(Long userId, boolean guest) {
         try {
-            long used = getCount(QUOTA_KEY_PREFIX + userId);
-            OffsetDateTime resetAt = ttlToInstant(getTtlSeconds(QUOTA_KEY_PREFIX + userId));
-
             OffsetDateTime blockedUntil = null;
             if (getCount(FAIL_KEY_PREFIX + userId) >= MAX_FAILURES) {
                 blockedUntil = ttlToInstant(getTtlSeconds(FAIL_KEY_PREFIX + userId));
             }
             long unbilled = getCount(UNBILLED_KEY_PREFIX + userId);
             OffsetDateTime unbilledResetAt = ttlToInstant(getTtlSeconds(UNBILLED_KEY_PREFIX + userId));
-            return new GenerationQuotaResponse((int) used, MAX_QUOTA, resetAt, blockedUntil,
-                    (int) unbilled, MAX_UNBILLED, unbilledResetAt);
+            long wait = admission.secondsUntilNextAllowed(userId);
+            OffsetDateTime nextAllowedAt = wait > 0 ? OffsetDateTime.now().plusSeconds(wait) : null;
+            if (!guest) {
+                return GenerationQuotaResponse.member(blockedUntil, (int) unbilled, MAX_UNBILLED, unbilledResetAt,
+                        nextAllowedAt);
+            }
+            GenerationAdmission.GuestUsage usage = admission.guestUsage(userId);
+            return GenerationQuotaResponse.guest(usage.used(), usage.limit(), usage.remaining(), blockedUntil,
+                    (int) unbilled, MAX_UNBILLED, unbilledResetAt, nextAllowedAt);
         } catch (Exception e) {
             log.warn("getStatus 조회 실패 — 기본값 반환(fail-open, user {}): {}", userId, e.getMessage());
-            return new GenerationQuotaResponse(0, MAX_QUOTA, null, null, 0, MAX_UNBILLED, null);
+            return guest ? GenerationQuotaResponse.guest(0, admission.guestLimit(), admission.guestLimit(), null, 0,
+                    MAX_UNBILLED, null, null)
+                    : GenerationQuotaResponse.member(null, 0, MAX_UNBILLED, null, null);
         }
     }
 
@@ -310,8 +325,4 @@ public class GenerationPolicyService {
                 + "시간 후 다시 만들 수 있어요.";
     }
 
-    private String quotaMessage(Long ttlSeconds) {
-        long days = ttlSeconds != null ? (ttlSeconds + 86399) / 86400 : 30;
-        return "30일 생성 한도(" + MAX_QUOTA + "회)를 모두 사용했어요. 약 " + days + "일 후 다시 생성할 수 있어요.";
-    }
 }

@@ -17,7 +17,7 @@ import java.util.List;
  */
 @Component
 @Primary
-@Profile("eval")
+@Profile({"eval", "llm-replay"})
 @ConditionalOnProperty(name = "eval.offline-embeddings", havingValue = "true")
 class OfflineEmbeddings implements EmbeddingService {
 
