@@ -1,7 +1,9 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
+import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
+import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -16,13 +18,18 @@ import java.util.stream.Collectors;
 @Component
 public class PlanningCountries {
 
+    private static final int DICTIONARY_MATCHES = 8;
+
     private final List<String> enabled;
     private final Destinations destinations;
+    private final DestinationCatalog catalog;
 
+    /** @param catalog 여행지 사전. null이면 목록에 없는 이름을 국내로 본다 */
     public PlanningCountries(@Value("${planning.enabled-countries:KR,JP}") List<String> enabled,
-                             Destinations destinations) {
+                             Destinations destinations, DestinationCatalog catalog) {
         this.enabled = enabled.stream().map(String::trim).filter(c -> !c.isEmpty()).toList();
         this.destinations = destinations;
+        this.catalog = catalog;
     }
 
     /** 국가를 모르면(enrich 실패로 legacy 경로) 막지 않는다. */
@@ -38,7 +45,7 @@ public class PlanningCountries {
         return subject + " 아직 준비 중이에요. 지금은 " + names + " 여행지로 일정을 만들 수 있어요.";
     }
 
-    /** 여행지 이름의 나라. 해외 목록에 없으면 국내로 보고, 이름이 없으면 null이다. */
+    /** 여행지 이름의 나라. 해외 목록·여행지 사전에 없으면 국내로 보고, 이름이 없으면 null이다. */
     public String countryOf(String destination) {
         return countryOf(destination, List.of());
     }
@@ -52,7 +59,17 @@ public class PlanningCountries {
         return destinations.resolve(destination).map(Destination::country)
                 .or(() -> visitAreas.stream().map(a -> destinations.resolveArea(a, null)).flatMap(Optional::stream)
                         .map(Destination::country).findFirst())
+                .or(() -> DomesticCities.find(destination).map(Destination::country))
+                .or(() -> dictionaryCountry(destination))
                 .orElse("KR");
+    }
+
+    /** 사전에 같은 이름이 나라 여럿에 있으면 국내를 먼저 본다. 국내 마을이 다른 나라로 판정되면 해외 질문이 나온다. */
+    private Optional<String> dictionaryCountry(String destination) {
+        if (catalog == null) return Optional.empty();
+        List<DestinationCatalog.Entry> found = catalog.matches(destination, null, DICTIONARY_MATCHES);
+        if (found.stream().anyMatch(e -> "KR".equals(e.country()))) return Optional.of("KR");
+        return found.stream().findFirst().map(DestinationCatalog.Entry::country);
     }
 
     /**

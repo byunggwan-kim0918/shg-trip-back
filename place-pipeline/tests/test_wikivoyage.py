@@ -5,7 +5,7 @@ from test_candidates import OTARU, con, ov  # noqa: F401
 
 EN = """{{geo|43.19|141.0}}
 == See ==
-* {{see | name=[[Otaru Canal]] | alt=小樽運河 | lat=43.1990 | long=141.0020 | wikidata=Q1 | content=Old canal.}}
+* {{see | name=[[Otaru Canal]] | alt=小樽運河 | lat=43.1990 | long=141.0020 | wikidata=Q1 | hours=24 hours | content=Old canal.}}
 == Eat ==
 * {{listing | type=eat | name=Kanehachi | lat= | long= | content={{JPY|500}} sushi, ''cheap'' }}
 * {{sleep | name=Hotel Otaru | lat=43.19 | long=141.0}}
@@ -23,7 +23,8 @@ def test_listing_kind_comes_from_template_then_type_then_section():
     assert en["Kanehachi"][5] == "eat" and en["Kanehachi"][8] is None
     assert en["Kanehachi"][13] > 0
     assert en["Hotel Otaru"][5] == "sleep"
-    assert en["Otaru Canal"][15:] == (43.19, 141.0)
+    assert en["Otaru Canal"][15:17] == (43.19, 141.0)
+    assert en["Otaru Canal"][17] == "24 hours" and en["Kanehachi"][18] is None
     ja = {r[6]: r for r in wikivoyage.listings(JA, "ja", "小樽", 2, kinds)}
     assert ja["小樽かね八"][5] == "eat" and ja["札幌"][5] == "other"
 
@@ -36,9 +37,10 @@ def test_listed_places_count_as_known_to_travelers(con):
        coord=(43.1976, 141.0035))
     con.execute("""CREATE TABLE wv (wiki VARCHAR, page_id BIGINT, page_title VARCHAR, section VARCHAR, template VARCHAR,
                    kind VARCHAR, name VARCHAR, alt VARCHAR, lat DOUBLE, lon DOUBLE, wikidata VARCHAR, wikipedia VARCHAR,
-                   url VARCHAR, description_chars INTEGER, lastedit VARCHAR, page_lat DOUBLE, page_lon DOUBLE)""")
+                   url VARCHAR, description_chars INTEGER, lastedit VARCHAR, page_lat DOUBLE, page_lon DOUBLE,
+                   hours VARCHAR, price VARCHAR)""")
     kinds = wikivoyage.load_kinds()
-    con.executemany("INSERT INTO wv VALUES (" + ", ".join(["?"] * 17) + ")",
+    con.executemany("INSERT INTO wv VALUES (" + ", ".join(["?"] * 19) + ")",
                     wikivoyage.listings(EN, "en", "Otaru", 1, kinds) + wikivoyage.listings(JA, "ja", "小樽", 2, kinds))
     candidates.build(con, "ov", "2026-11-18.0", None, None)
     evidence.build(con, "candidates", None)

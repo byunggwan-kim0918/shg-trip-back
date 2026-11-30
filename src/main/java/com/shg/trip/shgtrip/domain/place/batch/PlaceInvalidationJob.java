@@ -23,7 +23,8 @@ import java.util.List;
 /**
  * 원문이 바뀐 장소의 파생 데이터를 입력 지문으로 다시 만들 대상으로 돌린다. 적재기(업서트)는 원문만 쓰고 이 판정을 하지 않는다.
  * <ul>
- *   <li>보강 입력(이름·카테고리·지역·국가)이 바뀌면 보강 결과와 임베딩을 비우고, 다른 곳이 됐을 수 있어 같은 장소 묶음을 푼다.</li>
+ *   <li>보강 입력(이름·카테고리·지역·국가)이 바뀌면 보강 결과와 임베딩을 비우고, 다른 곳이 됐을 수 있어 같은 장소 묶음을 푼다.
+ *   웹에서 확인한 페이지·사실도 다시 확인할 때까지 거둔다.</li>
  *   <li>임베딩 텍스트가 바뀌면 임베딩만 비운다.</li>
  *   <li>장소 사실 입력이 바뀌면 사실을 지운다. 다른 곳의 휴무 요일·방문 가치가 남는 것보다 없는 편이 낫다.
  *   빈 행은 scripts/eval/place-facts.py를 손으로 돌려 운영에 복사할 때까지 사실 없이 생성된다.</li>
@@ -43,6 +44,8 @@ public class PlaceInvalidationJob {
     /** 보강이 채우는 속성 키. TourAPI 공식 원문(official)은 원문 데이터라 남긴다. */
     private static final String ENRICHED_ATTRIBUTE_KEYS =
             "ARRAY['ingredients', 'venue', 'subType', 'visitStyle', 'hikeLevel', 'lodgingType', 'breakfast']";
+    /** 웹 수집 반영(PlaceWebFactJob)이 쓴 영업시간 출처. 관광공사 원문(official)은 원문 데이터라 남긴다. */
+    private static final String WEB_SOURCES = "'site', 'tourism', 'listing'";
 
     private final JdbcTemplate jdbcTemplate;
     private final NamedParameterJdbcTemplate namedJdbc;
@@ -155,10 +158,27 @@ public class PlaceInvalidationJob {
                         place_role = NULL, cuisine = NULL, attributes = attributes - %s,
                         tags = '{}', description = NULL, recommended_time_slots = NULL,
                         recommended_duration_minutes = NULL, admission_fee = NULL, admission_fee_local = NULL,
-                        admission_currency = NULL, traveler_fame = NULL, description_rewrite_attempts = 0,
-                        embedding = NULL, embedding_text_fp = NULL, updated_at = now()
+                        admission_currency = NULL, admission_fee_source = NULL, traveler_fame = NULL,
+                        description_rewrite_attempts = 0, embedding = NULL, embedding_text_fp = NULL,
+                        opening_hours = CASE WHEN opening_hours_source IN (%s) THEN NULL ELSE opening_hours END,
+                        opening_hours_source = CASE WHEN opening_hours_source IN (%s) THEN NULL
+                                                    ELSE opening_hours_source END,
+                        website_url = NULL, phone = NULL, updated_at = now()
                     WHERE id IN (:ids)
-                    """.formatted(ENRICHED_ATTRIBUTE_KEYS), ids);
+                    """.formatted(ENRICHED_ATTRIBUTE_KEYS, WEB_SOURCES, WEB_SOURCES), ids);
+            // 웹에서 이 장소로 확인한 페이지와 사실은 옛 이름·분류의 장소 것이라 다시 확인할 때까지 쓰지 않는다.
+            namedJdbc.update("UPDATE place_fact_claims SET superseded_at = now() "
+                    + "WHERE place_id IN (:ids) AND superseded_at IS NULL", ids);
+            namedJdbc.update("UPDATE place_web_sources SET status = 'CANDIDATE', match_score = NULL "
+                    + "WHERE place_id IN (:ids)", ids);
+            namedJdbc.update("UPDATE place_web_status SET state = 'CHANGED', next_attempt_at = now(), attempts = 0, "
+                    + "updated_at = now() WHERE place_id IN (:ids)", ids);
+            namedJdbc.update("""
+                    UPDATE places p SET image_url = NULL, image_credit = NULL, image_license = NULL, image_source_url = NULL
+                    WHERE p.id IN (:ids) AND p.image_wikidata_id IS NULL
+                      AND EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = p.id AND i.url = p.image_url)
+                    """, ids);
+            namedJdbc.update("DELETE FROM place_images WHERE place_id IN (:ids)", ids);
             unmerged = namedJdbc.update("""
                     UPDATE places SET merged_into_id = NULL, merge_relation = NULL
                     WHERE merged_into_id IS NOT NULL AND (id IN (:ids) OR merged_into_id IN (:ids))

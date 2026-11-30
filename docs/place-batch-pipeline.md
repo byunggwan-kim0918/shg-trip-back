@@ -45,6 +45,11 @@ Step Functions (월 1회)
   [0] DestinationCatalogSync.run()  (batch.destinations.enabled, 기본 true, 외부 호출 없음)
         destinations.json·국내 12개 도시를 destinations에 ACTIVE로 맞추고, batch.destinations.candidates-file을 주면
         place-pipeline이 만든 GeoNames 후보를 없는 것만 CANDIDATE로 넣는다
+        (python -m pipeline.cli destinations --geonames build/geonames/KR.txt build/geonames/JP.txt, 한·일 약 12.6만 곳)
+        → 생성은 목록 밖 시·군·마을을 TownResolver로 잇는다: 사전 이름(영어·한국어·현지어 별칭) → 주소의 행정 이름(가평군·倉敷市)이
+          든 장소가 모인 곳을 중심으로 삼고(사전 좌표와 30km 안, 없으면 주소만으로), 반경 안 장소의 지역 값(Gangwon·JP:adm1:31)을
+          검색 지역에 더한다. 반경 안에 역할이 정해진 장소가 모자라면 준비 전 여행지로 알리고 requested_count를 올린다
+        → 확인: --eval.mode=towns --eval.towns=scripts/eval/towns-kr.json(LLM 호출 없음)
   [0] PlaceInvalidationJob.adopt(): 보강·임베딩·장소 사실 입력 지문이 빈 행을 지금 값으로 채운다
   [1/4] FoursquareSeeder.seed()
         S3FoursquareCsvReader(prod) / 로컬 FoursquareCsvReader(local)
@@ -69,13 +74,32 @@ Step Functions (월 1회)
         → PlaceSeedingHistory에 시작/완료/실패 이력 기록
   [1/4-보완] TourApiSeeder.seed()  (batch.tourapi.enabled=true일 때만)
         한국관광공사 TourAPI areaBasedList2 (12 관광지, 14 문화시설, 39 음식점, 32 숙박)
-        → 대상: 광역시·제주는 areaCode, 도 안의 도시는 areaCode-sigunguCode (설정 토큰 형식)
+        → 대상: 광역시·제주는 areaCode, 도 안의 도시는 areaCode-sigunguCode (설정 토큰 형식).
+          도 전체 토큰(7 울산·8 세종·31~38 도)은 도 이름 지역(Gyeonggi·Jeonnam…)으로 받고 도시 단위로 받는 시군구는 뺀다.
+          법정동 코드는 세종 36110, 광주·전남 12(통합)라 전남은 12에서 광주 5개 구·여수를 뺀다. 같은 콘텐츠 id는 다시 넣지 않는다
         → 조회는 법정동 코드(lDongRegnCd·lDongSignguCd)로 변환해서 한다 — 지역코드 조회는
           areacode가 빈 신규 레코드를 놓친다(제주 관광지 162 vs 557건). 광주만 지역코드 유지
         → 쇼핑(38)은 신분류 SH01 백화점·SH02 몰·SH05 상가·SH06 시장만, 레포츠(28)는 골프 제외
           (수원 31-13, 강릉 32-1, 경주 35-2, 전주 37-12, 여수 38-13) — 기본값이 12개 도시 전부
         → 대상×타입당 최대 1000건, name+region 중복 스킵, source='tourapi', 대표이미지(firstimage) 저장
         → 필요 env: BATCH_TOURAPI_ENABLED=true, TOUR_API_SERVICE_KEY(data.go.kr, URL 인코딩된 키)
+        → 호출은 모두 TourApiClient 한 곳: 기능별 하루 사용량을 api_call_usage(provider=tourapi:<기능>, day KST)에 남겨 실행이
+          나뉘어도 같은 날 합계로 센다. 한도는 batch.tourapi.raised-until(2026-12-31)까지 raised-daily-limit(100,000), 뒤로는
+          daily-limit(1,000)이고 reserve-ratio(5%)를 남긴다. 초당 max-calls-per-second(5)로 모든 스레드가 나눠 쓰고, 429·5xx는
+          Retry-After·지수 대기로 4번까지 다시 부른다. api_call_usage에는 실제로 보낸 요청(calls, 재시도 포함)·성공(ok_calls)·
+          실패(failed_calls)를 따로 남기고, 공급처의 한도 초과 응답(LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR, 코드 22)은
+          exhausted_at에 시각만 적는다. 그 기능만 그날 멈추고 다른 기능은 계속 부르며, 남은 일은 다음 실행이 잇는다.
+          공급처의 기능별 실제 한도가 내부 한도(증량 10만)보다 작아도 요청 수가 부풀려지지 않는다
+  [1/4-변경] TourApiSyncJob.run()  (batch.tourapi.sync.enabled)
+        areaBasedSyncList2를 batch_cursors의 마지막 수정 시각부터 읽어 바뀐 콘텐츠의 tourapi_*_at을 비운다(같은 실행의 상세 조회가
+        다시 채운다). 숨김(showflag=0)은 끄지 않고 listing_status 사실로만 남긴다
+  [1/4-공식] TourApiDetailJob.run()  (batch.tourapi.detail.enabled)
+        detailIntro2(영업시간·휴무·이용 요금·주차·예약·문의) → detailCommon2(전화·홈페이지·개요·대표 사진) → detailImage2(추가 사진)
+        → 이름·좌표로 콘텐츠 id 연결(match-all이면 전 지역). 대상 순서는 일정 참조 → 최근 후보 → 인기도, 기능마다 남은 한도까지
+        → 값은 place_fact_claims(source_kind TOURISM, source_ref tourapi:<id>, method dataset)에 두고 사진은 공공누리 1·3유형만 SERVE
+        → 같은 정보를 웹 검색·Haiku로 다시 묻지 않는다(관광공사 홈페이지·전화가 있으면 수집기가 그 주소부터 본다)
+  [1/4-행사] TourApiEventJob.run()  (batch.tourapi.events.enabled)
+        searchFestival2 → place_events. 장소는 개최지(eventplace)가 DB 장소 이름과 맞을 때만 잇는다(주소의 짧은 지명으로 잇지 않는다)
   [1/4-관문] GatewaySeeder.seed()  (batch.gateways.enabled, 기본 true)
         destinations.json gateways(국제선 공항)를 그 여행지 장소로 넣는다(source='gateway', place_role TRANSIT)
         → 관문 공항은 대개 여행지 반경 밖(나리타 57km, 간사이 38km, 푸둥 33km)이라 FSQ 추출에 들어오지 않는다
@@ -151,6 +175,9 @@ Step Functions (월 1회)
         아이콘)는 쓰지 않고, 그사이 사진이 채워진 행은 덮지 않는다. 실패 요청이나 파일 서버가 아닌 썸네일이 20%를 넘으면
         단계 실패. 역할 기록 뒤라 비방문 장소에는 붙지 않는다.
         일정 표지는 사진 있는 스텝이 없으면 일정 지역에서 사진이 있는 가장 유명한 관광지를 쓴다(ItinerarySaveHelper).
+  [2/4-웹 사실] PlaceWebFactJob.run()  (batch.web-facts.enabled, 기본 true, 외부 호출 없음)
+        출처별 사실(place_fact_claims) → opening_hours(+출처 site·tourism·listing)·입장료(+admission_fee_source)·website_url·phone,
+        사진 없는 장소에 SERVE 사진 후보. 관광공사 원문 영업시간은 장소 공식 사이트만 덮고, 출처 사실이 거둬지면 웹에서 쓴 값을 지운다
   [3/4] BatchEnrichScheduler.enrich()  (batch.enrich.enabled=true일 때만)
         ※ 환경 규약: 운영(AWS)은 상시 ON(terraform/ecs.tf batch task에
           BATCH_ENRICH_ENABLED=true 고정) → 임베딩 전 항상 보강. 로컬은 기본값 false →
@@ -213,7 +240,7 @@ Step Functions (월 1회)
           Wikidata 언어판이 없는 곳(국내 숲길·노포, 해외 식당·야시장)의 유명도 대용이고, PlaceProminence가 언어판 수로 바꿔
           유명도 점수에 쓴다(일정의 유명·한적 성향 FameMix가 그 점수로 채우는 순서를 정한다). 국내 식당 설명은 지금처럼
           Wikidata에 잡힌 곳만 받는다
-        → 결과는 보강 컬럼만 쓴다(writeEnrichment). 엔티티째 저장하면 제출~결과 사이(최대 하루)에 바뀐 컬럼을
+        → 결과는 보강 컬럼만 쓴다(writeEnrichment). 웹에서 확인한 입장료(admission_fee_source가 있는 행)는 모델 추정으로 덮지 않는다. 엔티티째 저장하면 제출~결과 사이(최대 하루)에 바뀐 컬럼을
           그때 읽은 값으로 되돌린다. 이미 보강된 행과 요청 뒤 이름·카테고리·지역·국가가 바뀐 행에는 쓰지 않는다(쓰기 0건은
           실패가 아니라 건너뜀). custom_id는 place_{id}_{보강 입력 지문}이라 재반영도 입력이 바뀐 장소에는 쓰지 않는다
         → 관광지 응답은 허용 시간대만 받고, 태그는 "#"·빈 값·중복을 떼고 10개(20자)까지 받는다. 태그·설명·역할이 모두 비면

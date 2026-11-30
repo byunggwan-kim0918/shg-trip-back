@@ -61,8 +61,9 @@ def parse(dump_path, out_path, wiki, log=print):
     con = duckdb.connect()
     con.execute("""CREATE TABLE l (wiki VARCHAR, page_id BIGINT, page_title VARCHAR, section VARCHAR, template VARCHAR,
                    kind VARCHAR, name VARCHAR, alt VARCHAR, lat DOUBLE, lon DOUBLE, wikidata VARCHAR, wikipedia VARCHAR,
-                   url VARCHAR, description_chars INTEGER, lastedit VARCHAR, page_lat DOUBLE, page_lon DOUBLE)""")
-    con.executemany("INSERT INTO l VALUES (" + ", ".join(["?"] * 17) + ")", rows)
+                   url VARCHAR, description_chars INTEGER, lastedit VARCHAR, page_lat DOUBLE, page_lon DOUBLE,
+                   hours VARCHAR, price VARCHAR)""")
+    con.executemany("INSERT INTO l VALUES (" + ", ".join(["?"] * 19) + ")", rows)
     con.execute(f"COPY l TO '{_literal(out_path)}' (FORMAT parquet, COMPRESSION zstd)")
     manifest = {
         "source": f"{wiki}wikivoyage", "license": LICENSE, "terms_url": "https://foundation.wikimedia.org/wiki/Terms_of_Use",
@@ -123,7 +124,8 @@ def listings(text, wiki, title, page_id, kinds):
                     qid if _QID.match(qid) else None, _clean(params.get("wikipedia")) or None,
                     (params.get("url") or "").strip() or None, len((params.get("content") or params.get("description")
                                                                     or "").strip()),
-                    (params.get("lastedit") or "").strip() or None, page_lat, page_lon))
+                    (params.get("lastedit") or "").strip() or None, page_lat, page_lon,
+                    _clean(params.get("hours")) or None, _clean(params.get("price")) or None))
     return out
 
 

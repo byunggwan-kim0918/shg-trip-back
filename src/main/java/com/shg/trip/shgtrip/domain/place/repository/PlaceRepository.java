@@ -196,6 +196,13 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
     );
 
 
+    /** 보여 줄 사진 [url, credit, license, page_url]. 순서는 웹 사실 배치({@code PlaceWebFactJob})가 정한다. */
+    @Query(value = """
+            SELECT url, credit, license, page_url FROM place_images
+            WHERE place_id = :placeId AND display_rank IS NOT NULL ORDER BY display_rank
+            """, nativeQuery = true)
+    List<Object[]> findShownImages(@Param("placeId") Long placeId);
+
     boolean existsBySourceAndRegionAndName(String source, String region, String name);
 
     /** 여행지 장소 가운데 주소에 이 낱말이 든 장소 수. 배로만 가는 섬 토큰이 지역 이름인지 가릴 때 쓴다. */
@@ -453,7 +460,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
      * 배열은 chr(31)로 이은 문자열로 받고, name_ko는 비어 있을 때만 채운다(Wikidata 라벨·보정표 우선).
      * 주재료는 옛 태그·설명을 보고 받은 답이라 지운다.
      * 이미 보강된 행과 요청 뒤 이름·카테고리·지역·국가가 바뀐 행은 쓰지 않는다. 쓰면 옛 결과가 새 입력의 지문을 달고 남아
-     * 무효화 작업이 다시 잡지 못한다.
+     * 무효화 작업이 다시 잡지 못한다. 웹에서 확인한 입장료(admission_fee_source)는 모델 추정으로 덮지 않는다.
      *
      * @return 바뀐 행 수(그사이 보강됐거나 입력이 바뀌었으면 0)
      */
@@ -465,9 +472,11 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                 description = CAST(:description AS text),
                 recommended_time_slots = string_to_array(CAST(:slots AS text), chr(31)),
                 recommended_duration_minutes = CAST(:duration AS integer),
-                admission_fee = CAST(:fee AS integer),
-                admission_fee_local = CAST(:feeLocal AS integer),
-                admission_currency = CAST(:currency AS varchar),
+                admission_fee = CASE WHEN admission_fee_source IS NULL THEN CAST(:fee AS integer) ELSE admission_fee END,
+                admission_fee_local = CASE WHEN admission_fee_source IS NULL THEN CAST(:feeLocal AS integer)
+                                           ELSE admission_fee_local END,
+                admission_currency = CASE WHEN admission_fee_source IS NULL THEN CAST(:currency AS varchar)
+                                          ELSE admission_currency END,
                 place_role = CAST(:role AS varchar),
                 cuisine = CAST(:cuisine AS varchar),
                 name_ko = COALESCE(name_ko, CAST(:nameKo AS varchar)),
@@ -491,6 +500,8 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                @Param("enrichedAt") OffsetDateTime enrichedAt, @Param("inputFp") String inputFp,
                                @Param("name") String name, @Param("category") String category,
                                @Param("region") String region, @Param("country") String country);
+
+    boolean existsByTourapiContentId(String tourapiContentId);
 
     String ARRAY_SEPARATOR = "\u001f";
 
@@ -949,11 +960,15 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
             """, nativeQuery = true)
     List<Object[]> findOfficialFeeTexts(@Param("afterId") long afterId, @Param("limit") int limit);
 
-    /** @return 바뀐 행 수(같은 금액이면 0) */
+    /**
+     * 웹에서 확인한 입장료(admission_fee_source가 있는 행)는 PlaceWebFactJob이 관광공사 원문과 견줘 정하므로 덮지 않는다.
+     *
+     * @return 바뀐 행 수(같은 금액이면 0)
+     */
     @Modifying
     @Transactional
-    @Query(value = "UPDATE places SET admission_fee = :fee, updated_at = now() WHERE id = :id AND admission_fee IS DISTINCT FROM :fee",
-            nativeQuery = true)
+    @Query(value = "UPDATE places SET admission_fee = :fee, updated_at = now() WHERE id = :id "
+            + "AND admission_fee IS DISTINCT FROM :fee AND admission_fee_source IS NULL", nativeQuery = true)
     int writeOfficialFee(@Param("id") long id, @Param("fee") int fee);
 
     /**

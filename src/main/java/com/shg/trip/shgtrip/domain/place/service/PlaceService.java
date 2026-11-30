@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import org.springframework.transaction.annotation.Transactional;
 
 @Slf4j
@@ -33,7 +34,11 @@ public class PlaceService {
     public PlaceResponse getPlace(Long placeId) {
         Place place = placeRepository.findById(placeId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.PLACE_NOT_FOUND));
-        return PlaceResponse.from(place);
+        List<PlaceResponse.Image> images = placeRepository.findShownImages(placeId).stream()
+                .filter(row -> !Objects.equals(row[0], place.getImageUrl()))
+                .map(row -> new PlaceResponse.Image((String) row[0], (String) row[1], (String) row[2], (String) row[3]))
+                .toList();
+        return PlaceResponse.from(place).withImages(images);
     }
 
     public Page<PlaceResponse> searchPlaces(String keyword, Pageable pageable) {

@@ -204,6 +204,53 @@ public class PlaceCatalog implements AutoCloseable {
         return result;
     }
 
+    /** 좌표 상자 안 카탈로그 행의 지역 값. 목록 밖 여행지 장소를 광역 지역 값으로 찾을 때 쓴다. 조회가 실패하면 비어 있다. */
+    public List<String> regionsInBox(double lat, double lng, double dLat, double dLng) {
+        if (connection == null) return List.of();
+        String sql = "SELECT DISTINCT region FROM catalog WHERE region IS NOT NULL"
+                + " AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?";
+        List<String> out = new ArrayList<>();
+        try (DuckDBConnection c = (DuckDBConnection) connection.duplicate(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setDouble(1, lat - dLat);
+            ps.setDouble(2, lat + dLat);
+            ps.setDouble(3, lng - dLng);
+            ps.setDouble(4, lng + dLng);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(rs.getString(1));
+            }
+        } catch (SQLException e) {
+            log.warn("장소 카탈로그 지역 조회 실패: {}", e.getMessage());
+            return List.of();
+        }
+        return out;
+    }
+
+    /**
+     * 주소에 낱말 하나라도 든 행의 [주소, 위도, 경도]. 목록 밖 마을의 위치를 주소로 잡을 때 쓴다. 조회가 실패하면 비어 있다.
+     *
+     * @param box [최소 위도, 최대 위도, 최소 경도, 최대 경도]. null이면 나라 전체다
+     */
+    public List<Object[]> addressesContaining(String country, Collection<String> words, double[] box, int limit) {
+        if (connection == null || words.isEmpty()) return List.of();
+        String sql = "SELECT address, latitude, longitude FROM catalog WHERE country = ? AND latitude IS NOT NULL"
+                + (box == null ? "" : " AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?") + " AND ("
+                + String.join(" OR ", Collections.nCopies(words.size(), "contains(address, ?)")) + ") LIMIT " + limit;
+        List<Object[]> out = new ArrayList<>();
+        try (DuckDBConnection c = (DuckDBConnection) connection.duplicate(); PreparedStatement ps = c.prepareStatement(sql)) {
+            int i = 1;
+            ps.setString(i++, country);
+            if (box != null) for (double v : box) ps.setDouble(i++, v);
+            for (String w : words) ps.setString(i++, w);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(new Object[]{rs.getString(1), rs.getDouble(2), rs.getDouble(3)});
+            }
+        } catch (SQLException e) {
+            log.warn("장소 카탈로그 주소 조회 실패: {}", e.getMessage());
+            return List.of();
+        }
+        return out;
+    }
+
     /** DB에 새로 넣을 행의 임베딩(halfvec 문자열). 없거나 못 읽으면 null이고, 그 행은 임베딩 배치가 채운다. */
     public String embeddingOf(CatalogPlace c) {
         if (connection == null) return null;

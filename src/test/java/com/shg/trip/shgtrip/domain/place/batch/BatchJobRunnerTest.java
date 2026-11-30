@@ -93,6 +93,17 @@ class BatchJobRunnerTest {
     }
 
     @Test
+    @DisplayName("임베딩을 끄면 보강 전 단계만 돌고 임베딩은 만들지 않는다")
+    void run_embeddingOffSkipsEmbedding() throws Exception {
+        ReflectionTestUtils.setField(batchJobRunner, "embeddingEnabled", false);
+
+        batchJobRunner.run();
+
+        verify(foursquareSeeder).seed();
+        verify(embeddingBatchJob, org.mockito.Mockito.never()).execute();
+    }
+
+    @Test
     @DisplayName("일정이 참조하는 장소가 사라지면 그 확인 단계가 실패한다")
     void run_lostReferencedPlaceFails() throws Exception {
         when(placeReferenceGuard.compare(org.mockito.ArgumentMatchers.any())).thenReturn(

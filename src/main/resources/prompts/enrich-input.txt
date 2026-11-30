@@ -21,6 +21,8 @@
 - country는 반드시 ISO 3166-1 alpha-2 코드로 반환합니다 (예: KR, JP, US, TH, VN, FR, IT, ES, DE, GB, AU, CN, TW).
 - regions는 DB 장소 데이터 매칭용 영어 이름으로 반환합니다.
   - 한국 도시: Seoul, Busan, Jeju, Incheon, Daegu, Daejeon, Gwangju, Suwon, Gangneung, Gyeongju, Jeonju, Yeosu
+  - 위 목록에 없는 국내 시·군은 시·군 단위 없이 한국어 이름으로 씁니다: 속초, 통영, 정선, 가평
+  - 도 단위로만 말하면(강원도 여행) 그 도에서 여행자가 많이 가는 시·군 2~3곳을 한국어 이름으로 넣습니다
   - 해외 여행지(괄호 안은 한국어 이름과 관문, 관문이 없으면 상위 여행지). 이 목록에 있으면 목록의 영어 이름을 그대로 씁니다:
 {overseasDestinations}
   - 목록에 없는 해외 도시: 해당 국가 공식 영어 표기 도시명 사용

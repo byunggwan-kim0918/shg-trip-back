@@ -30,17 +30,17 @@ class PlaceMatcherTest {
 
     private static PlaceResponse place(long id, String name, String address, String category) {
         return new PlaceResponse(id, name, address, null, null, category, null, null, null, null, null, null, null, null,
-                null, null, null, false);
+                null, null, null, false, null, null);
     }
 
     private static PlaceResponse inRegion(long id, String name, String address, String region, String category) {
         return new PlaceResponse(id, name, address, null, null, category, null, null, null, null, null, region, null,
-                null, null, null, null, false);
+                null, null, null, null, false, null, null);
     }
 
     private static PlaceResponse overseas(long id, String name, String nameKo, String region, String category) {
         return new PlaceResponse(id, name, "東京都", null, null, category, null, null, null, null, null, region, null,
-                nameKo, null, null, null, false);
+                nameKo, null, null, null, false, null, null);
     }
 
     @Test

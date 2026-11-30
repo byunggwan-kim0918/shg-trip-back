@@ -22,7 +22,7 @@ import sys
 import duckdb
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from pipeline import budget_policy, candidates, names, readings, wikidata  # noqa: E402
+from pipeline import budget_policy, candidates, geonames, names, readings, wikidata  # noqa: E402
 from bench import replay_places  # noqa: E402
 
 CONTAINER = "shg-budget-replay"
@@ -88,13 +88,24 @@ def core(budget_db, country_db, policy, database, work):
                            "|| count(name_ko) FROM places")
 
 
-def _catalog_rows(con):
-    con.execute("""
+def _catalog_rows(con, national=False):
+    """여행지 모드는 여행지 반경 안 행만, 전국 모드는 기준 선별에 담긴 모든 행."""
+    scope = "" if national else "JOIN budget_destinations USING (source, source_id)"
+    con.execute(f"""
         CREATE OR REPLACE TEMP TABLE catalog_rows AS
-        SELECT b.source, b.source_id FROM base b JOIN budget_destinations USING (source, source_id)
+        SELECT b.source, b.source_id FROM base b {scope}
         WHERE b.kept AND (b.source, b.source_id) NOT IN (SELECT source, source_id FROM mislocated_jp)
     """)
     return "catalog_rows"
+
+
+def _catalog_admin1(con, rows, geonames_dumps):
+    """행마다 광역(도도부현). 여행지 반경 밖 행의 지역 키가 된다."""
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE catalog_points AS
+                    SELECT r.source || ':' || r.source_id AS rid, '{COUNTRY}' AS country, b.lat, b.lon
+                    FROM {rows} r JOIN base b USING (source, source_id)""")
+    geonames.admin1_regions(con, "catalog_points", geonames_dumps, "catalog_admin1")
+    return "catalog_admin1"
 
 
 def kana(budget_db, country_db):
@@ -128,9 +139,14 @@ def kana(budget_db, country_db):
     return {"items": len(qids), "asked": len(todo), "found": len(found), "total_kana": len(previous)}
 
 
-def catalog(budget_db, country_db, out_dir):
+def catalog(budget_db, country_db, out_dir, national=False, geonames_dumps=()):
+    """national이면 여행지 반경 밖 행도 담는다. 그 행의 region은 광역 키(JP:adm1:02)라 활성 여행지 검색에 섞이지 않고,
+    그 지역 여행지를 활성화한 뒤 다시 만들면 여행지 이름으로 바뀐다."""
+    if national and not geonames_dumps:
+        raise SystemExit("전국 카탈로그는 광역 판정용 GeoNames 덤프가 필요하다")
     con = _connect(budget_db, country_db)
-    rows = _catalog_rows(con)
+    rows = _catalog_rows(con, national)
+    admin1 = _catalog_admin1(con, rows, geonames_dumps) if national else None
     links = _links(con)
     rd = _readings(con, rows, links)
     # 합쳐진 원천 행은 카탈로그에 없어 그 현지어 이름으로는 대표 행을 찾지 못한다(PlaceCatalog.findByExactKey가 별칭으로 본다).
@@ -143,6 +159,11 @@ def catalog(budget_db, country_db, out_dir):
         JOIN jp.candidates_all c ON c.source = m.source AND c.source_id = m.source_id
         WHERE r.is_representative AND r.status = 'merged' GROUP BY 1, 2
     """)
+    region = "coalesce(d.region, a.admin1_key)" if national else "d.region"
+    admin1_name = "a.admin1_name" if national else "NULL::VARCHAR"
+    destination_join = (f"LEFT JOIN budget_destinations d USING (source, source_id) "
+                        f"LEFT JOIN {admin1} a ON a.rid = b.source || ':' || b.source_id" if national
+                        else "JOIN budget_destinations d USING (source, source_id)")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{COUNTRY.lower()}.parquet")
     con.execute(f"""
@@ -151,7 +172,8 @@ def catalog(budget_db, country_db, out_dir):
                    exact_key(n.name_ko) AS name_ko_key,
                    n.readings, n.latin,
                    coalesce(c.address, '') AS address, b.lat AS latitude, b.lon AS longitude,
-                   coalesce(b.pool_category, 'Unknown') AS category, d.region, '{COUNTRY}' AS country, b.source,
+                   coalesce(b.pool_category, 'Unknown') AS category, {region} AS region, '{COUNTRY}' AS country,
+                   {admin1_name} AS admin1, b.source,
                    CASE WHEN b.source = 'fsq' THEN b.source_id END AS fsq_place_id,
                    l.qid AS wikidata_id,
                    w.sitelinks AS wikidata_sitelinks, NULL::VARCHAR AS place_role, NULL::VARCHAR AS cuisine,
@@ -160,13 +182,13 @@ def catalog(budget_db, country_db, out_dir):
                    coalesce(al.member_refs, []::VARCHAR[]) AS member_refs
             FROM {rows} r JOIN base b USING (source, source_id)
             LEFT JOIN catalog_aliases al USING (source, source_id)
-            JOIN budget_destinations d USING (source, source_id)
+            {destination_join}
             LEFT JOIN {links} l USING (source, source_id)
             LEFT JOIN read_parquet('{replay_places.WIKIDATA}') w ON w.qid = l.qid
             LEFT JOIN jp.candidates_all c USING (source, source_id)
             LEFT JOIN (SELECT source, source_id, coalesce(wd_ko, reading) AS name_ko, readings, latin FROM {rd}) n
                 USING (source, source_id)
-            ORDER BY d.region, floor(b.lat / 0.05), b.lon
+            ORDER BY 12, floor(b.lat / 0.05), b.lon
         ) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 8192, COMPRESSION zstd)
     """)
     stats = duckdb.sql(f"SELECT count(*), count(name_ko), count(DISTINCT region) FROM read_parquet('{path}')").fetchone()
@@ -199,13 +221,15 @@ def main():
     parser.add_argument("--database", default="trip_jp")
     parser.add_argument("--work", default="build/jp")
     parser.add_argument("--out", default="build/jp/catalog")
+    parser.add_argument("--national", action="store_true", help="여행지 반경 밖 행까지 담은 전국 카탈로그")
+    parser.add_argument("--geonames", nargs="*", default=[], help="광역 판정용 GeoNames 국가 덤프(전국 모드)")
     args = parser.parse_args()
     if args.command == "core":
         print(core(args.budget_db, args.country_db, args.policy, args.database, args.work))
     elif args.command == "kana":
         print(kana(args.budget_db, args.country_db))
     else:
-        print(catalog(args.budget_db, args.country_db, args.out))
+        print(catalog(args.budget_db, args.country_db, args.out, args.national, args.geonames))
 
 
 if __name__ == "__main__":

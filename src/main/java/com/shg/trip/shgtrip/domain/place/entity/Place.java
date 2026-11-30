@@ -200,9 +200,16 @@ public class Place extends BaseTimeEntity {
     @Column(name = "tourapi_detail_at")
     private OffsetDateTime tourapiDetailAt;
 
-    /** opening_hours 출처. 'official'이면 TourAPI 이용시간·쉬는날에서 변환한 값이다. */
+    /** opening_hours 출처. official(TourAPI 원문)·site·tourism·listing(웹 수집, {@code WebFacts}). */
     @Column(name = "opening_hours_source", length = 10)
     private String openingHoursSource;
+
+    /** 웹 수집이 확인한 공식 홈페이지·전화. 배치(PlaceWebFactJob)만 쓴다. */
+    @Column(name = "website_url", insertable = false, updatable = false)
+    private String websiteUrl;
+
+    @Column(name = "phone", length = 40, insertable = false, updatable = false)
+    private String phone;
 
     /** Google Places API 마지막 동기화 시각 */
     @Column(name = "google_synced_at")

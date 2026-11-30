@@ -268,8 +268,18 @@ public class DraftPlaceResolver {
      * 않아야 한다.
      */
     public boolean overseas(Collection<String> regions) {
-        return regions != null && regions.stream().anyMatch(r -> destinations.find(r).isPresent());
+        return regions != null && regions.stream().map(this::countryOfRegion).anyMatch(c -> c != null && !"KR".equals(c));
     }
+
+    /** 목록 여행지는 그 나라, 목록 밖 광역 지역 값(JP:adm1:31)은 앞의 나라 코드다. 국내 지역 값은 null이다. */
+    private String countryOfRegion(String region) {
+        if (region == null) return null;
+        java.util.Optional<Destination> d = destinations.find(region);
+        if (d.isPresent()) return d.get().country();
+        return REGION_COUNTRY_PREFIX.matcher(region).lookingAt() ? region.substring(0, 2) : null;
+    }
+
+    private static final Pattern REGION_COUNTRY_PREFIX = Pattern.compile("[A-Z]{2}:");
 
     private volatile Set<String> destinationKeys;
 
@@ -423,8 +433,7 @@ public class DraftPlaceResolver {
     }
 
     private boolean isJapanese(Collection<String> regions) {
-        return regions.stream().map(destinations::find).flatMap(java.util.Optional::stream)
-                .map(Destination::country).anyMatch("JP"::equals);
+        return regions.stream().map(this::countryOfRegion).anyMatch("JP"::equals);
     }
 
     /** 알려진 이름 가운데 꾸밈말이 낀 질의("대인예술시장")를 그 꾸밈말을 뺀 DB 이름("대인시장")으로 잇는다. */

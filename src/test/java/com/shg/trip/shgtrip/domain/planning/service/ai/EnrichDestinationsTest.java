@@ -83,6 +83,8 @@ class EnrichDestinationsTest {
                 Arrays.asList("Saigon", "호찌민", " Busan ", "Asakusa", "tokyo", null, " "), destinations))
                 .containsExactly("Ho Chi Minh City", "Busan", "Tokyo");
         assertThat(EnrichDestinations.canonicalRegions(null, destinations)).isNull();
+        assertThat(EnrichDestinations.canonicalRegions(List.of("강릉", "속초"), destinations))
+                .as("목록 국내 도시는 한국어 이름도 표준명, 목록 밖은 그대로").containsExactly("Gangneung", "속초");
     }
 
     @Test

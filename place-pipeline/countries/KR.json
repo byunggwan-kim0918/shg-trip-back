@@ -1,0 +1,92 @@
+{
+  "country": "KR",
+  "enabled": true,
+  "languages": [
+    "ko"
+  ],
+  "local_script": "hangul",
+  "timezone": "Asia/Seoul",
+  "currency": "KRW",
+  "database": {
+    "dsn_env": "PLACE_DSN_KR",
+    "java_command_env": "PLACE_BATCH_JAVA_KR"
+  },
+  "admin": {
+    "geonames": "build/geonames/KR.txt"
+  },
+  "sources": {
+    "osm": "build/country/raw/osm-kr/korea-pois.parquet",
+    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet",
+    "overture": "build/country/raw/overture-kr/korea.parquet"
+  },
+  "catalog": null,
+  "public_apis": {
+    "kakao_local": {
+      "daily_limit": 45000,
+      "per_run": 40000
+    }
+  },
+  "search": {
+    "providers": [
+      "google_cse",
+      "brave_api",
+      "naver_api",
+      "kakao_web",
+      "kakao_blog",
+      "ddg"
+    ],
+    "fanout": 2,
+    "queries_per_run": 20000,
+    "field_words": {
+      "opening_hours": "영업시간",
+      "closed_days": "휴무일",
+      "menu": "메뉴",
+      "admission_fee": "입장료",
+      "website": "홈페이지"
+    },
+    "daily_limits": {
+      "kakao_web": 12000,
+      "kakao_blog": 12000
+    }
+  },
+  "sites": [],
+  "limits": {
+    "workers": 12,
+    "places_per_run": 30000
+  },
+  "java_stages": {
+    "sources": {
+      "BATCH_TOURAPI_SYNC_ENABLED": "true",
+      "BATCH_TOURAPI_DETAIL_ENABLED": "true",
+      "BATCH_TOURAPI_DETAIL_REGIONS": "ALL",
+      "BATCH_TOURAPI_EVENTS_ENABLED": "true",
+      "BATCH_WIKIDATA_ENABLED": "true"
+    },
+    "apply": {
+      "BATCH_WEB_FACTS_ENABLED": "true",
+      "BATCH_ENRICH_ENABLED": "true",
+      "BATCH_ENRICH_COUNTRIES": "KR",
+      "BATCH_ENRICH_REWRITE_DESCRIPTIONS": "false",
+      "BATCH_EMBEDDING_ENABLED": "true",
+      "BATCH_COMMONS_IMAGES_ENABLED": "true",
+      "BATCH_ROLE_BACKFILL_ENABLED": "true"
+    }
+  },
+  "cadence": {
+    "sources": "1d",
+    "crawl": "1d",
+    "phones": "1d",
+    "apply": "1d"
+  },
+  "refresh": {
+    "complete": "30d",
+    "needs_more": [
+      "7d",
+      "30d",
+      "90d"
+    ],
+    "temp_failed": "1d",
+    "quota_wait": "12h"
+  },
+  "english_name": "South Korea"
+}

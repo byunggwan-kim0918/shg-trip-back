@@ -20,7 +20,19 @@ public class DestinationCatalog {
 
     public enum Status { ACTIVE, PREPARING, CANDIDATE }
 
-    public record Entry(String key, String country, String kind, String name, String nameKo, Status status) {
+    /**
+     * @param aliasKeys 이름·한국어 이름·별칭의 정확 키. 현지어 행정 이름(倉敷市·가평군)이 들어 있다
+     */
+    public record Entry(String key, String country, String kind, String name, String nameKo, Status status,
+                        double lat, double lng, Double radiusKm, int population, List<String> aliasKeys) {
+        public Entry {
+            aliasKeys = aliasKeys == null ? List.of() : List.copyOf(aliasKeys);
+        }
+
+        public Entry(String key, String country, String kind, String name, String nameKo, Status status) {
+            this(key, country, kind, name, nameKo, status, 0, 0, null, 0, List.of());
+        }
+
         public String shownName() {
             return nameKo != null && !nameKo.isBlank() ? nameKo : name;
         }
@@ -35,28 +47,44 @@ public class DestinationCatalog {
      * @param country 비어 있지 않으면 그 나라 안에서만 찾는다
      */
     public Optional<Entry> lookup(String text, String country) {
+        return matches(text, country, 1).stream().findFirst();
+    }
+
+    /**
+     * {@link #lookup}과 같은 순서로 이름이 같은 여행지 여럿. 같은 이름의 마을이 나라 안에 여럿이라 좌표를 장소 주소로 확인할 때 쓴다.
+     * 조회가 실패하면 비어 있다.
+     */
+    public List<Entry> matches(String text, String country, int limit) {
         String key = PlaceNames.exactKey(text);
-        if (key.length() < 2) return Optional.empty();
+        if (key.length() < 2) return List.of();
         boolean anyCountry = country == null || country.isBlank();
         try {
-            return queryFirst(key, anyCountry, country);
+            return query(key, anyCountry, country, limit);
         } catch (RuntimeException e) {
             log.warn("여행지 사전 조회 실패({}): {}", text, e.getMessage());
-            return Optional.empty();
+            return List.of();
         }
     }
 
-    private Optional<Entry> queryFirst(String key, boolean anyCountry, String country) {
-        List<Entry> found = jdbcTemplate.query("""
-                SELECT destination_key, country, kind, name, name_ko, status FROM destinations
+    private List<Entry> query(String key, boolean anyCountry, String country, int limit) {
+        return jdbcTemplate.query("""
+                SELECT destination_key, country, kind, name, name_ko, status, latitude, longitude, radius_km, population,
+                       alias_keys
+                FROM destinations
                 WHERE alias_keys @> ARRAY[CAST(? AS text)] AND (? OR country = ?)
                 ORDER BY CASE status WHEN 'ACTIVE' THEN 0 WHEN 'PREPARING' THEN 1 ELSE 2 END,
                          kind = 'town' DESC, population DESC, destination_key
-                LIMIT 1
+                LIMIT ?
                 """, (rs, i) -> new Entry(rs.getString("destination_key"), rs.getString("country"),
                 rs.getString("kind"), rs.getString("name"), rs.getString("name_ko"),
-                Status.valueOf(rs.getString("status"))), key, anyCountry, anyCountry ? "" : country.trim());
-        return found.stream().findFirst();
+                Status.valueOf(rs.getString("status")), rs.getDouble("latitude"), rs.getDouble("longitude"),
+                rs.getObject("radius_km") == null ? null : rs.getDouble("radius_km"), rs.getInt("population"),
+                aliasKeysOf(rs.getArray("alias_keys"))), key, anyCountry, anyCountry ? "" : country.trim(), limit);
+    }
+
+    private static List<String> aliasKeysOf(java.sql.Array array) throws java.sql.SQLException {
+        if (array == null) return List.of();
+        return java.util.Arrays.stream((String[]) array.getArray()).filter(java.util.Objects::nonNull).toList();
     }
 
     /** 생성 요청이 들어온 준비 전 여행지. 어느 후보부터 데이터를 모을지 정하는 근거다. */
