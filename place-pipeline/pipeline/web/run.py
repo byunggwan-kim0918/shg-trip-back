@@ -2,7 +2,7 @@
 장소 웹 정보 수집 한 번: 대상 고르기 → 주소 모으기 → (없으면) 검색 → 받기·확인·추출 → 사진 후보 → 요약.
 DB 쓰기는 주 스레드 한 곳에서만 하고, 받기·파싱은 작업 스레드가 한다. 중단해도 다음 실행이 next_fetch_at으로 이어 간다.
 
-실행: .venv/bin/python -m pipeline.web.run --dsn postgresql://weShg:...@localhost:5544/trip_jp_enrich --country JP \
+실행: WEB_DSN=<DSN> .venv/bin/python -m pipeline.web.run --country JP \
         --limit 300 --overture build/country/raw/overture/japan.parquet --fsq build/country/raw/fsq/japan.parquet \
         --osm build/country/raw/osm/japan-pois-v2.parquet --search --images --out build/web/jp-sample.json
 """
@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from .. import countries
-from . import discover, excerpt, facts, geohint, hours, images, match, naver, pdf, queue, search
+from . import discover, excerpt, facts, geohint, hours, images, match, naver, pdf, queue, revalidate, search, subject
 from .budget import CallBudget
 from . import fetch as fetch_module
 from .fetch import Fetcher, Response, _NoRedirect, _Redirect, check_public, inflate, pinned_opener, read_limited
@@ -717,8 +717,29 @@ def _judge(result, plan, chain_hosts):
     for t, kind, by in plan:
         m = match.score(result.parsed, place_names(t), kind, t.get("phone"), t.get("address"), chain=chain,
                         region_hints=t.get("region_hints", ()))
-        out.append((t["id"], kind, by, m, link_status(m, by, kind, chain, distinctive_name(place_names(t)))))
-    return out
+        status = link_status(m, by, kind, chain, distinctive_name(place_names(t)))
+        status, reason = subject_status(status, result.parsed, t, by)
+        if reason:
+            m = match.Match(m.score, f"{m.basis}+subject:{reason}")
+        out.append((t["id"], kind, by, m, status))
+    # 한 페이지가 서로 다른 지역 장소 여럿에 확정되면 제목 주체가 아닌 장소는 거절한다(지역 모음 페이지).
+    targets = {t["id"]: t for t, _, _ in plan}
+    confirmed = [(pid, place_names(targets[pid]), targets[pid].get("region")) for pid, _, by, _, status in out
+                 if status == "CONFIRMED" and by.startswith(("search:", "site:"))]
+    outliers = subject.shared_outliers(result.parsed.title, confirmed)
+    return [(pid, kind, by, match.Match(m.score, f"{m.basis}+subject:shared_other_region"), "REJECTED") if pid in outliers
+            else (pid, kind, by, m, status) for pid, kind, by, m, status in out]
+
+
+def subject_status(status, page, t, by):
+    """(상태, 거절 사유). 검색·사이트 목록으로 확정한 연결도 페이지 주체가 다른 대상이면 거절하고, 여러 장소를 묶은 글이면 사실을
+    쓰지 않는 후보로 둔다. 원천이 준 주소·공식 사이트 링크는 장소 자체 주소라 보지 않는다."""
+    if status != "CONFIRMED" or not by.startswith(("search:", "site:")):
+        return status, None
+    verdict, why = subject.check(page, t, place_names(t))
+    if verdict == "OK":
+        return status, None
+    return ("CANDIDATE" if verdict == "MULTI" else "REJECTED"), why
 
 
 def _own_pages(result, kind):
@@ -938,6 +959,8 @@ def _persist(store, result, by_id, chain_hosts, fetcher, stats, args, known_imag
     for place_id, kind, by, m, status in result.judged:
         t = by_id[place_id]
         store.set_link_status(place_id, result.page_id, status, m.score)
+        if "+subject:" in m.basis:
+            store.mark_rejection(place_id, result.page_id, "subject:" + m.basis.split("+subject:", 1)[1], revalidate.fingerprint())
         stats[f"link.{status}"] += 1
         stats[f"link.{status}.{by.split(':')[0]}"] += 1
         if status != "CONFIRMED":

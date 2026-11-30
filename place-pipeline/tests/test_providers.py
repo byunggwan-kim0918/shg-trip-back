@@ -168,3 +168,31 @@ def test_pdf_text_becomes_page_lines_for_the_same_extractors():
     page = run.page_of(response)
     assert page is not None and any("9:00-17:00" in line for line in page.lines)
     assert run.page_of(fetch.Response("u", "u", 200, fetch.PDF_TYPE, b"not a pdf")) is None
+
+
+def _atp(name, lat, lon, brand, branch=None, amenity="fast_food", hours="Mo-Su 10:00-22:00"):
+    props = {"brand": brand, "branch": branch, "amenity": amenity, "opening_hours": hours, "name": name}
+    return ("spider_kr", {"id": name, "geometry": {"type": "Point", "coordinates": [lon, lat]}, "properties": props})
+
+
+def test_atp_branch_needs_brand_and_branch_or_the_same_point():
+    from pipeline.web import atp
+    places = [{"id": 1, "name": "롯데리아 강릉내곡점", "latitude": 37.7000, "longitude": 128.9000, "place_role": "MEAL"},
+              {"id": 2, "name": "松屋銀座", "latitude": 35.6720, "longitude": 139.7650, "place_role": "SHOPPING"},
+              {"id": 3, "name": "からあげや 松山ドンキホーテ店", "latitude": 33.8400, "longitude": 132.7700, "place_role": "MEAL"},
+              {"id": 4, "name": "Cupping Room", "latitude": 37.5000, "longitude": 127.0000, "place_role": "CAFE"}]
+    feats = [_atp("롯데리아", 37.7005, 128.9000, "롯데리아", "강릉내곡"),
+             _atp("松屋", 35.6721, 139.7651, "松屋"),
+             _atp("ドン・キホーテ", 33.8401, 132.7701, "ドン・キホーテ", "松山", amenity=None),
+             _atp("CU", 37.5000, 127.0001, "CU", "역삼", amenity=None)]
+    assert [p["id"] for p, _, _ in atp.match(feats, places)] == [1]
+
+
+def test_atp_skips_features_without_coordinates():
+    import json as _json
+    import tempfile
+    from pipeline.web import atp
+    with tempfile.NamedTemporaryFile("w", suffix=".geojson", delete=False) as f:
+        _json.dump({"features": [{"geometry": {"type": "Point", "coordinates": None}, "properties": {"brand": "x"}},
+                                 {"geometry": {"type": "Point", "coordinates": [127.0, 37.0]}, "properties": {"brand": "y"}}]}, f)
+    assert [ft["properties"]["brand"] for _, ft in atp.features(f.name)] == ["y"]

@@ -163,7 +163,8 @@ def _limited(config, places, queries):
     if not places and not queries:
         return config
     import dataclasses
-    limits = dict(config.limits, **({"places_per_run": places, "site_areas_per_run": max(1, places // 50)} if places else {}))
+    limits = dict(config.limits, **({"places_per_run": places, "site_areas_per_run": max(1, places // 50),
+                                     "hotpepper_cells_per_run": max(1, places // 50)} if places else {}))
     search_conf = dict(config.search, **({"queries_per_run": queries} if queries else {}))
     phones = {k: dict(v, per_run=min(v.get("per_run", places or 1), places or v.get("per_run", 1)))
               for k, v in config.public_apis.items()}
@@ -207,7 +208,10 @@ def source_fingerprint(config):
     for name in sorted(config.sources):
         for path in (config.path(p) for p in config.sources[name].split(",")):
             manifest = path + ".manifest.json"
-            if os.path.exists(manifest):
+            if "*" in path:
+                import glob
+                parts += [f"{f}:{os.path.getsize(f)}:{int(os.path.getmtime(f))}".encode() for f in sorted(glob.glob(path))]
+            elif os.path.exists(manifest):
                 with open(manifest, "rb") as f:
                     parts.append(f.read())
             elif os.path.exists(path):
@@ -244,6 +248,11 @@ def _snapshots(conn, config, run_id, log, report_dir):
         stats["chunks"] += 1
         after = chunk.get("last_target_id") or after
         finished = chunk.get("targets", 0) < SNAPSHOT_CHUNK
+        if finished and config.sources.get("atp"):
+            # 판을 다 돈 표시는 체인 지점까지 남긴 뒤에 쓴다. 그 단계가 실패하면 다음 실행이 다시 돈다.
+            from .web import atp
+            stats.update({f"atp.{k}": v for k, v in atp.load(Store(conn), config.code, config.path(config.sources["atp"]),
+                                                            log=lambda m: log(f"[{config.code}] {m}")).items()})
         conn.execute("INSERT INTO batch_cursors (name, value) VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, "
                      "updated_at = now()", (cursor_name, json.dumps({"fingerprint": fingerprint, "after": after, "done": finished})))
         if finished:
@@ -276,6 +285,21 @@ def _sites(conn, config, run_id, log, report_dir):
         out[name] = sites.run(Store(conn), sites.SITES[name], Fetcher(), config.limits.get("site_areas_per_run"),
                               log=lambda m: log(f"[{config.code}] {m}"), area_names=names)
     return out
+
+
+def _revalidate(conn, config, run_id, log, report_dir):
+    """판정 규칙 판이 바뀌면 이미 확정한 검색·사이트 연결을 저장된 원문으로 다시 판정한다."""
+    from .web import revalidate
+    from .web.store import Store
+    cursor_name = f"revalidate:{config.code}"
+    fingerprint = revalidate.fingerprint()
+    row = conn.execute("SELECT value FROM batch_cursors WHERE name = %s", (cursor_name,)).fetchone()
+    if row and row[0] == fingerprint:
+        raise Skip(f"판정 규칙 판 그대로({fingerprint})")
+    stats = revalidate.run(Store(conn), config.code, log=lambda m: log(f"[{config.code}] {m}"))
+    conn.execute("INSERT INTO batch_cursors (name, value) VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, "
+                 "updated_at = now()", (cursor_name, fingerprint))
+    return dict(stats, fingerprint=fingerprint)
 
 
 def _hotpepper(conn, config, run_id, log, report_dir):
@@ -340,7 +364,7 @@ def _llm_cost(results):
     return {"tokens": tokens, "estimated_usd": round(usd, 4), "web_llm_calls": 0}
 
 
-TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "snapshots": _snapshots, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
+TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
 
 
 def main():

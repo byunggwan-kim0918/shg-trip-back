@@ -237,3 +237,51 @@ def test_opendata_resumes_from_the_file_where_the_catalog_refused(conn, monkeypa
     asked.clear()
     opendata.run(Store(conn), config, fetch=lambda u: fetch(u, 99), log=lambda m: None)
     assert asked == urls[2:]
+
+
+def test_revalidation_rejects_other_subject_pages_and_keeps_independent_facts(conn):
+    from pipeline.web import revalidate
+    a = place(conn, "동래시장")
+    store = Store(conn)
+    parking = store.page_id("https://jucha.example.kr/dongnae", "jucha.example.kr")
+    official = store.page_id("https://market.example.kr/", "market.example.kr")
+    conn.execute("UPDATE web_pages SET title = '동래시장공영주차장 주차요금·운영시간', status = 'OK' WHERE id = %s", (parking,))
+    conn.execute("UPDATE web_pages SET title = '동래시장 공식 홈페이지', status = 'OK' WHERE id = %s", (official,))
+    store.link(a, parking, "LISTING", "search:naver_api", 0.7, "CONFIRMED")
+    store.link(a, official, "OFFICIAL", "db", 0.9, "CONFIRMED")
+    hours = facts.Claim("opening_hours", {"days": {"mon": [[0, 1440]]}}, "text_rule", "24시간")
+    store.add_claims(a, [hours], "LISTING", "https://jucha.example.kr/dongnae")
+    store.add_claims(a, [facts.Claim("phone", {"number": "051-000-0000"}, "text_rule", "전화")], "OFFICIAL", "https://market.example.kr/")
+    assert revalidate.run(store, COUNTRY, dry_run=True, log=lambda m: None)["verdict.OTHER:annex"] == 1
+    assert conn.execute("SELECT status FROM place_web_sources WHERE page_id = %s", (parking,)).fetchone()[0] == "CONFIRMED"
+    revalidate.run(store, COUNTRY, log=lambda m: None)
+    assert conn.execute("SELECT status FROM place_web_sources WHERE page_id = %s", (parking,)).fetchone()[0] == "REJECTED"
+    assert conn.execute("SELECT reject_reason, rules_version FROM place_web_sources WHERE page_id = %s", (parking,)).fetchone() \
+        == ("subject:annex:공영주차장", revalidate.fingerprint())
+    active = dict(conn.execute("SELECT field, superseded_at IS NULL FROM place_fact_claims WHERE place_id = %s", (a,)).fetchall())
+    assert active == {"opening_hours": False, "phone": True}
+
+
+def test_rejection_from_an_older_rule_is_reread_when_the_rule_no_longer_rejects(conn):
+    from pipeline.web import revalidate
+    a = place(conn, "경포호")
+    store = Store(conn)
+    page = store.page_id("https://blog.example.kr/gyeongpo", "blog.example.kr")
+    conn.execute("UPDATE web_pages SET title = '경포호 산책 안내' WHERE id = %s", (page,))
+    store.link(a, page, "LISTING", "search:naver_api", 0.0, "REJECTED")
+    store.mark_rejection(a, page, "subject:event:ライブ", "old-rules")
+    stats = revalidate.run(store, COUNTRY, log=lambda m: None)
+    assert stats["verdict.RESTORE:subject"] == 1
+    assert conn.execute("SELECT status, match_score, reject_reason FROM place_web_sources WHERE page_id = %s", (page,)).fetchone() \
+        == ("CANDIDATE", None, None)
+
+
+def test_stored_excerpt_without_the_name_is_reread_instead_of_rejected(conn):
+    from pipeline.web import revalidate
+    a = place(conn, "해동용궁사")
+    store = Store(conn)
+    page = store.page_id("https://access.example.kr/1", "access.example.kr")
+    conn.execute("UPDATE web_pages SET title = '관광지·명소(상세) | 무장애 관광정보' WHERE id = %s", (page,))
+    store.link(a, page, "TOURISM", "search:naver_api", 0.9, "CONFIRMED")
+    revalidate.run(store, COUNTRY, log=lambda m: None)
+    assert conn.execute("SELECT status, match_score FROM place_web_sources WHERE page_id = %s", (page,)).fetchone() == ("CONFIRMED", None)

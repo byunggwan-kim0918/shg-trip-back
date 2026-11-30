@@ -18,7 +18,8 @@
     "overture": "build/country/raw/overture/japan.parquet",
     "fsq": "build/country/raw/fsq/japan.parquet",
     "osm": "build/country/raw/osm/japan-pois-v2.parquet",
-    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet,build/country/raw/wikivoyage/ja-listings.parquet"
+    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet,build/country/raw/wikivoyage/ja-listings.parquet",
+    "atp": "build/country/raw/atp-2026-11-21/*_jp.geojson"
   },
   "catalog": "build/web/catalog-national/jp.parquet",
   "public_apis": {
@@ -76,7 +77,8 @@
     "sites": "1d",
     "apply": "1d",
     "opendata": "30d",
-    "hotpepper": "12h"
+    "hotpepper": "12h",
+    "revalidate": "1d"
   },
   "refresh": {
     "complete": "30d",

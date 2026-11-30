@@ -17,7 +17,8 @@
   "sources": {
     "osm": "build/country/raw/osm-kr/korea-pois.parquet",
     "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet",
-    "overture": "build/country/raw/overture-kr/korea.parquet"
+    "overture": "build/country/raw/overture-kr/korea.parquet",
+    "atp": "build/country/raw/atp-2026-11-21/*_kr.geojson"
   },
   "catalog": null,
   "public_apis": {
@@ -87,7 +88,8 @@
     "sources": "1d",
     "crawl": "1d",
     "phones": "1d",
-    "apply": "1d"
+    "apply": "1d",
+    "revalidate": "1d"
   },
   "refresh": {
     "complete": "30d",

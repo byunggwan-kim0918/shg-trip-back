@@ -34,12 +34,18 @@ class Store:
         return row[0]
 
     def link(self, place_id, page_id, kind, discovered_by, score=None, status="CANDIDATE"):
-        """새로 이은 연결이면 True."""
+        """새로 이은 연결이면 True. 검색으로 먼저 찾은 주소를 원천(db·overture·osm 등)도 주면 원천이 찾은 것으로 올린다
+        (원천이 준 장소 자체 주소는 페이지 주체 판정을 받지 않는다)."""
         return self.conn.execute("""
             INSERT INTO place_web_sources (place_id, page_id, kind, discovered_by, match_score, status)
             VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (place_id, page_id) DO UPDATE SET last_seen_at = now(),
                 kind = EXCLUDED.kind,
+                discovered_by = CASE WHEN (place_web_sources.discovered_by LIKE 'search:%%'
+                                           OR place_web_sources.discovered_by LIKE 'site:%%')
+                                      AND EXCLUDED.discovered_by NOT LIKE 'search:%%' AND EXCLUDED.discovered_by NOT LIKE 'site:%%'
+                                      AND EXCLUDED.discovered_by <> 'link'
+                                     THEN EXCLUDED.discovered_by ELSE place_web_sources.discovered_by END,
                 match_score = coalesce(EXCLUDED.match_score, place_web_sources.match_score),
                 status = CASE WHEN EXCLUDED.status = 'CANDIDATE' THEN place_web_sources.status ELSE EXCLUDED.status END
             RETURNING xmax = 0""", (place_id, page_id, kind, discovered_by, score, status)).fetchone()[0]
@@ -196,6 +202,11 @@ class Store:
                 last_error = %s, next_fetch_at = now() + %s WHERE id = %s""",
                           (response.outcome, response.status or None, response.final_url,
                            (response.error or "")[:300], delay, page_id))
+
+    def mark_rejection(self, place_id, page_id, reason, rules_version):
+        """판정 규칙으로 거절·후보로 내린 연결의 사유와 규칙 판. 규칙이 바뀌면 revalidate가 이 행만 골라 다시 판정한다."""
+        self.conn.execute("UPDATE place_web_sources SET reject_reason = %s, rules_version = %s WHERE place_id = %s AND page_id = %s",
+                          (reason[:64], rules_version, place_id, page_id))
 
     def set_link_status(self, place_id, page_id, status, score):
         """확정이 아니면 그 페이지와, 그 페이지에서 따라간 같은 사이트 하위 페이지의 사실을 이 장소에서 거둔다."""
