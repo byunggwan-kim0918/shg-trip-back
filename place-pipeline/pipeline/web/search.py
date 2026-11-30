@@ -4,8 +4,8 @@
 
   kakao_web   카카오 검색 API(웹문서)                       KAKAO_REST_API_KEY가 있을 때만
   kakao_blog  카카오 검색 API(블로그)                       같은 키, 네이버·티스토리 블로그 글
-  naver_api   네이버 검색 API(웹문서)                       NAVER_SEARCH_CLIENT_ID·NAVER_SEARCH_CLIENT_SECRET(검색 권한을 켠 앱)
-  google_cse  Google Programmable Search JSON API          GOOGLE_CSE_KEY·GOOGLE_CSE_CX가 있을 때만
+  naver_api   NAVER API HUB 웹문서 검색                     NAVER_HUB_CLIENT_ID·NAVER_HUB_CLIENT_SECRET이 있을 때만
+  naver_blog  NAVER API HUB 블로그 검색                     같은 키, 지역·이미지 검색과 하루 한도를 함께 쓴다
   brave_api   Brave Search API                             BRAVE_SEARCH_KEY가 있을 때만
   ddg         DuckDuckGo HTML판 결과 페이지                 키 없음, robots.txt가 허용하는 유일한 결과 페이지. 결과 링크는 /l/?uddg= 리다이렉트다
 결과 페이지 공급자는 검색 주소를 robots.txt가 허용할 때만 쓴다. 네이버·다음·Bing·Yahoo! JAPAN·Google·Seznam 결과 페이지는 금지라
@@ -121,34 +121,6 @@ class Provider:
 
 
 
-class GoogleCse(Provider):
-    """Google 공식 검색 API. 키·검색엔진 id가 환경변수에 있을 때만 쓴다(무료 몫 하루 100건)."""
-
-    name = "google_cse"
-    interval = 1.0
-    daily_limit = 100
-    quota_api = True
-
-    def available(self):
-        return bool(os.environ.get("GOOGLE_CSE_KEY") and os.environ.get("GOOGLE_CSE_CX"))
-
-    def request(self, query):
-        params = {"key": os.environ.get("GOOGLE_CSE_KEY", ""), "cx": os.environ.get("GOOGLE_CSE_CX", ""), "q": query,
-                  "num": MAX_RESULTS}
-        return urllib.request.Request("https://www.googleapis.com/customsearch/v1?" + urllib.parse.urlencode(params),
-                                      headers={"User-Agent": USER_AGENT})
-
-    def blocked(self, body):
-        return None
-
-    def parse(self, body):
-        try:
-            items = json.loads(body).get("items", [])
-        except ValueError:
-            return []
-        return [{"url": i["link"], "title": i.get("title", "")} for i in items if i.get("link")][:MAX_RESULTS]
-
-
 class BraveApi(Provider):
     """Brave Search API. 키가 환경변수에 있을 때만 쓴다."""
 
@@ -177,23 +149,34 @@ class BraveApi(Provider):
         return [{"url": i["url"], "title": i.get("title", "")} for i in items if i.get("url")][:MAX_RESULTS]
 
 
+NAVER_HUB = "https://naverapihub.apigw.ntruss.com/search/v1/"
+
+
+def naver_hub_request(kind, params):
+    """NAVER API HUB 검색 요청. 개발자센터(openapi.naver.com) 키와 헤더는 이 주소에서 인증되지 않는다."""
+    return urllib.request.Request(NAVER_HUB + kind + "?" + urllib.parse.urlencode(params), headers={
+        "User-Agent": USER_AGENT, "X-NCP-APIGW-API-KEY-ID": os.environ.get("NAVER_HUB_CLIENT_ID", ""),
+        "X-NCP-APIGW-API-KEY": os.environ.get("NAVER_HUB_CLIENT_SECRET", "")})
+
+
+def naver_hub_ready():
+    return bool(os.environ.get("NAVER_HUB_CLIENT_ID") and os.environ.get("NAVER_HUB_CLIENT_SECRET"))
+
+
 class NaverApi(Provider):
-    """네이버 검색 API(웹문서). 앱에 검색 권한이 켜져 있어야 한다."""
+    """NAVER API HUB 웹문서 검색."""
 
     name = "naver_api"
     interval = 0.2
-    daily_limit = 20000
+    daily_limit = 12000
     quota_api = True
+    kind = "webkr"
 
     def available(self):
-        return bool(os.environ.get("NAVER_SEARCH_CLIENT_ID") and os.environ.get("NAVER_SEARCH_CLIENT_SECRET"))
+        return naver_hub_ready()
 
     def request(self, query):
-        return urllib.request.Request("https://openapi.naver.com/v1/search/webkr.json?"
-                                      + urllib.parse.urlencode({"query": query, "display": MAX_RESULTS}),
-                                      headers={"User-Agent": USER_AGENT,
-                                               "X-Naver-Client-Id": os.environ.get("NAVER_SEARCH_CLIENT_ID", ""),
-                                               "X-Naver-Client-Secret": os.environ.get("NAVER_SEARCH_CLIENT_SECRET", "")})
+        return naver_hub_request(self.kind, {"query": query, "display": MAX_RESULTS})
 
     def blocked(self, body):
         return None
@@ -203,7 +186,15 @@ class NaverApi(Provider):
             items = json.loads(body).get("items", [])
         except ValueError:
             return []
-        return [{"url": i["link"], "title": _text(i.get("title", ""))} for i in items if i.get("link")][:MAX_RESULTS]
+        return [{"url": i["link"], "title": _text(i.get("title", "")), "snippet": _text(i.get("description", ""))[:300]}
+                for i in items if i.get("link")][:MAX_RESULTS]
+
+
+class NaverBlog(NaverApi):
+    """NAVER API HUB 블로그 검색. 블로그 글은 참고 수준이라 확인된 공식 페이지가 없는 사실을 채울 때 쓴다."""
+
+    name = "naver_blog"
+    kind = "blog"
 
 
 class KakaoWeb(Provider):
@@ -295,7 +286,7 @@ def _add(out, url, title, snippet):
         out.append({"url": url, "title": text, "snippet": _text(snippet)[:300]})
 
 
-PROVIDERS = {p.name: p for p in (GoogleCse, BraveApi, NaverApi, KakaoWeb, KakaoBlog, DuckDuckGo)}
+PROVIDERS = {p.name: p for p in (BraveApi, NaverApi, NaverBlog, KakaoWeb, KakaoBlog, DuckDuckGo)}
 
 
 class Router:

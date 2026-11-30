@@ -39,6 +39,8 @@ MAX_BACKOFF_SECONDS = 600.0
 MAX_INLINE_WAIT_SECONDS = 10.0
 HTML_TYPES = ("text/html", "application/xhtml+xml")
 PDF_TYPE = "application/pdf"
+# 보내지 않고 돌려준 429(그 호스트가 거부해 미루는 중)의 오류 글. 실제 거부와 구별한다.
+BACKING_OFF = "호스트가 접근을 거부해 미룸"
 _CHARSET = re.compile(rb'<meta[^>]+charset=["\']?([A-Za-z0-9_\-]+)', re.I)
 
 
@@ -302,7 +304,7 @@ class Fetcher:
             host = urllib.parse.urlsplit(current).hostname
             if self.next_slot(host) - time.monotonic() > MAX_INLINE_WAIT_SECONDS:
                 # 리다이렉트·하위 페이지·사진으로 접근 거부 중인 호스트에 닿으면 기다리지 않고 거부로 돌려준다(작업 스레드를 오래 묶지 않는다).
-                return Response(url, current, 429, error="호스트가 접근을 거부해 미룸", outcome="HTTP_ERROR")
+                return Response(url, current, 429, error=BACKING_OFF, outcome="HTTP_ERROR")
             self._wait_turn(host)
             request = urllib.request.Request(current, headers={
                 "User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.8,*/*;q=0.5",

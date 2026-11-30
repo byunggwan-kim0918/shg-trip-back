@@ -177,3 +177,63 @@ def test_page_that_could_not_be_rendered_keeps_its_confirmed_link_and_facts(conn
                         (a,)).fetchone()[0] == 1
     assert conn.execute("SELECT structured ->> 'render_pending' FROM web_pages WHERE id = %s", (page,)).fetchone()[0] == "true"
     assert store.due_pages([a], run.EXTRACTOR_VERSION) == []
+
+
+def test_new_url_from_a_source_puts_a_finished_place_back_in_front(conn):
+    a = place(conn, "cycle-url-found")
+    queue.finish(conn, [queue.decide(a, [], 0, REFRESH)])
+    store = Store(conn)
+    page = store.page_id("https://new.example.kr/", "new.example.kr")
+    assert store.link(a, page, "OFFICIAL", "overture") is True
+    assert store.link(a, page, "OFFICIAL", "overture") is False
+    assert queue.mark_url_found(conn, [a]) == 1
+    assert queue.select_due(conn, COUNTRY, ROLES, 10) == [a]
+
+
+def test_hotpepper_payload_past_cache_hours_is_deleted_and_never_becomes_a_fact(conn):
+    from types import SimpleNamespace
+    from pipeline.web import hotpepper
+    a = conn.execute("""
+        INSERT INTO places (name, address, latitude, longitude, category, country, region, place_role, source, active)
+        VALUES ('鳥貴族', 'addr', 35.0, 135.0, 'Restaurant', %s, 'ZZ_CYCLE_TEST', 'MEAL', 'test', true) RETURNING id""",
+                     (COUNTRY,)).fetchone()[0]
+    conn.execute("INSERT INTO provider_records (provider, record_id, payload, fetched_at) VALUES ('hotpepper', 'J-old', '{}', "
+                 "now() - interval '25 hours')")
+
+    class Client:
+        calls, stopped = 0, None
+
+        def get(self, params):
+            self.calls += 1
+            return {"results_available": 1, "shop": [{"id": "J-new", "name": "鳥貴族 本店", "lat": 35.0001, "lng": 135.0,
+                                                      "open": "17:00～23:00", "budget": {"average": "3000円"}}]}
+    config = SimpleNamespace(code=COUNTRY, raw={"hotpepper": {"cache_hours": 24}})
+    stats = hotpepper.run(Store(conn), config, client=Client(), log=lambda m: None)
+    assert stats["purged_before"] >= 1 and stats["matched.hotpepper_name_branch"] == 1
+    assert conn.execute("SELECT place_id FROM place_source_refs WHERE source = 'hotpepper' AND source_record_id = 'J-new'"
+                        ).fetchone()[0] == a
+    assert conn.execute("SELECT payload ->> 'open' FROM provider_records WHERE record_id = 'J-new'").fetchone()[0] == "17:00～23:00"
+    assert conn.execute("SELECT count(*) FROM place_fact_claims WHERE place_id = %s", (a,)).fetchone()[0] == 0
+
+
+def test_opendata_resumes_from_the_file_where_the_catalog_refused(conn, monkeypatch):
+    import json as _json
+    from types import SimpleNamespace
+    from pipeline.web import opendata
+    monkeypatch.setattr(opendata.time, "sleep", lambda s: None)
+    urls = [f"https://zz.example/{i}_table.csv" for i in range(6)]
+    asked = []
+
+    def fetch(url, refuse_from):
+        if "package_search" in url:
+            return _json.dumps({"result": {"count": 6, "results": [{"resources": [{"format": "CSV", "url": u}]} for u in urls]}})
+        asked.append(url)
+        if urls.index(url) >= refuse_from:
+            raise opendata.Refused("403")
+        return "名称,緯度,経度\n".encode()
+    config = SimpleNamespace(code=COUNTRY, raw={"opendata": {"catalogs": ["https://zz.example"], "titles": ["t"]}})
+    with pytest.raises(RuntimeError):
+        opendata.run(Store(conn), config, fetch=lambda u: fetch(u, 2), log=lambda m: None)
+    asked.clear()
+    opendata.run(Store(conn), config, fetch=lambda u: fetch(u, 99), log=lambda m: None)
+    assert asked == urls[2:]

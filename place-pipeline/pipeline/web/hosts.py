@@ -10,9 +10,10 @@ from ..evidence import load_url_hosts
 
 _WEB_HOSTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_hosts.tsv")
 _KINDS = {"platform": "LISTING", "sns": "SNS", "wiki": "WIKI", "tourism": "TOURISM", "listing": "LISTING",
-          "reference": "REFERENCE"}
-# 링크 모음·단축 주소는 장소 내용이 없어 받지 않는다.
-SKIP_KINDS = ("SNS",)
+          "reference": "REFERENCE", "api_only": "API_ONLY"}
+# 받지 않는 종류. SNS·위키는 장소 내용이 없거나 따로 읽고, API_ONLY는 이용 조건이 붙은 공식 API로만 정보를 받는 사이트다.
+NO_FETCH_KINDS = ("SNS", "WIKI", "API_ONLY")
+NO_FETCH_SQL = ", ".join(f"'{k}'" for k in NO_FETCH_KINDS)
 
 
 def load_web_hosts(path=_WEB_HOSTS_FILE):
@@ -34,8 +35,9 @@ class HostKinds:
         host = host_of(url)
         if not host:
             return None
+        # 참고·API 전용 사이트는 url_hosts.tsv의 플랫폼 분류보다 먼저 본다.
         for pattern, kind in self._web:
-            if kind == "reference" and (host == pattern or host.endswith("." + pattern)):
+            if kind in ("reference", "api_only") and (host == pattern or host.endswith("." + pattern)):
                 return _KINDS[kind]
         for suffix, kind in self._suffixes:
             if host == suffix or host.endswith("." + suffix):

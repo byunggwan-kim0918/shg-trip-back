@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 COUNTRIES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "countries")
-TASKS = ("sources", "opendata", "crawl", "phones", "sites", "apply")
+TASKS = ("sources", "opendata", "snapshots", "hotpepper", "sites", "crawl", "phones", "apply")
 _DURATION = re.compile(r"^(\d+)([hd])$")
 
 

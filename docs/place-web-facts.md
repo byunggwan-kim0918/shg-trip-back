@@ -14,13 +14,15 @@
            · wikivoyage(같은 QID 목록의 url) · claim(관광공사 detailCommon2 homepage, Java TourApiDetailJob이 남긴 사실)
            → canonical(추적 쿼리 제거) → 종류 OFFICIAL·TOURISM·REFERENCE·LISTING·WIKI·SNS(url_hosts.tsv + web_hosts.tsv)
            원천 스냅샷 전화번호는 phone 사실로 남기고 검색어·이름 확인에 쓴다. 영어 이름은 Wikidata 라벨로 붙인다
+           · naver_local(한국, NAVER API HUB 지역 검색에서 같은 이름 100m 안 업체의 홈페이지, 주소도 페이지도 없는 장소만)
+           새 스냅샷 판이 들어오면 수집 주기 snapshots 작업이 모든 장소를 그 판과 다시 맞춘다(수집 대상이 된 장소만이 아니다)
   사이트   python -m pipeline.web.sites --site jalan: 시·구마다 장소 목록을 싣는 사이트의 목록 페이지(sitemap → 시·구 → 쪽)에서
            이름과 상세 주소를 모아, 주소의 시·구가 같은 카탈로그 장소와 이름 키가 같으면 site:<이름>으로 잇는다. 장소마다 검색하지 않고
            목록 몇 장으로 그 지역 여러 곳의 상세 주소를 얻는다. 지역 하나를 마칠 때마다 batch_cursors(site:<이름>)에 남겨 이어서 돈다
   검색     영업시간이 없고, 아직 받지 않은 후보 페이지도 없는 장소(공식 주소가 깨졌거나 사실이 없는 장소 포함).
            search.Router가 나라별 순서로 묻고 결과가 나온 공급자 --search-fanout곳(기본 2)의 결과를 합쳐 같은 주소는 한 번만 둔다
-           한국 google_cse → brave_api → naver_api → kakao_web → kakao_blog → ddg, 일본 google_cse → brave_api → naver_api → ddg →
-           kakao_web → kakao_blog (나라 설정 search.providers). 키가 필요한 API는 키가 있을 때만 쓴다. 결과 페이지 공급자는 검색 주소를
+           한국 naver_api → kakao_web → naver_blog → kakao_blog → brave_api → ddg, 일본 naver_api → brave_api → ddg
+           (카카오·네이버 블로그는 일본 장소에 한국어 블로그만 돌려준다) (나라 설정 search.providers, naver_*는 NAVER API HUB). 키가 필요한 API는 키가 있을 때만 쓴다. 결과 페이지 공급자는 검색 주소를
            robots.txt가 허용할 때만 쓴다(DuckDuckGo html판만 허용, 결과 링크 uddg에서 원래 주소를 꺼낸다)
            1차 질의는 현지어 이름 + 지역(주소의 시·구), 공식·관광기관·참고 후보가 없으면 "전화번호"를 더한다. 로마자 이름뿐인
            일본 장소는 Wikidata 일본어 라벨로 묻는다. 받은 페이지로도 빠진 사실이 남으면 2차로 그 사실 낱말을 붙인다
@@ -32,6 +34,7 @@
   받기     robots.txt(하루 캐시, 5xx·닿지 않음은 ROBOTS_ERROR로 금지·실패 대기) · 호스트당 2초 간격
            · 이름을 한 번 풀어 공인 주소만 남기고 그 IP로 바로 연결한다(TLS는 원래 호스트 이름으로 확인). 리다이렉트·사진 확인·
              렌더링 하위 요청마다 다시 확인한다. 렌더링은 모든 요청을 이 연결로 대신 받아 Chrome이 이름을 다시 풀지 않는다
+           · PDF(메뉴판·요금표·안내문)는 글자 층을 앞 8쪽까지 읽어 HTML과 같은 판정·추출에 넣는다(pdf.py). 스캔 그림뿐인 PDF는 읽지 않는다
              (리다이렉트는 브라우저에 302로 돌려 다음 요청에서 다시 확인, 서비스 워커 차단) · 3MB·30초 상한, 압축은 풀린 크기로 상한
            · ETag/Last-Modified 조건부 요청 · Shift_JIS/EUC-JP/CP949 판독 · 스크립트로만 그리는 페이지는 headless Chrome(--render)
            · 첫 페이지에서 읽은 사실로 빠진 것(영업시간·입장료·메뉴·사진)을 정하고, 같은 사이트의 그 사실 링크(이용안내·料金·
@@ -55,6 +58,7 @@
   사진     출처별로 쓰는 방식을 자동으로 정한다(사진마다 사람이 승인하지 않는다)
            · 위키미디어 공용(좌표 300m 안, 파일 이름에 장소 이름) 자유 라이선스, 관광공사 공공누리 1·3유형 → SERVE
            · 확인된 공식·관광기관 페이지의 og:image·JSON-LD image → PREVIEW(사이트가 공유용으로 내건 대표 이미지, 출처 = 사이트)
+           · NAVER API HUB 이미지 검색 결과 중 그 장소의 확인된 공식·관광기관 사이트 호스트에 있는 그림 → PREVIEW(다른 호스트 그림은 버린다)
            · 확인된 참고·안내 사이트의 대표 이미지, 이름이 alt에 든 큰 img, 공식·관광기관 갤러리 페이지의 큰 img → CANDIDATE
              (보여 주지 않음). 따라간 하위 페이지 사진도 본다. img는 srcset·data-srcset·data-src·picture·배경 그림·사진 링크까지 읽는다
            앞 64KB만 받아 형식·크기 확인(400px 미만 TOO_SMALL, 깨진 주소 BROKEN). 원본 파일은 저장하지 않는다

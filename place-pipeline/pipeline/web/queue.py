@@ -41,6 +41,17 @@ def select_due(conn, country, roles, limit):
     return [r[0] for r in rows]
 
 
+def mark_url_found(conn, place_ids):
+    """새 페이지 주소가 생긴 장소를 지금 받을 차례로 둔다. 상태 행이 없는 장소는 이미 PENDING이라 그대로 둔다.
+    검색 한도·일시 실패로 미룬 장소는 그 대기를 지킨다."""
+    if not place_ids:
+        return 0
+    return conn.execute("""
+        UPDATE place_web_status SET state = 'URL_FOUND', next_attempt_at = now()
+        WHERE place_id = ANY(%s) AND next_attempt_at > now() AND state IN ('NEEDS_MORE', 'COMPLETE')""",
+                        (list(place_ids),)).rowcount
+
+
 def pending_count(conn, country, roles):
     """지금 맡을 수 있는 장소 수(다음 실행 대상)와 미뤄 둔 장소 수."""
     return conn.execute("""

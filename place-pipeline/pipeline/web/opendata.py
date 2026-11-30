@@ -19,10 +19,13 @@ import urllib.parse
 
 from ..names import bare_key, exact_key
 from . import facts, hours
-from .fetch import Fetcher
+from .fetch import BACKING_OFF, Fetcher
 
 OPENDATA_SAME_NAME_METERS = 1000
 MAX_CSV_BYTES = 20 * 1024 * 1024
+# 카탈로그 사이트가 짧은 간격의 연속 내려받기를 IP 단위로 막는다.
+DOWNLOAD_INTERVAL_SECONDS = 3.0
+MAX_REFUSALS = 3
 _DAYS = "月火水木金土日"
 
 
@@ -63,22 +66,38 @@ def row_claims(row, currency_country):
     return out
 
 
+# 같은 세트에서 날짜·판 번호만 다른 파일 이름은 같은 표의 다른 판이다("473502_tourism.csv", "473502_tourism_20221228.csv").
+_VERSION_PART = re.compile(r"[_\-.]?(?:20\d{2}[01]\d[0-3]\d|20\d{2}[01]\d|r\d{1,2}|v\d{1,2})(?=[_\-.]|$)", re.I)
+
+
+def version_group(url):
+    name = urllib.parse.unquote(url.rsplit("/", 1)[-1]).lower().removesuffix(".csv")
+    return _VERSION_PART.sub("", name)
+
+
 def catalog_resources(catalog, titles, fetch_json):
-    """CKAN package_search로 제목이 맞는 데이터 세트의 CSV 주소."""
-    out = []
+    """(받을 CSV 주소, 옛 판 주소). CKAN package_search로 제목이 맞는 세트마다 같은 표의 판 중 가장 최근 것만 받는다.
+    한 세트에 서로 다른 표(구·분류별 파일)가 있으면 표마다 하나씩이다."""
+    current, older = [], []
     for title in titles:
         start = 0
         while True:
             query = urllib.parse.urlencode({"q": f'title:"{title}"', "rows": 500, "start": start})
             result = fetch_json(f"{catalog}/api/3/action/package_search?{query}")["result"]
             for package in result["results"]:
-                for res in package.get("resources", []):
-                    if (res.get("format") or "").upper() == "CSV" and res.get("url"):
-                        out.append(res["url"])
+                groups = {}
+                for r in package.get("resources", []):
+                    if (r.get("format") or "").upper() == "CSV" and r.get("url"):
+                        groups.setdefault(version_group(r["url"]), []).append(r)
+                for versions in groups.values():
+                    versions.sort(key=lambda r: r.get("last_modified") or r.get("created") or "", reverse=True)
+                    current.append(versions[0]["url"])
+                    older += [r["url"] for r in versions[1:]]
             start += 500
             if start >= result["count"]:
                 break
-    return list(dict.fromkeys(out))
+    current = list(dict.fromkeys(current))
+    return current, [u for u in dict.fromkeys(older) if u not in current]
 
 
 def read_csv(body):
@@ -124,22 +143,43 @@ def run(store, config, fetch=None, log=print):
     (주기 기록이 FAILED라 다음 실행이 다시 돈다)."""
     fetch = fetch or _fetch
     conf = config.raw.get("opendata", {})
-    stats = {"resources": 0, "rows": 0, "matched": 0, "claims": 0, "failed": 0}
-    rows, read_ok = [], []
+    stats = {"resources": 0, "rows": 0, "matched": 0, "claims": 0, "failed": 0, "refused": 0, "stopped_refused": 0}
+    rows, read_ok, older = [], [], []
     for catalog in conf.get("catalogs", []):
         try:
-            urls = catalog_resources(catalog, conf.get("titles", []), lambda u: json.loads(fetch(u)))
+            urls, old_versions = catalog_resources(catalog, conf.get("titles", []), lambda u: json.loads(fetch(u)))
         except Exception:  # noqa: BLE001 - 카탈로그 하나의 오류로 다른 카탈로그를 멈추지 않는다
             stats["failed"] += 1
             continue
-        for url in urls:
+        older += old_versions
+        cursor_name = f"opendata:{config.code}:{catalog}"
+        row = store.conn.execute("SELECT value FROM batch_cursors WHERE name = %s", (cursor_name,)).fetchone()
+        start = int(row[0]) if row and row[0].isdigit() and int(row[0]) < len(urls) else 0
+        refusals, position = 0, start
+        for position in range(start, len(urls)):
+            url = urls[position]
             try:
                 rows += [dict(r, _source=url) for r in read_csv(fetch(url))]
                 stats["resources"] += 1
                 read_ok.append(url)
+                refusals = 0
+            except Refused:
+                stats["refused"] += 1
+                refusals += 1
+                if refusals >= MAX_REFUSALS:
+                    # 막힌 뒤에도 계속 받으면 차단이 길어진다. 다음 주기가 막힌 파일부터 이어 받는다.
+                    stats["stopped_refused"] += 1
+                    position -= MAX_REFUSALS - 1
+                    break
             except Exception:  # noqa: BLE001 - 파일 하나가 깨져도 나머지는 읽는다
                 stats["failed"] += 1
-            time.sleep(0.3)
+            time.sleep(DOWNLOAD_INTERVAL_SECONDS)
+        else:
+            position = len(urls)
+        store.conn.execute("""
+            INSERT INTO batch_cursors (name, value) VALUES (%s, %s)
+            ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()""",
+                           (cursor_name, str(position if position < len(urls) else 0)))
     stats["rows"] = len(rows)
     if conf.get("catalogs") and stats["resources"] == 0:
         raise RuntimeError(f"오픈데이터 카탈로그를 읽지 못했다 {stats}")
@@ -155,8 +195,11 @@ def run(store, config, fetch=None, log=print):
             stats["claims"] += len(claims)
             seen.add((place_id, ref))
         stats["matched"] += 1
-    stats["retired"] = retire_missing(store, read_ok, seen)
+    stats["retired"] = retire_missing(store, read_ok, seen) + retire_versions(store, older)
     log(f"오픈데이터 {stats}")
+    if stats["stopped_refused"]:
+        # 읽은 파일의 사실은 남기고, 실패로 기록해 다음 주기가 남은 파일을 다시 받게 한다.
+        raise RuntimeError(f"카탈로그가 내려받기를 거절해 멈췄다 {stats}")
     return stats
 
 
@@ -175,6 +218,15 @@ def retire_missing(store, read_urls, seen):
     return retired
 
 
+def retire_versions(store, urls):
+    """같은 표의 옛 판 파일에서 남긴 사실을 대체됨으로 둔다. 최신 판이 그 시설을 다시 남긴다."""
+    retired = 0
+    for url in urls:
+        retired += store.conn.execute("UPDATE place_fact_claims SET superseded_at = now() WHERE starts_with(source_ref, %s) "
+                                      "AND superseded_at IS NULL", (f"opendata:{url}#",)).rowcount
+    return retired
+
+
 def _meters(lat1, lon1, lat2, lon2):
     dlat, dlon = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
     a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
@@ -184,13 +236,24 @@ def _meters(lat1, lon1, lat2, lon2):
 _FETCHER = None
 
 
+class Refused(OSError):
+    """사이트가 403·429로 거절했다."""
+
+
 def _fetch(url):
     """수집기와 같은 받기(공인 주소 고정 연결·robots.txt·크기 상한). 카탈로그가 준 파일 주소도 외부 입력이라 같은 검사를 거친다."""
     global _FETCHER
     if _FETCHER is None:
         _FETCHER = Fetcher(host_interval=1.0)
     response = _FETCHER.fetch_raw(url, MAX_CSV_BYTES)
+    if response.status == 429 and response.error == BACKING_OFF:
+        # 앞선 거부로 호스트를 미루는 중이라 보내지 않은 요청이다. 미룬 시각까지 기다렸다가 한 번 보낸다.
+        host = urllib.parse.urlsplit(url).hostname
+        time.sleep(max(0.0, _FETCHER.next_slot(host) - time.monotonic()))
+        response = _FETCHER.fetch_raw(url, MAX_CSV_BYTES)
     # 크기 초과·기한 초과도 HTTP 200으로 끝나 본문만 비어 온다. 빈 파일을 성공으로 세지 않는다.
+    if response.status in (403, 429):
+        raise Refused(f"{response.status} {url[:80]}")
     if response.status != 200 or response.outcome not in ("OK", "NOT_HTML") or not response.body:
         raise OSError(f"{response.outcome} {response.status} {url[:80]}")
     return response.body

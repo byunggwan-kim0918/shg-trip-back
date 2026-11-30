@@ -109,18 +109,24 @@ def from_osm_tags(con, targets, osm_path):
             FROM read_parquet('{osm_path}')
             WHERE opening_hours IS NOT NULL OR phone IS NOT NULL OR "contact:phone" IS NOT NULL
                OR {website} IS NOT NULL
+        ),
+        -- 이름 키가 같은 쌍과 같은 Wikidata 항목인 쌍만 고른 뒤 거리를 잰다. 좌표 상자로 먼저 이으면 밀집 지역에서 쌍이 폭증한다.
+        pairs AS (
+            SELECT t.place_id, o.osm_type, o.osm_id
+            FROM (SELECT place_id, lat, lon, unnest(keys) AS k FROM osm_targets) t
+            JOIN (SELECT osm_type, osm_id, lat, lon, unnest(keys) AS k FROM osm) o
+              ON o.k = t.k AND abs(o.lat - t.lat) <= {_OSM_BOX_DEG} AND abs(o.lon - t.lon) <= {_OSM_BOX_DEG}
+            UNION
+            SELECT t.place_id, o.osm_type, o.osm_id FROM osm_targets t JOIN osm o
+              ON o.wikidata = t.qid AND abs(o.lat - t.lat) <= {_OSM_BOX_DEG} AND abs(o.lon - t.lon) <= {_OSM_BOX_DEG}
         )
         SELECT t.place_id, o.osm_type, o.osm_id, o.opening_hours, o.phone, o.check_date, o.website,
-               max(len(k)) OVER (PARTITION BY t.place_id) AS longest,
+               list_max(list_transform(t.keys, x -> len(x))) AS longest,
                t.qid IS NOT NULL AND o.wikidata = t.qid AS same_qid,
                len(list_intersect(o.keys, t.keys)) > 0 AS same_name,
                t.phone, 6371000 * 2 * asin(sqrt(pow(sin(radians(o.lat - t.lat) / 2), 2)
                    + cos(radians(t.lat)) * cos(radians(o.lat)) * pow(sin(radians(o.lon - t.lon) / 2), 2))) AS meters
-        FROM osm_targets t JOIN osm o
-          ON o.lat BETWEEN t.lat - {_OSM_BOX_DEG} AND t.lat + {_OSM_BOX_DEG}
-         AND o.lon BETWEEN t.lon - {_OSM_BOX_DEG} AND t.lon + {_OSM_BOX_DEG}
-        , unnest(t.keys) AS u(k)
-        WHERE (t.qid IS NOT NULL AND o.wikidata = t.qid) OR len(list_intersect(o.keys, t.keys)) > 0
+        FROM pairs p JOIN osm_targets t ON t.place_id = p.place_id JOIN osm o ON o.osm_type = p.osm_type AND o.osm_id = p.osm_id
     """).fetchall()
     best = {}
     for place_id, osm_type, osm_id, hours, phone, check_date, website, longest, same_qid, same_name, own_phone, meters in found:
@@ -214,10 +220,8 @@ def from_overture_names(con, targets, overture_path):
         SELECT t.place_id, ov.id, ov.website, ov.phone,
                6371000 * 2 * asin(sqrt(pow(sin(radians(ov.lat - t.lat) / 2), 2)
                    + cos(radians(t.lat)) * cos(radians(ov.lat)) * pow(sin(radians(ov.lon - t.lon) / 2), 2))) AS meters
-        FROM ov_targets t JOIN ov
-          ON ov.lat BETWEEN t.lat - {_OSM_BOX_DEG} AND t.lat + {_OSM_BOX_DEG}
-         AND ov.lon BETWEEN t.lon - {_OSM_BOX_DEG} AND t.lon + {_OSM_BOX_DEG}
-         AND list_contains(t.keys, ov.k)
+        FROM (SELECT DISTINCT place_id, lat, lon, unnest(keys) AS k FROM ov_targets) t JOIN ov
+          ON ov.k = t.k AND abs(ov.lat - t.lat) <= {_OSM_BOX_DEG} AND abs(ov.lon - t.lon) <= {_OSM_BOX_DEG}
     """).fetchall()
     best = {}
     for place_id, record, website, phone, meters in found:

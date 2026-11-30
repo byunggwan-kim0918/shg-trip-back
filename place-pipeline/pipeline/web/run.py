@@ -26,11 +26,11 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from .. import countries
-from . import discover, excerpt, facts, geohint, hours, images, match, queue, search
+from . import discover, excerpt, facts, geohint, hours, images, match, naver, pdf, queue, search
 from .budget import CallBudget
 from . import fetch as fetch_module
 from .fetch import Fetcher, Response, _NoRedirect, _Redirect, check_public, inflate, pinned_opener, read_limited
-from .hosts import HostKinds, canonical, host_of
+from .hosts import NO_FETCH_KINDS, HostKinds, canonical, host_of
 from ..names import bare_key
 from .parse import looks_script_rendered, parse
 
@@ -107,6 +107,13 @@ def select_targets(conn, args):
     if args.queue:
         # 증분 수집: 다음 시각이 지난 장소를 대기열 우선순위대로 맡는다.
         return targets_by_ids(conn, queue.select_due(conn, args.country, args.roles, args.limit))
+    if getattr(args, "after_id", None) is not None:
+        # 끝난 장소도 새 원천 판과 맞춰야 해 대기열 시각을 보지 않는다.
+        params["after_id"] = args.after_id
+        where.append("id > %(after_id)s")
+        cur = conn.execute(f"SELECT {_TARGET_COLUMNS} FROM places WHERE {' AND '.join(where)} ORDER BY id LIMIT %(limit)s", params)
+        names = [d.name for d in cur.description]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
     if args.regions:
         params["regions"] = args.regions.split(",")
         where.append("region = ANY(%(regions)s)")
@@ -163,6 +170,7 @@ def run(args, store, log=print):
     lap("targets")
     by_id = {t["id"]: t for t in targets}
     stats["targets"] = len(targets)
+    stats["last_target_id"] = max(by_id, default=0)
     log(f"대상 {len(targets)}곳")
     host_kinds = HostKinds()
 
@@ -221,16 +229,21 @@ def run(args, store, log=print):
     if args.kakao_local and config and "kakao_local" in config.public_apis:
         _kakao_local(store, targets, by_id, stats, args.kakao_local, log, config.public_apis["kakao_local"]["daily_limit"])
         lap("kakao_local")
-    found += discover.from_wikidata(targets)
-    for place_id, name_en in discover.english_names(targets).items():
-        by_id[place_id]["name_en"] = name_en
-    # 현지어 검색어: 로마자로만 적힌 이름은 그 나라 첫 언어(설정 languages)의 Wikidata 라벨로 찾는다.
-    local_language = config.languages[0] if config and config.languages else None
-    if local_language and local_language != "en":
-        latin = [t for t in targets if _LATIN_ONLY.fullmatch(t.get("name") or "")]
-        for place_id, name_local in discover.wikidata_labels(latin, local_language).items():
-            by_id[place_id]["name_local"] = name_local
+    # 원천 다시 맞추기(offline)는 내려받은 스냅샷만 본다. Wikidata 질의는 수집 때 장소별로 한다.
+    if not getattr(args, "offline", False):
+        found += discover.from_wikidata(targets)
+        for place_id, name_en in discover.english_names(targets).items():
+            by_id[place_id]["name_en"] = name_en
+        # 현지어 검색어: 로마자로만 적힌 이름은 그 나라 첫 언어(설정 languages)의 Wikidata 라벨로 찾는다.
+        local_language = config.languages[0] if config and config.languages else None
+        if local_language and local_language != "en":
+            latin = [t for t in targets if _LATIN_ONLY.fullmatch(t.get("name") or "")]
+            for place_id, name_local in discover.wikidata_labels(latin, local_language).items():
+                by_id[place_id]["name_local"] = name_local
     lap("discover.wikidata")
+    if config and "naver_local" in config.public_apis and not getattr(args, "offline", False):
+        found += _naver_local(store, targets, found, config.public_apis["naver_local"], args.country, stats)
+        lap("naver_local")
     if args.geonames:
         areas = geohint.AreaNames.load(args.geonames, prefer_hangul=bool(config) and config.raw.get("local_script") == "hangul")
         for t in targets:
@@ -243,14 +256,18 @@ def run(args, store, log=print):
         stats[f"discover.{by[0]}"] = by[1]
     host_places = Counter(host_of(url) for _, url, _, _ in {(p, u, k, "") for p, u, k, _ in links})
     chain_hosts = {h for h, n in host_places.items() if n >= CHAIN_HOST_PLACES}
+    new_links = set()
     for place_id, url, kind, by in links:
-        store.link(place_id, store.page_id(url, host_of(url)), kind, by)
+        if store.link(place_id, store.page_id(url, host_of(url)), kind, by):
+            new_links.add(place_id)
+    stats["places_with_new_url"] = len(new_links)
     linked = {p for p, _, k, _ in links if k in ("OFFICIAL", "TOURISM")}
     stats["places_with_url"] = len({p for p, *_ in links})
     stats["places_with_official_or_tourism_url"] = len(linked)
     lap("link_urls")
     if args.discover_only:
-        # 검색·받기를 하지 않았으니 주소 찾기를 마친 것으로 적지 않는다. 다음 수집이 이 장소를 다시 맡는다.
+        # 검색·받기를 하지 않았으니 주소 찾기를 마친 것으로 적지 않는다. 새 주소가 생긴 장소는 다음 수집이 먼저 받는다.
+        stats["queue.url_found"] = queue.mark_url_found(store.conn, sorted(new_links))
         stats["seconds"] = round(time.monotonic() - started)
         return dict(sorted(stats.items()))
     router = search.Router(store, args.country, interval=args.search_interval) if args.search else None
@@ -283,6 +300,9 @@ def run(args, store, log=print):
         lap("images.commons")
         _wikipedia_images(store, targets, config, stats)
         lap("images.wikipedia")
+        if config and "naver_image" in config.public_apis:
+            _naver_images(store, targets, config.public_apis["naver_image"], args.country, stats, fetcher)
+            lap("images.naver")
     _finish_places(store, targets, quota_skipped if args.search else set(), config, stats)
     lap("finish_places")
 
@@ -599,7 +619,7 @@ def _search_place(store, router, t, missing, host_kinds, stats, args, log, by_fi
         for r in results:
             url = canonical(r["url"])
             kind = host_kinds.kind(url) if url else None
-            if not url or kind in ("SNS", "WIKI", None):
+            if not url or kind is None or kind in NO_FETCH_KINDS:
                 continue
             store.link(t["id"], store.page_id(url, host_of(url)), kind, f"search:{r['provider']}"[:32])
             kept += 1
@@ -649,10 +669,12 @@ def _fetch_page_unsafe(fetcher, page_id, url, etag, last_modified, plan=None, ch
                        known_images=frozenset()):
     response = fetcher.fetch(url, etag, last_modified)
     result = PageResult(page_id, url, response)
-    if response.outcome != "OK" or response.not_modified or not response.text:
+    if response.outcome != "OK" or response.not_modified:
         return result
-    result.parsed = parse(response.text)
-    if looks_script_rendered(result.parsed, len(response.text)):
+    result.parsed = page_of(response)
+    if result.parsed is None:
+        return result
+    if response.text and looks_script_rendered(result.parsed, len(response.text)):
         result.needs_render = True
         return result
     if plan is not None:
@@ -666,8 +688,9 @@ def _fetch_page_unsafe(fetcher, page_id, url, etag, last_modified, plan=None, ch
     if missing:
         for sub in excerpt.guide_links(result.parsed, response.final_url, missing):
             sub_response = fetcher.fetch(sub)
-            if sub_response.outcome == "OK" and sub_response.text:
-                result.subpages.append((sub, sub_response, parse(sub_response.text)))
+            sub_page = page_of(sub_response) if sub_response.outcome == "OK" else None
+            if sub_page is not None:
+                result.subpages.append((sub, sub_response, sub_page))
     if want_images and plan is not None:
         targets = {t["id"]: t for t, _, _ in plan}
         for place_id, kind, _, _, status in result.judged:
@@ -675,6 +698,15 @@ def _fetch_page_unsafe(fetcher, page_id, url, etag, last_modified, plan=None, ch
                 for c in _image_candidates(result, kind, targets[place_id], known_images):
                     result.image_probes[(place_id, c.url)] = images.probe(c.url, fetcher=fetcher)
     return result
+
+
+def page_of(response):
+    """받은 본문 → Page. HTML은 parse, PDF는 글자 층, 그 밖은 None."""
+    if response.text:
+        return parse(response.text)
+    if response.body and (response.content_type or "").split(";")[0].strip().lower() == fetch_module.PDF_TYPE:
+        return pdf.page_of(response.body)
+    return None
 
 
 def _judge(result, plan, chain_hosts):
@@ -1016,6 +1048,51 @@ def _wikipedia_images(store, targets, config, stats):
     for place_id, c in found.items():
         store.add_image(place_id, c, "OK", "image/jpeg", None)
     stats["image.wikipedia.places"] += len(found)
+
+
+def _naver_local(store, targets, found, api, country, stats):
+    """찾은 주소도 이어 둔 페이지도 없는 장소를 NAVER API HUB 지역 검색으로 찾는다. [(place_id, 홈페이지, "naver_local")]."""
+    have = {p for p, *_ in found} | {r[0] for r in store.conn.execute(
+        "SELECT DISTINCT place_id FROM place_web_sources WHERE place_id = ANY(%s) AND status <> 'REJECTED'",
+        ([t["id"] for t in targets],)).fetchall()}
+    call = naver.HubCall(store, "naver_local", country, api.get("daily_limit", 0), CallBudget(), pinned_opener())
+    out = []
+    for t in [t for t in targets if t["id"] not in have][:api.get("per_chunk", 1000)]:
+        q = naver.query(t["name"], _region_label(t))
+        items, status = call.get("local", {"query": q, "display": 5}, q)
+        stats[f"naver_local.{status}"] += 1
+        if call.stopped and items is None:
+            break
+        hit = naver.local_match(t, items)
+        if hit:
+            stats["naver_local.matched"] += 1
+            if hit[0]:
+                out.append((t["id"], hit[0], "naver_local"))
+                stats["naver_local.website"] += 1
+    return out
+
+
+def _naver_images(store, targets, api, country, stats, fetcher):
+    """확인된 공식 페이지가 있고 사진이 없는 장소에 그 사이트의 그림을 NAVER API HUB 이미지 검색으로 찾는다."""
+    rows = store.conn.execute("""
+        SELECT s.place_id, array_agg(w.host), array_agg(coalesce(w.final_url, w.url))
+        FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
+        WHERE s.place_id = ANY(%s) AND s.status = 'CONFIRMED' AND s.kind = 'OFFICIAL'
+          AND NOT EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = s.place_id AND i.status = 'OK')
+        GROUP BY 1""", ([t["id"] for t in targets if not t.get("image_url")],)).fetchall()
+    by_id = {t["id"]: t for t in targets}
+    call = naver.HubCall(store, "naver_image", country, api.get("daily_limit", 0), CallBudget(), pinned_opener())
+    for place_id, hosts, pages in rows[:api.get("per_chunk", 500)]:
+        q = naver.query(by_id[place_id]["name"], _region_label(by_id[place_id]))
+        items, status = call.get("image", {"query": q, "display": naver.IMAGE_RESULTS, "filter": "large"}, q)
+        stats[f"naver_image.{status}"] += 1
+        if call.stopped and items is None:
+            break
+        for c in naver.image_candidates(items, {h.removeprefix("www."): page for h, page in zip(hosts, pages)}):
+            status_, content_type, w, h, size, _ = images.probe(c.url, fetcher=fetcher)
+            c.width, c.height = w or c.width, h or c.height
+            store.add_image(place_id, c, status_, content_type, size)
+            stats[f"naver_image.{status_}"] += 1
 
 
 # 못 찾은 장소를 다시 묻는 간격. 가게 등록은 자주 바뀌지 않는다.

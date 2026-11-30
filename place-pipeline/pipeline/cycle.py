@@ -118,6 +118,9 @@ def run_country(config, tasks, force=False, log=print, report_dir=None, places=N
         if not conn.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (f"place-cycle:{config.code}",)).fetchone()[0]:
             return config.code, {"status": "SKIPPED", "reason": "같은 나라 주기가 이미 돌고 있다"}
         close_interrupted(conn, config.code)
+        from .web import hotpepper
+        # 약관상 24시간 안에 지워야 하는 원문은 그 작업이 돌지 못한 날(키 없음·앞 작업 지연·실패)에도 지운다.
+        hotpepper.purge(conn, config.raw.get("hotpepper", {}).get("cache_hours", 24))
         run_id = str(uuid.uuid4())
         started = time.monotonic()
         before = cycle_metrics.snapshot(conn, config)
@@ -186,11 +189,66 @@ def _crawl(conn, config, run_id, log, report_dir):
             search_interval=None, discover_only=False, kakao_local=0, geonames=config.path(config.admin.get("geonames")),
             images=True, render=True, workers=limits.get("workers", 8), out=None)
         chunk = web.run(args, Store(conn), log=lambda m: log(f"[{config.code}] {m}"))
-        stats.update({k: v for k, v in chunk.items() if isinstance(v, (int, float))})
+        stats.update({k: v for k, v in chunk.items() if isinstance(v, (int, float)) and k != "last_target_id"})
         stats["chunks"] += 1
         done += chunk.get("targets", 0)
         if chunk.get("targets", 0) < args.limit:
             break
+    return dict(stats)
+
+
+SNAPSHOT_CHUNK = 20000
+
+
+def source_fingerprint(config):
+    """설정한 원천 스냅샷 판의 지문. 매니페스트가 있으면 그 내용, 없으면 파일 크기·수정 시각."""
+    import hashlib
+    parts = []
+    for name in sorted(config.sources):
+        for path in (config.path(p) for p in config.sources[name].split(",")):
+            manifest = path + ".manifest.json"
+            if os.path.exists(manifest):
+                with open(manifest, "rb") as f:
+                    parts.append(f.read())
+            elif os.path.exists(path):
+                st = os.stat(path)
+                parts.append(f"{path}:{st.st_size}:{int(st.st_mtime)}".encode())
+    return hashlib.sha256(b"\n".join(parts)).hexdigest()[:16]
+
+
+def _snapshots(conn, config, run_id, log, report_dir):
+    """원천 스냅샷 판이 바뀌면 모든 장소를 그 판과 다시 맞춘다(네트워크 없음). 수집 대상이 된 장소만 맞추면
+    나중에 들어온 판의 전화·홈페이지가 이미 끝난 장소에는 닿지 않는다. 묶음마다 커서를 남겨 중단 뒤 이어서 돈다."""
+    from collections import Counter
+    from .web import run as web
+    from .web.store import Store
+    if not config.sources:
+        raise Skip("원천 스냅샷 설정 없음")
+    cursor_name = f"snapshots:{config.code}"
+    fingerprint = source_fingerprint(config)
+    row = conn.execute("SELECT value FROM batch_cursors WHERE name = %s", (cursor_name,)).fetchone()
+    state = json.loads(row[0]) if row else {}
+    if state.get("fingerprint") == fingerprint and state.get("done"):
+        raise Skip(f"원천 판 그대로({fingerprint})")
+    after = state.get("after", 0) if state.get("fingerprint") == fingerprint else 0
+    stats = Counter()
+    while True:
+        args = Namespace(
+            country=config.code, roles=web.SEARCHABLE_ROLES, regions=None, ids=None, limit=SNAPSHOT_CHUNK, after_id=after,
+            seed=1, order="priority", queue=False, overture=config.path(config.sources.get("overture")),
+            fsq=config.path(config.sources.get("fsq")), osm=config.path(config.sources.get("osm")),
+            wikivoyage=",".join(config.path(x) for x in config.sources["wikivoyage"].split(",")) if config.sources.get("wikivoyage")
+            else None, search=False, discover_only=True, offline=True, kakao_local=0, geonames=None, images=False, render=False, out=None)
+        chunk = web.run(args, Store(conn), log=lambda m: log(f"[{config.code}] {m}"))
+        stats.update({k: v for k, v in chunk.items() if isinstance(v, (int, float)) and k != "last_target_id"})
+        stats["chunks"] += 1
+        after = chunk.get("last_target_id") or after
+        finished = chunk.get("targets", 0) < SNAPSHOT_CHUNK
+        conn.execute("INSERT INTO batch_cursors (name, value) VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, "
+                     "updated_at = now()", (cursor_name, json.dumps({"fingerprint": fingerprint, "after": after, "done": finished})))
+        if finished:
+            break
+    stats["fingerprint"] = fingerprint
     return dict(stats)
 
 
@@ -218,6 +276,17 @@ def _sites(conn, config, run_id, log, report_dir):
         out[name] = sites.run(Store(conn), sites.SITES[name], Fetcher(), config.limits.get("site_areas_per_run"),
                               log=lambda m: log(f"[{config.code}] {m}"), area_names=names)
     return out
+
+
+def _hotpepper(conn, config, run_id, log, report_dir):
+    if "hotpepper" not in config.raw:
+        raise Skip("Hot Pepper 설정 없음")
+    from .web import hotpepper
+    from .web.store import Store
+    if not os.environ.get("HOTPEPPER_API_KEY"):
+        raise Skip("HOTPEPPER_API_KEY 환경변수 없음")
+    return hotpepper.run(Store(conn), config, log=lambda m: log(f"[{config.code}] {m}"),
+                         cell_limit=config.limits.get("hotpepper_cells_per_run"))
 
 
 def _opendata(conn, config, run_id, log, report_dir):
@@ -271,7 +340,7 @@ def _llm_cost(results):
     return {"tokens": tokens, "estimated_usd": round(usd, 4), "web_llm_calls": 0}
 
 
-TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
+TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "snapshots": _snapshots, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
 
 
 def main():

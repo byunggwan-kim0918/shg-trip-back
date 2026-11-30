@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
+from .hosts import NO_FETCH_KINDS, NO_FETCH_SQL
+
 # 이보다 짧은 제목+발췌의 판정은 스크립트 페이지라 읽을 글이 없던 것이다.
 JUNK_MIN_TEXT = 200
 # 영업시간·휴무가 있는 페이지는 자주, 그 밖은 드물게 다시 본다. 실패는 점점 늦춘다.
@@ -32,14 +34,15 @@ class Store:
         return row[0]
 
     def link(self, place_id, page_id, kind, discovered_by, score=None, status="CANDIDATE"):
-        self.conn.execute("""
+        """새로 이은 연결이면 True."""
+        return self.conn.execute("""
             INSERT INTO place_web_sources (place_id, page_id, kind, discovered_by, match_score, status)
             VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (place_id, page_id) DO UPDATE SET last_seen_at = now(),
                 kind = EXCLUDED.kind,
                 match_score = coalesce(EXCLUDED.match_score, place_web_sources.match_score),
                 status = CASE WHEN EXCLUDED.status = 'CANDIDATE' THEN place_web_sources.status ELSE EXCLUDED.status END
-            """, (place_id, page_id, kind, discovered_by, score, status))
+            RETURNING xmax = 0""", (place_id, page_id, kind, discovered_by, score, status)).fetchone()[0]
 
     def demote_shared_search_hosts(self, min_places):
         """검색으로 찾은 공식 후보 호스트가 서로 다른 장소 min_places곳 이상에 나오면 가게마다 페이지를 둔 안내 사이트다."""
@@ -71,9 +74,9 @@ class Store:
         return changed
 
     def _retag_claims(self, place_id, page_id, kind):
-        """연결 종류가 바뀐 페이지의 사실도 그 출처 수준으로 바꾼다. 다시 받지 않는 종류(SNS·WIKI)면 거둔다."""
+        """연결 종류가 바뀐 페이지의 사실도 그 출처 수준으로 바꾼다. 다시 받지 않는 종류면 거둔다."""
         refs = "(SELECT unnest(ARRAY[url, final_url]) FROM web_pages WHERE id = %s)"
-        if kind in ("SNS", "WIKI"):
+        if kind in NO_FETCH_KINDS:
             self.conn.execute(f"UPDATE place_fact_claims SET superseded_at = now() WHERE place_id = %s "
                               f"AND superseded_at IS NULL AND source_ref IN {refs}", (place_id, page_id))
         else:
@@ -83,13 +86,13 @@ class Store:
     def due_pages(self, place_ids, extractor_version):
         """받을 때가 됐거나, 지금 추출 규칙으로 읽지 않았거나, 아직 판정하지 않은 연결(무효화·새 연결)이 있는 페이지.
         다시 읽거나 다시 그릴 페이지는 조건부 요청 없이 본문을 받는다. 304면 판정·추출·그리기를 다시 못 한다."""
-        return self.conn.execute("""
+        return self.conn.execute(f"""
             WITH due AS (
                 SELECT w.id, w.url, w.etag, w.last_modified, w.fail_count,
                        bool_or(w.structured ->> 'extractor' IS DISTINCT FROM %s OR s.match_score IS NULL
                                OR w.structured ->> 'render_pending' = 'true') AS reread
                 FROM web_pages w JOIN place_web_sources s ON s.page_id = w.id
-                WHERE s.place_id = ANY(%s) AND s.status <> 'REJECTED' AND s.kind NOT IN ('SNS', 'WIKI')
+                WHERE s.place_id = ANY(%s) AND s.status <> 'REJECTED' AND s.kind NOT IN ({NO_FETCH_SQL})
                 GROUP BY w.id
                 HAVING bool_or(w.next_fetch_at <= now()) OR bool_or(w.status = 'OK'
                        AND w.structured ->> 'render_pending' IS DISTINCT FROM 'true'
@@ -304,7 +307,7 @@ class Store:
     def missing_facts(self, place_ids, fields):
         """{place_id: 빠진 필드 집합}. 아직 받지 않은 후보 페이지가 있는 장소는 그 페이지를 먼저 읽어야 해 뺀다.
         공식·관광기관·참고 수준의 낡지 않은 값이 있으면 그 필드는 채워진 것으로 본다."""
-        rows = self.conn.execute("""
+        rows = self.conn.execute(f"""
             SELECT p.id, array(SELECT DISTINCT c.field FROM place_fact_claims c
                                WHERE c.place_id = p.id AND c.field = ANY(%s) AND c.superseded_at IS NULL
                                  AND c.source_kind IN ('OFFICIAL', 'TOURISM', 'REFERENCE', 'OPEN_DATA')
@@ -312,7 +315,7 @@ class Store:
             FROM unnest(%s::bigint[]) AS p(id)
             WHERE NOT EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
                               WHERE s.place_id = p.id AND s.status = 'CANDIDATE' AND w.status = 'NEW'
-                                AND s.kind NOT IN ('SNS', 'WIKI'))""", (list(fields), list(place_ids))).fetchall()
+                                AND s.kind NOT IN ({NO_FETCH_SQL}))""", (list(fields), list(place_ids))).fetchall()
         return {place_id: set(fields) - set(have) for place_id, have in rows}
 
     def website_claims(self, place_ids):
@@ -345,7 +348,7 @@ class Store:
     def place_progress(self, place_ids, fields):
         """{place_id: (얻은 필드 집합, 받을 후보 페이지가 남았는지, 연결 페이지가 모두 일시 실패인지)}.
         image는 보여 줄 수 있는 사진(places.image_url 또는 SERVE·PREVIEW로 확인된 후보)이 있으면 얻은 것으로 본다."""
-        rows = self.conn.execute("""
+        rows = self.conn.execute(f"""
             SELECT p.id,
                    array(SELECT DISTINCT c.field FROM place_fact_claims c
                          WHERE c.place_id = p.id AND c.field = ANY(%s) AND c.superseded_at IS NULL
@@ -354,7 +357,7 @@ class Store:
                    pl.image_url IS NOT NULL OR EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = p.id AND i.status = 'OK'
                                                        AND i.usage IN ('SERVE', 'PREVIEW')),
                    EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
-                           WHERE s.place_id = p.id AND s.status = 'CANDIDATE' AND w.status = 'NEW' AND s.kind NOT IN ('SNS', 'WIKI')),
+                           WHERE s.place_id = p.id AND s.status = 'CANDIDATE' AND w.status = 'NEW' AND s.kind NOT IN ({NO_FETCH_SQL})),
                    EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
                            WHERE s.place_id = p.id AND s.status <> 'REJECTED') AND NOT EXISTS (
                        SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id

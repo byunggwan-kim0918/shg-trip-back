@@ -24,15 +24,23 @@
     "kakao_local": {
       "daily_limit": 45000,
       "per_run": 40000
+    },
+    "naver_local": {
+      "daily_limit": 4000,
+      "per_chunk": 3000
+    },
+    "naver_image": {
+      "daily_limit": 2000,
+      "per_chunk": 1000
     }
   },
   "search": {
     "providers": [
-      "google_cse",
-      "brave_api",
       "naver_api",
       "kakao_web",
+      "naver_blog",
       "kakao_blog",
+      "brave_api",
       "ddg"
     ],
     "fanout": 2,
@@ -46,7 +54,9 @@
     },
     "daily_limits": {
       "kakao_web": 12000,
-      "kakao_blog": 12000
+      "kakao_blog": 12000,
+      "naver_api": 9000,
+      "naver_blog": 4000
     }
   },
   "sites": [],
@@ -73,6 +83,7 @@
     }
   },
   "cadence": {
+    "snapshots": "1d",
     "sources": "1d",
     "crawl": "1d",
     "phones": "1d",

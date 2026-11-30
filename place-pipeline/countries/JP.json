@@ -21,15 +21,17 @@
     "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet,build/country/raw/wikivoyage/ja-listings.parquet"
   },
   "catalog": "build/web/catalog-national/jp.parquet",
-  "public_apis": {},
+  "public_apis": {
+    "naver_image": {
+      "daily_limit": 1000,
+      "per_chunk": 500
+    }
+  },
   "search": {
     "providers": [
-      "google_cse",
-      "brave_api",
       "naver_api",
-      "ddg",
-      "kakao_web",
-      "kakao_blog"
+      "brave_api",
+      "ddg"
     ],
     "fanout": 2,
     "queries_per_run": 15000,
@@ -41,8 +43,7 @@
       "website": "公式サイト"
     },
     "daily_limits": {
-      "kakao_web": 8000,
-      "kakao_blog": 8000
+      "naver_api": 4000
     }
   },
   "sites": [
@@ -51,7 +52,8 @@
   "limits": {
     "workers": 12,
     "places_per_run": 30000,
-    "site_areas_per_run": 300
+    "site_areas_per_run": 300,
+    "hotpepper_cells_per_run": 150
   },
   "java_stages": {
     "sources": {
@@ -68,11 +70,13 @@
     }
   },
   "cadence": {
+    "snapshots": "1d",
     "sources": "7d",
     "crawl": "1d",
     "sites": "1d",
     "apply": "1d",
-    "opendata": "30d"
+    "opendata": "30d",
+    "hotpepper": "12h"
   },
   "refresh": {
     "complete": "30d",
@@ -94,5 +98,10 @@
       "文化財一覧",
       "公共施設一覧"
     ]
+  },
+  "hotpepper": {
+    "cache_hours": 24,
+    "refresh_hours": 12,
+    "refresh_calls_per_run": 1000
   }
 }

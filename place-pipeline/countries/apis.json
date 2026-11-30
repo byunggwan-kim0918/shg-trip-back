@@ -2,8 +2,11 @@
   "kakao_web": {"budget_id": "kakao-search-web", "daily": 20000, "zone": "Asia/Seoul"},
   "kakao_blog": {"budget_id": "kakao-search-blog", "daily": 20000, "zone": "Asia/Seoul"},
   "kakao_local": {"budget_id": "kakao-local", "daily": 45000, "zone": "Asia/Seoul"},
-  "naver_api": {"budget_id": "naver-search", "daily": 25000, "zone": "Asia/Seoul"},
-  "google_cse": {"budget_id": "google-cse", "daily": 100, "zone": "America/Los_Angeles"},
+  "naver_api": {"budget_id": "naver-hub-search", "daily": 24000, "zone": "Asia/Seoul"},
   "brave_api": {"budget_id": "brave-search", "per_minute": 60, "monthly": 2000, "zone": "UTC"},
-  "ddg": {"budget_id": "ddg-html", "per_minute": 6, "daily": 3000, "zone": "UTC"}
+  "ddg": {"budget_id": "ddg-html", "per_minute": 6, "daily": 3000, "zone": "UTC"},
+  "naver_blog": {"budget_id": "naver-hub-search", "daily": 24000, "zone": "Asia/Seoul"},
+  "naver_local": {"budget_id": "naver-hub-search", "daily": 24000, "zone": "Asia/Seoul"},
+  "naver_image": {"budget_id": "naver-hub-search", "daily": 24000, "zone": "Asia/Seoul"},
+  "hotpepper": {"budget_id": "hotpepper-gourmet", "per_minute": 30, "daily": 3000, "zone": "Asia/Tokyo"}
 }

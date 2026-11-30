@@ -64,16 +64,20 @@ class CallBudget:
 
     def take(self, provider):
         """한 번 쓸 수 있으면 세고 True. 한도 설정이 없는 공급자는 세지 않고 True. 카운터 오류면 False."""
+        return self.try_take(provider) is None
+
+    def try_take(self, provider):
+        """한 번 쓸 수 있으면 세고 None. 아니면 막힌 이유: minute·day·month(그 한도에 닿음), error(카운터를 못 읽음)."""
         api = self.apis.get(provider)
         if not api:
-            return True
+            return None
         limits = (api.get("per_minute", 0), api.get("daily", 0), api.get("monthly", 0))
         try:
             result = self._redis().eval(TAKE, 3, *self.keys(api["budget_id"], api.get("zone", "UTC")),
                                         *[str(x) for x in limits], *[str(x) for x in TTLS])
         except Exception:  # noqa: BLE001 - 카운터를 못 읽으면 한도를 지킬 수 없어 부르지 않는다
-            return False
-        return int(result[0]) == 0
+            return "error"
+        return None if int(result[0]) == 0 else ("minute", "day", "month")[int(result[0]) - 1]
 
     def used_today(self, provider):
         api = self.apis.get(provider)

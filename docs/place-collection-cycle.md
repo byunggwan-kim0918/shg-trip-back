@@ -16,10 +16,11 @@
 | `database` | 장소 DB DSN 환경변수 이름, 배치 jar 실행 명령 환경변수 이름 |
 | `admin` | 행정구역 사전(GeoNames 덤프). 주소에 시·구가 없는 장소에 좌표로 시·구 이름을 붙인다 |
 | `sources`·`catalog` | 원천 스냅샷(Overture·FSQ·OSM)과 전국 카탈로그 Parquet |
-| `public_apis` | 전화번호 공개 API(카카오 로컬)와 하루·실행당 상한 |
+| `public_apis` | 장소 하나에 답이 하나인 공개 API(카카오 로컬 전화, 네이버 지역·이미지)와 하루·실행당 상한 |
 | `search` | 검색 공급자 순서, 질의마다 합칠 공급자 수, 실행당 질의 상한, 빠진 사실별 검색 낱말 |
 | `sites` | 사이트 단위 목록 수집 어댑터(`pipeline/web/sites.py SITES`) |
 | `limits` | 작업 스레드, 실행당 장소 수, 실행당 사이트 지역 수 |
+| `opendata`·`hotpepper` | 지자체 CKAN 카탈로그와 세트 제목, Hot Pepper 캐시 기한(`cache_hours`)·갱신 간격(`refresh_hours`) |
 | `java_stages` | 배치 jar 작업(sources·apply)마다 켤 단계 스위치. 나머지 단계는 모두 끈다 |
 | `cadence` | 작업 주기(`12h`·`1d`·`7d`·`30d`). 없는 작업은 그 나라에서 돌지 않는다 |
 | `refresh` | 장소 상태별 다음 시각(완료 30일, 빠진 사실 7·30·90일, 일시 실패 1일, 검색 한도 12시간) |
@@ -32,6 +33,9 @@
 | 작업 | 하는 일 | 기본 주기 |
 |---|---|---|
 | `sources` | 배치 jar: 관광공사 변경 목록·상세·행사(한국), Wikidata 매칭 | 한국 1일, 일본 7일 |
+| `opendata` | 지자체 오픈데이터(CKAN) 표준 세트마다 최신 CSV 하나를 3초 간격으로 받아 이름·거리로 맞춘다. 403·429가 3번 이어지면 멈추고 실패로 남긴다 | 일본 30일 |
+| `snapshots` | 원천 스냅샷 판(매니페스트 지문)이 바뀌면 모든 장소를 그 판과 다시 맞춘다(네트워크 없음). 전화·OSM 영업시간 사실과 홈페이지 후보를 남기고, 새 주소가 생긴 장소는 URL_FOUND로 앞에 둔다. 2만 곳 묶음마다 커서(`batch_cursors snapshots:<코드>`) | 1일(판이 그대로면 건너뜀) |
+| `hotpepper` | 일본 음식점: 좌표 칸(반경 3km, 1,000곳 넘으면 넷으로 나눔) 목록으로 가게를 받아 이름·거리로 잇고, 이어 둔 가게를 20개씩 다시 받는다 | 12시간 |
 | `crawl` | 증분 대기열에서 장소를 맡아 주소 모으기(원천·OSM·Wikidata) → 검색(빠진 사실만) → 받기·하위 페이지·렌더링 → 추출 → 장소 상태 | 1일 |
 | `phones` | 전화번호 없는 장소를 공개 API에. 못 찾은 장소는 90일 뒤 다시 묻는다 | 1일 |
 | `sites` | 전문 사이트 지역 목록. 지역 커서(`batch_cursors site:<이름>`)로 실행마다 limits.site_areas_per_run곳씩 이어서 돌아 한 바퀴에 약 일주일 | 일본 1일(300곳) |
@@ -40,6 +44,24 @@
 작업마다 배치 실행 이력 `batch_runs`(stage `cycle:<작업>`, `country`)에 RUNNING → SUCCESS·FAILED·SKIPPED를 남긴다. 주기가 지나지 않은 작업은 건너뛰고, FAILED는 다음
 실행이 다시 돈다. 나라마다 advisory lock(`place-cycle:<코드>`)을 잡아 같은 나라를 두 프로세스가 함께 돌리지 않고, 잠금을 잡으면
 남은 RUNNING(죽은 프로세스)을 FAILED로 닫는다. 한 작업·한 나라의 실패는 다음 작업·다른 나라를 멈추지 않는다.
+
+## 외부 API 한도와 이용 조건
+
+- 키는 환경변수로만 받는다: `NAVER_HUB_CLIENT_ID`·`NAVER_HUB_CLIENT_SECRET`(NAVER API HUB), `HOTPEPPER_API_KEY`, `KAKAO_REST_API_KEY`.
+- 하루·분·월 한도는 `countries/apis.json` 한 곳에 두고 Valkey 카운터로 나라·프로세스가 함께 센다. 나라 몫은 나라 설정
+  `search.daily_limits`·`public_apis.*.daily_limit`이다. 한도에 닿으면 그 공급자만 멈추고 나머지 작업은 계속한다. 분당 한도는
+  다음 분까지 기다린다. 429·401은 그날 그 공급자를 멈춘다. 무료 한도를 넘는 호출은 하지 않는다.
+- NAVER API HUB: 주소 `naverapihub.apigw.ntruss.com/search/v1/{webkr,blog,local,image}`, 헤더 `X-NCP-APIGW-API-KEY-ID`·
+  `X-NCP-APIGW-API-KEY`. 개발자센터 키(openapi.naver.com)는 HUB에서 인증되지 않는다. 검색 하루 한도 25,000회를 네 검색이
+  함께 쓴다고 보고 합계 24,000회에서 끊는다. 지역 검색은 전화번호를 빈 값으로 준다.
+- Hot Pepper Gourmet: 이용 규약상 받은 정보는 24시간 안에 갱신하거나 캐시를 지워야 하고, 편집·가공할 수 없고, 표시할 때
+  크레딧("Powered by ホットペッパーグルメ Webサービス", 사진은 "画像提供：ホットペッパー グルメ")을 붙여야 하며, 리크루트의 서면
+  승낙 없이 API로 수입을 얻을 수 없다. 그래서 가게 id 연결만 `place_source_refs`(hotpepper)에 두고, 응답은
+  `provider_records`에 받은 그대로 두며 `cache_hours`가 지난 행은 지운다. places·place_fact_claims에는 옮기지 않는다.
+  상세 페이지(`urls.pc`)는 가게 공식 홈페이지가 아니라 수집 대상으로 잇지 않고, 평균 예산(`budget.average`)은 메뉴 가격이 아니다.
+  기한이 지난 행은 수집 주기가 나라마다 작업보다 먼저 지운다(hotpepper 작업이 돌지 못한 날도). 갱신은 활성 장소의 가게만,
+  한 실행에 `refresh_calls_per_run`번까지 하고, 응답에서 사라진 가게는 연결과 원문을 지운다. 이 원문을 서비스에 보여 주는
+  쪽은 아직 없다. 보여 줄 때는 `fetched_at`이 기한 안인 행만, 크레딧과 함께 원문 그대로 쓴다.
 
 ## 장소 상태 (`place_web_status`)
 

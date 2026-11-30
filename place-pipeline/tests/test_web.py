@@ -241,7 +241,7 @@ class TestHostsAndMatch:
         assert kinds.kind("https://www.city.kyoto.lg.jp/a") == "TOURISM"
         assert kinds.kind("https://www.kyoto-kankou.or.jp/info") == "TOURISM"
         assert kinds.kind("https://tabelog.com/kyoto/A2601") == "LISTING"
-        assert kinds.kind("https://www.hotpepper.jp/strJ000824404/") == "REFERENCE"
+        assert kinds.kind("https://www.hotpepper.jp/strJ000824404/") == "API_ONLY"
         assert kinds.kind("https://maps.apple.com/place?x") == "LISTING"
         assert kinds.kind("https://www.instagram.com/x") == "SNS"
 
@@ -652,7 +652,7 @@ class TestOsmTags:
 class TestOfficialSearchApis:
     def test_kakao_and_naver_api_parse_and_need_keys(self, monkeypatch):
         monkeypatch.delenv("KAKAO_REST_API_KEY", raising=False)
-        monkeypatch.delenv("NAVER_SEARCH_CLIENT_ID", raising=False)
+        monkeypatch.delenv("NAVER_HUB_CLIENT_ID", raising=False)
         assert not search.KakaoWeb(opener=object()).available() and not search.NaverApi(opener=object()).available()
         kakao = '{"documents": [{"url": "https://sokcho-central.co.kr/", "title": "<b>속초</b>관광수산시장"}]}'
         assert search.KakaoWeb(opener=object()).parse(kakao) == [{"url": "https://sokcho-central.co.kr/",
