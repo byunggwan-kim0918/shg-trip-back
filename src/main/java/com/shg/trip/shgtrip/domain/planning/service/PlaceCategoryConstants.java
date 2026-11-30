@@ -624,7 +624,7 @@ public final class PlaceCategoryConstants {
                 "溫泉"));
         SUB_TYPE_KEYWORDS.put("shopping", List.of("백화점", "면세점", "쇼핑몰", "아울렛", "mall", "department store",
                 "outlet", "百貨店", "アウトレット", "商场", "商場", "购物中心", "購物中心", "百货", "百貨", "免税店", "免稅店"));
-        SUB_TYPE_KEYWORDS.put("street", List.of("골목", "먹자", "거리", "street", "alley", "district", "通り", "横丁",
+        SUB_TYPE_KEYWORDS.put("street", List.of("골목", "먹자", "거리", "리단길", "street", "alley", "district", "通り", "横丁",
                 "老街", "步行街", "phố cổ"));
     }
 

@@ -431,6 +431,7 @@ class DraftEvalRunner implements CommandLineRunner {
             row.put("km", s.transportationDistance());
             row.put("cost", s.transportationCost());
             row.put("placeCost", s.estimatedCost());
+            row.put("placeCostBasis", s.costBasis());
             row.put("route", s.transportationRoute());
             rows.add(row);
         }

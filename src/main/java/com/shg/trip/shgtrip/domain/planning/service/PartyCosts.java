@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.planning.dto.CostBasis;
 import com.shg.trip.shgtrip.domain.planning.dto.AlternativeData;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
@@ -27,11 +28,12 @@ public final class PartyCosts {
         List<StepData> scaled = new ArrayList<>(steps.size());
         for (StepData s : steps) {
             List<AlternativeData> alts = s.alternatives() == null ? null : s.alternatives().stream()
-                    .map(a -> isPerPersonCost(a.category()) && a.estimatedCost() != null
+                    .map(a -> isPerPersonCost(a.category(), a.costBasis()) && a.estimatedCost() != null
                             ? a.withEstimatedCost(a.estimatedCost().multiply(factor))
                             : a)
                     .toList();
-            BigDecimal cost = s.place() != null && isPerPersonCost(s.place().category()) && s.estimatedCost() != null
+            BigDecimal cost = s.place() != null && isPerPersonCost(s.place().category(), s.costBasis())
+                    && s.estimatedCost() != null
                     ? s.estimatedCost().multiply(factor) : s.estimatedCost();
             TransportRoute route = s.transportationRoute();
             BigDecimal fare;
@@ -45,7 +47,7 @@ public final class PartyCosts {
             }
             scaled.add(new StepData(s.stepOrder(), s.dayNumber(), s.startTime(), s.endTime(), s.place(), alts,
                     s.transportationMode(), s.transportationDuration(), s.transportationDistance(),
-                    fare, s.notes(), cost, route));
+                    fare, s.notes(), cost, route, s.costBasis()));
         }
         return scaled;
     }
@@ -55,8 +57,10 @@ public final class PartyCosts {
         return "TAXI".equals(mode) ? TripRoutes.TAXI_SEATS : TripRoutes.CAR_SEATS;
     }
 
-    private static boolean isPerPersonCost(String category) {
+    /** 비용 근거가 있으면 비용을 매긴 쪽({@link CostEstimator})의 판정을 따른다. 숙소만 1실 비용이다. */
+    private static boolean isPerPersonCost(String category, CostBasis basis) {
         String major = PlaceCategoryConstants.majorCategory(category);
+        if (basis != null) return !"LODGING".equals(major);
         return "DINING".equals(major) || "CAFE".equals(major) || "ATTRACTION".equals(major);
     }
 }

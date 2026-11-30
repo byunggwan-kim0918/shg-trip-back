@@ -8,13 +8,13 @@ import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 import lombok.extern.slf4j.Slf4j;
 
+import java.time.DayOfWeek;
 import java.util.*;
 
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateGeo.coordsOf;
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateTraits.isHikeOfAtLeast;
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateTraits.isLongHike;
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateTraits.subTypeOf;
-import static com.shg.trip.shgtrip.domain.planning.service.CostEstimator.estimateCost;
 import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTimes.formatMinutes;
 import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTuning.*;
 
@@ -70,8 +70,25 @@ final class DayTiming {
         if (fact != null && fact.closedDays() != null && !fact.closedDays().isEmpty()) return false;
         String hours = openingHoursOf(c);
         if (hours != null && !hours.isBlank()) return false;
-        String lower = c.category() == null ? "" : c.category().toLowerCase(java.util.Locale.ROOT);
-        return !isOpenBeach(c.name(), c.category()) && OPEN_SPACES.stream().noneMatch(lower::contains);
+        return !isOpenSpace(c.name(), c.category());
+    }
+
+    /**
+     * 그날 지켜야 하는 마지막 입장(자정부터 분). 확인된 값만 쓰고, 그날 영업이 마지막 입장보다 늦게 시작하면
+     * 두 사실이 서로 맞지 않아(행사 시간을 정기 영업으로 읽은 경우 등) 쓰지 않는다.
+     */
+    static Integer lastEntryOn(PlaceCandidate c, String openingHours, DayOfWeek dow) {
+        Integer lastEntry = c == null || c.visit() == null ? null : c.visit().confirmedLastEntry();
+        if (lastEntry == null) return null;
+        List<int[]> ranges = OpeningHoursText.rangesFor(openingHours, dow);
+        if (ranges != null && !ranges.isEmpty() && ranges.stream().allMatch(r -> r[0] >= lastEntry)) return null;
+        return lastEntry;
+    }
+
+    /** 문을 여닫지 않고 입장료가 없는 야외 장소(해변·공원·거리 등). */
+    static boolean isOpenSpace(String name, String category) {
+        String lower = category == null ? "" : category.toLowerCase(java.util.Locale.ROOT);
+        return isOpenBeach(name, category) || OPEN_SPACES.stream().anyMatch(lower::contains);
     }
 
     /** 해수욕장의 공식 이용시간은 입수 개장 시간이라 해변에 드나드는 시간이 아니다. */
@@ -83,6 +100,7 @@ final class DayTiming {
 
     static StepData buildStep(DayState day, PlaceCandidate cand, int startMin, int endMin,
                               TransportLeg leg, List<AlternativeData> alternatives) {
+        CostEstimator.Estimate cost = CostEstimator.estimate(cand);
         return new StepData(
                 0, // stepOrder는 호출부에서 전체 재번호
                 day.dayNumber,
@@ -95,8 +113,9 @@ final class DayTiming {
                 leg != null ? leg.distanceKm() : null,
                 leg != null ? leg.cost() : null,
                 null, // notes(story)는 비동기 Haiku 단계에서 채움
-                estimateCost(cand),
-                leg != null ? leg.route() : null
+                cost.won(),
+                leg != null ? leg.route() : null,
+                cost.basis()
         );
     }
 

@@ -113,7 +113,7 @@ public class ItineraryDataMapper {
         return new StepData(step.stepOrder(), step.dayNumber(), step.startTime(), step.endTime(), step.place(),
                 step.alternatives(), legSource.transportationMode(), legSource.transportationDuration(),
                 legSource.transportationDistance(), legSource.transportationCost(), step.notes(), step.estimatedCost(),
-                legSource.transportationRoute());
+                legSource.transportationRoute(), step.costBasis());
     }
 
     private Map<String, PlaceData> collectUniquePlaces(ItineraryData data) {
@@ -271,6 +271,7 @@ public class ItineraryDataMapper {
                 // 대체 경로는 모델이 스텝 설명을 바로 써서 이야기 저장과 같은 일차 표현 교정을 여기서 한다.
                 .notes(StoryDayWords.fix(stepData.notes(), stepData.dayNumber(), totalDays))
                 .estimatedCost(stepData.estimatedCost())
+                .costBasis(stepData.costBasis() == null ? null : stepData.costBasis().name())
                 .build();
 
         if (stepData.alternatives() != null) {
@@ -284,6 +285,7 @@ public class ItineraryDataMapper {
                         .place(altPlace)
                         .notes(altData.notes())
                         .estimatedCost(altData.estimatedCost())
+                        .costBasis(altData.costBasis() == null ? null : altData.costBasis().name())
                         .optionOrder(order++)
                         .generatedAt(OffsetDateTime.now())
                         .build();

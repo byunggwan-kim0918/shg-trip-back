@@ -68,6 +68,10 @@ public class ItineraryStep extends BaseTimeEntity {
     @Column(precision = 10, scale = 2)
     private BigDecimal estimatedCost;
 
+    /** {@code CostBasis} 이름. 근거를 기록하기 전 일정은 null이다. */
+    @Column(name = "cost_basis", length = 12)
+    private String costBasis;
+
     @OneToMany(mappedBy = "step", cascade = CascadeType.ALL, orphanRemoval = true)
     @OrderBy("optionOrder ASC")
     @org.hibernate.annotations.BatchSize(size = 30)
@@ -87,10 +91,12 @@ public class ItineraryStep extends BaseTimeEntity {
         Place previousPlace = this.place;
         String previousNotes = this.notes;
         BigDecimal previousCost = this.estimatedCost;
+        String previousBasis = this.costBasis;
 
         this.place = selected.getPlace();
         this.notes = selected.getNotes();
         this.estimatedCost = selected.getEstimatedCost();
+        this.costBasis = selected.getCostBasis();
 
         // remove를 먼저 해 Hibernate DELETE를 예약한다.
         this.alternatives.remove(selected);
@@ -103,6 +109,7 @@ public class ItineraryStep extends BaseTimeEntity {
                     .place(previousPlace)
                     .notes(previousNotes)
                     .estimatedCost(previousCost)
+                    .costBasis(previousBasis)
                     .optionOrder(newOrder)
                     .generatedAt(java.time.OffsetDateTime.now())
                     .build();

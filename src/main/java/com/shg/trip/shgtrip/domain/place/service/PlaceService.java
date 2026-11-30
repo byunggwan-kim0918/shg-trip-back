@@ -1,8 +1,10 @@
 package com.shg.trip.shgtrip.domain.place.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.PlaceFactsResponse;
 import com.shg.trip.shgtrip.domain.place.dto.PlaceResponse;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
+import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
@@ -26,6 +28,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class PlaceService {
 
     private final PlaceRepository placeRepository;
+    private final PlaceFactsReader placeFactsReader;
 
     /**
      * Maps 약관 3.2.3(a)가 세부정보·좌표·평점의 로컬 캐싱을 금지해 조회 시 외부 갱신을 하지 않는다.
@@ -38,7 +41,9 @@ public class PlaceService {
                 .filter(row -> !Objects.equals(row[0], place.getImageUrl()))
                 .map(row -> new PlaceResponse.Image((String) row[0], (String) row[1], (String) row[2], (String) row[3]))
                 .toList();
-        return PlaceResponse.from(place).withImages(images);
+        PlaceFactsReader.PlaceFact fact = placeFactsReader.find(List.of(placeId)).get(placeId);
+        return PlaceResponse.from(place).withImages(images)
+                .withFacts(fact == null ? null : PlaceFactsResponse.of(fact.visit()));
     }
 
     public Page<PlaceResponse> searchPlaces(String keyword, Pageable pageable) {

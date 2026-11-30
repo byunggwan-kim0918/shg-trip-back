@@ -386,7 +386,7 @@ public class TripRoutes {
                 StepData s = steps.get(hop.step());
                 steps.set(hop.step(), new StepData(s.stepOrder(), s.dayNumber(), s.startTime(), s.endTime(), s.place(),
                         s.alternatives(), leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(), s.notes(),
-                        s.estimatedCost(), leg.route()));
+                        s.estimatedCost(), leg.route(), s.costBasis()));
             });
             return new DayBuilder.Built(steps, built.drops(), built.placed(), built.stops(), built.hops());
         }

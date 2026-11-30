@@ -31,7 +31,7 @@ import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTuning.*;
 public final class ItineraryRules {
 
     /** 규칙이나 등급이 바뀌면 올린다. 다른 버전의 판정 기록끼리 비교하지 않기 위해서다. */
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
 
     public enum Severity {
         /** 지킬 수 없는 일정이다. 저장하지 않는다. */
@@ -397,6 +397,15 @@ public final class ItineraryRules {
             // 나라를 기록하기 전에 저장한 일정은 한국 명절로 보면 해외 박물관도 휴관이 된다.
             if (ctx.country() != null && TripCalendar.museumsClosed(ctx.country(), date) && DayBuilder.isMuseum(c)) {
                 out.add(new Violation(Rule.CLOSED_DAY, day, shownName(s) + " 명절 휴관", List.of(shownName(s))));
+                continue;
+            }
+            String hoursForEntry = OpeningHoursText.withClosedDays(DayTiming.openingHoursOf(c),
+                    fact == null ? null : fact.closedDays());
+            Integer lastEntry = fact == null ? null
+                    : DayTiming.lastEntryOn(c.withVisit(fact.visit()), hoursForEntry, dow);
+            if (lastEntry != null && toMinutesOrZero(s.startTime()) > lastEntry) {
+                out.add(new Violation(Rule.OUTSIDE_HOURS, day, shownName(s) + " 입장 마감("
+                        + ScheduleTimes.formatMinutes(lastEntry) + ") 뒤 도착(" + s.startTime() + ")", List.of(shownName(s))));
                 continue;
             }
             String hours = OpeningHoursText.withClosedDays(DayTiming.openingHoursOf(c),

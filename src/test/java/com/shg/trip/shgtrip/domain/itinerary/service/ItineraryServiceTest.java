@@ -58,6 +58,7 @@ class ItineraryServiceTest {
     @Mock private com.shg.trip.shgtrip.domain.planning.service.QualityGate qualityGate;
     @Mock private com.shg.trip.shgtrip.domain.place.enrich.PromotedPlaceEnricher placeEnricher;
     @Mock private com.shg.trip.shgtrip.domain.planning.service.TripRoutes tripRoutes;
+    @Mock private com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader placeFactsReader;
     @Mock private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
 
     @InjectMocks private ItineraryService itineraryService;

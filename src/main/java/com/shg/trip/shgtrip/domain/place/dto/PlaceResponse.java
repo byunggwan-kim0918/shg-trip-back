@@ -32,7 +32,9 @@ public record PlaceResponse(
         String websiteUrl,
         String phone,
         /** 대표 사진 말고 보여 줄 사진. 상세 조회만 채우고 목록·검색은 비어 있다. */
-        List<Image> images
+        List<Image> images,
+        /** 입장료·마지막 입장·휴무·예약·식사 가격과 출처. 상세 조회만 채운다 */
+        PlaceFactsResponse facts
 ) {
     /** credit·license·sourceUrl은 사진 아래 출처 표시에 그대로 쓴다. */
     public record Image(String url, String credit, String license, String sourceUrl) {}
@@ -48,13 +50,19 @@ public record PlaceResponse(
                          String websiteUrl, String phone) {
         this(id, name, address, latitude, longitude, category, description, rating, priceLevel, openingHours, imageUrl,
                 region, savedAt, nameKo, imageCredit, imageLicense, imageSourceUrl, hoursConfirmed, websiteUrl, phone,
-                List.of());
+                List.of(), null);
     }
 
     public PlaceResponse withImages(List<Image> shown) {
         return new PlaceResponse(id, name, address, latitude, longitude, category, description, rating, priceLevel,
                 openingHours, imageUrl, region, savedAt, nameKo, imageCredit, imageLicense, imageSourceUrl,
-                hoursConfirmed, websiteUrl, phone, shown);
+                hoursConfirmed, websiteUrl, phone, shown, facts);
+    }
+
+    public PlaceResponse withFacts(PlaceFactsResponse placeFacts) {
+        return new PlaceResponse(id, name, address, latitude, longitude, category, description, rating, priceLevel,
+                openingHours, imageUrl, region, savedAt, nameKo, imageCredit, imageLicense, imageSourceUrl,
+                hoursConfirmed, websiteUrl, phone, images, placeFacts);
     }
 
     public static PlaceResponse from(Place place) {

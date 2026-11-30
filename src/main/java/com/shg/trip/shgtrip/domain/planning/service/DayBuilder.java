@@ -769,8 +769,10 @@ final class DayBuilder {
         }
         String hours = DayTiming.openingHoursOf(c);
         List<int[]> ranges = OpeningHoursText.rangesFor(hours, dow);
+        Integer lastEntry = DayTiming.lastEntryOn(c, hours, dow);
         if (ranges == null && isMuseumOrPalace(c)) {
-            ranges = List.of(new int[]{OPENS, closesAt(f.date()) - LAST_ENTRY});
+            int lastStart = lastEntry != null ? closesAt(f.date()) : closesAt(f.date()) - LAST_ENTRY;
+            ranges = List.of(new int[]{OPENS, lastStart});
         }
         if (ranges != null) {
             if (ranges.isEmpty()) return null;
@@ -779,11 +781,13 @@ final class DayBuilder {
                     .min(Comparator.comparingInt(r -> r[0])).orElse(null);
             if (open == null) return null;
             int s = Math.max(start, open[0]);
+            if (lastEntry != null && s > lastEntry) return null;
             if (strictSoft && s - start > MAX_OPENING_WAIT && !stop.meal()) return null;
             int e = Math.min(s + duration, open[1]);
             if (e - s < Math.min(duration, MIN_VISIT)) return null;
             return daylight(f, stop, new Slot(arrive, s, e, leg));
         }
+        if (lastEntry != null && start > lastEntry) return null;
         return daylight(f, stop, new Slot(arrive, start, start + duration, leg));
     }
 
@@ -898,8 +902,11 @@ final class DayBuilder {
     private static List<AlternativeData> alternativesOf(Stop stop) {
         if (stop.alternatives() == null) return List.of();
         return stop.alternatives().stream().limit(2)
-                .map(c -> new AlternativeData(c.name(), c.address(), c.category(), c.region(), c.country(), null,
-                        CostEstimator.estimateCost(c), c.placeId(), c.nameKo()))
+                .map(c -> {
+                    CostEstimator.Estimate cost = CostEstimator.estimate(c);
+                    return new AlternativeData(c.name(), c.address(), c.category(), c.region(), c.country(), null,
+                            cost.won(), c.placeId(), c.nameKo(), cost.basis());
+                })
                 .toList();
     }
 

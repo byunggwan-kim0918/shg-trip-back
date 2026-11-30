@@ -9,7 +9,9 @@ import com.shg.trip.shgtrip.domain.itinerary.repository.GenerationTraceRepositor
 import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryEditEventRepository;
 import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryRepository;
 import com.shg.trip.shgtrip.domain.place.enrich.PromotedPlaceEnricher;
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.planning.service.OpeningCheck;
 import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
@@ -58,6 +60,7 @@ public class ItineraryService {
 
     private final ItineraryRepository itineraryRepository;
     private final PlaceRepository placeRepository;
+    private final PlaceFactsReader placeFactsReader;
     private final PromotedPlaceEnricher placeEnricher;
     private final GenerationTraceRepository generationTraceRepository;
     private final ItineraryEditEventRepository editEventRepository;
@@ -104,6 +107,17 @@ public class ItineraryService {
         return toResponse(itinerary, placeEnricher.pendingAmong(placeIds));
     }
 
+    /** 스텝과 대안 장소의 웹 사실을 한 번에 읽는다. */
+    private Map<Long, VisitFacts> visitFacts(Itinerary itinerary) {
+        List<Long> ids = itinerary.getSteps().stream()
+                .flatMap(s -> java.util.stream.Stream.concat(java.util.stream.Stream.of(s.getPlace()),
+                        s.getAlternatives().stream().map(AlternativeOption::getPlace)))
+                .filter(Objects::nonNull).map(Place::getId).distinct().toList();
+        Map<Long, VisitFacts> out = new java.util.HashMap<>();
+        placeFactsReader.find(ids).forEach((id, fact) -> out.put(id, fact.visit()));
+        return out;
+    }
+
     /** 표지 장소가 스텝 밖(여행지 대표 사진)이면 따로 읽는다. */
     private ItineraryResponse toResponse(Itinerary itinerary, List<Long> enrichingPlaceIds) {
         Long coverId = itinerary.getCoverPlaceId();
@@ -112,7 +126,7 @@ public class ItineraryService {
                 .filter(p -> p != null && coverId.equals(p.getId()))
                 .findFirst()
                 .orElseGet(() -> placeRepository.findById(coverId).orElse(null));
-        return ItineraryResponse.from(itinerary, cover, enrichingPlaceIds);
+        return ItineraryResponse.from(itinerary, cover, enrichingPlaceIds, visitFacts(itinerary));
     }
 
     @Transactional

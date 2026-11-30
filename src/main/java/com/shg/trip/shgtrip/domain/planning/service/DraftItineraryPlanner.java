@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
@@ -2238,12 +2239,16 @@ public class DraftItineraryPlanner {
             return facts.get(c.placeId());
         }
 
-        /** 영업시간이 비어 있으면 장소 사실의 휴무 요일을 붙인다. 하루 짜기·옮기기·판정이 모두 영업시간으로 휴무를 본다. */
+        /**
+         * 영업시간이 비어 있으면 장소 사실의 휴무 요일을 붙이고, 웹 사실(입장료·마지막 입장·식사 가격)을 후보에 싣는다.
+         * 하루 짜기·옮기기·판정이 모두 영업시간으로 휴무를 보고, 비용·마지막 입장은 후보의 사실을 본다.
+         */
         PlaceCandidate withClosures(PlaceCandidate c) {
             PlaceFactsReader.PlaceFact f = fact(c);
-            if (f == null) return c;
+            if (f == null) return c.visit() == null ? c.withVisit(VisitFacts.NONE) : c;
             String hours = OpeningHoursText.withClosedDays(c.openingHours(), f.closedDays());
-            return Objects.equals(hours, c.openingHours()) ? c : c.withOpeningHours(hours);
+            PlaceCandidate withHours = Objects.equals(hours, c.openingHours()) ? c : c.withOpeningHours(hours);
+            return withHours.withVisit(f.visit());
         }
 
         List<PlaceCandidate> withClosures(Collection<PlaceCandidate> cs) {

@@ -1,5 +1,7 @@
 package com.shg.trip.shgtrip.domain.itinerary.dto;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
+
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.domain.planning.service.SavedItineraryFacts;
@@ -13,6 +15,7 @@ import java.util.List;
  * @param travelEstimated 이동 시간이 노선·시간표가 아닌 거리로 추정한 값인지. 경로 근거가 없거나 근거가 추정이면 true,
  *                        이동이 없으면 false
  * @param transportationRoute 이동 구간 근거(수단별 토막·공급자·신뢰도·그래프 판·확인 시각). 거리 추정만 했으면 null
+ * @param costBasis 장소 비용 근거(CONFIRMED·ESTIMATED·UNKNOWN). UNKNOWN이면 estimatedCost가 비어 있다. 기록하기 전 일정은 null
  */
 public record ItineraryStepResponse(
         Long id,
@@ -31,9 +34,15 @@ public record ItineraryStepResponse(
         BigDecimal estimatedCost,
         List<AlternativeOptionResponse> alternatives,
         boolean travelEstimated,
-        TransportRoute transportationRoute
+        TransportRoute transportationRoute,
+        String costBasis
 ) {
     public static ItineraryStepResponse from(ItineraryStep step) {
+        return from(step, java.util.Map.of());
+    }
+
+    /** @param facts 장소 id → 웹 사실. 스텝·대안 장소의 사실을 한 번에 읽어 넘긴다 */
+    public static ItineraryStepResponse from(ItineraryStep step, java.util.Map<Long, VisitFacts> facts) {
         TransportRoute route = TransportRoute.fromJson(step.getTransportationRoute());
         return new ItineraryStepResponse(
                 step.getId(),
@@ -41,7 +50,7 @@ public record ItineraryStepResponse(
                 step.getDayNumber(),
                 step.getStartTime(),
                 step.getEndTime(),
-                PlaceResponse.from(step.getPlace()),
+                PlaceResponse.from(step.getPlace(), step.getPlace() == null ? null : facts.get(step.getPlace().getId())),
                 step.getTransportationMode(),
                 step.getTransportationDuration(),
                 step.getTransportationDistance(),
@@ -51,10 +60,11 @@ public record ItineraryStepResponse(
                 step.getUserNotes(),
                 step.getEstimatedCost(),
                 step.getAlternatives().stream()
-                        .map(alt -> AlternativeOptionResponse.from(alt, step.getPlace()))
+                        .map(alt -> AlternativeOptionResponse.from(alt, step.getPlace(), facts))
                         .toList(),
                 step.getTransportationDuration() != null && (route == null || route.estimated()),
-                route == null ? null : route.forTraveler()
+                route == null ? null : route.forTraveler(),
+                step.getCostBasis()
         );
     }
 }

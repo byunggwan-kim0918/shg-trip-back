@@ -40,6 +40,9 @@ public class AlternativeOption extends BaseTimeEntity {
     @Column(precision = 10, scale = 2)
     private BigDecimal estimatedCost;
 
+    @Column(name = "cost_basis", length = 12)
+    private String costBasis;
+
     @Column(nullable = false)
     @Builder.Default
     private OffsetDateTime generatedAt = OffsetDateTime.now();

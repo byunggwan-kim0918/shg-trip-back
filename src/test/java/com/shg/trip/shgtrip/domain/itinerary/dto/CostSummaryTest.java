@@ -11,11 +11,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 class CostSummaryTest {
 
     private static ItineraryStepResponse step(int day, String mode, String cost, String placeCost, TransportRoute.Fare fare) {
+        return step(day, mode, cost, placeCost, fare, placeCost == null ? null : "ESTIMATED");
+    }
+
+    private static ItineraryStepResponse step(int day, String mode, String cost, String placeCost, TransportRoute.Fare fare,
+                                              String costBasis) {
         TransportRoute route = fare == null ? null : new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND",
                 "otp", null, null, null, null, null, 0, 0, List.of(), fare, null, null, null);
         return new ItineraryStepResponse(1L, 1, day, "10:00", "11:00", null, mode, mode == null ? null : 20,
                 BigDecimal.ONE, cost == null ? null : new BigDecimal(cost), null, null, null,
-                placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route);
+                placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route, costBasis);
     }
 
     @Test
@@ -95,5 +100,30 @@ class CostSummaryTest {
 
         assertThat(legacy.transportConfirmed()).isFalse();
         assertThat(taxi.transportConfirmed()).isFalse();
+    }
+
+    @Test
+    void 입장료를_모르는_장소는_0원으로_더하지_않고_세어_합계를_확정하지_않는다() {
+        ItineraryResponse.CostSummary c = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "WALK", "0", "15000", null, "CONFIRMED"),
+                step(1, "WALK", "0", null, null, "UNKNOWN"),
+                step(2, "WALK", "0", "9000", null, "CONFIRMED")), new BigDecimal("100000"));
+
+        assertThat(c.unknownPlaceCosts()).isEqualTo(1);
+        assertThat(c.placeCost()).isEqualByComparingTo("24000");
+        assertThat(c.complete()).isFalse();
+        assertThat(c.overBudget()).as("모르는 입장료가 있어 예산 안이라고 판단하지 않는다").isNull();
+        assertThat(c.days()).extracting(ItineraryResponse.CostSummary.Day::unknownPlaceCosts).containsExactly(1, 0);
+        assertThat(c.placeConfirmed()).isTrue();
+    }
+
+    @Test
+    void 추정_장소_비용이_하나라도_있으면_장소_비용을_확정으로_보지_않는다() {
+        ItineraryResponse.CostSummary c = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "WALK", "0", "15000", null, "CONFIRMED"),
+                step(1, "WALK", "0", "13000", null, "ESTIMATED")), null);
+
+        assertThat(c.placeConfirmed()).isFalse();
+        assertThat(c.unknownPlaceCosts()).isZero();
     }
 }
