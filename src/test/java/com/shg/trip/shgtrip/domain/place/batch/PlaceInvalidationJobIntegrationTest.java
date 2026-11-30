@@ -166,7 +166,8 @@ class PlaceInvalidationJobIntegrationTest {
         jdbcTemplate.update("UPDATE places SET category = 'Landmarks and Outdoors > Castle' WHERE id IN (?, ?)",
                 official.getId(), estimated.getId());
         job.run();
-        new TourApiDetailJob(placeRepository, new com.fasterxml.jackson.databind.ObjectMapper()).reparseStoredFees();
+        new TourApiDetailJob(placeRepository, new com.fasterxml.jackson.databind.ObjectMapper(), null, namedJdbc)
+                .reparseStoredFees();
 
         assertThat(jdbcTemplate.queryForObject("SELECT admission_fee FROM places WHERE id = ?", Integer.class,
                 official.getId())).isEqualTo(400);

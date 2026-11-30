@@ -154,16 +154,35 @@ batch:
     enabled: ${BATCH_TOURAPI_ENABLED:false}
     # data.go.kr 발급 서비스키 — URL 인코딩된 키를 그대로 입력
     service-key: ${TOUR_API_SERVICE_KEY:}
-    # 공식 영업시간 연결(searchKeyword2 매칭 → detailIntro2). 실행당 호출 상한까지 하고 다음 실행이 이어 간다.
-    # 개발 계정 한도는 기능별 하루 1,000건이다. 시딩의 이미지 백필도 searchKeyword2를 쓰므로 같은 날 켜면 검색 몫을 줄인다.
+    # 기능별 하루 한도. 사용량은 api_call_usage에 날짜별로 쌓여 실행이 나뉘어도 같은 날 합계로 센다(TourApiClient).
+    # 증량(기능별 일 100,000건)은 raised-until까지이고, 지나면 daily-limit(개발 계정 기본 1,000건)으로 돌아간다.
+    # reserve-ratio만큼은 같은 날 수동 조회·다른 실행 몫으로 남긴다.
+    daily-limit: ${BATCH_TOURAPI_DAILY_LIMIT:1000}
+    raised-daily-limit: ${BATCH_TOURAPI_RAISED_DAILY_LIMIT:100000}
+    raised-until: ${BATCH_TOURAPI_RAISED_UNTIL:2026-12-31}
+    reserve-ratio: ${BATCH_TOURAPI_RESERVE_RATIO:0.05}
+    # 공식 원문(searchKeyword2 매칭 → detailIntro2·detailCommon2·detailImage2). 실행당 상한(0이면 오늘 남은 한도)까지 하고
+    # 다음 실행이 이어 간다. regions에 ALL을 주면 한국 전 지역이다.
     detail:
       enabled: ${BATCH_TOURAPI_DETAIL_ENABLED:false}
       regions: ${BATCH_TOURAPI_DETAIL_REGIONS:}
-      max-search-calls: ${BATCH_TOURAPI_DETAIL_MAX_SEARCH_CALLS:950}
-      max-detail-calls: ${BATCH_TOURAPI_DETAIL_MAX_DETAIL_CALLS:950}
+      max-search-calls: ${BATCH_TOURAPI_DETAIL_MAX_SEARCH_CALLS:0}
+      max-detail-calls: ${BATCH_TOURAPI_DETAIL_MAX_DETAIL_CALLS:0}
+      max-common-calls: ${BATCH_TOURAPI_DETAIL_MAX_COMMON_CALLS:0}
+      max-image-calls: ${BATCH_TOURAPI_DETAIL_MAX_IMAGE_CALLS:0}
+      max-info-calls: ${BATCH_TOURAPI_DETAIL_MAX_INFO_CALLS:0}
+      # 후보로 나온 적 없는 장소까지 잇는다. 기본 한도로 돌아가면 끈다.
+      match-all: ${BATCH_TOURAPI_DETAIL_MATCH_ALL:true}
+    # 변경 목록(areaBasedSyncList2)으로 바뀐 콘텐츠만 다시 받는다. 진행 지점은 batch_cursors에 남는다.
+    sync:
+      enabled: ${BATCH_TOURAPI_SYNC_ENABLED:false}
+    # 축제·행사(searchFestival2) → place_events.
+    events:
+      enabled: ${BATCH_TOURAPI_EVENTS_ENABLED:false}
     # 시딩 대상 (쉼표 구분): "areaCode" 또는 "areaCode-sigunguCode"
     #   1=서울 2=인천 3=대전 4=대구 5=광주 6=부산 39=제주
     #   31-13=수원 32-1=강릉 35-2=경주 37-12=전주 38-13=여수 (도 안의 도시는 시군구 코드로 좁힌다)
+    #   7=울산 8=세종 31=경기 32=강원 33=충북 34=충남 35=경북 36=경남 37=전북 38=전남 (도 전체, 위 도시 시군구는 뺀다)
     # 토큰은 이 형식 그대로 받되, 조회는 법정동 코드(lDongRegnCd·lDongSignguCd)로 한다(TourApiSeeder.AREAS).
     # 지역코드로 조회하면 신규 레코드(areacode 공란)가 빠진다 — 제주 관광지 162 vs 557건(2026-10).
     # 광주만 법정동 데이터 이상으로 지역코드 조회를 유지한다.

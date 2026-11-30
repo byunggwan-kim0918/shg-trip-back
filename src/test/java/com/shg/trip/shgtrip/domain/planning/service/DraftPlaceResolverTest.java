@@ -10,6 +10,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DraftPlaceResolverTest {
 
     @Test
+    @DisplayName("목록 밖 광역 지역 값은 앞의 나라 코드로 해외인지 본다. 국내 지역 값·국내 접두어는 해외가 아니다")
+    void overseasFromRegionPrefix() {
+        DraftPlaceResolver resolver = new DraftPlaceResolver(org.mockito.Mockito.mock(
+                com.shg.trip.shgtrip.domain.place.repository.PlaceRepository.class),
+                com.shg.trip.shgtrip.domain.place.destination.Destinations.fromClasspath(),
+                new com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog(""), null);
+        assertThat(resolver.overseas(List.of("JP:adm1:31"))).isTrue();
+        assertThat(resolver.overseas(List.of("Gangwon", "Sokcho"))).isFalse();
+        assertThat(resolver.overseas(List.of("KR:adm1:11"))).isFalse();
+        assertThat(resolver.overseas(List.of("Kyoto"))).isTrue();
+    }
+
+    @Test
     @DisplayName("도시 이름을 붙인 채, 뗀 채, 꾸밈말을 뗀 채, 마지막 낱말 순으로 찾는다")
     void queryVariantsOrder() {
         assertThat(DraftPlaceResolver.queryVariants("수원화성 화서문", List.of("수원")))

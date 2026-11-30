@@ -68,3 +68,39 @@ def convert(dump_paths, out_path):
                     w.writerow(row)
                     counts[row["kind"]] = counts.get(row["kind"], 0) + 1
     return counts
+
+
+ADMIN1_GRID_DEGREES = 0.1
+
+
+def admin1_regions(con, rows, dump_paths, table="admin1_regions", key="rid"):
+    """rows(key, lat, lon, country)의 광역(일본 도도부현·한국 시도). 좌표에서 가장 가까운 GeoNames 거주지·행정 지점의
+    광역 코드다(0.1도 칸과 이웃 칸만 본다, 먼 바다 위 행은 결과에 없다). 결과: key, admin1, admin1_name, admin1_key(CC:adm1:코드)."""
+    files = ", ".join(f"'{p}'" for p in dump_paths)
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE gn_points AS
+        SELECT column08 AS country, column10 AS admin1, column06 AS cls, column07 AS code, column02 AS name,
+               CAST(column04 AS DOUBLE) AS lat, CAST(column05 AS DOUBLE) AS lon, TRY_CAST(column14 AS BIGINT) AS pop
+        FROM read_csv([{files}], delim='\\t', header=false, quote='', all_varchar=true, null_padding=true)""")
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE gn_admin1 AS
+        SELECT country, admin1, arg_max(name, coalesce(pop, 0)) AS admin1_name FROM gn_points WHERE code = 'ADM1'
+        GROUP BY 1, 2""")
+    g = ADMIN1_GRID_DEGREES
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE gn_anchors AS
+        SELECT country, admin1, lat, lon, CAST(floor(lat / {g}) AS INT) AS gy, CAST(floor(lon / {g}) AS INT) AS gx
+        FROM gn_points WHERE cls IN ('P', 'A') AND admin1 IS NOT NULL AND admin1 NOT IN ('', '00')""")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE {table} AS
+        WITH p AS (SELECT {key}, country, lat, lon, CAST(floor(lat / {g}) AS INT) AS gy,
+                          CAST(floor(lon / {g}) AS INT) AS gx FROM {rows}),
+        near AS (
+            SELECT p.{key}, p.country, arg_min(a.admin1, (a.lat - p.lat) ^ 2
+                   + ((a.lon - p.lon) * cos(radians(p.lat))) ^ 2) AS admin1
+            FROM p JOIN gn_anchors a ON a.country = p.country AND a.gy BETWEEN p.gy - 1 AND p.gy + 1
+                                    AND a.gx BETWEEN p.gx - 1 AND p.gx + 1
+            GROUP BY 1, 2)
+        SELECT n.{key}, n.admin1, m.admin1_name, n.country || ':adm1:' || n.admin1 AS admin1_key
+        FROM near n LEFT JOIN gn_admin1 m USING (country, admin1)""")
+    return table

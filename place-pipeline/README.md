@@ -23,6 +23,12 @@ FSQ_ACCESS_TOKEN=... .venv/bin/python -m pipeline.cli pilot --areas pilot/areas.
 # 이미 받은 원본으로 리포트만 다시 만들기
 .venv/bin/python -m pipeline.cli pilot --areas pilot/areas.tsv --landmarks pilot/landmarks.tsv --out build/pilot --reuse
 
+# 장소 웹 정보 수집(DB에 V74 표가 있어야 한다. psycopg·playwright는 .venv에만 설치한다)
+.venv/bin/pip install -r requirements-web.txt
+.venv/bin/python -m pipeline.cycle --country all          # 나라별 주기(설정 database.dsn_env의 DSN)
+.venv/bin/python -m pipeline.web.run --dsn postgresql://... --country JP --queue --limit 2000 \
+  --overture build/country/raw/overture/japan.parquet --fsq build/country/raw/fsq/japan.parquet --search --images
+
 # GeoNames 국가 덤프(https://download.geonames.org/export/dump/CC.zip) → 여행지 후보 CSV
 .venv/bin/python -m pipeline.cli destinations --geonames build/geonames/JP.txt build/geonames/KR.txt \
   --out build/destinations-candidates.csv
@@ -60,7 +66,11 @@ FSQ_ACCESS_TOKEN=... .venv/bin/python -m pipeline.cli pilot --areas pilot/areas.
 | 연결·병합 다시 적용 | `bench/identity_v3.py` (v2 나라·예산 DB 사본에 Wikidata 연결·dedup만 다시 적용, 선별은 그대로) → `bench/sync_core.py` (실험 DB core 행 QID·이름·합침·본체 넣기·원천 id 매핑, 백업·dry-run, `--write-sql` 운영 적용 스크립트) · 원천 id 매핑 `bench/source_refs.py`(DB 행 ↔ Overture GERS id·FSQ id, 운영 복사본에도 같은 방법) · 운영 사전 점검 `bench/sql/sync_preflight.sql` |
 | 전 국가 표본 검증 | `bench/global_identity_check.py` (범위 `pilot/identity-areas.tsv`, 두 코드 실행 결과 비교) |
 | 일정 재생 | `bench/replay_places.py`(별도 컨테이너 적재·정책 전환·카탈로그 Parquet 내보내기) · `bench/replay_embed.py` · `bench/run_replays.sh` · `bench/replay_score.py` |
-| 여행지 후보 | `pipeline/geonames.py` (인구로 거르지 않는다. 개별 장소·시가지 일부는 넣지 않는다) |
+| 여행지 후보 | `pipeline/geonames.py` (인구로 거르지 않는다. 개별 장소·시가지 일부는 넣지 않는다) · 광역(도도부현·시도) 판정 `admin1_regions` |
+| 나라별 수집 주기 | `pipeline/cycle.py` (나라 설정 `countries/<코드>.json` → 원천 변경·증분 수집·전화 API·사이트 목록·반영 작업을 주기대로, 결과 `cycle_metrics.py`) · 증분 대기열 `pipeline/web/queue.py` · 설명 `docs/place-collection-cycle.md` |
+| 장소 웹 정보 수집 | `pipeline/web/run.py` (대상 → 주소 모으기 `discover.py` → 검색 `search.py` → 받기 `fetch.py`(robots·호스트 간격·조건부 요청·사설망 차단·요청 기한) → 파싱 `parse.py` → 장소 확인 `match.py`(주소·전화·우편번호·좌표 시·구 `geohint.py`) → 사실 규칙 `facts.py`·영업시간 `hours.py` → 발췌·하위 페이지 `excerpt.py` → 사진 후보 `images.py` → DB `store.py`, 사이트 단위 목록 `sites.py`). LLM은 쓰지 않는다. 호스트 분류 `pipeline/url_hosts.tsv` + `pipeline/web/web_hosts.tsv` · 값 형식은 Java `WebFacts`와 같다 |
+| 전국 커버리지 | `bench/coverage.py` (DB·카탈로그 장소를 광역·역할별로 센다) · 전국 카탈로그 `bench/load_country.py catalog --national` |
+| 웹 수집 효과 | `bench/web_eval.py` (기록 재생 전후 스텝 영업시간 확보·미확인·위반) · `bench/search_eval.py` (검색으로 공식 사이트를 찾는 비율, 정답은 원천 데이터의 확인된 공식 사이트) |
 
 ## 주의
 

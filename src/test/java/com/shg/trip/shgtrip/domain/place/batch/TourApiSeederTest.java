@@ -160,9 +160,22 @@ class TourApiSeederTest {
     }
 
     @Test
-    @DisplayName("도 코드만 주면 거부한다 — 강원(32) 전체를 Gangneung으로 적재하면 평창·속초가 섞인다")
-    void parseArea_rejectsProvinceWithoutCity() {
-        assertThat(TourApiSeeder.parseArea("32")).isNull();
+    @DisplayName("도 코드는 도 이름 지역으로 받고, 도시 단위로 따로 받는 시군구는 뺀다")
+    void parseArea_provinceKeepsCitiesSeparate() throws Exception {
+        TourApiSeeder.Area gangwon = TourApiSeeder.parseArea("32");
+        assertThat(gangwon.region()).isEqualTo("Gangwon");
+        assertThat(gangwon.queries()).containsExactly("&lDongRegnCd=51");
+        com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
+        assertThat(gangwon.excludes(json.readTree("{\"lDongSignguCd\": \"150\"}"))).isTrue();
+        assertThat(gangwon.excludes(json.readTree("{\"lDongSignguCd\": \"210\"}"))).isFalse();
+        assertThat(TourApiSeeder.parseArea("33").region()).isEqualTo("Chungbuk");
+        // 광주·전남은 법정동 코드 12 하나라 광주 구와 여수를 빼고 받는다
+        TourApiSeeder.Area jeonnam = TourApiSeeder.parseArea("38");
+        assertThat(jeonnam.queries()).containsExactly("&lDongRegnCd=12");
+        assertThat(jeonnam.excludes(json.readTree("{\"lDongSignguCd\": \"210\"}"))).isTrue();
+        assertThat(jeonnam.excludes(json.readTree("{\"lDongSignguCd\": \"130\"}"))).isTrue();
+        assertThat(jeonnam.excludes(json.readTree("{\"lDongSignguCd\": \"110\"}"))).isFalse();
+        assertThat(TourApiSeeder.parseArea("8").queries()).containsExactly("&lDongRegnCd=36110");
         assertThat(TourApiSeeder.parseArea("99-1")).isNull();
         assertThat(TourApiSeeder.parseArea("abc")).isNull();
     }

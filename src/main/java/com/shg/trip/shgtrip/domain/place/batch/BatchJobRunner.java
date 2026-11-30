@@ -33,7 +33,10 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
     private final NameKoOverrideJob nameKoOverrideJob;
     private final PlaceRoleBackfillJob placeRoleBackfillJob;
     private final TourApiDetailJob tourApiDetailJob;
+    private final TourApiSyncJob tourApiSyncJob;
+    private final TourApiEventJob tourApiEventJob;
     private final CommonsImageJob commonsImageJob;
+    private final PlaceWebFactJob placeWebFactJob;
     private final PlaceLinkJob placeLinkJob;
     private final PlaceInvalidationJob placeInvalidationJob;
     private final DestinationCatalogSync destinationCatalogSync;
@@ -59,6 +62,14 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
 
     @Value("${batch.tourapi.enabled:false}")
     private boolean tourApiEnabled;
+
+    /** 켜면 관광공사 변경 목록을 받아 바뀐 콘텐츠만 다시 받게 한다(무료, 일일 한도 안). */
+    @Value("${batch.tourapi.sync.enabled:false}")
+    private boolean tourApiSyncEnabled;
+
+    /** 켜면 관광공사 축제·행사를 place_events에 받는다. */
+    @Value("${batch.tourapi.events.enabled:false}")
+    private boolean tourApiEventsEnabled;
 
     /** 켜면 TourAPI 하루 호출 한도(개발 계정 1,000건)를 쓴다. */
     @Value("${batch.tourapi.detail.enabled:false}")
@@ -88,9 +99,17 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
     @Value("${batch.commons-images.enabled:true}")
     private boolean commonsImagesEnabled;
 
+    /** 외부 호출이 없다. 웹 수집(place-pipeline pipeline/web)이 돌지 않았으면 할 일이 없다. */
+    @Value("${batch.web-facts.enabled:true}")
+    private boolean webFactsEnabled;
+
     /** 외부 호출이 없다. 후보 파일(batch.destinations.candidates-file)을 주면 GeoNames 후보도 넣는다. */
     @Value("${batch.destinations.enabled:true}")
     private boolean destinationsEnabled;
+
+    /** 수집 주기의 원천 단계처럼 보강 전에 도는 실행은 끈다. 보강이 바꿀 행을 먼저 임베딩하면 다시 만들어야 한다. */
+    @Value("${batch.embedding.enabled:true}")
+    private boolean embeddingEnabled = true;
 
     /** 켜면 근처 장소 쌍마다 Haiku Batch 호출이 나간다. 판정이 남은 쌍은 다시 묻지 않는다. */
     @Value("${batch.place-links.enabled:false}")
@@ -149,9 +168,20 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
             log.info("[1/4-보완] TourAPI 관광지 시딩 건너뜀 (batch.tourapi.enabled=false)");
         }
 
+        // 변경 목록이 비운 조회 시각을 같은 실행의 상세 조회가 다시 채운다.
+        if (tourApiSyncEnabled) {
+            log.info("[1/4-변경] TourAPI 변경 목록 반영 시작");
+            stage("[1/4-변경] TourAPI 변경 목록 반영", tourApiSyncJob::run);
+        }
+
         if (tourApiDetailEnabled) {
             log.info("[1/4-공식] TourAPI 공식 영업시간 연결 시작");
             stage("[1/4-공식] TourAPI 공식 영업시간 연결", tourApiDetailJob::run);
+        }
+
+        if (tourApiEventsEnabled) {
+            log.info("[1/4-행사] TourAPI 축제·행사 시작");
+            stage("[1/4-행사] TourAPI 축제·행사", tourApiEventJob::run);
         }
 
         if (gatewaysEnabled) {
@@ -192,6 +222,12 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
             stage("[2/4-사진] 위키미디어 공용 사진 연결", commonsImageJob::run);
         }
 
+        // 공용 사진(P18) 뒤라 Wikidata 대표 사진이 있는 장소에 좌표로 찾은 사진을 붙이지 않는다.
+        if (webFactsEnabled) {
+            log.info("[2/4-웹 사실] 웹 수집 사실·사진 반영 시작");
+            stage("[2/4-웹 사실] 웹 수집 사실·사진 반영", placeWebFactJob::run);
+        }
+
         // 보강이 tags/description을 채우고 임베딩을 초기화하므로 임베딩보다 먼저 돌아야 같은 실행에 반영된다.
         if (enrichEnabled) {
             BatchEnrichScheduler.Mode mode = batchEnrichScheduler.mode();
@@ -211,8 +247,12 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
             stage("[3/4-이름] 한국어 이름 보정표 적용", nameKoOverrideJob::run);
         }
 
-        log.info("[4/4] 임베딩 배치 생성 시작");
-        stage("[4/4] 임베딩 배치 생성", embeddingBatchJob::execute);
+        if (embeddingEnabled) {
+            log.info("[4/4] 임베딩 배치 생성 시작");
+            stage("[4/4] 임베딩 배치 생성", embeddingBatchJob::execute);
+        } else {
+            log.info("[4/4] 임베딩 배치 생성 건너뜀 (batch.embedding.enabled=false)");
+        }
 
         // 임베딩 뒤에 돌아야 같은 실행에서 다시 임베딩된 행도 검색에 나오는 행으로 보고 대표를 고른다.
         if (placeLinksEnabled) {

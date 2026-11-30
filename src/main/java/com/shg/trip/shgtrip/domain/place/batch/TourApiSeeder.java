@@ -91,20 +91,42 @@ public class TourApiSeeder {
             Map.entry("32-1", Area.ldong("51", "Gangneung", "150")),
             Map.entry("35-2", Area.ldong("47", "Gyeongju", "130")),
             Map.entry("37-12", Area.ldong("52", "Jeonju", "111", "113")),              // 전주 완산·덕진
-            Map.entry("38-13", Area.ldong("12", "Yeosu", "130"))
+            Map.entry("38-13", Area.ldong("12", "Yeosu", "130")),
+            // 도 전체. 위 도시 단위로 받는 시군구는 빼서 같은 콘텐츠가 두 지역으로 들어가지 않게 한다.
+            Map.entry("7", Area.ldong("31", "Ulsan")),
+            Map.entry("8", Area.ldong("36110", "Sejong")),
+            Map.entry("31", Area.province("41", "Gyeonggi", "111", "113", "115", "117")),
+            Map.entry("32", Area.province("51", "Gangwon", "150")),
+            Map.entry("33", Area.ldong("43", "Chungbuk")),
+            Map.entry("34", Area.ldong("44", "Chungnam")),
+            Map.entry("35", Area.province("47", "Gyeongbuk", "130")),
+            Map.entry("36", Area.ldong("48", "Gyeongnam")),
+            Map.entry("37", Area.province("52", "Jeonbuk", "111", "113")),
+            // 법정동 코드 12는 광주와 전남을 합친 지역이다. 광주 5개 구와 여수는 위에서 따로 받는다.
+            Map.entry("38", Area.province("12", "Jeonnam", "130", "210", "240", "270", "300", "330"))
     );
 
     /**
      * 시딩 단위. {@code lDongRegnCd}가 있으면 법정동 조회(시군구 목록이 비면 시도 전체),
      * 없으면 {@code legacyAreaCode}로 지역코드 조회.
      */
-    record Area(String lDongRegnCd, List<String> lDongSignguCds, Integer legacyAreaCode, String region) {
+    record Area(String lDongRegnCd, List<String> lDongSignguCds, Integer legacyAreaCode, String region,
+                List<String> excludedSignguCds) {
         static Area ldong(String regn, String region, String... signgu) {
-            return new Area(regn, List.of(signgu), null, region);
+            return new Area(regn, List.of(signgu), null, region, List.of());
         }
 
         static Area legacy(int areaCode, String region) {
-            return new Area(null, List.of(), areaCode, region);
+            return new Area(null, List.of(), areaCode, region, List.of());
+        }
+
+        /** 시도 전체에서 도시 단위로 따로 받는 시군구를 뺀 단위. */
+        static Area province(String regn, String region, String... excludedSigngu) {
+            return new Area(regn, List.of(), null, region, List.of(excludedSigngu));
+        }
+
+        boolean excludes(JsonNode item) {
+            return !excludedSignguCds.isEmpty() && excludedSignguCds.contains(item.path("lDongSignguCd").asText(""));
         }
 
         /** 조회 파라미터 묶음. 시군구가 여럿이면 각각 따로 조회한다. */
@@ -223,6 +245,7 @@ public class TourApiSeeder {
 
                 for (JsonNode item : items) {
                     if (fetched >= maxRowsPerType) break; // 페이지 중간에서도 상한 준수
+                    if (area.excludes(item)) continue;
                     fetched++;
                     Place place = toPlace(item, region, category, contentTypeId);
                     if (place == null) continue;
@@ -242,6 +265,12 @@ public class TourApiSeeder {
                             refined += placeRepository.refineGenericTourApiDiningCategory(
                                     place.getName(), region, place.getCategory());
                         }
+                        continue;
+                    }
+                    // 같은 콘텐츠가 다른 지역 이름으로 이미 들어가 있으면 넣지 않는다(도 단위와 도시 단위 경계).
+                    if (place.getTourapiContentId() != null
+                            && placeRepository.existsByTourapiContentId(place.getTourapiContentId())) {
+                        skipped++;
                         continue;
                     }
                     placeRepository.save(place);
@@ -354,7 +383,26 @@ public class TourApiSeeder {
     }
 
     /** @return 아이템 목록. 호출/파싱 실패 시 null (빈 페이지와 구분). */
+    /** 있으면 호출을 이 클라이언트로 보내 일일 사용량에 합산한다. 단위 테스트는 없이 직접 부른다. */
+    private TourApiClient client;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setClient(TourApiClient client) {
+        this.client = client;
+    }
+
     private List<JsonNode> fetchPage(String areaQuery, int contentTypeId, int pageNo) {
+        if (client != null) {
+            try {
+                return TourApiClient.items(client.call("areaBasedList2", "numOfRows=" + NUM_OF_ROWS + "&pageNo=" + pageNo
+                        + areaQuery + "&contentTypeId=" + contentTypeId + "&arrange=Q"));
+            } catch (TourApiClient.QuotaExhausted | TourApiClient.Unavailable e) {
+                failedListCalls++;
+                log.warn("TourAPI 목록 조회 실패 (area={}, type={}, page={}): {}", areaQuery, contentTypeId, pageNo,
+                        e.getMessage());
+                return null;
+            }
+        }
         String area = areaQuery;
         String url = BASE_URL
                 + "?serviceKey=" + serviceKey

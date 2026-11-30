@@ -6,6 +6,7 @@ import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
 import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
+import com.shg.trip.shgtrip.domain.place.destination.TownResolver;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
@@ -55,6 +56,7 @@ public class DraftRequestFactory {
     private final PlaceRegionValidator placeRegionValidator;
     private final TripHubs hubs;
     private final DestinationCatalog destinationCatalog;
+    private final TownResolver towns;
 
     /**
      * @param input   사용자가 고른 값을 반영한 입력
@@ -73,13 +75,14 @@ public class DraftRequestFactory {
         List<String> unlistedAreas = new ArrayList<>();
         LayoutAreas areas = withoutUnlikelyAreas(layoutAreas(request.layout(), chosen, unlistedAreas, notices), request,
                 chosen, unlistedAreas, notices);
-        VectorEnrichedInput input = withLayoutRegions(chosen, areas);
+        VectorEnrichedInput listed = withLayoutRegions(chosen, areas);
         List<Destination> cities = baseCities(areas, chosen);
         if (cities.isEmpty()) {
-            log.info("여행 도시를 알 수 없음: country={}, regions={}", input.country(), input.regions());
-            throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA, unsupportedMessage(input));
+            log.info("여행 도시를 알 수 없음: country={}, regions={}", listed.country(), listed.regions());
+            throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA, unsupportedMessage(listed));
         }
-        requirePlaceData(input);
+        requirePlaceData(listed, cities);
+        VectorEnrichedInput input = withTownRegions(listed, cities, areas);
 
         List<Place> selected = selectedPlaces(request, notices);
         List<String> unresolved = new ArrayList<>();
@@ -182,7 +185,8 @@ public class DraftRequestFactory {
         String country = input.country();
         List<Destination> visits = new ArrayList<>();
         for (String name : layout.visitAreas()) {
-            Optional<Destination> d = destinations.resolveArea(name, country).or(() -> districtNamed(name, input));
+            Optional<Destination> d = destinations.resolveArea(name, country).or(() -> districtNamed(name, input))
+                    .or(() -> towns.resolve(name, country));
             if (d.isEmpty()) {
                 if (!unlisted.contains(name)) unlisted.add(name);
                 notices.add("'" + name + "'은(는) 지역 정보가 없어 장소 이름으로만 찾아 넣어요.");
@@ -197,7 +201,8 @@ public class DraftRequestFactory {
         List<Destination> stayCities = new ArrayList<>();
         int night = 1;
         for (TripLayout.Stay stay : layout.stays()) {
-            Optional<Destination> d = destinations.resolveArea(stay.area(), country);
+            Optional<Destination> d = destinations.resolveArea(stay.area(), country)
+                    .or(() -> towns.resolve(stay.area(), country));
             if (d.isEmpty()) notices.add("'" + stay.area() + "' 숙박은 지역을 찾지 못해 일정 동선에 맞춰 숙소를 잡았어요.");
             int firstNight = night;
             for (int i = 0; i < stay.nights() && night <= tripNights; i++, night++) {
@@ -209,7 +214,8 @@ public class DraftRequestFactory {
         boolean noDriving = TripFeasibility.drivingNotAllowed(country);
         Map<Destination, String> transports = new LinkedHashMap<>();
         for (TripLayout.AreaTransport t : layout.transports()) {
-            Optional<Destination> d = destinations.resolveArea(t.area(), country);
+            Optional<Destination> d = destinations.resolveArea(t.area(), country)
+                    .or(() -> towns.resolve(t.area(), country));
             if (d.isEmpty()) {
                 notices.add("'" + t.area() + "'은(는) 지역을 찾지 못해 이동 방법을 여행 전체 기준으로 짰어요.");
                 continue;
@@ -298,6 +304,7 @@ public class DraftRequestFactory {
     }
 
     private boolean hasSights(Destination d) {
+        if (TownResolver.isTown(d)) return towns.rolesWithin(d).getOrDefault("SIGHT", 0L) > 0;
         for (Object[] row : placeRepository.countRolesByRegions(List.of(d.name()))) {
             if ("SIGHT".equals(String.valueOf(row[0])) && ((Number) row[1]).longValue() > 0) return true;
         }
@@ -366,7 +373,8 @@ public class DraftRequestFactory {
         String country = input.country() == null || input.country().isBlank() ? null : input.country().trim();
         List<Destination> found = new ArrayList<>();
         for (String region : nz(input.regions())) {
-            Optional<Destination> d = destinations.find(region).or(() -> DomesticCities.find(region));
+            Optional<Destination> d = destinations.find(region).or(() -> DomesticCities.find(region))
+                    .or(() -> towns.resolveRegion(region, country));
             if (d.isEmpty() || country != null && !country.equalsIgnoreCase(d.get().country())) continue;
             if (found.stream().noneMatch(f -> f.name().equals(d.get().name()))) found.add(d.get());
         }
@@ -388,15 +396,33 @@ public class DraftRequestFactory {
      * 장소가 거의 없는 여행지는 모델이 쓴 이름을 이을 곳이 없어 빈 날이 생긴다. 근교 여행지만 고른 해외 요청은 상위 도시를
      * 함께 고르라고 안내한다.
      */
-    private void requirePlaceData(VectorEnrichedInput input) {
+    private void requirePlaceData(VectorEnrichedInput input, List<Destination> cities) {
         Map<String, Long> roles = new LinkedHashMap<>();
         for (Object[] row : placeRepository.countRolesByRegions(nz(input.regions()))) {
             roles.put(String.valueOf(row[0]), ((Number) row[1]).longValue());
         }
+        List<Destination> townCities = cities.stream().filter(TownResolver::isTown).toList();
+        townCities.forEach(t -> towns.rolesWithin(t).forEach((role, n) -> roles.merge(role, n, Long::sum)));
         long days = ChronoUnit.DAYS.between(input.startDate(), input.endDate()) + 1;
         if (TripFeasibility.enoughPlaceData(roles, days)) return;
-        log.info("여행지 장소 부족: regions={}, 역할별={}", input.regions(), roles);
-        throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA, sparseMessage(input));
+        log.info("여행지 장소 부족: regions={}, 목록 밖 여행지={}, 역할별={}", input.regions(),
+                townCities.stream().map(Destination::name).toList(), roles);
+        throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA,
+                townCities.isEmpty() ? sparseMessage(input) : unsupportedMessage(input));
+    }
+
+    /**
+     * 목록 밖 여행지 둘레 장소의 지역 값을 검색 지역에 더한다. 그 장소는 시도·광역 지역 값으로 적재돼 있어 여행지 이름으로는
+     * 찾지 못한다. 검색은 여행지 중심과 반경으로 다시 좁힌다.
+     */
+    private VectorEnrichedInput withTownRegions(VectorEnrichedInput input, List<Destination> cities, LayoutAreas areas) {
+        Set<Destination> all = new LinkedHashSet<>(cities);
+        all.addAll(areas.visitAreas());
+        all.addAll(areas.stayCities());
+        all.addAll(areas.transports().keySet());
+        Set<String> regions = new LinkedHashSet<>(nz(input.regions()));
+        all.stream().filter(TownResolver::isTown).forEach(t -> regions.addAll(towns.regionsAround(t)));
+        return regions.size() == nz(input.regions()).size() ? input : input.withRegions(List.copyOf(regions));
     }
 
     /**

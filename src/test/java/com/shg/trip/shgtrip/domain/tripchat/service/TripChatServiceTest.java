@@ -89,7 +89,7 @@ class TripChatServiceTest {
                 travelPlannerService, activeUserGuard, Validation.byDefaultProvider().configure().clockProvider(() -> clock)
                         .buildValidatorFactory().getValidator(), om,
                 new TransactionTemplate(new NoResourceTransactionManager()), clock,
-                new PlanningCountries(List.of("KR", "JP"), Destinations.fromClasspath()), destinationCandidates,
+                new PlanningCountries(List.of("KR", "JP"), Destinations.fromClasspath(), null), destinationCandidates,
                 recommender);
 
         lenient().when(repository.saveAndFlush(any())).thenAnswer(inv -> {

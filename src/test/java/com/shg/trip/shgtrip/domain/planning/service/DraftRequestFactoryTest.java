@@ -6,6 +6,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
+import com.shg.trip.shgtrip.domain.place.destination.TownResolver;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
@@ -33,8 +34,9 @@ class DraftRequestFactoryTest {
 
     private final PlaceRepository placeRepository = mock(PlaceRepository.class);
     private final DestinationCatalog catalog = mock(DestinationCatalog.class);
+    private final TownResolver towns = mock(TownResolver.class);
     private final DraftRequestFactory factory = new DraftRequestFactory(Destinations.fromClasspath(), placeRepository,
-            mock(PlaceRegionValidator.class), mock(TripHubs.class), catalog);
+            mock(PlaceRegionValidator.class), mock(TripHubs.class), catalog, towns);
 
     @BeforeEach
     void enoughPlaces() {
@@ -119,6 +121,48 @@ class DraftRequestFactoryTest {
         assertThatThrownBy(() -> factory.prepare(request("any", List.of()), enriched("KR", "any", "Atlantis")))
                 .isInstanceOf(BusinessException.class)
                 .hasMessage(ErrorCode.INSUFFICIENT_PLACE_DATA.getMessage());
+    }
+
+    @Test
+    @DisplayName("목록 도시 일정은 목록 밖 여행지 조회를 하지 않는다")
+    void listedCitiesNeverResolveTowns() {
+        factory.prepare(request("any", List.of()), enriched("KR", "any", "Busan"));
+        factory.prepare(request("any", List.of()), enriched("JP", "any", "Osaka", "Kyoto"));
+
+        org.mockito.Mockito.verifyNoInteractions(towns);
+    }
+
+    @Test
+    @DisplayName("목록 밖 마을은 둘레 장소 수로 판정하고, 둘레 지역 값을 검색 지역에 더한다")
+    void townOutsideListUsesPlacesAround() {
+        Destination sokcho = new Destination("KR", "Sokcho", "속초", 38.2, 128.59, 8, TownResolver.KIND, null,
+                List.of(), List.of());
+        when(towns.resolveRegion("Sokcho", "KR")).thenReturn(java.util.Optional.of(sokcho));
+        when(placeRepository.countRolesByRegions(any())).thenReturn(List.of());
+        when(towns.rolesWithin(sokcho)).thenReturn(Map.of("SIGHT", 30L, "MEAL", 40L, "LODGING", 5L));
+        when(towns.regionsAround(sokcho)).thenReturn(List.of("Gangwon"));
+
+        DraftRequestFactory.Prepared prepared = factory.prepare(request("any", List.of()),
+                enriched("KR", "any", "Sokcho"));
+
+        assertThat(prepared.request().cities()).extracting(Destination::nameKo).containsExactly("속초");
+        assertThat(prepared.input().regions()).containsExactly("Sokcho", "Gangwon");
+    }
+
+    @Test
+    @DisplayName("목록 밖 마을 둘레에 쓸 장소가 모자라면 준비 전 여행지로 알리고 요청을 남긴다")
+    void sparseTownExplainsStatus() {
+        Destination yangyang = new Destination("KR", "Yangyang", "양양", 38.07, 128.62, 10, TownResolver.KIND, null,
+                List.of(), List.of());
+        when(towns.resolveRegion("Yangyang", "KR")).thenReturn(java.util.Optional.of(yangyang));
+        when(placeRepository.countRolesByRegions(any())).thenReturn(List.of());
+        when(towns.rolesWithin(yangyang)).thenReturn(Map.of("SIGHT", 2L));
+        when(catalog.lookup("Yangyang", "KR")).thenReturn(java.util.Optional.of(new DestinationCatalog.Entry(
+                "KR:gn:1", "KR", "town", "Yangyang", "양양", DestinationCatalog.Status.CANDIDATE)));
+
+        assertThatThrownBy(() -> factory.prepare(request("any", List.of()), enriched("KR", "any", "Yangyang")))
+                .hasMessageContaining("'양양'은(는) 아직 일정을 만들 수 없는 여행지예요");
+        org.mockito.Mockito.verify(catalog).recordRequest("KR:gn:1");
     }
 
     @Test

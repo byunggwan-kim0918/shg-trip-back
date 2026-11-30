@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.planning.service.ai;
 
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
+import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.planning.service.TripExclusions;
 
@@ -52,7 +53,7 @@ final class EnrichDestinations {
         LinkedHashSet<String> out = new LinkedHashSet<>();
         for (String r : regions) {
             if (r == null || r.isBlank()) continue;
-            out.add(destinations.resolve(r).map(Destination::name).orElse(r.trim()));
+            out.add(destinations.resolve(r).or(() -> DomesticCities.find(r)).map(Destination::name).orElse(r.trim()));
         }
         return List.copyOf(out);
     }

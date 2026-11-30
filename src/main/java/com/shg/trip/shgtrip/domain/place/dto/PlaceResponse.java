@@ -1,9 +1,11 @@
 package com.shg.trip.shgtrip.domain.place.dto;
 
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.web.WebFacts;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.List;
 
 public record PlaceResponse(
         Long id,
@@ -24,9 +26,37 @@ public record PlaceResponse(
         String imageCredit,
         String imageLicense,
         String imageSourceUrl,
-        /** 영업시간이 공식 출처(관광공사)에서 왔는지. 아니면 화면이 미확인으로 보인다. */
-        boolean hoursConfirmed
+        /** 영업시간이 관광공사 원문·장소 공식 사이트·관광기관 페이지에서 왔는지. 아니면 화면이 미확인으로 보인다. */
+        boolean hoursConfirmed,
+        /** 장소 공식 홈페이지·전화. 확인되지 않았으면 null이다. */
+        String websiteUrl,
+        String phone,
+        /** 대표 사진 말고 보여 줄 사진. 상세 조회만 채우고 목록·검색은 비어 있다. */
+        List<Image> images
 ) {
+    /** credit·license·sourceUrl은 사진 아래 출처 표시에 그대로 쓴다. */
+    public record Image(String url, String credit, String license, String sourceUrl) {}
+
+    public PlaceResponse {
+        images = images == null ? List.of() : List.copyOf(images);
+    }
+
+    public PlaceResponse(Long id, String name, String address, BigDecimal latitude, BigDecimal longitude,
+                         String category, String description, BigDecimal rating, Integer priceLevel,
+                         String openingHours, String imageUrl, String region, OffsetDateTime savedAt, String nameKo,
+                         String imageCredit, String imageLicense, String imageSourceUrl, boolean hoursConfirmed,
+                         String websiteUrl, String phone) {
+        this(id, name, address, latitude, longitude, category, description, rating, priceLevel, openingHours, imageUrl,
+                region, savedAt, nameKo, imageCredit, imageLicense, imageSourceUrl, hoursConfirmed, websiteUrl, phone,
+                List.of());
+    }
+
+    public PlaceResponse withImages(List<Image> shown) {
+        return new PlaceResponse(id, name, address, latitude, longitude, category, description, rating, priceLevel,
+                openingHours, imageUrl, region, savedAt, nameKo, imageCredit, imageLicense, imageSourceUrl,
+                hoursConfirmed, websiteUrl, phone, shown);
+    }
+
     public static PlaceResponse from(Place place) {
         return new PlaceResponse(
                 place.getId(),
@@ -46,7 +76,10 @@ public record PlaceResponse(
                 place.getImageCredit(),
                 place.getImageLicense(),
                 place.getImageSourceUrl(),
-                "official".equals(place.getOpeningHoursSource()) && place.getOpeningHours() != null
+                WebFacts.CONFIRMED_HOURS_SOURCES.contains(String.valueOf(place.getOpeningHoursSource()))
+                        && place.getOpeningHours() != null,
+                place.getWebsiteUrl(),
+                place.getPhone()
         );
     }
 }

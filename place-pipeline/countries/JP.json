@@ -1,0 +1,109 @@
+{
+  "country": "JP",
+  "enabled": true,
+  "languages": [
+    "ja"
+  ],
+  "local_script": "kana",
+  "timezone": "Asia/Tokyo",
+  "currency": "JPY",
+  "database": {
+    "dsn_env": "PLACE_DSN_JP",
+    "java_command_env": "PLACE_BATCH_JAVA_JP"
+  },
+  "admin": {
+    "geonames": "build/geonames/JP.txt"
+  },
+  "sources": {
+    "overture": "build/country/raw/overture/japan.parquet",
+    "fsq": "build/country/raw/fsq/japan.parquet",
+    "osm": "build/country/raw/osm/japan-pois-v2.parquet",
+    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet,build/country/raw/wikivoyage/ja-listings.parquet",
+    "atp": "build/country/raw/atp-2026-11-21/*_jp.geojson"
+  },
+  "catalog": "build/web/catalog-national/jp.parquet",
+  "public_apis": {
+    "naver_image": {
+      "daily_limit": 1000,
+      "per_chunk": 500
+    }
+  },
+  "search": {
+    "providers": [
+      "naver_api",
+      "brave_api",
+      "ddg"
+    ],
+    "fanout": 2,
+    "queries_per_run": 15000,
+    "field_words": {
+      "opening_hours": "営業時間",
+      "closed_days": "定休日",
+      "menu": "メニュー",
+      "admission_fee": "入場料",
+      "website": "公式サイト"
+    },
+    "daily_limits": {
+      "naver_api": 4000
+    }
+  },
+  "sites": [
+    "jalan"
+  ],
+  "limits": {
+    "workers": 12,
+    "places_per_run": 30000,
+    "site_areas_per_run": 300,
+    "hotpepper_cells_per_run": 150
+  },
+  "java_stages": {
+    "sources": {
+      "BATCH_WIKIDATA_ENABLED": "true"
+    },
+    "apply": {
+      "BATCH_WEB_FACTS_ENABLED": "true",
+      "BATCH_ENRICH_ENABLED": "true",
+      "BATCH_ENRICH_COUNTRIES": "JP",
+      "BATCH_ENRICH_REWRITE_DESCRIPTIONS": "false",
+      "BATCH_EMBEDDING_ENABLED": "true",
+      "BATCH_COMMONS_IMAGES_ENABLED": "true",
+      "BATCH_ROLE_BACKFILL_ENABLED": "true"
+    }
+  },
+  "cadence": {
+    "snapshots": "1d",
+    "sources": "7d",
+    "crawl": "1d",
+    "sites": "1d",
+    "apply": "1d",
+    "opendata": "30d",
+    "hotpepper": "12h",
+    "revalidate": "1d"
+  },
+  "refresh": {
+    "complete": "30d",
+    "needs_more": [
+      "7d",
+      "30d",
+      "90d"
+    ],
+    "temp_failed": "1d",
+    "quota_wait": "12h"
+  },
+  "english_name": "Japan",
+  "opendata": {
+    "catalogs": [
+      "https://data.bodik.jp"
+    ],
+    "titles": [
+      "観光施設一覧",
+      "文化財一覧",
+      "公共施設一覧"
+    ]
+  },
+  "hotpepper": {
+    "cache_hours": 24,
+    "refresh_hours": 12,
+    "refresh_calls_per_run": 1000
+  }
+}
