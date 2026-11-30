@@ -123,16 +123,18 @@ resource "aws_sfn_state_machine" "monthly_pipeline" {
   }
 }
 
-# ── EventBridge Scheduler (매월 1일 02:00 KST = 17:00 UTC) ───────────────────
+# ── EventBridge Scheduler (매월 1일 17:00 UTC = 2일 02:00 KST) ───────────────
 resource "aws_scheduler_schedule" "monthly_pipeline" {
   name       = "${var.project}-monthly-pipeline"
   group_name = "default"
+  # 켜면 신규 장소 파이프라인이 넣은 일본 행 위에 옛 FSQ 적재가 겹친다.
+  state = "DISABLED"
 
   flexible_time_window {
     mode = "OFF"
   }
 
-  # 매월 1일 17:00 UTC (= 02:00 KST)
+  # 매월 1일 17:00 UTC (= 2일 02:00 KST)
   schedule_expression          = "cron(0 17 1 * ? *)"
   schedule_expression_timezone = "UTC"
 
