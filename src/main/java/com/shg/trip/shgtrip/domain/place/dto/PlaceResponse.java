@@ -75,6 +75,13 @@ public record PlaceResponse(
                 websiteUrl, phone, images, PlaceFactsResponse.of(visit));
     }
 
+    /** 휴관 시설·비방문 건물은 확인된 이름과 주소만으로 찾아볼 수 있다. */
+    public static PlaceResponse nameListing(Place place, String category, String notice) {
+        return new PlaceResponse(place.getId(), place.getName(), place.getAddress(), null, null, category,
+                notice, null, null, null, null, place.getRegion(), place.getSavedAt(), null,
+                null, null, null, false, null, null);
+    }
+
     public static PlaceResponse from(Place place) {
         return new PlaceResponse(
                 place.getId(),

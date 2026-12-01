@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.place.repository;
 
 import com.shg.trip.shgtrip.domain.place.integrity.PlaceFingerprints;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.entity.PlaceQualityHold;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -70,19 +71,31 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                             Pageable pageable);
 
     String KEYWORD_MATCH = """
-            p.active = true
+            ((p.active = true
               AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE')
               AND (LOWER(p.name) LIKE CONCAT('%', :keyword, '%') ESCAPE '\\'
                 OR LOWER(p.nameKo) LIKE CONCAT('%', :keyword, '%') ESCAPE '\\'
+                OR p.id IN (SELECT a.placeId FROM PlaceSearchAlias a WHERE a.nameKey = :compact)
                 OR LOWER(p.address) LIKE CONCAT('%', :keyword, '%') ESCAPE '\\'
                 OR LOWER(p.description) LIKE CONCAT('%', :keyword, '%') ESCAPE '\\'
                 OR (:compact <> '' AND (CAST(function('place_name_key', p.name) AS String) LIKE CONCAT('%', :compact, '%')
                     OR CAST(function('place_name_key', p.nameKo) AS String) LIKE CONCAT('%', :compact, '%'))))
+              ) OR (p.active = false AND p.deactivatedReason = 'policy' AND p.mergedIntoId IS NULL
+                AND :compact <> '' AND (CAST(function('place_name_key', p.name) AS String) = :compact
+                    OR p.id IN (SELECT a.placeId FROM PlaceSearchAlias a WHERE a.nameKey = :compact))
+                AND p.id IN (SELECT h.placeId FROM PlaceQualityHold h WHERE h.scope = 'name_only')))
+            """;
+
+    String CATEGORY_MATCH = """
+             AND (:category IS NULL OR (p.active = true AND p.category = :category)
+                OR (p.active = false AND p.id IN (SELECT h.placeId FROM PlaceQualityHold h
+                        WHERE h.scope = 'name_only' AND h.listingCategory = :category)))
             """;
 
     String KEYWORD_RELEVANCE = """
             ORDER BY CASE
                        WHEN LOWER(p.name) = :exact OR LOWER(p.nameKo) = :exact THEN 0
+                       WHEN p.id IN (SELECT a.placeId FROM PlaceSearchAlias a WHERE a.nameKey = :compact) THEN 0
                        WHEN :compact <> '' AND (CAST(function('place_name_key', p.name) AS String) = :compact
                          OR CAST(function('place_name_key', p.nameKo) AS String) = :compact) THEN 0
                        WHEN LOWER(p.name) LIKE CONCAT(:keyword, ' (%') ESCAPE '\\' THEN 0
@@ -110,9 +123,9 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
      * @param category null이면 전체
      */
     @Query(value = "SELECT p FROM Place p WHERE " + KEYWORD_MATCH
-            + " AND (:category IS NULL OR p.category = :category) " + KEYWORD_RANK,
+            + CATEGORY_MATCH + KEYWORD_RANK,
             countQuery = "SELECT COUNT(p) FROM Place p WHERE " + KEYWORD_MATCH
-            + " AND (:category IS NULL OR p.category = :category)")
+            + CATEGORY_MATCH)
     Page<Place> searchByKeyword(@Param("keyword") String keyword,
                                 @Param("exact") String exact,
                                 @Param("compact") String compact,
@@ -331,8 +344,23 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                       double lat, double lng, double minLat, double maxLat, double minLng, double maxLng,
                                       double maxDistance, Pageable pageable);
 
+    @Query("""
+            SELECT p FROM Place old, Place p
+            WHERE old.id = :id AND old.active = false AND old.mergeRelation = 'SAME'
+              AND old.mergedIntoId = p.id AND p.active = true AND p.mergedIntoId IS NULL
+              AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE')
+            """)
+    Optional<Place> findSearchRepresentative(@Param("id") long id);
+
+    @Query("SELECT COUNT(k) > 0 FROM PlaceSearchRegion k WHERE k.placeId = :id AND k.region IN :regions")
+    boolean hasSearchRegion(@Param("id") long id, @Param("regions") Collection<String> regions);
+
+    @Query("SELECT h FROM PlaceQualityHold h WHERE h.placeId = :id")
+    Optional<PlaceQualityHold> findQualityHold(@Param("id") long id);
+
     /** {@link #searchByKeyword}와 같은 조건·순서를 여행지 지역 안에서만 쓴다. */
-    @Query("SELECT p FROM Place p WHERE " + KEYWORD_MATCH + " AND p.region IN :regions " + KEYWORD_RANK)
+    @Query("SELECT p FROM Place p WHERE " + KEYWORD_MATCH
+            + " AND p.id IN (SELECT b.id FROM Place b WHERE b.region IN :regions UNION ALL SELECT k.placeId FROM PlaceSearchRegion k WHERE k.region IN :regions) " + KEYWORD_RANK)
     List<Place> searchByKeywordInRegions(@Param("keyword") String keyword,
                                          @Param("exact") String exact,
                                          @Param("compact") String compact,
@@ -341,7 +369,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
 
     @Query("""
             SELECT p FROM Place p
-            WHERE (6371 * acos(
+            WHERE p.active = true AND p.mergedIntoId IS NULL AND (6371 * acos(
                 cos(radians(:lat)) * cos(radians(p.latitude)) *
                 cos(radians(p.longitude) - radians(:lng)) +
                 sin(radians(:lat)) * sin(radians(p.latitude))

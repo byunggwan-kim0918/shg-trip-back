@@ -262,6 +262,7 @@ public class DraftRequestFactory {
         String lowered = name.strip().toLowerCase(Locale.ROOT);
         List<double[]> points = placeRepository.searchByKeywordInRegions(PlaceService.escapeLike(lowered), lowered, key,
                         input.regions(), PageRequest.of(0, DISTRICT_SEARCH_LIMIT)).stream()
+                .filter(p -> Boolean.TRUE.equals(p.getActive()))
                 .filter(p -> PlaceNames.exactKey(p.getName()).contains(key) || PlaceNames.exactKey(p.getNameKo()).contains(key))
                 .filter(p -> p.getLatitude() != null && p.getLongitude() != null)
                 .map(p -> new double[]{p.getLatitude().doubleValue(), p.getLongitude().doubleValue()})

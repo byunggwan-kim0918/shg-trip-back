@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.place.vector;
 
 import com.shg.trip.shgtrip.global.util.GeoUtils;
+import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -67,11 +68,11 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
 
         applyAnnSearchSettings();
 
-        List<String> regions = request.regions();
+        List<String> regions = normalizedRegions(request.destination(), request.regions());
 
         // 반경 검색을 지역별 몫으로 나누면 반경이 SQL에 걸리지 않아 지역마다 먼 상위만 받고 호출부에서 다 버려진다.
         if (regions != null && regions.size() > REGION_SPLIT_THRESHOLD && request.center() == null) {
-            return searchByRegions(request);
+            return searchByRegions(request, regions);
         }
 
         return searchSingle(request, regions);
@@ -89,8 +90,9 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
                 WHERE p.embedding IS NOT NULL
                   AND p.active = true
                   AND p.merged_into_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM place_quality_holds h WHERE h.place_id = p.id AND h.scope = 'vector')
                   AND p.country = ?
-                  AND p.region = ?
+                  AND (p.region = ? OR p.id = ANY(ARRAY(SELECT place_id FROM place_search_regions WHERE region = ?)))
                   AND p.wikidata_sitelinks > 0
                   AND NOT (p.latitude = 0 AND p.longitude = 0)
                   AND (p.place_role IS NULL OR p.place_role NOT IN ('NOT_VISITABLE', 'TRANSIT'))
@@ -101,10 +103,12 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
                 """;
         String vectorString = toVectorString(queryVector);
         List<VectorSearchResult> out = new ArrayList<>();
-        for (String region : regions) {
-            out.addAll(jdbcTemplate.query(sql, (rs, rowNum) -> mapRow(rs), vectorString, country, region,
+        for (String region : normalizedRegions(country, regions)) {
+            out.addAll(jdbcTemplate.query(sql, (rs, rowNum) -> mapRow(rs), vectorString, country, region, region,
                     limitPerRegion));
         }
+        Set<Long> seen = new HashSet<>();
+        out.removeIf(result -> !seen.add(result.placeId()));
         return out;
     }
 
@@ -198,8 +202,13 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
         }
     }
 
-    private List<VectorSearchResult> searchByRegions(VectorSearchRequest request) {
-        List<String> regions = request.regions();
+    private static List<String> normalizedRegions(String country, List<String> regions) {
+        if (!"KR".equals(country) || regions == null) return regions;
+        return regions.stream().map(region -> DomesticCities.find(region).map(city -> city.name()).orElse(region))
+                .distinct().toList();
+    }
+
+    private List<VectorSearchResult> searchByRegions(VectorSearchRequest request, List<String> regions) {
         int limitPerRegion = Math.max(1, request.limit() / regions.size());
         String vectorString = toVectorString(request.queryVector());
 
@@ -213,6 +222,8 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
             allResults.addAll(regionResults);
         }
 
+        Set<Long> seen = new HashSet<>();
+        allResults.removeIf(result -> !seen.add(result.placeId()));
         allResults.sort(Comparator.comparingDouble(VectorSearchResult::similarityScore).reversed());
 
         if (allResults.size() > request.limit()) {
@@ -228,6 +239,7 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
                 WHERE p.embedding IS NOT NULL
                   AND p.active = true
                   AND p.merged_into_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM place_quality_holds h WHERE h.place_id = p.id AND h.scope = 'vector')
                   AND p.country = ?
                   AND NOT (p.latitude = 0 AND p.longitude = 0)
                   AND (p.place_role IS NULL OR p.place_role <> 'NOT_VISITABLE')
@@ -235,12 +247,12 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
         List<Object> whereParams = new ArrayList<>();
         whereParams.add(request.destination());
 
-        if (regions != null && regions.size() == 1) {
-            where.append("  AND p.region = ?\n");
-            whereParams.add(regions.get(0));
-        } else if (regions != null && regions.size() > 1) {
-            where.append("  AND p.region IN (").append(String.join(", ", Collections.nCopies(regions.size(), "?")))
-                    .append(")\n");
+        if (regions != null && !regions.isEmpty()) {
+            String placeholders = String.join(", ", Collections.nCopies(regions.size(), "?"));
+            where.append(" AND (p.region IN (").append(placeholders)
+                    .append(") OR p.id = ANY(ARRAY(SELECT place_id FROM place_search_regions WHERE region IN (")
+                    .append(placeholders).append("))))\n");
+            whereParams.addAll(regions);
             whereParams.addAll(regions);
         }
 
@@ -327,13 +339,15 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
                 WHERE p.embedding IS NOT NULL
                   AND p.active = true
                   AND p.merged_into_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM place_quality_holds h WHERE h.place_id = p.id AND h.scope = 'vector')
                   AND p.country = ?
-                  AND p.region = ?
+                  AND (p.region = ? OR p.id = ANY(ARRAY(SELECT place_id FROM place_search_regions WHERE region = ?)))
                   AND NOT (p.latitude = 0 AND p.longitude = 0)
                   AND (p.place_role IS NULL OR p.place_role <> 'NOT_VISITABLE')
                 """);
         List<Object> whereParams = new ArrayList<>();
         whereParams.add(country);
+        whereParams.add(targetRegion);
         whereParams.add(targetRegion);
 
         appendCategoryExclusions(where, whereParams, excludedCategoryPatterns);

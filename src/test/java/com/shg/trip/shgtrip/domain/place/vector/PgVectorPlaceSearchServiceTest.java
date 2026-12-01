@@ -84,7 +84,8 @@ class PgVectorPlaceSearchServiceTest {
             Object[] params = paramsCaptor.getValue();
 
             assertThat(sql).contains("p.country = ?");
-            assertThat(sql).contains("p.region = ?");
+            assertThat(sql).contains("p.region IN (?)", "p.id = ANY(ARRAY(SELECT place_id FROM place_search_regions");
+            assertThat(sql).contains("NOT EXISTS (SELECT 1 FROM place_quality_holds h WHERE h.place_id = p.id AND h.scope = 'vector')");
             assertThat(sql).contains("p.active = true");
             assertThat(sql).contains("p.embedding IS NOT NULL");
 
@@ -96,14 +97,16 @@ class PgVectorPlaceSearchServiceTest {
             assertThat(sql).contains("ORDER BY seed.tourism_listed DESC, seed.wikidata_sitelinks DESC");
             assertThat(sql).contains("NOT IN ('TRANSIT', 'LODGING')");
 
-            // params: [vec, country, region, vec(ORDER BY), limit] + [vec, country, region, seedLimit]
-            assertThat(params).hasSize(9);
+            // 각 갈래에 원천 지역과 확인된 추가 지역을 같은 키로 바인딩한다.
+            assertThat(params).hasSize(11);
             assertThat(params[1]).isEqualTo("일본");
             assertThat(params[2]).isEqualTo("시부야");
-            assertThat(params[4]).isEqualTo(20);
-            assertThat(params[6]).isEqualTo("일본");
-            assertThat(params[7]).isEqualTo("시부야");
-            assertThat(params[8]).isEqualTo(20);
+            assertThat(params[3]).isEqualTo("시부야");
+            assertThat(params[5]).isEqualTo(20);
+            assertThat(params[7]).isEqualTo("일본");
+            assertThat(params[8]).isEqualTo("시부야");
+            assertThat(params[9]).isEqualTo("시부야");
+            assertThat(params[10]).isEqualTo(20);
         }
 
         @Test
@@ -152,9 +155,9 @@ class PgVectorPlaceSearchServiceTest {
 
             assertThat(sqlCaptor.getValue()).doesNotContain("UNION");
             assertThat(sqlCaptor.getValue()).doesNotContain("wikidata_sitelinks DESC");
-            // [vec, country, region, exclusion, vec(ORDER BY), limit]
-            assertThat(paramsCaptor.getValue()).hasSize(6);
-            assertThat(paramsCaptor.getValue()[5]).isEqualTo(20);
+            // [vec, country, region, additional region, exclusion, vec(ORDER BY), limit]
+            assertThat(paramsCaptor.getValue()).hasSize(7);
+            assertThat(paramsCaptor.getValue()[6]).isEqualTo(20);
         }
 
         @Test
