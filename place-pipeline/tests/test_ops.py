@@ -44,3 +44,16 @@ def test_same_alert_is_not_repeated_within_six_hours_and_cleared_ones_are_forgot
 def test_status_document_renders_every_section():
     text = ops.render(status())
     assert "## JP" in text and "API 사용량" in text and "유료 모델 비용" in text
+
+
+def test_catalog_state_uses_current_report_when_the_last_cycle_belongs_to_an_older_version(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from pipeline import catalog
+
+    monkeypatch.setattr(catalog, "current", lambda _: str(tmp_path))
+    (tmp_path / "manifest.json").write_text('{"counts":{"catalog":5}}')
+    (tmp_path / "report-20261201T010000.json").write_text(json.dumps({"counts": {"catalog_linked": 2},
+                                                                      "new": {"remaining": 3}}))
+    state = ops._catalog_state(SimpleNamespace(code="KR"), {"version": "old", "counts": {"catalog_linked": 20}})
+    assert state["db_linked"] == 2 and state["new_waiting"] == 3

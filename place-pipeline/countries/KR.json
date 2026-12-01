@@ -18,7 +18,8 @@
     "osm": "build/sources/osm/korea.parquet",
     "wikivoyage": "build/sources/wikivoyage/en-listings.parquet",
     "overture": "build/sources/overture/korea.parquet",
-    "atp": "build/sources/atp-kr/*_kr.geojson"
+    "atp": "build/sources/atp-kr/*_kr.geojson",
+    "wikidata": "build/sources/wikidata/korea.parquet"
   },
   "releases": {
     "overture": {
@@ -31,7 +32,45 @@
     },
     "atp": {
       "suffix": "_kr"
+    },
+    "wikidata": {
+      "scope": "korea",
+      "country": "KR",
+      "bbox": [
+        124.5,
+        33.0,
+        131.95,
+        38.65
+      ],
+      "min_age": "30d"
     }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": [
+        "recommend",
+        "situational"
+      ],
+      "exponent": 0.5,
+      "quota_roles": [
+        "food",
+        "general"
+      ],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [
+      33.0,
+      38.7
+    ],
+    "name_ko_from_name": true,
+    "geonames": "build/sources/geonames/KR.txt",
+    "db_select": "outcome",
+    "db_outcomes": [
+      "recommend"
+    ],
+    "sync_mode": "report",
+    "max_new_per_run": 200
   },
   "catalog": null,
   "public_apis": {
@@ -103,7 +142,9 @@
     "phones": "1d",
     "apply": "1d",
     "revalidate": "1d",
-    "releases": "1d"
+    "releases": "1d",
+    "catalog": "1d",
+    "sync": "1d"
   },
   "refresh": {
     "complete": "30d",

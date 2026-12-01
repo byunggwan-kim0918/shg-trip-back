@@ -30,7 +30,8 @@ from .. import countries
 from . import discover, excerpt, facts, geohint, hours, images, match, naver, pdf, queue, revalidate, search, subject
 from .budget import CallBudget
 from . import fetch as fetch_module
-from .fetch import Fetcher, Response, _NoRedirect, _Redirect, check_public, inflate, pinned_opener, read_limited
+from .fetch import (BlockedHost, Fetcher, Response, UnknownHost, _NoRedirect, _Redirect, check_public, inflate, pinned_opener,
+                    read_limited)
 from .hosts import NO_FETCH_KINDS, HostKinds, canonical, host_of
 from ..names import bare_key
 from .parse import looks_script_rendered, parse
@@ -1165,7 +1166,8 @@ def _kakao_local(store, targets, by_id, stats, budget, log, daily_limit):
             status = "OK" if hit else "EMPTY"
         except urllib.error.HTTPError as e:
             hit, status = None, "QUOTA" if e.code == 429 else "BLOCKED" if e.code in (401, 403) else "ERROR"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException,
+                UnknownHost, BlockedHost):
             hit, status = None, "ERROR"
         store.record_provider("kakao_local", status, search.BLOCK_COOLDOWN_HOURS, f"{t.get('country')}:kakao_local", "Asia/Seoul")
         if status in ("OK", "EMPTY"):

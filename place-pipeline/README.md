@@ -67,6 +67,9 @@ FSQ_ACCESS_TOKEN=... .venv/bin/python -m pipeline.cli pilot --areas pilot/areas.
 | 전 국가 표본 검증 | `bench/global_identity_check.py` (범위 `pilot/identity-areas.tsv`, 두 코드 실행 결과 비교) |
 | 일정 재생 | `bench/replay_places.py`(별도 컨테이너 적재·정책 전환·카탈로그 Parquet 내보내기) · `bench/replay_embed.py` · `bench/run_replays.sh` · `bench/replay_score.py` |
 | 여행지 후보 | `pipeline/geonames.py` (인구로 거르지 않는다. 개별 장소·시가지 일부는 넣지 않는다) · 광역(도도부현·시도) 판정 `admin1_regions` |
+| 나라 카탈로그 구축 | `pipeline/catalog.py` (나라 설정 sources → candidates·evidence·selection·dedup·osm_link·wikivoyage·storage_policy를 잇는 순서만 둔다. 판 = 원천 지문, `build/catalog/<코드>/<판>/catalog/<코드>.parquet`·`changes.parquet`·`pool.parquet`, `build/catalog/serving/`) |
+| 카탈로그 → 장소 DB | `pipeline/sync.py` (DB 장소와 원천 행을 `dedup.judge`로 견주어 잇기·보류·신규, 대표 원천 변경만 반영, 사라짐은 기록만. `build.sync_mode` report·apply) · 판정 검증 `bench/sync_eval.py`(층화 표본 → 판정을 숨긴 라벨 → 중복 적재 방지율·잘못된 제외율, 규칙을 바꾸면 rescore) |
+| 원천 새 판 | `pipeline/releases.py` (Overture·OSM·FSQ·ATP·Wikidata 새 판 확인·받기·검증·교체) |
 | 나라별 수집 주기 | `pipeline/cycle.py` (나라 설정 `countries/<코드>.json` → 원천 변경·증분 수집·전화 API·사이트 목록·반영 작업을 주기대로, 결과 `cycle_metrics.py`) · 증분 대기열 `pipeline/web/queue.py` · 설명 `docs/place-collection-cycle.md` |
 | 장소 웹 정보 수집 | `pipeline/web/run.py` (대상 → 주소 모으기 `discover.py` → 검색 `search.py` → 받기 `fetch.py`(robots·호스트 간격·조건부 요청·사설망 차단·요청 기한) → 파싱 `parse.py` → 장소 확인 `match.py`(주소·전화·우편번호·좌표 시·구 `geohint.py`) → 사실 규칙 `facts.py`·영업시간 `hours.py` → 발췌·하위 페이지 `excerpt.py` → 사진 후보 `images.py` → DB `store.py`, 사이트 단위 목록 `sites.py`). LLM은 쓰지 않는다. 호스트 분류 `pipeline/url_hosts.tsv` + `pipeline/web/web_hosts.tsv` · 값 형식은 Java `WebFacts`와 같다 |
 | 전국 커버리지 | `bench/coverage.py` (DB·카탈로그 장소를 광역·역할별로 센다) · 전국 카탈로그 `bench/load_country.py catalog --national` |

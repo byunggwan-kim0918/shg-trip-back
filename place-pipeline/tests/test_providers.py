@@ -211,3 +211,35 @@ def test_atp_skips_features_without_coordinates():
         _json.dump({"features": [{"geometry": {"type": "Point", "coordinates": None}, "properties": {"brand": "x"}},
                                  {"geometry": {"type": "Point", "coordinates": [127.0, 37.0]}, "properties": {"brand": "y"}}]}, f)
     assert [ft["properties"]["brand"] for _, ft in atp.features(f.name)] == ["y"]
+
+
+def test_dns_failure_of_the_hub_is_one_failed_call_not_a_crashed_chunk(monkeypatch):
+    from pipeline.web.fetch import UnknownHost
+    monkeypatch.setenv("NAVER_HUB_CLIENT_ID", "id")
+    monkeypatch.setenv("NAVER_HUB_CLIENT_SECRET", "secret")
+
+    class Store:
+        conn = None
+
+        def cached_search(self, *a):
+            return None
+
+        def save_search(self, *a):
+            pass
+
+        def provider_usable(self, *a, **k):
+            return True
+
+        def record_provider(self, *a, **k):
+            pass
+
+    class Opener:
+        def open(self, *a, **k):
+            raise UnknownHost("이름 풀이 실패: naverapihub.apigw.ntruss.com")
+
+    class Budget:
+        def take(self, provider):
+            return True
+    call = naver.HubCall(Store(), "naver_local", "KR", 10, Budget(), Opener(), interval=0)
+    items, status = call.get("local", {"query": "q"}, "q")
+    assert items is None and status != "OK"

@@ -35,8 +35,10 @@ for template in "$HERE"/launchd/*.plist; do
     continue
   fi
   # 다시 올리면 돌고 있는 프로세스가 끝난다(보강 결과를 기다리는 jar도). 돌고 있으면 --force 없이는 건너뛴다.
-  if [ "${1:-}" != "--force" ] && launchctl print "gui/$(id -u)/$label" 2>/dev/null | grep -qE "^[[:space:]]*state = running" \
-     && [ "$label" != "com.shgtrip.collect.awake" ]; then
+  # pipefail에서 grep -q가 먼저 끝나면 launchctl이 SIGPIPE로 실패해 실행 중인데도 아니라고 판정한다. 출력을 먼저 받는다.
+  state=$(launchctl print "gui/$(id -u)/$label" 2>/dev/null || true)
+  if [ "${1:-}" != "--force" ] && [ "$label" != "com.shgtrip.collect.awake" ] \
+     && grep -qE "^[[:space:]]*state = running" <<<"$state"; then
     echo "$label 실행 중이라 다음 설치 때 반영(지금 끊으려면 --force)"
     continue
   fi

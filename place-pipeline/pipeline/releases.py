@@ -5,6 +5,8 @@
   overture  S3 릴리스 목록의 최신 판이 매니페스트 판보다 새로우면 나라 범위(releases.overture.where)를 받는다
   osm       Geofabrik 국가 PBF의 md5가 바뀌었고 지금 판이 min_age보다 오래됐으면 받아 osm.extract로 POI를 뽑는다
   fsq       FSQ_ACCESS_TOKEN이 있고 지금 판이 min_age보다 오래됐으면 나라 범위를 받는다(토큰은 30일마다 다시 받는다)
+  wikidata  지금 판이 min_age보다 오래됐으면 나라 범위(bbox) 좌표 항목을 받고, 연결 판정에 쓰는 지명·브랜드·사업체·종류 항목 목록을
+            함께 만든다(<경로>-area·brand·business·kind.parquet). WDQS 예절(초당 1회)을 지킨다
   atp       All The Places 최신 실행이 바뀌었으면 그 나라 거미(접미사) 파일을 하나씩 받고, 여행 업종 지점이 절반 넘는 거미만 남긴다
             (새 브랜드 거미가 생기면 자동으로 들어온다)
 
@@ -199,19 +201,51 @@ def atp(spec, target, now, log):
     return {"release": run_id, "spiders": len(files), "features": manifest["features"], "failed_spiders": failed}
 
 
-REFRESHERS = {"overture": overture, "osm": osm, "fsq": fsq, "atp": atp}
+def wikidata(spec, target, now, log):
+    age = spec.get("min_age", "30d")
+    if _younger_than(_manifest(target), age, now):
+        raise Unchanged("최소 간격 안")
+    # 판 이름이 받은 날짜라 같은 판 비교로는 거부를 기억하지 못한다. 거부한 뒤 최소 간격 동안 WDQS를 다시 부르지 않는다.
+    rejected = _read_json(target + ".rejected.json")
+    if rejected.get("at") and now - datetime.fromisoformat(rejected["at"]) < duration(age):
+        raise Unchanged(f"검증에 실패한 판 그대로({rejected.get('reason')})")
+    from types import SimpleNamespace
+    from . import wikidata as wd
+    lists = {"area": wd.write_area_qids, "brand": wd.write_brand_qids, "business": wd.write_business_qids,
+             "kind": wd.write_kind_qids}
+    for name in lists:
+        for leftover in glob.glob(wikidata_list(target, name) + ".tmp*"):
+            os.remove(leftover)
+    lon0, lat0, lon1, lat1 = spec["bbox"]
+    area = SimpleNamespace(name=spec["scope"], country=spec["country"], lon0=lon0, lat0=lat0, lon1=lon1, lat1=lat1)
+    tmp = _tmp(target)
+    manifest = wd.pull(area, tmp, log=lambda m: None)
+    _validate(target, tmp, manifest, version=manifest["release"])
+    import duckdb
+    qids = [r[0] for r in duckdb.sql(f"SELECT qid FROM read_parquet('{tmp}')").fetchall()]
+    for name, write in lists.items():
+        log(f"{name} 항목 목록 {len(qids)}개 묻기")
+        write(qids, wikidata_list(target, name) + ".tmp")
+    # 목록을 먼저 바꾸고 스냅샷을 마지막에 바꾼다. 사이에 멈추면 스냅샷 매니페스트가 옛 판이라 다음 실행이 둘 다 다시 받는다.
+    for name in lists:
+        for suffix in ("", ".manifest.json"):
+            os.replace(wikidata_list(target, name) + ".tmp" + suffix, wikidata_list(target, name) + suffix)
+    return _replace(target, tmp, manifest, log, version=manifest["release"])
+
+
+def wikidata_list(target, name):
+    """스냅샷 경로 옆 항목 목록 경로(korea.parquet → korea-area.parquet)."""
+    root, ext = os.path.splitext(target)
+    return f"{root}-{name}{ext}"
+
+
+REFRESHERS = {"overture": overture, "osm": osm, "fsq": fsq, "atp": atp, "wikidata": wikidata}
 
 
 def _replace(target, tmp, manifest, log, version):
     """검증을 통과하면 지금 판을 .prev로 밀고 새 판을 제자리에 둔다. 매니페스트를 나중에 바꿔 지문이 반쯤 바뀐 판을 보지 않게 한다."""
     old = _manifest(target)
-    try:
-        _check_rows(old.get("rows"), manifest.get("rows"))
-        _check_columns(target, tmp)
-    except RuntimeError as e:
-        for leftover in glob.glob(tmp + "*"):
-            os.remove(leftover)
-        _reject(target, version, str(e))
+    _validate(target, tmp, manifest, version)
     if os.path.exists(target):
         os.replace(target, _prev(target))
         if os.path.exists(target + ".manifest.json"):
@@ -222,6 +256,17 @@ def _replace(target, tmp, manifest, log, version):
         os.remove(target + ".rejected.json")
     log(f"교체 {old.get('release') or old.get('fetched_at')} → {manifest.get('release')}, {old.get('rows')} → {manifest['rows']}행")
     return {"release": manifest.get("release"), "rows": manifest["rows"], "previous_rows": old.get("rows")}
+
+
+def _validate(target, tmp, manifest, version):
+    """행 수·열이 기준을 못 넘으면 받은 파일을 지우고 거부를 남긴다(Rejected)."""
+    try:
+        _check_rows(_manifest(target).get("rows"), manifest.get("rows"))
+        _check_columns(target, tmp)
+    except RuntimeError as e:
+        for leftover in glob.glob(tmp + "*"):
+            os.remove(leftover)
+        _reject(target, version, str(e))
 
 
 def _skip_rejected(target, version):

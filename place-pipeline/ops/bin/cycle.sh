@@ -11,6 +11,7 @@ find "$COLLECTOR/logs" -name 'cycle-*.log' -mtime +30 -delete 2>/dev/null
   ensure_infra || exit 1
   cd "$REPO/place-pipeline"
   # 실행 중에는 잠자기를 막는다(전원 연결 중이면 시스템 잠자기도 막는다).
-  caffeinate -i -s .venv/bin/python -u -m pipeline.cycle --country "$COUNTRY" --report-dir build/cycles
+  # 백그라운드 QoS(효율 코어·낮은 I/O 우선순위)로 돌려 노트북 팬을 돌리지 않는다. 배치 jar·브라우저도 이 정책을 물려받는다.
+  caffeinate -i -s /usr/sbin/taskpolicy -b .venv/bin/python -u -m pipeline.cycle --country "$COUNTRY" --report-dir build/cycles
   echo "=== $(date '+%F %T') $COUNTRY 끝 exit=$?"
 } >>"$LOG" 2>&1

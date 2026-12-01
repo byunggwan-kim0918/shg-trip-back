@@ -153,3 +153,56 @@ def test_one_broken_atp_spider_keeps_its_current_file_and_the_rest_update(tmp_pa
     out = releases.atp({"suffix": "_kr"}, str(folder / "*_kr.geojson"), NOW, lambda m: None)
     assert out["failed_spiders"] == ["bbq_kr"] and out["features"] == 8
     assert sorted(os.listdir(folder)) == ["bbq_kr.geojson", "lotteria_kr.geojson", "manifest.json"]
+
+
+def _wikidata_fakes(monkeypatch, rows, calls):
+    from pipeline import wikidata as wd
+
+    def pull(area, tmp, log):
+        manifest = dict(parquet(tmp, rows, columns=("id", "qid")), release=NOW.date().isoformat())
+        releases._write_manifest(tmp, manifest)
+        return manifest
+
+    def writer(name):
+        def write(qids, path):
+            calls.append(name)
+            parquet(path, 1, columns=("qid",))
+            releases._write_manifest(path, {"rows": 1})
+        return write
+    monkeypatch.setattr(wd, "pull", pull)
+    for name in ("area", "brand", "business", "kind"):
+        monkeypatch.setattr(wd, f"write_{name}_qids", writer(name))
+
+
+WIKIDATA_SPEC = {"bbox": [124, 33, 132, 39], "scope": "korea", "country": "KR", "min_age": "30d"}
+
+
+def _wikidata_current(tmp_path):
+    target = str(tmp_path / "korea.parquet")
+    parquet(target, 100, columns=("id", "qid"))
+    releases._write_manifest(target, {"rows": 100, "release": "2026-11-01", "fetched_at": "2026-11-01T00:00:00+00:00"})
+    return target
+
+
+def test_wikidata_snapshot_and_its_lists_are_replaced_together(tmp_path, monkeypatch):
+    target = _wikidata_current(tmp_path)
+    calls = []
+    _wikidata_fakes(monkeypatch, 110, calls)
+    out = releases.wikidata(WIKIDATA_SPEC, target, NOW, log=lambda m: None)
+    assert out["rows"] == 110 and calls == ["area", "brand", "business", "kind"]
+    assert all(os.path.exists(releases.wikidata_list(target, n)) for n in ("area", "brand", "business", "kind"))
+    assert not [f for f in os.listdir(tmp_path) if ".tmp" in f]
+
+
+def test_rejected_wikidata_snapshot_skips_the_lists_and_is_not_pulled_again_within_min_age(tmp_path, monkeypatch):
+    target = _wikidata_current(tmp_path)
+    calls = []
+    _wikidata_fakes(monkeypatch, 10, calls)
+    with pytest.raises(releases.Rejected, match="줄었다"):
+        releases.wikidata(WIKIDATA_SPEC, target, NOW, log=lambda m: None)
+    assert calls == [] and releases._manifest(target)["rows"] == 100
+    rejected = json.load(open(target + ".rejected.json"))
+    json.dump(dict(rejected, at=NOW.isoformat()), open(target + ".rejected.json", "w"))
+    monkeypatch.setattr("pipeline.wikidata.pull", lambda *a, **k: pytest.fail("거부한 뒤 최소 간격 안에는 다시 받지 않는다"))
+    with pytest.raises(releases.Unchanged, match="검증에 실패한 판"):
+        releases.wikidata(WIKIDATA_SPEC, target, NOW + timedelta(days=1), log=lambda m: None)

@@ -24,7 +24,8 @@ import java.util.List;
  *
  * <p>파일 열: name·name_key·name_ko·name_ko_key·address·latitude·longitude·category·region·country·source·
  * fsq_place_id·wikidata_id·wikidata_sitelinks·place_role·cuisine·description·tags·embedding, 있으면 bare_key·readings·latin·
- * alias_keys(같은 곳으로 합쳐진 원천 행의 이름 키)·source_ref(이 행의 원천 id)·member_refs(합쳐진 원천 행의 원천 id).
+ * alias_keys(같은 곳으로 합쳐진 원천 행의 이름 키)·source_ref(이 행의 원천 id)·member_refs(합쳐진 원천 행의 원천 id)·
+ * wikidata_checked(구축이 Wikidata 스냅샷과 견줬는지).
  * 이름 키는 DB {@code place_name_key}로 만든 값이라 {@code PlaceRepository} 이름 조회와 같은 규칙으로 맞춘다.
  */
 @Slf4j
@@ -54,7 +55,9 @@ public class PlaceCatalog implements AutoCloseable {
         this.hasBareKey = hasColumn("bare_key");
         this.hasAliasKeys = hasColumn("alias_keys");
         this.columns = BASE_COLUMNS + (hasColumn("source_ref") && hasColumn("member_refs")
-                ? ", list_prepend(source_ref, member_refs) AS source_refs" : ", []::VARCHAR[] AS source_refs");
+                ? ", list_prepend(source_ref, member_refs) AS source_refs" : ", []::VARCHAR[] AS source_refs")
+                + (hasColumn("wikidata_checked") ? ", coalesce(wikidata_checked, false) AS wikidata_checked"
+                        : ", false AS wikidata_checked");
         this.twinColumns = columns + (hasColumn("readings") ? ", readings" : ", []::VARCHAR[] AS readings")
                 + (hasColumn("latin") ? ", latin" : ", []::VARCHAR[] AS latin");
     }
@@ -288,7 +291,8 @@ public class PlaceCatalog implements AutoCloseable {
                 rs.getString("wikidata_id"), sitelinks == null ? null : sitelinks.intValue(), rs.getString("place_role"),
                 rs.getString("cuisine"), rs.getString("description"), List.copyOf(tagList), null,
                 withReadings ? strings(rs.getArray("readings")) : List.of(),
-                withReadings ? strings(rs.getArray("latin")) : List.of(), strings(rs.getArray("source_refs")));
+                withReadings ? strings(rs.getArray("latin")) : List.of(), strings(rs.getArray("source_refs")),
+                rs.getBoolean("wikidata_checked"));
     }
 
     private static List<String> strings(Array array) throws SQLException {

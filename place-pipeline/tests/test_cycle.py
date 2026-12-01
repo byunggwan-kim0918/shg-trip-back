@@ -147,3 +147,13 @@ def test_country_file_lock_admits_one_process(monkeypatch, tmp_path):
     again = cycle._file_lock("ZZ")
     assert again is not None
     again.close()
+
+
+def test_sync_writes_to_the_db_only_when_the_country_sets_apply(monkeypatch):
+    from types import SimpleNamespace
+    from pipeline import sync
+    calls = []
+    monkeypatch.setattr(sync, "run", lambda conn, config, log, dry_run: calls.append(dry_run) or {})
+    for build in ({}, {"sync_mode": "report"}, {"sync_mode": "apply"}):
+        cycle._sync(None, SimpleNamespace(raw={"build": dict(build, policy={})}), "run", print, None)
+    assert calls == [True, True, False]

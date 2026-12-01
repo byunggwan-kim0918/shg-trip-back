@@ -340,6 +340,31 @@ def _releases(conn, config, run_id, log, report_dir):
     return releases.run(config, log=log)
 
 
+def _catalog(conn, config, run_id, log, report_dir):
+    """원천 판·구축 규칙·설정(catalog.version)이 바뀌었을 때만 카탈로그를 새로 만든다. 실패하면 직전 판이 그대로 current다."""
+    if not config.raw.get("build"):
+        raise Skip("카탈로그 구축 설정 없음")
+    from . import catalog
+    version = catalog.version(config)
+    built = catalog.current(config.code)
+    if built and os.path.basename(built) == version:
+        raise Skip(f"원천 판 그대로({version})")
+    manifest = catalog.build(config, version, log=log)
+    return {"version": version, **manifest["counts"], "seconds": manifest["total_seconds"]}
+
+
+def _sync(conn, config, run_id, log, report_dir):
+    if not config.raw.get("build"):
+        raise Skip("카탈로그 구축 설정 없음")
+    from . import sync
+    # 동기화 규칙이 검증·승인되기 전에는 DB에 쓰지 않고 판정 결과만 남긴다(build.sync_mode: report | apply).
+    apply = config.raw["build"].get("sync_mode", "report") == "apply"
+    report = sync.run(conn, config, log=log, dry_run=not apply)
+    if "skipped" in report:
+        raise Skip(report["skipped"])
+    return report
+
+
 def _hotpepper(conn, config, run_id, log, report_dir):
     if "hotpepper" not in config.raw:
         raise Skip("Hot Pepper 설정 없음")
@@ -413,7 +438,7 @@ def _llm_cost(results):
     return {"tokens": tokens, "estimated_usd": round(usd, 4), "web_llm_calls": 0}
 
 
-TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "releases": _releases, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
+TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "releases": _releases, "catalog": _catalog, "sync": _sync, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
 
 
 def main():

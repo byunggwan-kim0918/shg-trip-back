@@ -16,7 +16,8 @@
 | `database` | 장소 DB DSN 환경변수 이름, 배치 jar 실행 명령 환경변수 이름 |
 | `admin` | 행정구역 사전(GeoNames 덤프). 주소에 시·구가 없는 장소에 좌표로 시·구 이름을 붙인다 |
 | `sources`·`catalog` | 원천 스냅샷(Overture·FSQ·OSM·All The Places·Wikivoyage) 경로(`build/sources/`, 수집기 전용)와 전국 카탈로그 Parquet |
-| `releases` | 원천별 새 판을 받을 범위: Overture `where`·`scope`, OSM Geofabrik `pbf_url`·`min_age`, FSQ `where`·`min_age`, ATP 거미 접미사 |
+| `releases` | 원천별 새 판을 받을 범위: Overture `where`·`scope`, OSM Geofabrik `pbf_url`·`min_age`, FSQ `where`·`min_age`, ATP 거미 접미사, Wikidata `bbox`·`min_age` |
+| `build` | 카탈로그 구축·동기화: 저장 정책(`policy`), OSM 위도 범위, DuckDB 메모리·스레드, DB 선정 기준(`db_select`·`db_outcomes`·`db_budget`), 동기화 모드(`sync_mode` report·apply), 실행당 적재 상한 |
 | `public_apis` | 장소 하나에 답이 하나인 공개 API(카카오 로컬 전화, 네이버 지역·이미지)와 하루·실행당 상한 |
 | `search` | 검색 공급자 순서, 질의마다 합칠 공급자 수, 실행당 질의 상한, 빠진 사실별 검색 낱말 |
 | `sites` | 사이트 단위 목록 수집 어댑터(`pipeline/web/sites.py SITES`) |
@@ -36,6 +37,8 @@
 | `sources` | 배치 jar: 관광공사 변경 목록·상세·행사(한국), Wikidata 매칭 | 한국 1일, 일본 7일 |
 | `opendata` | 지자체 오픈데이터(CKAN) 표준 세트마다 최신 CSV 하나를 3초 간격으로 받아 이름·거리로 맞춘다. 403·429가 3번 이어지면 멈추고 실패로 남긴다 | 일본 30일 |
 | `releases` | 원천 새 판 확인 → 받기 → 검증 → 교체(`pipeline/releases.py`). Overture는 S3 릴리스 목록, OSM은 Geofabrik md5(지금 판이 30일 넘었을 때), FSQ는 토큰이 있고 30일 넘었을 때, ATP는 최신 실행 id로 새 판을 안다. 행 수가 20% 넘게 줄거나 읽던 열이 빠지면 바꾸지 않고, 바꾸면 직전 판을 `.prev`로 남긴다. ATP는 여행 업종 지점이 절반 넘는 거미만 남겨 새 브랜드가 자동으로 들어온다(`atp.TRAVEL_KINDS`). 받을 수 있는 호스트는 네 곳뿐이다 | 1일(새 판이 없으면 네트워크 확인만) |
+| `catalog` | 판(`catalog.version`: 원천 판 + Wikidata 판정 목록 + 구축 규칙·코드 + 동기화 키를 뺀 `build` 설정)이 바뀌었을 때만 카탈로그를 새로 만든다(`pipeline/catalog.py`): 공통 후보 → 출처 간 연결·증거(Wikidata 포함) → 역할·등급 선별 → 풀 안 중복 병합 → OSM·위키보야주 근거 → 다시 선별 → 저장 정책(`build.policy`) → `build/catalog/<코드>/<판>/catalog/<코드>.parquet`(PlaceCatalog 계약 열 + 역할·등급, `build/catalog/serving/`이 나라별 current를 가리킨다)·`changes.parquet`(직전 판 대비 new·changed·dropped)·`pool.parquet`(원천 행 전부). Wikidata 지명 항목 자체인 행(이름이 항목 라벨과 같은 면·리·군 행)은 담지 않고, 섬·곶·국립공원·스키장 같은 방문지 분류는 남긴다. 실패하거나 직전 판보다 20% 넘게 줄면 직전 판이 그대로 current이고, 이미 만든 판으로 되돌아가면 current만 그 판으로 돌린다. current 말고 지난 판 2개만 남긴다. 수동 실행(`python -m pipeline.catalog`)은 나라 주기 잠금을 잡는다 | 1일(판이 그대로면 건너뜀) |
+| `sync` | 카탈로그 → 장소 DB(`pipeline/sync.py`). DB 장소와 원천 행을 풀 안 병합과 같은 같은 장소 판정(`dedup.judge`: Wikidata 항목·전체 이름·별칭·주소·전화·고유 도메인·역할·분류·부속 표지)으로 견준다. 원천 id가 같거나 SAME이 유일하면 잇고(`place_source_refs`), REVIEW·PART_OF·SAME 둘 이상이면 보류(`holds-<시각>.parquet`, 넣지 않음), DB에 같은 장소가 없고 DB 선정 기준(`build.db_select`: `outcome`이면 `build.db_outcomes` 등급, `budget`이면 구축 단계의 예산 정책 `build.db_budget`(상한·역할 몫·여행지 반경)이 고른 행)에 드는 행만 새 장소로 넣는다. 한국 DB는 전국 운영 복사본이라 `outcome`, 일본 DB는 예산 정책으로 만들었으므로 `budget`이다. 지명도가 높은데 DB에서 같은 장소를 못 찾은 행은 놓친 중복일 수 있어 보류한다(실행당 `build.max_new_per_run`, 지역은 15km 안 기존 장소 지역이라 장소가 없는 새 나라의 첫 지역은 여행지 적재가 연다). 대표·구성원 행의 FSQ id를 이미 다른 장소(병합된 행 포함)가 쓰면 보류한다. 현지어 이름이 없어도 넣고 한국어 이름은 보강이 채운다. 대표 원천이 같은 장소는 카탈로그 값과 DB 값을 직접 견줘 다른 필드만 고치고(원천이 비운 값은 덮지 않음, 다시 돌려도 차이가 없으면 쓰지 않음), 원천에서 사라진 장소·폐업 후보는 기록만 한다. 넣은 장소는 보강·임베딩(apply)·웹 수집(대기열)이 이어 맡는다. 생성 중 카탈로그에서 승격한 장소도 판이 Wikidata와 견줬으면(`wikidata_checked`) 같은 배치 보강 대상이다. `build.sync_mode`가 `apply`가 아니면(기본 `report`) DB에 쓰지 않고 판정·보류·신규 대기량만 `report-<시각>.json`으로 남긴다. 수동 실행(`python -m pipeline.sync`)도 `--apply`를 줘야 쓰고 나라 주기 잠금을 잡는다. 판정 품질은 `bench/sync_eval.py`(판정별 층화 표본 → 판정을 숨긴 라벨 → 중복 적재 방지율·잘못된 제외율, 판정 기준과 실제 적재 기준을 함께)로 잰다 | 1일 |
 | `snapshots` | 원천 스냅샷 판(매니페스트 지문)이 바뀌면 모든 장소를 그 판과 다시 맞춘다(네트워크 없음). 전화·OSM 영업시간 사실과 홈페이지 후보를 남기고, 새 주소가 생긴 장소는 URL_FOUND로 앞에 둔다. 2만 곳 묶음마다 커서(`batch_cursors snapshots:<코드>`). 판을 다 돌면 All The Places(CC0) 체인 지점 영업시간·전화를 브랜드+지점명·거리로 맞춰 남긴다(`atp.py`) | 1일(판이 그대로면 건너뜀) |
 | `revalidate` | 판정 규칙 판(`revalidate.fingerprint`: subject 낱말표·판정 코드·호스트 표)이 바뀌면 확정한 검색·사이트 연결을 저장된 제목·발췌로 다시 판정한다. 제목 주체가 다른 대상·유형이면 거절하고 사유·판(`reject_reason`·`rules_version`)을 남긴다. 사실은 대체됨으로 둔다. 묶음 글은 후보로 내리고, 발췌로 확정할 수 없는 판정(제목에 이름 없음·주소 충돌)은 판정을 비워 다음 수집이 원문으로 다시 판정한다. 예전 판으로 거절한 연결도 지금 규칙으로 다시 보고, 거절 사유가 없어졌으면 다시 받게 한다. 받지 않는 종류로 바뀐 호스트(api_only)의 사실도 거둔다 | 1일(판이 그대로면 건너뜀) |
 | `hotpepper` | 일본 음식점: 좌표 칸(반경 3km, 1,000곳 넘으면 넷으로 나눔) 목록으로 가게를 받아 이름·거리로 잇고, 이어 둔 가게를 20개씩 다시 받는다 | 12시간 |
@@ -113,6 +116,17 @@
 실제 일정이 쓴 장소의 같은 수치, 상태별 대기·미룸 수(다음 실행 대상), 오늘 공급자별 요청·성공·실패·한도 소진, 반영 대기 장소,
 보강 토큰·견적 비용(실제 청구는 공급처 콘솔), 웹 LLM 호출 수(항상 0).
 
+### 2026-12-01 표본 검증
+
+- 한국 수집 DB와 11월 30일 고정본 복원 DB의 장소 ID 280,670개가 일치한다(한국 217,723개). 일정 단계에서 찾지 못하는 장소 참조 1,837행은 두 복사본이 같다. 복구할 때 원래 DB에서 누락된 해외 장소를 같은 ID로 복원한 뒤 단계·대안·표지를 따로 대조한다.
+- 한국 판 `44871c836833d814`의 원천 행은 Overture 527,658개, 카탈로그는 145,525개다. 음식 역할 93,366곳, 카페 분류 17,340곳이며 17개 시도 모두 두 종류가 있다. 일본 기존 전국 판은 Overture 3,002,283행과 FSQ 5,041,970행에서 1,154,099곳을 남겼다. 47개 도도부현 모두 음식과 카페가 있다. 비활성 대만 설정은 타이베이 표본 9,234곳만 검증했다.
+- 한국 최종 report(451초)는 연결 20,735, 보류 7,150, 별개 117,640이다. 인계 당시 연결로 센 99행 가운데 97행은 FSQ ID 점유, 2행은 구성원 원천 연결 충돌로 보류됐다. 신규 후보 5,228곳 중 여서도는 서비스 지역이 없어 대기 5,227곳이다. 원천 판 차이는 신규 35·변경 2·탈락 422행, DB 삽입·변경·사라짐은 모두 0이다.
+- 한국 블라인드 라벨 180개 기준 중복 방지 114/119, 신규 제외 10/57이다. 신규로 판정한 중복 5곳은 해변·해수욕장, 출판단지·출판도시, 영문·한글 공연장처럼 이름이 다르다. 신규 제외 10곳 중 6곳이 봇 이름 검토다. 일본 표본 180개는 중복 방지 87/87, 신규 제외 5/63이다. 일본의 신규 제외는 상위 시설 포함 3곳과 연락처 공유 2곳이다. 두 표본 모두 판정별로 나눠 뽑았으므로 전국 비율로 환산하지 않는다.
+- 죽변항(423m)과 석룡산(935m)은 원래 한국 라벨에 연결 대상이 빠졌다. 두 곳 모두 TourAPI 장소의 이름과 Wikidata 항목이 일치하고 기존 원천 ID로 이어진다. 수원 화성은 구성원 원천이 가리키는 장소 1732036과 라벨의 1661434가 같은 성곽의 다른 DB 행이다. 원래 라벨과 장소 ID는 보존한다. 삼청공원은 같은 Wikidata 항목을 쓰는 공원과 산책로가 있어 보류한다.
+- 이전 한국 판에서 빠진 422행 중 393행은 스웨덴어 지형 설명이 붙은 이름이다. 앞산·아미산처럼 OSM에도 있는 지형이 섞인다. 지형의 실재만으로 방문 근거를 확정할 수 없어 검토로 둔다. 지명 목록에는 경주읍성·왜관수도원·동래온천·주문진곶도 섞였다. 방문지 분류를 보존하도록 고친 뒤 같은 원천으로 구축한 표본에서는 네 곳이 복구됐고, 봉화군·부여군·삼성동·해남반도는 계속 제외됐다. 전국 판에는 Wikidata 지명 목록 갱신 후 반영된다.
+- 일본 5만 곳은 일본 DB 예산 실험값이다. 61개 서비스 여행지의 최소 관문 조건을 유지하면서 저장 추정량을 5,040MB에서 217MB로 줄였지만, 초안 장소 보존은 94.2%에서 77.0%로, 소도시 조건 충족은 96.9%에서 18.1%로 줄었다. 다른 나라는 역할 몫과 여행지 하한을 별도로 검증한다. 예산 선정 열이 없는 일본 구판의 기존 report에는 새 예산이 적용되지 않았다.
+- 대표·구성원 원천 ID가 서로 다른 DB 장소를 가리키면 보류한다. 동일 FSQ ID 점유와 승격 중 원천 ID 선점도 다시 확인한다. 기존 FSQ 장소의 대량 갱신은 후속 설계 9절을 따른다.
+
 ## 책임 경계
 
 | 책임 | 위치 | 하지 않는 일 |
@@ -120,10 +134,40 @@
 | 스케줄 | launchd(`place-pipeline/ops/launchd`) → `ops/bin/cycle.sh`·`ops.sh` | 작업 판단. 30분마다 부르기만 하고 무엇을 돌릴지는 cycle이 정한다 |
 | 실행 관리 | `pipeline/cycle.py`: 주기·실패 백오프·나라 잠금(DB advisory + 파일)·실행 기록(`batch_runs`) | 수집·추출 규칙 |
 | 원천 관리 | `pipeline/releases.py`: 새 판 확인·받기·무결성(md5·행 수·열)·교체 | 장소 매칭 |
+| 카탈로그 구축 | `pipeline/catalog.py`: 원천 통합·동일성·선별·저장 정책·변경 목록(규칙은 candidates·evidence·selection·dedup·osm_link·storage_policy) | DB 쓰기 |
+| DB 동기화 | `pipeline/sync.py`: 원천 id 연결(`place_source_refs`)·신규 적재·대표 원천 변경 반영·사라짐·중복 기록 | 비활성화·병합 |
 | 수집·추출 | `pipeline/web/*`: 주소 모으기·검색·받기·그리기·규칙 추출(LLM 없음) | places 반영 |
 | 검증 | `web/subject.py`·`revalidate.py`(연결 판정), `releases` 검증, `queue`(상태) | 값 쓰기 |
 | DB 반영·보강 | 배치 jar(`PlaceWebFactJob`·보강·임베딩). 유료 단계는 `pipeline/llm_budget.py`가 예산 안에서만 켠다 | 수집 |
 | 운영 점검 | `pipeline/ops.py`: 상태 문서·알림·Hot Pepper 원문 정리 | 수집·반영 |
+
+## 갱신 주기 정책
+
+| 대상 | 주기 | 어디서 정하나 |
+|---|---|---|
+| 스케줄러 호출 | 30분 | launchd `com.shgtrip.collect.<코드>` |
+| 원천 새 판 확인 | 1일(Overture·ATP는 새 판일 때, OSM·FSQ·Wikidata는 지금 판이 30일 넘었을 때) | `cadence.releases`, `releases.<원천>.min_age` |
+| 카탈로그·DB 동기화 | 원천 판이 바뀐 날(동기화는 매일 남은 신규를 이어 넣음) | `cadence.catalog`·`sync`, `build.max_new_per_run` |
+| TourAPI·오픈데이터 | 한국 1일(기능별 하루 1,000건)·일본 30일 | `cadence.sources`·`opendata` |
+| 보강·임베딩 | 1일, 비용 상한 안에서 신규·변경·미처리 순 | `cadence.apply`, `apis.json llm_*` |
+| 미확보 정보 수집 | 1시간마다 2,000곳 | `cadence.crawl`, `limits.places_per_run` |
+| 영업시간·휴무·메뉴·가격 | 빠진 사실 7 → 30 → 90일, 확보한 장소 30일 | `refresh.needs_more`·`complete` |
+| 페이지·사진 | 사실이 있는 페이지 30일, 그 밖 90일, 사진 30일 | `store.REFETCH_*`, 사진 확인 간격 |
+| Hot Pepper 원문 | 12시간 갱신, 22시간 지나면 삭제 | `hotpepper.refresh_hours`, `ops.HOTPEPPER_KEEP_HOURS` |
+| 운영 점검 | 30분 | launchd `com.shgtrip.collect.ops` |
+
+대기열은 일정이 쓴 장소 → 원천·이름 변경 → 검색 한도 대기 → 처음 보는 장소(신규 적재 포함) → 일시 실패 → 빠진 사실 → 갱신 확인
+순이고, 기다린 날짜만큼 앞당겨 오래 밀린 장소도 결국 맡는다. 비용 상한에 걸린 보강·임베딩 대상은 지우지 않고 다음 날 이어서 한다.
+
+## 나라 추가
+
+1. `countries/<코드>.json` 하나를 만든다. 원천 경로(`sources`), 받을 범위(`releases`), 구축 정책(`build`), 언어·시간대·통화,
+   검색 공급자·낱말, 주기(`cadence`)를 적는다. 처음에는 `enabled: false`로 원천 받기·카탈로그만 확인한다.
+2. 통화 규칙이 없으면 `pipeline/web/facts.py CURRENCIES`에 한 줄, 전문 사이트가 있으면 `pipeline/web/sites.py SITES`에 어댑터 하나를 더한다.
+3. 장소 DB(`database.dsn_env`)와 배치 jar 명령(`java_command_env`)을 정하고, 지역 사전(destinations)을 채운 뒤 `enabled: true`와
+   `build.max_new_per_run`을 켠다. 수집 엔진·원천 갱신·카탈로그·동기화 코드는 바꾸지 않는다.
+
+`countries/TW.json`(타이베이 중심 범위, 비활성)이 1단계 설정의 예다. 원천 받기 → 카탈로그까지 엔진 수정 없이 돈다.
 
 ## 로컬 실행
 

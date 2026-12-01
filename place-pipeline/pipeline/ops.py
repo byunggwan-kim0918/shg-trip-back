@@ -69,12 +69,15 @@ def _country(config):
                                "ORDER BY started_at DESC LIMIT 1", (config.code,)).fetchone()
         usable = (summary[0] or {}).get("usable", {}) if summary else {}
         queue = {state: due for state, due, _ in conn.execute(_QUEUE, {"country": config.code}).fetchall()}
+        last_sync = conn.execute("SELECT stats FROM batch_runs WHERE country = %s AND stage = 'cycle:sync' AND status = 'SUCCESS' "
+                                 "ORDER BY started_at DESC LIMIT 1", (config.code,)).fetchone()
         apply_budget = conn.execute("SELECT stats -> 'llm_budget' FROM batch_runs WHERE country = %s AND stage = 'cycle:apply' "
                                     "AND status = 'SUCCESS' ORDER BY started_at DESC LIMIT 1", (config.code,)).fetchone()
         hotpepper = conn.execute("SELECT count(*), extract(epoch FROM now() - min(fetched_at)) / 3600 FROM provider_records "
                                  "WHERE provider = 'hotpepper'").fetchone()
     return {"tasks": tasks, "last_crawl_success": last_crawl.astimezone(SHOWN_ZONE).isoformat(timespec="minutes") if last_crawl else None,
             "coverage": {scope: usable.get(scope, {}) for scope in ("catalog", "itinerary")},
+            "catalog": _catalog_state(config, (last_sync or [None])[0] or {}),
             "queue_due": queue, "llm_budget": (apply_budget or [None])[0] or {}, "hotpepper": {"rows": hotpepper[0], "oldest_hours": round(hotpepper[1] or 0, 1)},
             "sources": _sources(config)}
 
@@ -100,6 +103,33 @@ def _last(row, every, streak):
             "minutes": round((finished - started).total_seconds() / 60) if finished else None,
             "next": _shown(started + wait) if status != "RUNNING" else "실행 중",
             "error": reason[:200] or None}
+
+
+def _catalog_state(config, sync_stats):
+    from . import catalog
+    path = catalog.current(config.code)
+    if not path:
+        return {}
+    try:
+        with open(os.path.join(path, "manifest.json"), encoding="utf-8") as f:
+            counts = json.load(f).get("counts", {})
+    except OSError:
+        counts = {}
+    version = os.path.basename(path)
+    if sync_stats.get("version") != version:
+        reports = [name for name in os.listdir(path) if name.endswith(".json") and name.startswith(("report-", "sync-"))]
+        sync_stats = {}
+        if reports:
+            latest = max(reports, key=lambda name: name.split("-", 1)[1])
+            try:
+                with open(os.path.join(path, latest), encoding="utf-8") as f:
+                    sync_stats = json.load(f)
+            except (OSError, ValueError):
+                pass
+    new = sync_stats.get("new", {})
+    return {"version": version, "catalog": counts.get("catalog"), "changes": counts.get("changes"),
+            "db_linked": sync_stats.get("counts", {}).get("catalog_linked"), "new_waiting": new.get("remaining"),
+            "catalog_only": new.get("catalog_only")}
 
 
 def _shown(at):
@@ -246,6 +276,7 @@ def render(status):
         lines += ["", "수집 대기(지금 맡을 장소): " + ", ".join(f"{k} {v:,}" for k, v in c["queue_due"].items()),
                   f"마지막 수집 성공: {c['last_crawl_success']} · Hot Pepper 원문 {c['hotpepper']['rows']}행, 가장 오래된 것 "
                   f"{c['hotpepper']['oldest_hours']}시간",
+                  "카탈로그: " + (", ".join(f"{k} {v}" for k, v in c.get("catalog", {}).items()) or "없음"),
                   "원천 판: " + ", ".join(f"{k} {v.get('release')} ({(v.get('fetched_at') or '')[:10]})" for k, v in c["sources"].items())]
     lines += ["", "## API 사용량(오늘·이번 달 / 한도)", ""]
     for key, v in status["apis"].items():

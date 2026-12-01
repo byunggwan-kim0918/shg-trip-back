@@ -454,4 +454,22 @@ class PromotedPlaceEnrichIntegrationTest {
         wikidataMatched(id);
         assertThat(batchTargets(id)).isEmpty();
     }
+
+    @Test
+    @DisplayName("8. 구축 때 Wikidata와 견준 카탈로그 행은 승격 즉시 월간 배치 대상이라, 즉시 보강이 계속 실패해도 배치가 이어받는다")
+    void wikidataCheckedCatalogRowIsABatchTargetRightAfterPromotion() {
+        haikuFails = true;
+        CatalogPlace base = catalog("大須商店街", null, "Retail > Shopping Mall");
+        CatalogPlace checked = new CatalogPlace(base.name(), null, base.address(), base.latitude(), base.longitude(),
+                base.category(), base.region(), base.country(), SOURCE, null, "Q11396985", 12, null, null, null, List.of(),
+                null, List.of(), List.of(), List.of(), true);
+        long checkedId = promoter.promote(checked).orElseThrow().getId();
+        long uncheckedId = promoter.promote(bangkok("Wat Arun")).orElseThrow().getId();
+        enricher.awaitEnriched(List.of(checkedId, uncheckedId), Duration.ofSeconds(10));
+
+        assertThat(jdbc.queryForObject("SELECT wikidata_matched_at IS NOT NULL FROM places WHERE id = ?", Boolean.class,
+                checkedId)).isTrue();
+        assertThat(batchTargets(checkedId, uncheckedId)).containsExactly(checkedId);
+        assertThat(request(checkedId)).as("즉시 보강 요청도 남아 재시도한다").isNotNull();
+    }
 }

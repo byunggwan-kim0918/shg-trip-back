@@ -19,7 +19,8 @@
     "fsq": "build/sources/fsq/japan.parquet",
     "osm": "build/sources/osm/japan.parquet",
     "wikivoyage": "build/sources/wikivoyage/en-listings.parquet,build/sources/wikivoyage/ja-listings.parquet",
-    "atp": "build/sources/atp-jp/*_jp.geojson"
+    "atp": "build/sources/atp-jp/*_jp.geojson",
+    "wikidata": "build/sources/wikidata/japan.parquet"
   },
   "releases": {
     "overture": {
@@ -37,7 +38,53 @@
     },
     "atp": {
       "suffix": "_jp"
+    },
+    "wikidata": {
+      "scope": "japan",
+      "country": "JP",
+      "bbox": [
+        122.5,
+        20.0,
+        154.0,
+        46.0
+      ],
+      "min_age": "30d"
     }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": [
+        "recommend",
+        "situational"
+      ],
+      "exponent": 0.5,
+      "quota_roles": [
+        "food",
+        "general"
+      ],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [
+      20.0,
+      46.0
+    ],
+    "name_ko_from_name": false,
+    "geonames": "build/sources/geonames/JP.txt",
+    "duckdb_memory": "8GB",
+    "threads": 2,
+    "db_select": "budget",
+    "db_budget": {
+      "places": 50000,
+      "shares": [
+        55,
+        40,
+        5
+      ],
+      "destinations": "../src/main/resources/destinations.json"
+    },
+    "sync_mode": "report",
+    "max_new_per_run": 200
   },
   "catalog": "build/web/catalog-national/jp.parquet",
   "public_apis": {

@@ -93,6 +93,7 @@ class Currency:
 CURRENCIES = {
     "KRW": Currency(re.compile(r"(\d[\d,]{2,8})\s*원|₩\s*(\d[\d,]{2,8})"), re.compile(r"₩|원"), 200_000, 1000),
     "JPY": Currency(re.compile(r"(?:¥|￥|\{\{JPY\|)\s*(\d[\d,]{1,6})|(\d[\d,]{1,6})\s*円"), re.compile(r"[¥￥円]|\{\{JPY"), 30_000, 100),
+    "TWD": Currency(re.compile(r"(?:NT\$|NTD|新臺幣|新台幣)\s*(\d[\d,]{1,6})|(\d[\d,]{1,6})\s*元"), re.compile(r"NT\$|NTD|元"), 10_000, 30),
 }
 
 

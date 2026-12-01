@@ -17,6 +17,7 @@ import time
 import urllib.error
 
 from .discover import _same_or_branch, name_key
+from .fetch import BlockedHost, UnknownHost
 from .hosts import host_of
 from .images import _LOGO, PREVIEW_LICENSE, ImageCandidate
 from .search import BLOCK_COOLDOWN_HOURS, naver_hub_ready, naver_hub_request, _text
@@ -57,7 +58,8 @@ class HubCall:
             status = "OK" if items else "EMPTY"
         except urllib.error.HTTPError as e:
             items, status = None, "QUOTA" if e.code == 429 else "AUTH_REQUIRED" if e.code in (401, 403) else "ERROR"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException,
+                UnknownHost, BlockedHost):
             items, status = None, "ERROR"
         self.store.record_provider(self.name, status, BLOCK_COOLDOWN_HOURS, self.share, "Asia/Seoul")
         if status in ("QUOTA", "AUTH_REQUIRED"):

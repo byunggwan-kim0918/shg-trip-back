@@ -23,7 +23,7 @@ docker compose up -d                 # PostgreSQL(pgvector) · Valkey · LocalSt
 - 비회원: GUEST 역할 사용자(`GuestAccountService`), 생성 입장 제한은 `GenerationAdmission` 한 곳, 일반 요청 상한은 `ApiRateLimitFilter`다([docs/guest-access.md](docs/guest-access.md)).
 - `domain/place/batch`: `batch` 프로필 전용 적재·보강·임베딩 작업. 보강 규칙(`PlaceEnrichment`)과 임베딩(`PlaceEmbedder`)만 프로필 없이 웹에서도 쓴다.
 - `place-pipeline/pipeline/cycle.py`: 나라별 장소 수집 주기(원천 변경 → 증분 웹 수집 → 전화 API → 사이트 목록 → 반영·보강·임베딩). 나라마다 다른 값은 `place-pipeline/countries/<코드>.json`에만 둔다([docs/place-collection-cycle.md](docs/place-collection-cycle.md)).
-- `domain/place/enrich`: 생성 중 카탈로그에서 승격한 장소의 즉시 보강(`PromotedPlaceEnricher`). 승격 커밋 뒤 바로 시작하고, 남은 요청(`place_enrich_requests`)은 1분 주기 작업이 다시 맡는다. 운영 프로필에서만 켜져 있다.
+- `domain/place/enrich`: 생성 중 카탈로그에서 승격한 장소의 즉시 보강(`PromotedPlaceEnricher`). 승격 커밋 뒤 바로 시작하고, 남은 요청(`place_enrich_requests`)은 1분 주기 작업이 다시 맡는다. 운영 프로필에서만 켜져 있다. 구축 때 Wikidata와 견준 카탈로그(`wikidata_checked`)에서 승격한 장소는 Wikidata 매칭 시각을 받아 배치 보강도 이어받는다(즉시 보강이 꺼진 환경·실패가 이어질 때).
 - `src/main/resources/prompts/`: LLM 프롬프트, `db/migration/`: Flyway.
 
 ## 규칙
