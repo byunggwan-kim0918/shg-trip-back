@@ -148,7 +148,7 @@
 | 스케줄러 호출 | 30분 | launchd `com.shgtrip.collect.<코드>` |
 | 원천 새 판 확인 | 1일(Overture·ATP는 새 판일 때, OSM·FSQ·Wikidata는 지금 판이 30일 넘었을 때) | `cadence.releases`, `releases.<원천>.min_age` |
 | 카탈로그·DB 동기화 | 원천 판이 바뀐 날(동기화는 매일 남은 신규를 이어 넣음) | `cadence.catalog`·`sync`, `build.max_new_per_run` |
-| TourAPI·오픈데이터 | 한국 1일(기능별 하루 1,000건)·일본 30일 | `cadence.sources`·`opendata` |
+| TourAPI·오픈데이터 | 한국 1일·일본 30일 | `cadence.sources`·`opendata` |
 | 보강·임베딩 | 1일, 비용 상한 안에서 신규·변경·미처리 순 | `cadence.apply`, `apis.json llm_*` |
 | 미확보 정보 수집 | 1시간마다 2,000곳 | `cadence.crawl`, `limits.places_per_run` |
 | 영업시간·휴무·메뉴·가격 | 빠진 사실 7 → 30 → 90일, 확보한 장소 30일 | `refresh.needs_more`·`complete` |
@@ -239,3 +239,24 @@ Phase 6에서 같은 명령을 운영 스케줄러(EventBridge → Step Function
 - 평가 DB의 Flyway 이력은 main과 같다(V76, 검증 켬). 수집 쪽은 마이그레이션을 만들지 않는다. 스키마가 필요하면 main에 먼저 넣고
   `update-jar.sh`로 jar를 바꾸면 다음 배치 jar 실행이 적용한다.
 - 일정 생성 개발용 고정본은 `shg_trip/place-data-snapshots/<날짜>/`(pg_dump, Hot Pepper 원문 행 제외)다.
+
+## 한국 TourAPI 호출 한도와 보고 모드
+
+국문 `KorService2`는 2026-12-02 실응답에서 목록·변경 목록·키워드·소개·반복·공통·이미지·행사 8개 기능이 각각 한도 헤더 **100,000건**을 반환했다. 공급처 잔여 수는 기능별로 달랐다. 프로젝트는 이와 별개로 국문 전체에는 여유분 5%를 뺀 일 95,000건을 적용한다. 기존 설정의 증액 종료일 기본값은 2026-12-31이다. 계정 승인에 종료일이 따로 있으면 `BATCH_TOURAPI_RAISED_UNTIL`에 해당 날짜를 둔다. 응답에 재설정 시각 헤더는 없었고 서버의 숫자형 초당 상한은 확인되지 않았다. 공개 문서에는 개발계정 1,000건과 운영계정 증액 신청 방식이 나와 있다. [국문 관광정보](https://www.data.go.kr/data/15101578/openapi.do) · [무장애 여행정보](https://www.data.go.kr/data/15101897/openapi.do)
+
+| 기능 | 수집 우선순위와 제한 |
+|---|---|
+| `areaBasedSyncList2` | 수정일과 다음 페이지 체크포인트를 사용한다. 실행당 검토 예산(기본 80건) 안에서 완료한 페이지까지만 apply 체크포인트를 옮긴다. 수정 시각이 달라진 장소와 미연결 콘텐츠를 보고한다. |
+| `areaBasedList2` | 최신 수정 순으로 신규 후보를 발견한다. 실행당 최대 60페이지와 기존 지역·유형별 행 상한을 함께 적용한다. 일자별로 시작 지역을 순환한다. |
+| `detailIntro2` · `detailInfo2` | 일정 참조 장소, 이번 변경 후보, 영업시간·요금 정보가 부족한 장소를 우선한다. 기본 실행 상한은 각각 200건과 120건이다. |
+| `searchKeyword2` · `detailCommon2` | 미연결 장소 이름·동일성 확인과 공통정보 조회에 각각 80건·25건을 배정한다. 이름 역조회도 동일 장부를 사용한다. |
+| `detailImage2` · `searchFestival2` | 이미지 추가 조회는 기본 0건이다. 행사는 독립 플래그가 있는 기존 apply 배치에서 실행한다. |
+| `KorWithService2` | 별도 승인 기간(2026-12-02~2028-12-02)에 사용한다. 13개 기능의 실응답 한도 헤더는 1,000건이다. 서비스 합계 내부 상한은 일 950건과 기능별 950건 중 먼저 도달한 쪽을 적용한다. 실행당 검토 표본은 기본 50곳이다. `TOUR_API_ACCESSIBILITY_SERVICE_KEY`가 설정되지 않으면 같은 계정의 기존 관광공사 키를 사용한다. |
+
+기본 여유분 5%를 빼면 승인 기간 중 국문 서비스 전체 상한은 95,000건이다. 한국 수집 설정에는 확인한 8개 기능을 반영했다. 확인된 기능별 설정이 없으면 950건을 내부 상한으로 둔다. 기능별 값은 `BATCH_TOURAPI_OPERATION_LIMITS=기능명=건수,기능명=건수`로 지정하며, 기능별 상한과 서비스 합계 중 먼저 도달한 쪽이 막는다. 종료일 이후에는 국문 전체에 기본 상한 950건을 적용한다. 초당 5회와 상세 동시 요청 2개는 서비스 공개 수치가 아닌 프로젝트 기본값이다. 공급처 잔여가 여유분에 닿거나 일일 소진 응답을 받으면 해당 기능을 그날 중단한다. 속도 제한·서버 오류·타임아웃의 재시도도 전송 전에 다시 예약한다.
+
+`api_call_usage`의 KST 날짜별 장부를 PostgreSQL 트랜잭션 잠금으로 갱신한다. AWS 자동 배치와 로컬 실행이 같은 키를 병행하면 같은 장부 DB와 한도 설정을 사용해야 합산 제한이 적용된다. 같은 배치의 중복 실행에는 기존 `BatchRunLock`을 쓴다. `provider_records`에 성공 응답을 기본 6시간, 목록 응답은 최대 1시간 재사용한다. 실제 변경을 apply할 때 이전 상세 캐시를 무효화하고, 24시간 지난 캐시는 다음 수집에서 정리한다.
+
+Phase 5에 필요한 휴무·마지막 입장·입장료·주차·예약·관람 소요시간은 기존 `place_fact_claims` 계약을 사용한다. 단서가 달린 휴무, 해석할 수 없는 시각과 요금, 미확인 주차·접근성은 확인값으로 확정하지 않는다. 기존 웹 출처로 확인된 요금과 공식 사이트 영업시간을 보존한다. 출처·신뢰도 표기 및 일정 제약 적용 범위는 [Phase 5 인수인계](phase5-place-data-handoff-2026-12-02.md)에 정리되어 있다.
+
+한국 수집 주기의 기존 `sources` 태스크는 국가 설정에서 최신 목록·변경 목록·공식 상세를 `report`로 조회한다. TourAPI만 분리해 볼 때 보고 전용 로컬 배치는 `BATCH_TOURAPI_REPORT_ONLY=true`와 기본 `BATCH_TOURAPI_MODE=report`를 사용한다. 조회할 기존 플래그(`BATCH_TOURAPI_ENABLED`, `BATCH_TOURAPI_SYNC_ENABLED`, `BATCH_TOURAPI_DETAIL_ENABLED`, `BATCH_TOURAPI_ACCESSIBILITY_ENABLED`)와 지역을 좁혀 실행한다. 보고에서는 후보 콘텐츠 ID·필드 집계·실제 요청량이 로그에 남고, 장소·사실·원천 연결·커서는 변경하지 않는다. 호출 장부와 단기 응답 캐시는 기록한다. `apply`는 동일성과 기존 대표 ID가 확인된 기록만 갱신한다. 목록의 신규 후보는 기존 카탈로그 승격 절차에서 승인한다. KR·JP·TW 카탈로그의 `build.sync_mode=report`는 이 설정과 독립적이다.

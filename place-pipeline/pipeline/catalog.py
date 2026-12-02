@@ -247,6 +247,17 @@ def _budget(con, config, spec, wd, has_wikivoyage):
                         [(d["name"], d["lat"], d["lng"], d["radiusKm"]) for d in items if d["country"] == config.code])
         con.execute("CREATE OR REPLACE TEMP TABLE base_kept AS SELECT * FROM stored WHERE kept AND source <> 'osm'")
         regions = budget_policy.assign_destinations(con, "base_kept", "destinations", "budget_destinations", temp=True)
+        if gateway_lodging := budget.get("gateway_lodging"):
+            gateways = {g["name"]: (g["lat"], g["lng"])
+                        for d in items if d["country"] == config.code for g in d.get("gateways", ())}
+            gateways.update({g["name"]: (g["lat"], g["lng"]) for g in gateway_lodging.get("stations", ())})
+            if gateways:
+                con.execute("CREATE OR REPLACE TEMP TABLE lodging_gateways (name VARCHAR, lat DOUBLE, lon DOUBLE, km DOUBLE)")
+                con.executemany("INSERT INTO lodging_gateways VALUES (?, ?, ?, ?)",
+                                [(name, lat, lon, gateway_lodging["radius_km"])
+                                 for name, (lat, lon) in sorted(gateways.items())])
+                regions = budget_policy.add_gateway_lodging(con, regions, "base_kept", "budget_values",
+                                                            "lodging_gateways", gateway_lodging["max_per_gateway"])
     sight, food, support = (x / 100 for x in budget["shares"])
     budget_policy.build(con, "stored", "budget_values", budget["places"], "db_budget",
                         {"sight": sight, "food": food, "support": support}, regions, budget.get("floors"))

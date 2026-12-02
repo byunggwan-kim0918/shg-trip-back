@@ -24,6 +24,9 @@ class BatchJobRunnerTest {
     private TourApiDetailJob tourApiDetailJob;
 
     @Mock
+    private TourApiClient tourApiClient;
+
+    @Mock
     private FoursquareSeeder foursquareSeeder;
 
     @Mock
@@ -219,7 +222,20 @@ class BatchJobRunnerTest {
     void storedOfficialFeesAreReparsedBeforeEnrichment() throws Exception {
         batchJobRunner.run();
 
-        verify(tourApiDetailJob, org.mockito.Mockito.never()).run();
+        verify(tourApiDetailJob, org.mockito.Mockito.never()).run(
+                org.mockito.ArgumentMatchers.anyBoolean(), org.mockito.ArgumentMatchers.anyList());
         verify(tourApiDetailJob).reparseStoredFees();
+    }
+    @Test
+    @DisplayName("TourAPI report-only 실행은 장소 반영과 다른 공급자의 호출 경로로 넘어가지 않는다")
+    void tourApiReportOnly() throws Exception {
+        ReflectionTestUtils.setField(batchJobRunner, "tourApiReportOnly", true);
+        ReflectionTestUtils.setField(batchJobRunner, "tourApiDetailEnabled", true);
+        batchJobRunner.run();
+        verify(tourApiDetailJob).run(false, java.util.List.of());
+        verify(tourApiClient).logUsage();
+        verify(foursquareSeeder, org.mockito.Mockito.never()).seed();
+        verify(embeddingBatchJob, org.mockito.Mockito.never()).execute();
+        verify(tourApiDetailJob, org.mockito.Mockito.never()).reparseStoredFees();
     }
 }

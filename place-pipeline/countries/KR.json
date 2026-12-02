@@ -119,10 +119,15 @@
   },
   "java_stages": {
     "sources": {
+      "BATCH_TOURAPI_MODE": "report",
+      "BATCH_TOURAPI_OPERATION_LIMITS": "areaBasedList2=100000,areaBasedSyncList2=100000,detailIntro2=100000,detailInfo2=100000,detailCommon2=100000,detailImage2=100000,searchKeyword2=100000,searchFestival2=100000",
+      "BATCH_TOURAPI_ENABLED": "true",
+      "BATCH_TOURAPI_AREA_CODES": "1,2,3,4,5,6,39,31-13,32-1,35-2,37-12,38-13,7,8,31,32,33,34,35,36,37,38",
       "BATCH_TOURAPI_SYNC_ENABLED": "true",
       "BATCH_TOURAPI_DETAIL_ENABLED": "true",
       "BATCH_TOURAPI_DETAIL_REGIONS": "ALL",
       "BATCH_TOURAPI_EVENTS_ENABLED": "true",
+      "BATCH_TOURAPI_ACCESSIBILITY_ENABLED": "true",
       "BATCH_WIKIDATA_ENABLED": "true"
     },
     "apply": {

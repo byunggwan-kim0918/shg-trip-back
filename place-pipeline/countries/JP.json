@@ -81,7 +81,15 @@
         40,
         5
       ],
-      "destinations": "../src/main/resources/destinations.json"
+      "destinations": "../src/main/resources/destinations.json",
+      "gateway_lodging": {
+        "radius_km": 9,
+        "max_per_gateway": 8,
+        "stations": [
+          {"name": "Nagoya Station", "lat": 35.1708, "lng": 136.8816},
+          {"name": "Shin-Osaka Station", "lat": 34.7336, "lng": 135.5002}
+        ]
+      }
     },
     "sync_mode": "report",
     "max_new_per_run": 200

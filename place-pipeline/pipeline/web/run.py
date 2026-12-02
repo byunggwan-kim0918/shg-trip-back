@@ -59,7 +59,7 @@ IMAGES_PER_PAGE = 3
 # 같은 사진을 실행마다 다시 받지 않는다. 사이트가 사진을 바꾸거나 지우는 주기보다 짧게 둔다.
 IMAGE_RECHECK = timedelta(days=30)
 # 판정·추출 규칙(match·facts·images)을 바꾸면 올린다. 받은 페이지를 다음 실행에서 새 규칙으로 다시 읽는다.
-EXTRACTOR_VERSION = "11"
+EXTRACTOR_VERSION = "12"
 
 _TARGET_COLUMNS = ("id, name, name_ko, country, region, latitude, longitude, address, category, place_role, source, "
                    "fsq_place_id, source_url, wikidata_id, coalesce(wikidata_sitelinks, 0) AS sitelinks, "
@@ -985,7 +985,8 @@ def _persist(store, result, by_id, chain_hosts, fetcher, stats, args, known_imag
         place_claims = 0
         for url, parsed in _own_pages(result, kind):
             t0 = time.monotonic()
-            claims = facts.extract(parsed, t.get("country"), t.get("place_role"), today_year=time.localtime().tm_year)
+            claims = facts.extract(parsed, t.get("country"), t.get("place_role"),
+                                   today_year=time.localtime().tm_year, category=t.get("category"))
             stats["time.persist.extract"] += time.monotonic() - t0
             if claims and url != response.final_url:
                 store.link(place_id, store.page_id(url, host_of(url)), kind, "link", m.score, "CONFIRMED")

@@ -199,6 +199,8 @@ def _window(m):
     if start_marker == "pm" and end_marker is None and end < 12 * 60 and end + 12 * 60 > start:
         end += 12 * 60
     if end <= start:
+        if end + DAY_MINUTES - start > 20 * 60 and not re.search(r"翌|익일|다음\s*날", m.group()):
+            return None
         end += DAY_MINUTES
     if not MIN_WINDOW_MINUTES <= end - start <= DAY_MINUTES:
         return None

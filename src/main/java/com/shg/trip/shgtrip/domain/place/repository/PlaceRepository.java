@@ -1098,17 +1098,6 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
     int writeTourApiMatch(@Param("id") Long id, @Param("contentId") String contentId,
                           @Param("contentType") Short contentType);
 
-    /** 상세 조회 대상 (id, tourapi_content_id, tourapi_content_type). */
-    @Query(value = """
-            SELECT id, tourapi_content_id, tourapi_content_type FROM places
-            WHERE active AND region IN (:regions)
-              AND tourapi_content_id IS NOT NULL AND tourapi_detail_at IS NULL
-              AND tourapi_content_type IN (12, 14, 28, 38, 39)
-            ORDER BY last_candidate_at DESC NULLS LAST, COALESCE(wikidata_sitelinks, 0) DESC, id
-            LIMIT :limit
-            """, nativeQuery = true)
-    List<Object[]> findTourApiDetailTargets(@Param("regions") List<String> regions, @Param("limit") int limit);
-
     /**
      * 상세 원문을 attributes.official에 넣고, 판독된 영업시간·요금만 덮어쓴다(null이면 기존 값 유지).
      * 분류 키는 건드리지 않는다. 대표 메뉴({@code IngredientEnrichment.MENU_FIELDS})가 바뀌면 주재료는
@@ -1125,12 +1114,20 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                    THEN COALESCE(attributes, CAST('{}' AS jsonb)) - 'ingredients'
                                    ELSE COALESCE(attributes, CAST('{}' AS jsonb)) END)
                              || jsonb_build_object('official', CAST(:officialJson AS jsonb)),
-                opening_hours = COALESCE(CAST(:hours AS varchar), opening_hours),
-                opening_hours_source = CASE WHEN CAST(:hours AS varchar) IS NULL THEN opening_hours_source
-                                            ELSE 'official' END,
-                admission_fee = COALESCE(CAST(:fee AS integer), admission_fee),
+                opening_hours = CASE WHEN opening_hours_source = 'site' THEN opening_hours
+                                     ELSE COALESCE(CAST(:hours AS varchar), opening_hours) END,
+                opening_hours_source = CASE WHEN CAST(:hours AS varchar) IS NULL OR opening_hours_source = 'site'
+                                            THEN opening_hours_source ELSE 'official' END,
+                admission_fee = CASE WHEN admission_fee_source IS NULL THEN COALESCE(CAST(:fee AS integer), admission_fee)
+                                     ELSE admission_fee END,
                 tourapi_detail_at = now()
-            WHERE id = :id
+            WHERE id = :id AND (tourapi_detail_at IS NULL
+                OR attributes -> 'official' IS DISTINCT FROM CAST(:officialJson AS jsonb)
+                OR (CAST(:hours AS varchar) IS NOT NULL AND opening_hours_source IS DISTINCT FROM 'site'
+                    AND (opening_hours IS DISTINCT FROM CAST(:hours AS varchar)
+                         OR opening_hours_source IS DISTINCT FROM 'official'))
+                OR (CAST(:fee AS integer) IS NOT NULL AND admission_fee_source IS NULL
+                    AND admission_fee IS DISTINCT FROM CAST(:fee AS integer)))
             """, nativeQuery = true)
     int writeTourApiDetail(@Param("id") Long id, @Param("officialJson") String officialJson,
                            @Param("hours") String hours, @Param("fee") Integer fee);

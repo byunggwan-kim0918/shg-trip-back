@@ -133,14 +133,22 @@ def page_year(page):
     return max(years) if years else None
 
 
-def extract(page, country=None, role=None, today_year=None):
+def extract(page, country=None, role=None, today_year=None, *, category=None):
     """today_year를 주면 낡은 페이지의 값에 stale을 단다."""
     claims = _extract(page, country, role)
+    category_leaf = (category or "").rsplit(">", 1)[-1].strip().lower()
+    if category_leaf in {"neighborhood", "historic district", "street"}:
+        claims = [claim for claim in claims if claim.field not in ("opening_hours", "closed_days", "last_entry")]
     year = page_year(page)
     if today_year and year and year < today_year - STALE_AFTER_YEARS + 1:
         for c in claims:
             c.value["stale"] = True
     return claims
+
+
+_SPECIAL_HOURS_TITLE = re.compile(
+    r"夜間特別拝観|特別(?:開館|開園|公開|営業)|期間限定|야간 특별|특별 (?:개관|개장|운영)|"
+    r"기간 한정|limited.time (?:opening|hours)|special (?:opening|event hours)", re.I)
 
 
 def _extract(page, country=None, role=None):
@@ -155,6 +163,10 @@ def _extract(page, country=None, role=None):
     if description and len(description) >= 20 and "description" not in seen:
         claims.append(Claim("description", {"text": normalize(description)[:600], "lang": page.lang[:5]},
                             "meta", "og:description"))
+    if any(_SPECIAL_HOURS_TITLE.search(title) for title in [page.title, *page.headings[:2]]):
+        for claim in claims:
+            if claim.field in ("opening_hours", "closed_days", "last_entry"):
+                claim.value.update(seasonal=True, partial=True)
     return claims
 
 

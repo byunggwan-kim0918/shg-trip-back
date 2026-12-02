@@ -64,6 +64,20 @@ class TestHours:
         assert claims("<p>営業時間 10時～17時半</p>")["opening_hours"]["days"]["mon"] == [[600, 1050]]
         assert claims("<p>영업시간 오전 11시 ~ 오후 9시 30분</p>", "KR")["opening_hours"]["days"]["sun"] == [[660, 1290]]
 
+    def test_special_opening_is_scoped_and_reversed_morning_hours_are_rejected(self):
+        special = claims("<title>秋の夜間特別拝観</title><p>拝観時間 17:30～21:00</p>"
+                         "<p>入館は閉館の30分前まで</p>")
+        assert special["opening_hours"]["partial"]
+        assert special["last_entry"]["partial"]
+        assert "opening_hours" not in claims("<p>開館時間 08:30～08:00</p>")
+        assert not claims("<title>開門時間</title><p>拝観時間 06:00～18:00</p>")["opening_hours"].get("partial")
+
+    def test_district_does_not_inherit_component_hours(self):
+        page = parse("<p>営業時間 10:00～20:00</p><p>料金: 大人 500円</p>")
+        claims_by_field = {claim.field for claim in facts.extract(page, "JP", category="Place > Historic District")}
+        assert "opening_hours" not in claims_by_field
+        assert hosts.HostKinds().kind("https://www.knt.co.jp/meito/sp/shinsekai/") == "LISTING"
+
     def test_overnight(self):
         assert claims("<p>営業時間 17:00～翌2:00</p>")["opening_hours"]["days"]["fri"] == [[1020, 1560]]
 

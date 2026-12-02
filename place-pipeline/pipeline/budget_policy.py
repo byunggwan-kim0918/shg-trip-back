@@ -207,17 +207,46 @@ DESTINATION_FLOORS = {"sight": 40, "meal": 60, "cafe": 10, "lodging": 10}
 def assign_destinations(con, rows, destinations, table="budget_destinations", temp=False):
     """rows(source, source_id, lat, lon)를 반경 안 여행지(destinations: name, lat, lon, km)에 배정한다.
     여럿에 들면 반경 대비 가장 가까운 곳이다. 어느 반경에도 없는 행은 결과에 없다. temp면 임시 표로 만든다."""
-    km = ("2 * 6371 * asin(sqrt(pow(sin(radians(r.lat - d.lat) / 2), 2) + cos(radians(d.lat)) * cos(radians(r.lat)) "
-          "* pow(sin(radians(r.lon - d.lon) / 2), 2)))")
+    km = ("2 * 6371 * asin(sqrt(least(1.0, pow(sin(radians(r.lat - d.lat) / 2), 2) "
+          "+ cos(radians(d.lat)) * cos(radians(r.lat)) * pow(sin(radians(r.lon - d.lon) / 2), 2))))")
     con.execute(f"""
         CREATE OR REPLACE {"TEMP TABLE" if temp else "TABLE"} {table} AS
+        WITH bounds AS (
+            SELECT *, degrees(km / 6371.0) AS lat_span,
+                CASE WHEN abs(lat) + degrees(km / 6371.0) >= 90 THEN 180
+                     ELSE degrees(asin(least(1.0, sin(km / 6371.0) / cos(radians(lat))))) END AS lon_span
+            FROM {destinations}
+        )
         SELECT r.source, r.source_id, d.name AS region
-        FROM {rows} r JOIN {destinations} d
-            ON abs(r.lat - d.lat) < d.km / 111.0 AND abs(r.lon - d.lon) < d.km / (111.0 * cos(radians(d.lat)))
+        FROM {rows} r JOIN bounds d
+            ON r.lat BETWEEN d.lat - d.lat_span AND d.lat + d.lat_span
+            AND least(abs(r.lon - d.lon), 360 - abs(r.lon - d.lon)) <= d.lon_span
         WHERE {km} <= d.km
         QUALIFY row_number() OVER (PARTITION BY r.source, r.source_id ORDER BY {km} / d.km, d.name) = 1
     """)
     return table
+
+
+def add_gateway_lodging(con, regions, rows, values, gateways, max_per_gateway):
+    """기존 여행지 반경 밖 숙소만 관문별 상한 안에서 선별 후보에 더한다."""
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE gateway_lodging_candidates AS
+        SELECT r.source, r.source_id, r.lat, r.lon FROM {rows} r
+        JOIN {values} v USING (source, source_id)
+        ANTI JOIN {regions} d USING (source, source_id)
+        WHERE v.kind_class = 'lodging'
+    """)
+    assign_destinations(con, "gateway_lodging_candidates", gateways, "gateway_lodging_regions", temp=True)
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE budget_regions_with_lodging AS
+        SELECT * FROM {regions}
+        UNION ALL
+        SELECT r.source, r.source_id, 'gateway:' || r.region AS region
+        FROM gateway_lodging_regions r JOIN {values} v USING (source, source_id)
+        QUALIFY row_number() OVER (PARTITION BY r.region ORDER BY v.famous DESC, v.value DESC, r.source, r.source_id)
+                <= ?
+    """, [max_per_gateway])
+    return "budget_regions_with_lodging"
 
 
 def build(con, base, value_table, places, table, shares=None, regions=None, floors=None):

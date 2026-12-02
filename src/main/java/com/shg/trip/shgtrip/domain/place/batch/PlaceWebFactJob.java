@@ -104,9 +104,9 @@ public class PlaceWebFactJob {
 
     static Update decide(Row r, List<WebFacts.Claim> claims, String officialPage) {
         // 한 기간만의 시간은 쓰지 않으니 고를 때도 빼야 다른 페이지의 온전한 시간이 밀리지 않는다.
-        List<WebFacts.Claim> fullHours = claims.stream().filter(c -> !c.value().path("partial").asBoolean(false)).toList();
-        Optional<WebFacts.Claim> hoursClaim = WebFacts.usable(WebFacts.best(fullHours, "opening_hours"), fullHours);
-        Optional<WebFacts.Claim> closedClaim = WebFacts.usable(WebFacts.best(claims, "closed_days"), claims);
+        List<WebFacts.Claim> regularSchedule = claims.stream().filter(c -> !c.value().path("partial").asBoolean(false)).toList();
+        Optional<WebFacts.Claim> hoursClaim = WebFacts.usable(WebFacts.best(regularSchedule, "opening_hours"), regularSchedule);
+        Optional<WebFacts.Claim> closedClaim = WebFacts.usable(WebFacts.best(regularSchedule, "closed_days"), regularSchedule);
         // 휴무는 시간과 같은 수준 이상일 때만 합친다. 낮은 출처 휴무가 공식 시간의 수준을 끌어내리지 않게 한다.
         if (hoursClaim.isPresent() && closedClaim.isPresent()
                 && WebFacts.rank(closedClaim.get().sourceKind()) < WebFacts.rank(hoursClaim.get().sourceKind())) {

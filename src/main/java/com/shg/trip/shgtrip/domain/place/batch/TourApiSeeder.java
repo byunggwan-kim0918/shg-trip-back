@@ -1,7 +1,6 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
@@ -11,11 +10,6 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,9 +29,6 @@ import java.util.Set;
 @Profile("batch")
 public class TourApiSeeder {
 
-    private static final String BASE_URL = "https://apis.data.go.kr/B551011/KorService2/areaBasedList2";
-    /** 지역 목록에 안 잡히는 레코드(areacode 공란)를 이름으로 역조회할 때 쓴다. */
-    private static final String KEYWORD_URL = "https://apis.data.go.kr/B551011/KorService2/searchKeyword2";
     private static final int NUM_OF_ROWS = 100;
 
     /**
@@ -146,13 +137,10 @@ public class TourApiSeeder {
     }
 
     private final PlaceRepository placeRepository;
-    private final ObjectMapper objectMapper;
-    private final HttpClient httpClient;
+    private final TourApiClient client;
 
-    private int failedListCalls;
-
-    @Value("${batch.tourapi.service-key:}")
-    private String serviceKey;
+    @Value("${batch.tourapi.list-max-pages:60}")
+    private int maxPages = 60;
 
     /** 시딩 대상 목록(쉼표 구분, "areaCode" 또는 "areaCode-sigunguCode"). 기본은 제주(39). */
     @Value("${batch.tourapi.area-codes:39}")
@@ -172,75 +160,66 @@ public class TourApiSeeder {
     @Value("${batch.tourapi.image-backfill.limit:300}")
     private int imageBackfillLimit;
 
-    public TourApiSeeder(PlaceRepository placeRepository, ObjectMapper objectMapper) {
+    public TourApiSeeder(PlaceRepository placeRepository, TourApiClient client) {
         this.placeRepository = placeRepository;
-        this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(30))
-                .build();
+        this.client = client;
     }
 
-    public void seed() {
-        if (serviceKey == null || serviceKey.isBlank()) {
-            log.warn("TOUR_API_SERVICE_KEY가 설정되지 않았습니다. TourAPI 시딩을 건너뜁니다.");
-            return;
-        }
-        failedListCalls = 0;
+    public record Counts(int pages, int candidates, int known, int images, List<String> candidateIds) {}
 
-        int totalInserted = 0;
-        int totalSkipped = 0;
-        int totalBackfilled = 0;
-        for (String areaRaw : areaCodesRaw.split(",")) {
-            if (areaRaw.isBlank()) continue;
-            Area area = parseArea(areaRaw);
-            if (area == null) {
-                log.warn("지원하지 않는 시딩 대상={} — region 매핑이 없어 건너뜁니다", areaRaw.trim());
-                continue;
-            }
-            String region = area.region();
-
-            for (Map.Entry<Integer, String> type : CONTENT_TYPE_CATEGORY.entrySet()) {
-                int[] result = seedAreaType(area, type.getKey(), type.getValue(), "");
-                totalInserted += result[0];
-                totalSkipped += result[1];
-                totalBackfilled += result[2];
-            }
-            for (ShoppingTarget target : SHOPPING_TARGETS) {
-                int[] result = seedAreaType(area, 38, target.category(),
-                        "&lclsSystm1=SH&lclsSystm2=" + target.lclsSystm2());
-                totalInserted += result[0];
-                totalSkipped += result[1];
-                totalBackfilled += result[2];
-            }
-
-            // 지역 목록에 안 잡히는 행(areacode 공란)은 여기서 이름으로 따로 채운다.
-            if (imageBackfillEnabled) {
-                totalBackfilled += backfillImagesByKeyword(region, imageBackfillLimit);
-            }
-        }
-        log.info("TourAPI 시딩 완료 - 신규 {}건, 중복 스킵 {}건, 이미지 복구 {}건, 목록 조회 실패 {}건",
-                totalInserted, totalSkipped, totalBackfilled, failedListCalls);
-        // 이미지 보충 조회는 실패해도 다음 실행이 다시 채워 목록 조회만 센다.
-        if (failedListCalls > 0) throw new BatchStageFailed("TourAPI 목록 조회 " + failedListCalls + "건 실패");
+    private static final class Run {
+        int pages;
+        int known;
+        int images;
+        final java.util.Set<String> seen = new java.util.HashSet<>();
+        final java.util.Set<String> candidates = new java.util.LinkedHashSet<>();
     }
 
-    /**
-     * @param extraQuery 분류 필터 등 추가 파라미터(없으면 빈 문자열)
-     * @return [inserted, skipped, backfilled]
-     */
-    private int[] seedAreaType(Area area, int contentTypeId, String category, String extraQuery) {
+    public Counts seed(boolean apply) {
+        Run run = new Run();
+        if (!client.configured()) return new Counts(0, 0, 0, 0, List.of());
+        try {
+            List<String> areas = java.util.Arrays.stream(areaCodesRaw.split(",")).map(String::strip)
+                    .filter(token -> !token.isBlank()).distinct().toList();
+            if (areas.isEmpty()) return new Counts(0, 0, 0, 0, List.of());
+            int offset = Math.floorMod(client.today().toEpochDay(), areas.size());
+            for (int i = 0; i < areas.size() && run.pages < maxPages; i++) {
+                String token = areas.get((offset + i) % areas.size());
+                Area area = parseArea(token);
+                if (area == null) {
+                    log.warn("지원하지 않는 시딩 지역 {}", token);
+                    continue;
+                }
+                for (int type : List.of(12, 14, 28, 39, 32)) {
+                    seedAreaType(area, type, CONTENT_TYPE_CATEGORY.get(type), "", apply, run);
+                }
+                for (ShoppingTarget target : SHOPPING_TARGETS) {
+                    seedAreaType(area, 38, target.category(), "&lclsSystm1=SH&lclsSystm2=" + target.lclsSystm2(), apply, run);
+                }
+                if (apply && imageBackfillEnabled) run.images += backfillImagesByKeyword(area.region(), imageBackfillLimit);
+            }
+        } catch (TourApiClient.QuotaExhausted e) {
+            log.warn("TourAPI 시딩 한도 도달: {}", e.getMessage());
+        } catch (TourApiClient.Unavailable e) {
+            throw new BatchStageFailed("TourAPI 목록 조회 중단: " + e.getMessage());
+        }
+        log.info("TourAPI 시딩 {} - 페이지 {}, 신규 후보 {}, 기존 또는 중복 {}, 이미지 보완 {}",
+                apply ? "apply" : "report", run.pages, run.candidates.size(), run.known, run.images);
+        if (!apply && !run.candidates.isEmpty()) log.info("TourAPI 신규 검토 콘텐츠 ID {}", run.candidates);
+        return new Counts(run.pages, run.candidates.size(), run.known, run.images, List.copyOf(run.candidates));
+    }
+
+    private void seedAreaType(Area area, int contentTypeId, String category, String extraQuery, boolean apply, Run run)
+            throws TourApiClient.QuotaExhausted, TourApiClient.Unavailable {
         String region = area.region();
-        int inserted = 0;
-        int skipped = 0;
-        int backfilled = 0;
-        int repaired = 0;
-        int refined = 0;
 
         for (String areaQuery : area.queries()) {
             int fetched = 0;
-            for (int pageNo = 1; fetched < maxRowsPerType; pageNo++) {
-                List<JsonNode> items = fetchPage(areaQuery + extraQuery, contentTypeId, pageNo);
-                if (items == null) break; // 호출 실패. 이 타입은 중단하고 다음 실행에서 재시도한다
+            for (int pageNo = 1; fetched < maxRowsPerType && run.pages < maxPages; pageNo++) {
+                JsonNode root = client.call("areaBasedList2", "numOfRows=" + NUM_OF_ROWS + "&pageNo=" + pageNo
+                        + areaQuery + extraQuery + "&contentTypeId=" + contentTypeId + "&arrange=C");
+                run.pages++;
+                List<JsonNode> items = TourApiClient.items(root);
                 if (items.isEmpty()) break;
 
                 for (JsonNode item : items) {
@@ -248,41 +227,38 @@ public class TourApiSeeder {
                     if (area.excludes(item)) continue;
                     fetched++;
                     Place place = toPlace(item, region, category, contentTypeId);
-                    if (place == null) continue;
+                    if (place == null || place.getTourapiContentId() == null) continue;
+                    String contentId = place.getTourapiContentId();
+                    if (!run.seen.add(contentId)) continue;
                     // 같은 이름이라도 대분류가 다르면 다른 장소다("경복궁" 고깃집과 궁궐).
                     // 대분류는 카테고리 경로의 첫 단계로 본다.
                     if (placeRepository.existsByNameAndRegionAndCategoryStartingWith(
                             place.getName(), region, topLevel(place.getCategory()))) {
-                        skipped++;
-                        backfilled += backfillImage(place.getName(), region, place.getImageUrl());
+                        run.known++;
+                        if (!apply) continue;
+                        run.images += backfillImage(place.getName(), region, place.getImageUrl());
                         // 좌표 변환 오류로 비활성화된 같은 행(V40)은 이름이 같아 새로 넣지 못하므로
                         // 여기서 정상 좌표로 되살리지 않으면 영영 빠진다.
-                        repaired += placeRepository.repairBrokenTourApiCoordinates(
+                        placeRepository.repairBrokenTourApiCoordinates(
                                 place.getName(), region, place.getLatitude(), place.getLongitude());
                         // 총칭 "Restaurant"로 들어간 음식점은 같은 이름이라 새로 넣을 수 없어 여기서만
                         // 업종 카테고리로 고칠 수 있다.
                         if (contentTypeId == 39 && !RESTAURANT_CATEGORY.equals(place.getCategory())) {
-                            refined += placeRepository.refineGenericTourApiDiningCategory(
+                            placeRepository.refineGenericTourApiDiningCategory(
                                     place.getName(), region, place.getCategory());
                         }
                         continue;
                     }
-                    // 같은 콘텐츠가 다른 지역 이름으로 이미 들어가 있으면 넣지 않는다(도 단위와 도시 단위 경계).
-                    if (place.getTourapiContentId() != null
-                            && placeRepository.existsByTourapiContentId(place.getTourapiContentId())) {
-                        skipped++;
+                    if (placeRepository.existsByTourapiContentId(contentId)) {
+                        run.known++;
                         continue;
                     }
-                    placeRepository.save(place);
-                    inserted++;
+                    if (apply) placeRepository.save(place);
+                    run.candidates.add(contentId);
                 }
-                if (items.size() < NUM_OF_ROWS) break; // 마지막 페이지
+                if (!TourApiClient.hasNextPage(root, NUM_OF_ROWS, pageNo)) break;
             }
         }
-
-        log.info("TourAPI 시딩 - {}{}({}), contentTypeId={}: 신규 {}건, 스킵 {}건, 이미지복구 {}건, 좌표복구 {}건, 업종갱신 {}건",
-                area.queries(), extraQuery, region, contentTypeId, inserted, skipped, backfilled, repaired, refined);
-        return new int[]{inserted, skipped, backfilled};
     }
 
     /**
@@ -346,108 +322,23 @@ public class TourApiSeeder {
 
     /** 키워드 검색 결과 중 <b>제목이 정확히 일치하고</b> 대표이미지가 있는 첫 건의 이미지 URL. */
     private String fetchImageByExactTitle(String name) {
-        String url = KEYWORD_URL
-                + "?serviceKey=" + serviceKey
-                + "&MobileOS=ETC&MobileApp=shgtrip&_type=json"
-                + "&numOfRows=20&pageNo=1"
-                + "&keyword=" + java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8);
+        if (!client.configured()) return null;
         try {
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(30))
-                    .GET()
-                    .build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) return null;
-
-            JsonNode itemsNode = objectMapper.readTree(response.body())
-                    .path("response").path("body").path("items").path("item");
-            if (itemsNode.isMissingNode() || itemsNode.isNull()) return null;
-            List<JsonNode> items = itemsNode.isArray()
-                    ? java.util.stream.StreamSupport.stream(itemsNode.spliterator(), false).toList()
-                    : List.of(itemsNode);
-
-            for (JsonNode item : items) {
+            String query = "numOfRows=20&pageNo=1&keyword="
+                    + java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8);
+            for (JsonNode item : TourApiClient.items(client.call("searchKeyword2", query))) {
                 if (!name.equals(item.path("title").asText(null))) continue;
                 String image = secureImageUrl(item.path("firstimage").asText(null));
                 if (image != null && !image.isBlank()) return image;
             }
-            return null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        } catch (Exception e) {
-            log.warn("TourAPI 키워드 조회 실패: name={}, error={}", name, e.getMessage());
-            return null;
+        } catch (TourApiClient.QuotaExhausted | TourApiClient.Unavailable e) {
+            log.warn("TourAPI 이미지 역조회 중단: {}", e.getMessage());
         }
+        return null;
     }
 
-    /** @return 아이템 목록. 호출/파싱 실패 시 null (빈 페이지와 구분). */
-    /** 있으면 호출을 이 클라이언트로 보내 일일 사용량에 합산한다. 단위 테스트는 없이 직접 부른다. */
-    private TourApiClient client;
-
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setClient(TourApiClient client) {
-        this.client = client;
-    }
-
-    private List<JsonNode> fetchPage(String areaQuery, int contentTypeId, int pageNo) {
-        if (client != null) {
-            try {
-                return TourApiClient.items(client.call("areaBasedList2", "numOfRows=" + NUM_OF_ROWS + "&pageNo=" + pageNo
-                        + areaQuery + "&contentTypeId=" + contentTypeId + "&arrange=Q"));
-            } catch (TourApiClient.QuotaExhausted | TourApiClient.Unavailable e) {
-                failedListCalls++;
-                log.warn("TourAPI 목록 조회 실패 (area={}, type={}, page={}): {}", areaQuery, contentTypeId, pageNo,
-                        e.getMessage());
-                return null;
-            }
-        }
-        String area = areaQuery;
-        String url = BASE_URL
-                + "?serviceKey=" + serviceKey
-                + "&MobileOS=ETC&MobileApp=shgtrip&_type=json"
-                + "&numOfRows=" + NUM_OF_ROWS
-                + "&pageNo=" + pageNo
-                + areaQuery
-                + "&contentTypeId=" + contentTypeId
-                + "&arrange=Q"; // 대표이미지 있는 항목 우선, 수정일순
-
-        try {
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(30))
-                    .GET()
-                    .build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-                failedListCalls++;
-                log.warn("TourAPI 호출 실패 - HTTP {} (area={}, type={}, page={})",
-                        response.statusCode(), area, contentTypeId, pageNo);
-                return null;
-            }
-            // 키 오류 등은 XML로 응답해 JSON 파싱 실패로 감지한다
-            JsonNode root = objectMapper.readTree(response.body());
-            JsonNode itemsNode = root.path("response").path("body").path("items").path("item");
-            if (itemsNode.isMissingNode() || itemsNode.isNull()) return List.of();
-            if (!itemsNode.isArray()) return List.of(itemsNode); // 단건이면 객체로 옴
-            List<JsonNode> items = new java.util.ArrayList<>();
-            itemsNode.forEach(items::add);
-            return items;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            failedListCalls++;
-            return null;
-        } catch (Exception e) {
-            failedListCalls++;
-            log.warn("TourAPI 응답 처리 실패 (area={}, type={}, page={}): {}",
-                    area, contentTypeId, pageNo, e.getMessage());
-            return null;
-        }
-    }
-
-    private static final java.util.regex.Pattern GOLF_NAME =
-            java.util.regex.Pattern.compile("골프|컨트리클럽|country club|\\bCC\\b|파크골프", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern GOLF_NAME = java.util.regex.Pattern.compile(
+            "골프|컨트리클럽|country club|\\bCC\\b|파크골프", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     /** TourAPI 음식점 구분류(cat3) "카페/전통찻집". 신분류가 빈 옛 레코드용. */
     private static final String TOUR_API_CAFE_CAT3 = "A05020900";

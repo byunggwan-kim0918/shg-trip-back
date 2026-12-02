@@ -25,6 +25,7 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
 
     private final FoursquareSeeder foursquareSeeder;
     private final TourApiSeeder tourApiSeeder;
+    private final TourApiClient tourApiClient;
     private final EmbeddingBatchJob embeddingBatchJob;
     private final BatchEnrichScheduler batchEnrichScheduler;
     private final WikidataSitelinksJob wikidataSitelinksJob;
@@ -34,6 +35,7 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
     private final PlaceRoleBackfillJob placeRoleBackfillJob;
     private final TourApiDetailJob tourApiDetailJob;
     private final TourApiSyncJob tourApiSyncJob;
+    private final TourApiReviewJob tourApiReviewJob;
     private final TourApiEventJob tourApiEventJob;
     private final CommonsImageJob commonsImageJob;
     private final PlaceWebFactJob placeWebFactJob;
@@ -60,12 +62,21 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
     @Value("${batch.wikidata.enabled:false}")
     private boolean wikidataEnabled;
 
+    @Value("${batch.tourapi.mode:report}")
+    private String tourApiMode = "report";
+
+    @Value("${batch.tourapi.report-only:false}")
+    private boolean tourApiReportOnly;
+
     @Value("${batch.tourapi.enabled:false}")
     private boolean tourApiEnabled;
 
     /** 켜면 관광공사 변경 목록을 받아 바뀐 콘텐츠만 다시 받게 한다(무료, 일일 한도 안). */
     @Value("${batch.tourapi.sync.enabled:false}")
     private boolean tourApiSyncEnabled;
+
+    @Value("${batch.tourapi.accessibility.enabled:false}")
+    private boolean tourApiAccessEnabled;
 
     /** 켜면 관광공사 축제·행사를 place_events에 받는다. */
     @Value("${batch.tourapi.events.enabled:false}")
@@ -132,7 +143,14 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
             return;
         }
         try {
-            runStages();
+            if (tourApiReportOnly) {
+                stage("[TourAPI report]", () -> {
+                    if (!"report".equals(tourApiMode)) throw new BatchStageFailed("TourAPI report-only는 report 모드가 필요합니다");
+                    runTourApi();
+                });
+            } else {
+                runStages();
+            }
         } finally {
             batchRunLock.close();
         }
@@ -160,28 +178,8 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
             log.info("[1/4] Foursquare 장소 시딩 건너뜀 (batch.foursquare.enabled=false)");
         }
 
-        // Foursquare가 빈약한 지역의 관광지를 TourAPI로 채운다.
-        if (tourApiEnabled) {
-            log.info("[1/4-보완] TourAPI 관광지 시딩 시작");
-            stage("[1/4-보완] TourAPI 관광지 시딩", tourApiSeeder::seed);
-        } else {
-            log.info("[1/4-보완] TourAPI 관광지 시딩 건너뜀 (batch.tourapi.enabled=false)");
-        }
-
-        // 변경 목록이 비운 조회 시각을 같은 실행의 상세 조회가 다시 채운다.
-        if (tourApiSyncEnabled) {
-            log.info("[1/4-변경] TourAPI 변경 목록 반영 시작");
-            stage("[1/4-변경] TourAPI 변경 목록 반영", tourApiSyncJob::run);
-        }
-
-        if (tourApiDetailEnabled) {
-            log.info("[1/4-공식] TourAPI 공식 영업시간 연결 시작");
-            stage("[1/4-공식] TourAPI 공식 영업시간 연결", tourApiDetailJob::run);
-        }
-
-        if (tourApiEventsEnabled) {
-            log.info("[1/4-행사] TourAPI 축제·행사 시작");
-            stage("[1/4-행사] TourAPI 축제·행사", tourApiEventJob::run);
+        if (tourApiStagesEnabled()) {
+            stage("[1/4-TourAPI] 수집·조회", this::runTourApi);
         }
 
         if (gatewaysEnabled) {
@@ -200,7 +198,9 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
         // 모든 적재 뒤, 역할 기록·보강·임베딩 전에 돌아야 바뀐 행이 같은 실행에서 다시 만들어진다.
         stage("[1/4-무효화] 바뀐 장소 파생 데이터 비우기", placeInvalidationJob::run);
         // 무효화가 비운 입장료도 다시 채우도록 무효화 뒤에 돈다. 외부 호출이 없어 상세 조회를 끈 실행에서도 돈다.
-        stage("[1/4-공식 요금] 저장된 관광공사 요금 다시 읽기", tourApiDetailJob::reparseStoredFees);
+        if ("apply".equals(tourApiMode) || !tourApiStagesEnabled()) {
+            stage("[1/4-공식 요금] 저장된 관광공사 요금 다시 읽기", tourApiDetailJob::reparseStoredFees);
+        }
 
         // 보강은 하루 가까이 걸릴 수 있어 인기도를 먼저 채워야 중간에 끊겨도 유명한 장소부터 끝나 있다.
         // Maps 약관 3.2.3(a)가 세부정보·좌표·평점 캐싱을 금지해 인기도는 Wikidata로 채운다.
@@ -276,6 +276,39 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
             log.error("=== 배치 파이프라인 실패 단계 {}개: {} ===", failedStages.size(), failedStages);
         }
         if (exitOnFinish) System.exit(SpringApplication.exit(context));
+    }
+
+    private boolean tourApiStagesEnabled() {
+        return tourApiEnabled || tourApiSyncEnabled || tourApiDetailEnabled || tourApiEventsEnabled || tourApiAccessEnabled;
+    }
+
+    private void runTourApi() {
+        boolean apply = "apply".equals(tourApiMode);
+        if (!apply && !"report".equals(tourApiMode)) throw new BatchStageFailed("TourAPI mode 설정 오류");
+        tourApiClient.purgeExpiredCache();
+        try {
+            Map<String, Long> approved = new java.util.LinkedHashMap<>();
+            if (tourApiSyncEnabled) {
+                var change = tourApiSyncJob.run(false);
+                var reviews = tourApiReviewJob.reviewKorean(change.listings());
+                reviews.stream().filter(r -> "LINKED".equals(r.status()))
+                        .filter(r -> !apply || tourApiReviewJob.applyKoreanLink(r))
+                        .forEach(r -> approved.put(r.contentId(), r.placeId()));
+                log.info("TourAPI 변경 목록 동일성 검토 {}", reviews);
+                if (apply) {
+                    boolean reviewed = reviews.stream().noneMatch(r ->
+                            r.reason().equals("review_per_run_limit") || r.reason().equals("source_query_deferred"));
+                    tourApiSyncJob.run(true, approved, reviewed);
+                }
+            }
+            // 신규 장소는 후보로만 보고하고 기존 카탈로그 승격 절차에서 승인한다.
+            if (tourApiEnabled) tourApiSeeder.seed(false);
+            if (tourApiDetailEnabled) tourApiDetailJob.run(apply, apply ? List.of() : List.copyOf(approved.keySet()));
+            if (tourApiAccessEnabled) tourApiReviewJob.runAccessibility(apply);
+            if (tourApiEventsEnabled && apply) tourApiEventJob.run();
+        } finally {
+            tourApiClient.logUsage();
+        }
     }
 
     private void stage(String label, Runnable job) {
