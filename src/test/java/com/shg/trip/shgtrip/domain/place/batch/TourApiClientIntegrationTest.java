@@ -81,7 +81,8 @@ class TourApiClientIntegrationTest {
 
     @AfterEach
     void removeTestUsage() {
-        jdbc.update("DELETE FROM api_call_usage WHERE day = DATE '2027-01-10' AND starts_with(provider, 'tourapi:')");
+        jdbc.update("DELETE FROM api_call_usage WHERE day BETWEEN DATE '2027-01-10' AND DATE '2027-01-11' AND starts_with(provider, 'tourapi:')");
+        jdbc.update("DELETE FROM provider_records WHERE provider = 'tourapi-quota' AND fetched_at >= '2027-01-10T00:00:00Z'");
     }
 
     @Test
@@ -133,6 +134,89 @@ class TourApiClientIntegrationTest {
         assertThat(client.remainingToday("detailInfo2")).isPositive();
         assertThatThrownBy(() -> client.call("detailIntro2", "contentId=2"))
                 .isInstanceOf(TourApiClient.QuotaExhausted.class);
+    }
+
+    @Test
+    @DisplayName("만료일이 미확인 또는 지났으면 국문 기본 한도만 쓴다")
+    void unknownOrExpiredApprovalUsesBaseLimit() throws Exception {
+        TourApiClient client = client();
+        ReflectionTestUtils.setField(client, "operationLimits", "detailIntro2=100000");
+        assertThat(client.dailyLimit()).isEqualTo(950);
+        assertThat(client.remainingToday("detailIntro2")).isEqualTo(950);
+        ReflectionTestUtils.setField(client, "raisedUntil", "2027-01-09");
+        assertThat(client.dailyLimit()).isEqualTo(950);
+    }
+
+    @Test
+    @DisplayName("낮아진 한도 헤더는 잔여 건수가 없어도 다른 인스턴스의 예산에 적용된다")
+    void reducedLimitIsSharedWithoutRemainingHeader() throws Exception {
+        HttpResponse<String> lowered = response(200, OK_BODY);
+        when(lowered.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of(
+                "X-RateLimit-Limit", java.util.List.of("2")), (a, b) -> true));
+        client(lowered).call("detailIntro2", "contentId=41");
+        TourApiClient second = client();
+        assertThat(second.remainingToday("detailIntro2")).isZero();
+        assertThat(second.remainingToday("detailCommon2")).isEqualTo(949);
+        assertThatThrownBy(() -> second.call("detailIntro2", "contentId=42"))
+                .isInstanceOf(TourApiClient.QuotaExhausted.class);
+    }
+
+    @Test
+    @DisplayName("공급자 초기화 시각을 모르면 날짜가 바뀌어도 최근 소진 기록을 따른다")
+    void recentExhaustionSurvivesLocalMidnight() throws Exception {
+        jdbc.update("""
+                INSERT INTO api_call_usage(provider,day,calls,exhausted_at)
+                VALUES ('tourapi:detailIntro2',DATE '2027-01-10',100,'2027-01-10T14:58:00Z')
+                """);
+        TourApiClient second = client();
+        ReflectionTestUtils.setField(second, "clock",
+                Clock.fixed(Instant.parse("2027-01-10T15:02:00Z"), ZoneId.of("Asia/Seoul")));
+        assertThatThrownBy(() -> second.call("detailIntro2", "contentId=42"))
+                .isInstanceOf(TourApiClient.QuotaExhausted.class);
+    }
+
+    @Test
+    @DisplayName("초기화 시각을 모르면 국문 합계가 KST 자정에 두 번 열리지 않는다")
+    void unknownResetIncludesPreviousLocalDayInSharedBudget() throws Exception {
+        jdbc.update("""
+                INSERT INTO api_call_usage(provider,day,calls)
+                VALUES ('tourapi:detailIntro2',DATE '2027-01-10',949)
+                """);
+        TourApiClient next = client(response(200, OK_BODY));
+        ReflectionTestUtils.setField(next, "clock",
+                Clock.fixed(Instant.parse("2027-01-10T15:02:00Z"), ZoneId.of("Asia/Seoul")));
+        assertThat(next.remainingToday("detailCommon2")).isEqualTo(1);
+        next.call("detailCommon2", "contentId=42");
+        assertThatThrownBy(() -> next.call("areaBasedList2", "pageNo=1"))
+                .isInstanceOf(TourApiClient.QuotaExhausted.class);
+    }
+
+    @Test
+    @DisplayName("확인된 초기화 경계에서만 새 국문 예산이 열리고 승인 만료 예정일은 한국 날짜로 평가한다")
+    void verifiedResetOpensNewWindowOnlyAtConfiguredBoundary() throws Exception {
+        jdbc.update("""
+                INSERT INTO api_call_usage(provider,day,calls,exhausted_at)
+                VALUES ('tourapi:detailIntro2',DATE '2027-01-10',95000,'2027-01-10T20:58:00Z')
+                """);
+        TourApiClient next = client(response(200, OK_BODY));
+        ReflectionTestUtils.setField(next, "raisedUntil", "2027-01-11");
+        ReflectionTestUtils.setField(next, "operationLimits", "detailIntro2=100000");
+        ReflectionTestUtils.setField(next, "koreanResetZone", "Asia/Seoul");
+        ReflectionTestUtils.setField(next, "clock",
+                Clock.fixed(Instant.parse("2027-01-10T20:59:00Z"), ZoneId.of("Asia/Seoul")));
+        assertThatThrownBy(() -> next.call("detailIntro2", "contentId=42"))
+                .isInstanceOf(IllegalArgumentException.class);
+        ReflectionTestUtils.setField(next, "koreanResetTime", "06:00");
+        assertThat(next.remainingToday("detailIntro2")).isZero();
+        assertThat(next.remainingToday("detailCommon2")).isZero();
+        ReflectionTestUtils.setField(next, "clock",
+                Clock.fixed(Instant.parse("2027-01-10T21:00:00Z"), ZoneId.of("Asia/Seoul")));
+        assertThat(next.remainingToday("detailIntro2")).isEqualTo(95000);
+        assertThat(next.remainingToday("detailCommon2")).isEqualTo(950);
+        next.call("detailIntro2", "contentId=42");
+        assertThat(next.usedToday("detailIntro2")).isEqualTo(1);
+        ReflectionTestUtils.setField(next, "raisedUntil", "2027-01-10");
+        assertThat(next.remainingToday("detailIntro2")).isEqualTo(949);
     }
 
     @Test

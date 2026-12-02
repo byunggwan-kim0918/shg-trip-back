@@ -238,6 +238,7 @@ def _budget(con, config, spec, wd, has_wikivoyage):
     budget_policy.values(con, "stored", "evidence_dedup", "wikivoyage_links", "settlements", wd["raw"],
                          "(SELECT qid FROM wd_area)")
     regions = None
+    floors = budget.get("floors")
     if budget.get("destinations"):
         with open(config.path(budget["destinations"]), encoding="utf-8") as f:
             data = json.load(f)
@@ -256,11 +257,16 @@ def _budget(con, config, spec, wd, has_wikivoyage):
                 con.executemany("INSERT INTO lodging_gateways VALUES (?, ?, ?, ?)",
                                 [(name, lat, lon, gateway_lodging["radius_km"])
                                  for name, (lat, lon) in sorted(gateways.items())])
+                max_transit = gateway_lodging.get("max_transit_per_gateway", 0)
                 regions = budget_policy.add_gateway_lodging(con, regions, "base_kept", "budget_values",
-                                                            "lodging_gateways", gateway_lodging["max_per_gateway"])
+                                                            "lodging_gateways", gateway_lodging["max_per_gateway"],
+                                                            max_transit=max_transit)
+                if max_transit:
+                    floors = dict(budget_policy.DESTINATION_FLOORS if floors is None else floors)
+                    floors["transit"] = max_transit
     sight, food, support = (x / 100 for x in budget["shares"])
     budget_policy.build(con, "stored", "budget_values", budget["places"], "db_budget",
-                        {"sight": sight, "food": food, "support": support}, regions, budget.get("floors"))
+                        {"sight": sight, "food": food, "support": support}, regions, floors)
 
 
 def _export(con, config, spec, wd, path):

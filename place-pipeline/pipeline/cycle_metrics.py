@@ -221,9 +221,31 @@ def main():
     parser.add_argument("--country", required=True)
     parser.add_argument("--itinerary-ids", help="일정 장소 id 파일(평가 DB처럼 itinerary_steps가 비어 있을 때)")
     parser.add_argument("--sources", action="store_true", help="원천별 기여만")
+    parser.add_argument("--quality", action="store_true", help="여행 영향이 있는 사실 누락·오연결을 읽기 전용으로 보고")
+    parser.add_argument("--replay", action="append", default=[], help="보관된 재생 결과 JSONL에서 장소 ID를 수집")
+    parser.add_argument("--quality-limit", type=int, default=200)
+    parser.add_argument("--reviewed-evidence", help="원천 ID가 확인된 추가 검토 사실 JSON")
+    parser.add_argument("--island-region", action="append", default=[], help="지리 근거로 확인된 섬 권역 키")
     args = parser.parse_args()
+    if (args.replay or args.reviewed_evidence or args.island_region) and not args.quality:
+        parser.error("quality review options require --quality")
+    if args.quality and args.sources:
+        parser.error("--quality and --sources are mutually exclusive")
     config = countries.load(args.country)
     with psycopg.connect(os.environ[config.database["dsn_env"]]) as conn:
+        if args.quality:
+            from pathlib import Path
+            from . import quality
+            conn.read_only = True
+            ids = quality.replay_ids(args.replay)
+            if args.itinerary_ids:
+                ids += [int(x) for x in Path(args.itinerary_ids).read_text(encoding="utf-8").split() if x.isdigit()]
+            if not ids and (args.itinerary_ids or args.replay):
+                parser.error("explicit files contain no valid place IDs")
+            evidence = json.loads(Path(args.reviewed_evidence).read_text(encoding="utf-8")) if args.reviewed_evidence else ()
+            print(json.dumps(quality.report(conn, config.code, ids, args.quality_limit, evidence, args.island_region),
+                             ensure_ascii=False, indent=1))
+            return
         if args.sources:
             print(json.dumps(sources(conn, config), ensure_ascii=False, indent=1))
             return

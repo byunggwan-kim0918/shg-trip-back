@@ -1,0 +1,41 @@
+[
+  {
+    "country": "JP",
+    "source_record_ref": "overture:cfbf8afb-1923-4e4d-8e50-648e14897e30",
+    "field": "listing_status",
+    "source_kind": "OFFICIAL",
+    "source_ref": "https://www.miyakohotels.ne.jp/company/history/",
+    "value": {
+      "status": "permanently_closed",
+      "year": 2017
+    }
+  },
+  {
+    "country": "JP",
+    "source_record_ref": "overture:30c5bfef-00c8-44b9-ad4b-fc16d4d06a3d",
+    "field": "facility_hours",
+    "source_kind": "OFFICIAL",
+    "source_ref": "https://bunmeido.ne.jp/shops/",
+    "value": {
+      "scope": "branch",
+      "address": "長崎市元船町10-1 B1F",
+      "opens": 570,
+      "closes": 1200,
+      "timezone": "Asia/Tokyo",
+      "visit_date_exceptions_verified": false
+    }
+  },
+  {
+    "country": "JP",
+    "source_record_ref": "overture:f6cb5508-1fff-4208-af09-1f3832789898",
+    "field": "check_in",
+    "source_kind": "OFFICIAL",
+    "source_ref": "https://hotel-r9.jp/hotels/tubesq/",
+    "value": {
+      "all_day": true,
+      "scope": "airport_terminal_capsule",
+      "timezone": "Asia/Tokyo",
+      "availability_confirmed": false
+    }
+  }
+]

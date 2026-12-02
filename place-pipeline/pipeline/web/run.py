@@ -59,7 +59,7 @@ IMAGES_PER_PAGE = 3
 # 같은 사진을 실행마다 다시 받지 않는다. 사이트가 사진을 바꾸거나 지우는 주기보다 짧게 둔다.
 IMAGE_RECHECK = timedelta(days=30)
 # 판정·추출 규칙(match·facts·images)을 바꾸면 올린다. 받은 페이지를 다음 실행에서 새 규칙으로 다시 읽는다.
-EXTRACTOR_VERSION = "12"
+EXTRACTOR_VERSION = "13"
 
 _TARGET_COLUMNS = ("id, name, name_ko, country, region, latitude, longitude, address, category, place_role, source, "
                    "fsq_place_id, source_url, wikidata_id, coalesce(wikidata_sitelinks, 0) AS sitelinks, "

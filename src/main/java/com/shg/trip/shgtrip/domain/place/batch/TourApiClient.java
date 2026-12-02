@@ -29,6 +29,7 @@ import java.net.http.HttpResponse;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
@@ -106,8 +107,14 @@ public class TourApiClient {
     @Value("${batch.tourapi.raised-daily-limit:100000}")
     private int raisedDailyLimit = 100_000;
 
-    @Value("${batch.tourapi.raised-until:2026-12-31}")
-    private String raisedUntil = "2026-12-31";
+    @Value("${batch.tourapi.raised-until:}")
+    private String raisedUntil = "";
+
+    @Value("${batch.tourapi.korean-reset-zone:}")
+    private String koreanResetZone = "";
+
+    @Value("${batch.tourapi.korean-reset-time:}")
+    private String koreanResetTime = "";
 
     /** 한도를 다 쓰지 않고 남겨 둘 몫(같은 날 다른 실행·수동 조회 몫). */
     @Value("${batch.tourapi.reserve-ratio:0.05}")
@@ -161,7 +168,7 @@ public class TourApiClient {
     }
 
     public int dailyLimit() {
-        return serviceLimit(Service.KOREAN, today());
+        return serviceLimit(Service.KOREAN);
     }
 
     private boolean raisedOn(LocalDate day) {
@@ -172,14 +179,30 @@ public class TourApiClient {
         return !day.isBefore(LocalDate.parse(accessibilityFrom)) && !day.isAfter(LocalDate.parse(accessibilityUntil));
     }
 
-    private int serviceLimit(Service service, LocalDate day) {
+    private int serviceLimit(Service service) {
+        LocalDate day = today();
         if (service == Service.ACCESSIBILITY) return accessActive(day) ? withReserve(accessibilityDailyLimit) : 0;
         return withReserve(raisedOn(day) ? raisedDailyLimit : baseDailyLimit);
     }
 
-    private int operationLimit(Service service, String operation, LocalDate day) {
-        if (service == Service.ACCESSIBILITY) return serviceLimit(service, day);
-        return withReserve(raisedOn(day) ? operationCeilings().getOrDefault(operation, baseDailyLimit) : baseDailyLimit);
+    private int configuredOperationLimit(Service service, String operation) {
+        LocalDate day = today();
+        if (service == Service.ACCESSIBILITY) return accessActive(day) ? accessibilityDailyLimit : 0;
+        return raisedOn(day) ? operationCeilings().getOrDefault(operation, baseDailyLimit) : baseDailyLimit;
+    }
+
+    private int operationLimit(Service service, String operation) {
+        Integer observed = jdbc.query("""
+                SELECT (payload->>'limit')::integer FROM provider_records
+                WHERE provider='tourapi-quota' AND record_id=:p AND fetched_at>:cutoff
+                """, quotaParams(service, operation), rs -> rs.next() ? rs.getInt(1) : null);
+        int configured = configuredOperationLimit(service, operation);
+        return withReserve(observed == null ? configured : Math.min(configured, observed));
+    }
+
+    private MapSqlParameterSource quotaParams(Service service, String operation) {
+        return new MapSqlParameterSource("p", service.ledger + operation)
+                .addValue("cutoff", clock.instant().minus(Duration.ofDays(1)).atOffset(java.time.ZoneOffset.UTC));
     }
 
     private Map<String, Integer> operationCeilings() {
@@ -206,7 +229,8 @@ public class TourApiClient {
     }
 
     public int usedToday(String operation) {
-        return usage(serviceFor(operation), operation, today()).calls();
+        Service service = serviceFor(operation);
+        return usage(service, operation, quotaWindow(service)).calls();
     }
 
     private static Service serviceFor(String operation) {
@@ -218,20 +242,37 @@ public class TourApiClient {
     }
 
     public int remainingToday(Service service, String operation) {
-        LocalDate day = today();
-        Usage row = usage(service, operation, day);
-        int left = row.exhausted() ? 0 : Math.max(0, operationLimit(service, operation, day) - row.calls());
-        return Math.min(left, remainingService(service, day));
+        QuotaWindow window = quotaWindow(service);
+        Usage row = usage(service, operation, window);
+        int left = row.exhausted() ? 0 : Math.max(0, operationLimit(service, operation) - row.callsForLimit(window));
+        return Math.min(left, remainingService(service, window));
     }
 
-    private int remainingService(Service service, LocalDate day) {
+    private record QuotaWindow(LocalDate day, boolean includePreviousDay, boolean carryExhaustion) {}
+
+    private QuotaWindow quotaWindow(Service service) {
+        if (service == Service.ACCESSIBILITY) return new QuotaWindow(today(), false, true);
+        if (koreanResetZone.isBlank() && koreanResetTime.isBlank()) return new QuotaWindow(today(), true, true);
+        if (koreanResetZone.isBlank() || koreanResetTime.isBlank()) {
+            throw new IllegalArgumentException("TourAPI 초기화 시간대와 시각을 함께 설정해야 한다");
+        }
+        var now = clock.instant().atZone(ZoneId.of(koreanResetZone));
+        LocalDate day = now.toLocalDate();
+        var reset = day.atTime(LocalTime.parse(koreanResetTime)).atZone(now.getZone()).withLaterOffsetAtOverlap();
+        return new QuotaWindow(now.isBefore(reset) ? day.minusDays(1) : day, false, false);
+    }
+
+    private int remainingService(Service service, QuotaWindow window) {
+        LocalDate day = window.day();
         Integer used = jdbc.queryForObject("""
-                SELECT COALESCE(SUM(calls), 0) FROM api_call_usage WHERE day = :d
+                SELECT COALESCE(SUM(calls), 0) FROM api_call_usage
+                WHERE day BETWEEN :first AND :d
                   AND ((starts_with(provider, :prefix) AND provider <> 'tourapi:detailWithTour2')
                     OR (:access AND provider = 'tourapi:detailWithTour2'))
-                """, new MapSqlParameterSource("d", day).addValue("prefix", service.ledger)
-                .addValue("access", service == Service.ACCESSIBILITY), Integer.class);
-        return Math.max(0, serviceLimit(service, day) - (used == null ? 0 : used));
+                """, new MapSqlParameterSource("d", day)
+                .addValue("first", window.includePreviousDay() ? day.minusDays(1) : day)
+                .addValue("prefix", service.ledger).addValue("access", service == Service.ACCESSIBILITY), Integer.class);
+        return Math.max(0, serviceLimit(service) - (used == null ? 0 : used));
     }
 
     public void purgeExpiredCache() {
@@ -240,14 +281,18 @@ public class TourApiClient {
     }
 
     public void logUsage() {
-        LocalDate day = today();
+        QuotaWindow korean = quotaWindow(Service.KOREAN);
+        QuotaWindow access = quotaWindow(Service.ACCESSIBILITY);
         var rows = jdbc.queryForList("""
                 SELECT provider, calls, ok_calls, failed_calls, exhausted_at IS NOT NULL AS exhausted
-                FROM api_call_usage WHERE day = :d AND (starts_with(provider, 'tourapi:') OR starts_with(provider, 'tourapi-with:')) ORDER BY provider
-                """, new MapSqlParameterSource("d", day));
-        log.info("TourAPI {} KST 국문 잔여 {}/{}건, 무장애 잔여 {}/{}건, 기능별 요청 결과 {}, 캐시 적중 {}", day,
-                remainingService(Service.KOREAN, day), serviceLimit(Service.KOREAN, day),
-                remainingService(Service.ACCESSIBILITY, day), serviceLimit(Service.ACCESSIBILITY, day),
+                FROM api_call_usage
+                WHERE (day = :korean AND starts_with(provider, 'tourapi:') AND provider <> 'tourapi:detailWithTour2')
+                   OR (day = :access AND (starts_with(provider, 'tourapi-with:') OR provider = 'tourapi:detailWithTour2'))
+                ORDER BY provider
+                """, new MapSqlParameterSource("korean", korean.day()).addValue("access", access.day()));
+        log.info("TourAPI 국문 장부 {} 잔여 {}/{}건, 무장애 장부 {} 잔여 {}/{}건, 기능별 요청 결과 {}, 캐시 적중 {}",
+                korean.day(), remainingService(Service.KOREAN, korean), serviceLimit(Service.KOREAN),
+                access.day(), remainingService(Service.ACCESSIBILITY, access), serviceLimit(Service.ACCESSIBILITY),
                 rows, cacheHits);
     }
 
@@ -331,8 +376,8 @@ public class TourApiClient {
             HttpResponse<String> response;
             try {
                 waitTurn();
-                day = today();
-                if (!reserve(service, operation, day)) throw new QuotaExhausted(operation + " 오늘 호출 상한 또는 공급처 소진");
+                day = reserve(service, operation);
+                if (day == null) throw new QuotaExhausted(operation + " 오늘 호출 상한 또는 공급처 소진");
                 try {
                     response = httpClient.send(HttpRequest.newBuilder().uri(uri).timeout(Duration.ofSeconds(30))
                             .GET().build(), HttpResponse.BodyHandlers.ofString());
@@ -362,7 +407,10 @@ public class TourApiClient {
             boolean exhausted = body.contains(LIMIT_EXCEEDED) || "22".equals(code);
             boolean rateLimited = body.contains(RATE_EXCEEDED) || "23".equals(code) || response.statusCode() == 429;
             boolean ok = response.statusCode() == 200 && ("0000".equals(code) || "00".equals(code));
-            countResult(service, operation, day, ok, exhausted || (ok && reserveReached));
+            Integer lowerLimit = reportedLimit.stream().map(Long::parseLong)
+                    .filter(limit -> limit < configuredOperationLimit(service, operation))
+                    .map(Long::intValue).findFirst().orElse(null);
+            recordResult(service, operation, day, ok, exhausted || (ok && reserveReached), lowerLimit);
             if (exhausted) throw new QuotaExhausted(operation + " 공급처가 한도 초과를 알렸다");
             if (ok) return parse(operation, body);
             if (attempt >= MAX_RETRIES || (!rateLimited && response.statusCode() < 500)) {
@@ -460,37 +508,69 @@ public class TourApiClient {
     }
 
     /** 잠금 뒤의 같은 트랜잭션에서 전체 한도와 기능별 한도를 검사하고 요청 하나를 선점한다. */
-    private boolean reserve(Service service, String operation, LocalDate day) {
-        if (operationLimit(service, operation, day) == 0) return false;
-        return Boolean.TRUE.equals(transactions.execute(status -> {
+    private LocalDate reserve(Service service, String operation) {
+        return transactions.execute(status -> {
             jdbc.getJdbcTemplate().queryForList("SELECT pg_advisory_xact_lock(83402, 2)::text");
-            if (remainingService(service, day) == 0) return false;
+            QuotaWindow window = quotaWindow(service);
+            int limit = operationLimit(service, operation);
+            Usage used = usage(service, operation, window);
+            if (used.exhausted() || used.callsForLimit(window) >= limit || remainingService(service, window) == 0) {
+                return null;
+            }
             Integer calls = jdbc.query("""
                     INSERT INTO api_call_usage (provider, day, calls) VALUES (:p, :d, 1)
                     ON CONFLICT (provider, day) DO UPDATE SET calls = api_call_usage.calls + 1
                         WHERE api_call_usage.calls < :limit AND api_call_usage.exhausted_at IS NULL
                     RETURNING calls
-                    """, params(service, operation, day).addValue("limit", operationLimit(service, operation, day)),
+                    """, params(service, operation, window.day()).addValue("limit", limit),
                     rs -> rs.next() ? rs.getInt(1) : null);
-            return calls != null;
-        }));
+            return calls != null ? window.day() : null;
+        });
     }
 
-    private record Usage(int calls, boolean exhausted) {}
+    private record Usage(int calls, int previousCalls, boolean exhausted) {
+        int callsForLimit(QuotaWindow window) {
+            // 초기화 시각을 모르는 국문 한도는 두 KST 날짜에 걸친 24시간 요청을 모두 포함한다.
+            return window.includePreviousDay() ? calls + previousCalls : calls;
+        }
+    }
 
-    private Usage usage(Service service, String operation, LocalDate day) {
+    private Usage usage(Service service, String operation, QuotaWindow window) {
         return jdbc.query("""
-                SELECT calls, exhausted_at IS NOT NULL FROM api_call_usage WHERE provider = :p AND day = :d
-                """, params(service, operation, day), rs -> rs.next() ? new Usage(rs.getInt(1), rs.getBoolean(2)) : new Usage(0, false));
+                SELECT coalesce(max(calls) FILTER (WHERE day=:d),0),
+                       coalesce(max(calls) FILTER (WHERE day<:d),0),
+                       coalesce(bool_or(exhausted_at IS NOT NULL AND (day=:d OR (:carry AND exhausted_at>:cutoff))),false)
+                FROM api_call_usage WHERE provider=:p AND day BETWEEN :d - 1 AND :d
+                """, quotaParams(service, operation).addValue("d", window.day()).addValue("carry", window.carryExhaustion()),
+                rs -> rs.next() ? new Usage(rs.getInt(1), rs.getInt(2), rs.getBoolean(3)) : new Usage(0, 0, false));
+    }
+
+    private void recordResult(Service service, String operation, LocalDate day, boolean ok, boolean exhausted, Integer lowerLimit) {
+        if (lowerLimit == null && !exhausted) {
+            countResult(service, operation, day, ok, false);
+            return;
+        }
+        transactions.executeWithoutResult(status -> {
+            jdbc.getJdbcTemplate().queryForList("SELECT pg_advisory_xact_lock(83402, 2)::text");
+            countResult(service, operation, day, ok, exhausted);
+            if (lowerLimit != null) jdbc.update("""
+                    INSERT INTO provider_records(provider,record_id,payload,fetched_at)
+                    VALUES ('tourapi-quota',:p,jsonb_build_object('limit',:limit),:observed)
+                    ON CONFLICT(provider,record_id) DO UPDATE SET payload=EXCLUDED.payload, fetched_at=EXCLUDED.fetched_at
+                    WHERE provider_records.fetched_at <= :cutoff
+                       OR (provider_records.payload->>'limit')::integer >= :limit
+                    """, quotaParams(service, operation).addValue("limit", lowerLimit)
+                    .addValue("observed", clock.instant().atOffset(java.time.ZoneOffset.UTC)));
+        });
     }
 
     private void countResult(Service service, String operation, LocalDate day, boolean ok, boolean exhausted) {
         jdbc.update("""
                 UPDATE api_call_usage SET ok_calls = ok_calls + :ok, failed_calls = failed_calls + :failed,
-                    exhausted_at = CASE WHEN :exhausted THEN coalesce(exhausted_at, now()) ELSE exhausted_at END
+                    exhausted_at = CASE WHEN :exhausted THEN coalesce(exhausted_at, :at) ELSE exhausted_at END
                 WHERE provider = :p AND day = :d
                 """, params(service, operation, day).addValue("ok", ok ? 1 : 0).addValue("failed", ok ? 0 : 1)
-                .addValue("exhausted", exhausted));
+                .addValue("exhausted", exhausted).addValue("at", clock.instant().atOffset(java.time.ZoneOffset.UTC)));
     }
 
     private MapSqlParameterSource params(Service service, String operation, LocalDate day) {

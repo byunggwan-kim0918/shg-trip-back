@@ -161,7 +161,10 @@ batch:
     report-only: ${BATCH_TOURAPI_REPORT_ONLY:false}
     daily-limit: ${BATCH_TOURAPI_DAILY_LIMIT:1000}
     raised-daily-limit: ${BATCH_TOURAPI_RAISED_DAILY_LIMIT:100000}
-    raised-until: ${BATCH_TOURAPI_RAISED_UNTIL:2026-12-31}
+    raised-until: ${BATCH_TOURAPI_RAISED_UNTIL:}
+    # 공급자 문서 또는 승인 응답으로 확인한 경우에만 IANA 시간대와 현지 시각을 함께 지정한다.
+    korean-reset-zone: ${BATCH_TOURAPI_KOREAN_RESET_ZONE:}
+    korean-reset-time: ${BATCH_TOURAPI_KOREAN_RESET_TIME:}
     # 별도 승인 확인이 끝난 기능만 operation=limit 형식으로 지정한다.
     operation-limits: ${BATCH_TOURAPI_OPERATION_LIMITS:}
     reserve-ratio: ${BATCH_TOURAPI_RESERVE_RATIO:0.05}

@@ -1011,3 +1011,18 @@ def test_robots_that_could_not_be_read_blocks_instead_of_allowing_everything():
     fetcher = Fetcher()
     fetcher._get = lambda *a, **k: Response("r", "r", 404, error="HTTP 404", outcome="HTTP_ERROR")
     assert fetcher.allowed("https://x.example/menu")
+
+
+@pytest.mark.parametrize(("role","country","line","field","value"), [
+    ("SIGHT","KR","권장 관람시간: 약 1시간 30분","visit_duration",{"min_minutes":90,"max_minutes":90}),
+    ("SIGHT","JP","見学時間の目安：45〜60分","visit_duration",{"min_minutes":45,"max_minutes":60}),
+    ("SIGHT","TW","建議停留時間：1小時20分鐘","visit_duration",{"min_minutes":80,"max_minutes":80}),
+    ("LODGING","TW","入住時間：15:00–22:00","check_in",{"opens":900,"latest_arrival":1320}),
+    ("LODGING","JP","チェックイン24h","check_in",{"all_day":True}),
+    ("LODGING","KR","소요시간: 30분","visit_duration",None),
+    ("LODGING","JP","チェックイン｜フロント 24時間","check_in",None),
+    ("SIGHT","KR","서울역 출발 소요시간: 30분","visit_duration",None),
+])
+def test_visit_duration_and_check_in_are_role_and_scope_specific(role, country, line, field, value):
+    got = {fact.field:fact.value for fact in facts.extract(parse(f"<p>{line}</p>"), country, role)}
+    assert got.get(field) == value

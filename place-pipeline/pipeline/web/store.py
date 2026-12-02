@@ -347,7 +347,8 @@ class Store:
             SELECT p.id, array(SELECT DISTINCT c.field FROM place_fact_claims c
                                WHERE c.place_id = p.id AND c.field = ANY(%s) AND c.superseded_at IS NULL
                                  AND c.source_kind IN ('OFFICIAL', 'TOURISM', 'REFERENCE', 'OPEN_DATA')
-                                 AND NOT coalesce((c.value ->> 'stale')::boolean, false))
+                                 AND c.value ->> 'stale' IS DISTINCT FROM 'true'
+                                 AND c.value ->> 'partial' IS DISTINCT FROM 'true')
             FROM unnest(%s::bigint[]) AS p(id)
             WHERE NOT EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
                               WHERE s.place_id = p.id AND s.status = 'CANDIDATE' AND w.status = 'NEW'
@@ -389,7 +390,8 @@ class Store:
                    array(SELECT DISTINCT c.field FROM place_fact_claims c
                          WHERE c.place_id = p.id AND c.field = ANY(%s) AND c.superseded_at IS NULL
                            AND c.source_kind IN ('OFFICIAL', 'TOURISM', 'REFERENCE', 'OPEN_DATA')
-                           AND NOT coalesce((c.value ->> 'stale')::boolean, false)),
+                           AND c.value ->> 'stale' IS DISTINCT FROM 'true'
+                           AND c.value ->> 'partial' IS DISTINCT FROM 'true'),
                    pl.image_url IS NOT NULL OR EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = p.id AND i.status = 'OK'
                                                        AND i.usage IN ('SERVE', 'PREVIEW')),
                    EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id

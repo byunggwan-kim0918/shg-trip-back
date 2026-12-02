@@ -65,8 +65,9 @@ def _run(conn, con, config, version_dir, dry_run, max_new, started, log):
     report = {"version": os.path.basename(version_dir), "dry_run": dry_run}
     report["linked"] = _link(conn, con, config.code, dry_run)
     report["judged"] = _classify(con)
-    report["new"] = _insert_new(conn, con, config, max_new, dry_run, log, _built_with_wikidata(version_dir))
-    report["changed"] = _apply_changes(conn, con, dry_run)
+    wikidata_matched = _built_with_wikidata(version_dir)
+    report["new"] = _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched)
+    report["changed"] = _apply_changes(conn, con, dry_run, wikidata_matched)
     report["missing"] = _missing(conn, con)
     report["counts"] = {
         "db_places": con.execute("SELECT count(*) FROM db").fetchone()[0],
@@ -117,7 +118,8 @@ def _connect(spec=None, tmp=None):
 
 _DB_COLUMNS = {"id": "BIGINT", "name": "VARCHAR", "name_ko": "VARCHAR", "latitude": "DOUBLE", "longitude": "DOUBLE",
                "fsq": "VARCHAR", "source": "VARCHAR", "region": "VARCHAR", "active": "BOOLEAN", "merged": "BOOLEAN",
-               "category": "VARCHAR", "address": "VARCHAR", "phone": "VARCHAR", "wikidata_id": "VARCHAR"}
+               "category": "VARCHAR", "address": "VARCHAR", "phone": "VARCHAR", "wikidata_id": "VARCHAR",
+               "wikidata_checked": "BOOLEAN"}
 
 
 def _load_db(conn, con, code, tmp):
@@ -128,7 +130,7 @@ def _load_db(conn, con, code, tmp):
         COPY (SELECT id, name, coalesce(name_ko, '') AS name_ko, latitude, longitude, coalesce(fsq_place_id, '') AS fsq,
                      coalesce(source, '') AS source, coalesce(region, '') AS region, active, merged_into_id IS NOT NULL AS merged,
                      coalesce(category, '') AS category, coalesce(address, '') AS address, coalesce(phone, '') AS phone,
-                     coalesce(wikidata_id, '') AS wikidata_id
+                     coalesce(wikidata_id, '') AS wikidata_id, wikidata_matched_at IS NOT NULL AS wikidata_checked
               FROM places WHERE country = {}) TO STDOUT (FORMAT csv, HEADER)""").format(sql.Literal(code)), places)
     _copy_out(conn, sql.SQL("""
         COPY (SELECT r.source || ':' || r.source_record_id AS ref, r.place_id FROM place_source_refs r
@@ -277,13 +279,14 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
     if dry_run or max_new <= 0:
         out["remaining"] = out["new_candidates"] - out["no_region"]
         return out
+    checked = _wikidata_check(con, "new_rows", wikidata_matched)
     rows = con.execute(f"""
         SELECT name, name_ko, address, latitude, longitude, category, db_region, source, fsq_place_id, wikidata_id,
-               wikidata_sitelinks, source_ref, member_refs
+               wikidata_sitelinks, source_ref, member_refs, {checked}
         FROM new_rows WHERE db_region IS NOT NULL
         ORDER BY outcome = 'recommend' DESC, role IN ('destination', 'experience') DESC, source_ref
         LIMIT {int(max_new)}""").fetchall()
-    for (name, name_ko, address, lat, lon, category, region, source, fsq, qid, sitelinks, ref, members) in rows:
+    for (name, name_ko, address, lat, lon, category, region, source, fsq, qid, sitelinks, ref, members, checked) in rows:
         source_refs = sorted({ref, *(members or [])})
         with conn.transaction() as tx:
             # 웹 승격과 같은 키를 잡아 두 경로가 같은 대표 원천을 동시에 넣지 못하게 한다.
@@ -298,7 +301,7 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
                                     fsq_place_id, wikidata_id, wikidata_sitelinks, wikidata_matched_at, active)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, true) ON CONFLICT DO NOTHING RETURNING id""",
                                     (name[:255], name_ko, address or "", lat, lon, category, region, config.code, source,
-                                     fsq, qid, sitelinks, wikidata_matched)).fetchone()
+                                     fsq, qid, sitelinks, checked)).fetchone()
             if not inserted:
                 continue
             saved = conn.execute("""INSERT INTO place_source_refs (source, source_record_id, place_id)
@@ -352,37 +355,54 @@ def select_new(con, config):
             "catalog_only": distinct - backlog[0] - famous, "budget_selection_missing": budget_missing}
 
 
-def _apply_changes(conn, con, dry_run):
+def _wikidata_check(con, table, legacy_checked, prefix=""):
+    cols = {row[0] for row in con.execute(f"DESCRIBE {table}").fetchall()}
+    return f"coalesce({prefix}wikidata_checked, false)" if "wikidata_checked" in cols else str(bool(legacy_checked)).lower()
+
+
+def _apply_changes(conn, con, dry_run, wikidata_matched=False):
     """대표 원천 행과 DB 값이 다른 필드만 고친다. 좌표 이동·이름 변경도 같은 장소 id로 둔다.
     판끼리의 변경 목록이 아니라 DB 현재 값과 견줘, 보고만 하던 기간·건너뛴 판의 변경도 빠지지 않고 고친 뒤에는 차이가 없다."""
     moved = ("2 * 6371000 * asin(sqrt(pow(sin(radians(c.latitude - d.latitude) / 2), 2) + cos(radians(d.latitude)) "
              "* cos(radians(c.latitude)) * pow(sin(radians(c.longitude - d.longitude) / 2), 2)))")
+    checked = _wikidata_check(con, "cat", wikidata_matched, "c.")
+    preferred = (f"{checked} AND d.active AND NOT d.wikidata_checked "
+                 "AND coalesce(d.wikidata_id,'') IN ('', coalesce(c.wikidata_id, ''))")
     rows = con.execute(f"""
         SELECT d.id,
                CASE WHEN left(c.name, 255) <> d.name AND c.name <> '' THEN left(c.name, 255) END,
                CASE WHEN c.address <> d.address AND c.address <> '' THEN c.address END,
                CASE WHEN c.category <> d.category AND c.category NOT IN ('', 'Unknown') THEN c.category END,
-               CASE WHEN {moved} > {catalog.MOVED_METERS} THEN c.latitude END, c.longitude
+               CASE WHEN {moved} > {catalog.MOVED_METERS} THEN c.latitude END, c.longitude,
+               ({preferred}) AS wikidata_checked, c.wikidata_id, c.wikidata_sitelinks
         FROM refs r JOIN cat c ON c.source_ref = r.ref JOIN db d ON d.id = r.place_id
         JOIN judged j ON j.source_ref = r.ref
         WHERE split_part(r.ref, ':', 1) = d.source AND NOT d.merged AND j.status = 'linked'
         QUALIFY count(*) OVER (PARTITION BY d.id) = 1""").fetchall()
-    updates = [(pid, name, address, category, lat, lon) for pid, name, address, category, lat, lon in rows
-               if name or address or category or lat is not None]
+    updates = [row for row in rows if any(row[1:4]) or row[4] is not None or row[6]]
     changes = dict(con.execute("SELECT change, count(*) FROM changes GROUP BY 1").fetchall())
     out = {"source_changes": changes, "db_updated": len(updates), "recorded_only": con.execute("""
         SELECT count(*) FROM changes ch JOIN refs r ON r.ref = ch.source_ref JOIN db d ON d.id = r.place_id
         WHERE ch.change = 'changed' AND split_part(ch.source_ref, ':', 1) <> d.source""").fetchone()[0]}
     out["fields"] = {f: sum(1 for u in updates if u[i] is not None)
                      for i, f in ((1, "name"), (2, "address"), (3, "category"), (4, "location"))}
+    out["wikidata_checks_ready"] = sum(row[6] for row in updates)
     if not dry_run and updates:
         with conn.transaction(), conn.cursor() as cur:
-            cur.executemany("""UPDATE places SET name = coalesce(%s, name), address = coalesce(%s, address),
-                                                 category = coalesce(%s, category), latitude = coalesce(%s, latitude),
-                                                 longitude = CASE WHEN %s::float8 IS NULL THEN longitude ELSE %s END,
-                                                 updated_at = now()
-                               WHERE id = %s""",
-                            [(name, address, category, lat, lat, lon, pid) for pid, name, address, category, lat, lon in updates])
+            cur.executemany("""
+                UPDATE places SET name = coalesce(%s, name), address = coalesce(%s, address),
+                    category = coalesce(%s, category), latitude = coalesce(%s, latitude),
+                    longitude = CASE WHEN %s::float8 IS NULL THEN longitude ELSE %s END, updated_at = now()
+                WHERE id = %s AND merged_into_id IS NULL
+                """, [(name, address, category, lat, lat, lon, pid)
+                      for pid, name, address, category, lat, lon, _, _, _ in updates
+                      if any((name, address, category)) or lat is not None])
+            cur.executemany("""
+                UPDATE places SET wikidata_id = coalesce(nullif(wikidata_id,''), nullif(%s,'')),
+                    wikidata_sitelinks = coalesce(%s,0), wikidata_matched_at = now()
+                WHERE id = %s AND active AND merged_into_id IS NULL AND wikidata_matched_at IS NULL
+                  AND (nullif(wikidata_id,'') IS NULL OR wikidata_id = nullif(%s,''))
+                """, [(qid, sitelinks, pid, qid) for pid, _, _, _, _, _, checked, qid, sitelinks in updates if checked])
     return out
 
 

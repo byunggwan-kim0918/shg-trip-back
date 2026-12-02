@@ -131,7 +131,8 @@
   },
   "java_stages": {
     "sources": {
-      "BATCH_WIKIDATA_ENABLED": "true"
+      "BATCH_WIKIDATA_ENABLED": "true",
+      "BATCH_WIKIDATA_COUNTRIES": "JP"
     },
     "apply": {
       "BATCH_WEB_FACTS_ENABLED": "true",

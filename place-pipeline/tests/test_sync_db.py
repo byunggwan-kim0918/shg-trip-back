@@ -53,11 +53,12 @@ def version(tmp_path, monkeypatch, cat_rows, pool_rows=None, changes=()):
     con.execute("""CREATE TABLE cat (name VARCHAR, name_key VARCHAR, name_ko VARCHAR, address VARCHAR, latitude DOUBLE,
                    longitude DOUBLE, category VARCHAR, source VARCHAR, fsq_place_id VARCHAR, wikidata_id VARCHAR,
                    wikidata_sitelinks INTEGER, source_ref VARCHAR, member_refs VARCHAR[], role VARCHAR, outcome VARCHAR,
-                   db_selected BOOLEAN)""")
+                   db_selected BOOLEAN, wikidata_checked BOOLEAN)""")
     for r in cat_rows:
-        con.execute("INSERT INTO cat VALUES (?, ?, ?, '', ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+        con.execute("INSERT INTO cat VALUES (?, ?, ?, '', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [r["name"], exact_key(r["name"]), r["name_ko"], r["lat"], r["lon"], r["category"], r["ref"].split(":")[0],
-                     r.get("sitelinks"), r["ref"], r["members"], r["role"], r["outcome"], r.get("db_selected")])
+                     r.get("qid"), r.get("sitelinks"), r["ref"], r["members"], r["role"], r["outcome"], r.get("db_selected"),
+                     r.get("wikidata_checked")])
     (out / "catalog").mkdir()
     con.execute(f"COPY cat TO '{catalog.catalog_file(str(out), CODE)}' (FORMAT parquet)")
     con.execute("""CREATE TABLE pool (source_ref VARCHAR, source VARCHAR, source_id VARCHAR, name_key VARCHAR, lat DOUBLE,
@@ -320,3 +321,19 @@ def test_manual_sync_requires_explicit_apply_even_for_an_apply_country(monkeypat
     monkeypatch.setattr(sys, "argv", ["sync", "--country", CODE, *flags])
     sync.main()
     assert calls == [{"dry_run": dry_run, "max_new": None}] and lock.closed
+
+
+def test_only_the_checked_canonical_catalog_record_unblocks_enrichment(conn, tmp_path, monkeypatch):
+    keep = place(conn, "Verified attraction", 37.6, 127.1, source="overture")
+    defer = place(conn, "Unchecked attraction", 37.61, 127.11, source="overture")
+    conn.execute("INSERT INTO place_source_refs(source,source_record_id,place_id) VALUES ('overture','good',%s),('overture','wait',%s)", (keep, defer))
+    checked = dict(row("overture:good", "Verified attraction", 37.6, 127.1),
+                   qid="Q99", sitelinks=2, wikidata_checked=True)
+    version(tmp_path, monkeypatch, [checked, row("overture:wait", "Unchecked attraction", 37.61, 127.11)])
+    status = "SELECT wikidata_id,wikidata_matched_at IS NOT NULL FROM places WHERE id=%s"
+    assert sync.run(conn, CONFIG, log=lambda m: None)["changed"]["wikidata_checks_ready"] == 1
+    assert conn.execute(status,(keep,)).fetchone() == (None,False)
+    assert run(conn)["changed"]["wikidata_checks_ready"] == 1
+    assert conn.execute(status,(keep,)).fetchone() == ("Q99",True)
+    assert conn.execute(status,(defer,)).fetchone() == (None,False)
+    assert run(conn)["changed"]["wikidata_checks_ready"] == 0

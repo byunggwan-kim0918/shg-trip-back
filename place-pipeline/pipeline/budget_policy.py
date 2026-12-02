@@ -227,15 +227,18 @@ def assign_destinations(con, rows, destinations, table="budget_destinations", te
     return table
 
 
-def add_gateway_lodging(con, regions, rows, values, gateways, max_per_gateway):
-    """기존 여행지 반경 밖 숙소만 관문별 상한 안에서 선별 후보에 더한다."""
+def add_gateway_lodging(con, regions, rows, values, gateways, max_per_gateway, *, max_transit=0):
+    """여행지 반경 밖의 숙소와 여객 교통시설을 관문별 상한 안에서 더한다."""
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE gateway_lodging_candidates AS
         SELECT r.source, r.source_id, r.lat, r.lon FROM {rows} r
         JOIN {values} v USING (source, source_id)
         ANTI JOIN {regions} d USING (source, source_id)
-        WHERE v.kind_class = 'lodging'
-    """)
+        WHERE v.kind_class = 'lodging' OR (? > 0 AND v.kind_class = 'transit' AND
+             (starts_with(v.kind, 'Travel and Transportation > Transport Hub')
+              OR starts_with(v.kind, 'Travel and Transportation > Cable Car')
+              OR starts_with(v.kind, 'Travel and Transportation > Ferry')))
+    """, [max_transit])
     assign_destinations(con, "gateway_lodging_candidates", gateways, "gateway_lodging_regions", temp=True)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE budget_regions_with_lodging AS
@@ -243,9 +246,10 @@ def add_gateway_lodging(con, regions, rows, values, gateways, max_per_gateway):
         UNION ALL
         SELECT r.source, r.source_id, 'gateway:' || r.region AS region
         FROM gateway_lodging_regions r JOIN {values} v USING (source, source_id)
-        QUALIFY row_number() OVER (PARTITION BY r.region ORDER BY v.famous DESC, v.value DESC, r.source, r.source_id)
-                <= ?
-    """, [max_per_gateway])
+        QUALIFY row_number() OVER (PARTITION BY r.region, v.kind_class
+                                  ORDER BY v.famous DESC, v.value DESC, r.source, r.source_id)
+                <= CASE WHEN v.kind_class='lodging' THEN ? ELSE ? END
+    """, [max_per_gateway, max_transit])
     return "budget_regions_with_lodging"
 
 
@@ -260,7 +264,8 @@ def build(con, base, value_table, places, table, shares=None, regions=None, floo
         floors = DESTINATION_FLOORS if floors is None else floors
         floor_group = ("CASE WHEN role IN (" + _sql_list(SIGHT_ROLES) + ") THEN 'sight' "
                        "WHEN role = 'food' AND kind_class = 'cafe' THEN 'cafe' WHEN role = 'food' THEN 'meal' "
-                       "WHEN kind_class = 'lodging' THEN 'lodging' END")
+                       "WHEN kind_class = 'lodging' THEN 'lodging' "
+                       "WHEN kind_class = 'transit' AND starts_with(r.region, 'gateway:') THEN 'transit' END")
         floor_limit = " ".join(f"WHEN '{g}' THEN {n}" for g, n in floors.items())
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE budget_candidates AS
