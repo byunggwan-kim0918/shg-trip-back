@@ -54,8 +54,7 @@ class AnthropicBatchClient {
     AnthropicBatchClient(ObjectMapper objectMapper) {
         this(objectMapper, HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(30))
-                // 결과 파일 URL은 서명된 스토리지로 302 리다이렉트되어, 따라가지 않으면 본문이 비어 온다
-                .followRedirects(HttpClient.Redirect.NORMAL)
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build());
     }
 
@@ -69,7 +68,7 @@ class AnthropicBatchClient {
     }
 
     /**
-     * 5xx/IOException은 MAX_RETRIES회까지 지수 백오프로 재시도하고, 4xx는 재시도하지 않는다.
+     * 명시적으로 요청이 거절된 429만 재시도한다. 응답이 유실되면 배치가 이미 만들어졌을 수 있다.
      *
      * @return 배치 ID (실패 시 null)
      */
@@ -103,32 +102,32 @@ class AnthropicBatchClient {
                     return batchId;
                 }
 
-                if (response.statusCode() >= 500 || response.statusCode() == 429) {
+                if (response.statusCode() >= 500) {
+                    log.error("공급자 사용량 대조 필요: Anthropic 제출 HTTP {}", response.statusCode());
+                    return null;
+                }
+                if (response.statusCode() == 429) {
                     log.warn("배치 제출 일시 오류 (HTTP {}), 재시도 {}/{}",
                             response.statusCode(), attempt + 1, MAX_RETRIES);
                     if (attempt < MAX_RETRIES - 1) sleepBeforeRetry(attempt, response);
                     continue;
                 }
 
-                log.error("배치 제출 실패 - HTTP {}: {}", response.statusCode(), response.body());
+                log.error("배치 제출 실패 - HTTP {}", response.statusCode());
                 return null;
 
             } catch (IOException e) {
-                log.warn("배치 제출 IO 에러, 재시도 {}/{}: {}", attempt + 1, MAX_RETRIES, e.getMessage());
-                sleepWithBackoff(attempt);
+                log.error("공급자 사용량 대조 필요: Anthropic 제출 응답 유실");
+                return null;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                log.error("배치 제출 중 인터럽트 발생", e);
+                log.error("공급자 사용량 대조 필요: Anthropic 제출 중 인터럽트");
                 return null;
             }
         }
 
         log.error("배치 제출 실패: {}회 재시도 후에도 실패", MAX_RETRIES);
         return null;
-    }
-
-    private void sleepWithBackoff(int attempt) {
-        sleep(retryBaseMs * (1L << attempt));
     }
 
     /** Retry-After보다 일찍 보내면 다시 429다. */
@@ -167,7 +166,7 @@ class AnthropicBatchClient {
                 int code = response.statusCode();
                 if (code >= 400 && code < 500 && code != 429) {
                     // 없는 batchId(오타·보관 기간 지남)·키 오류는 기다려도 같다
-                    log.error("배치 상태 조회 실패 - batchId={}, HTTP {}: {}", batchId, code, response.body());
+                    log.error("배치 상태 조회 실패 - batchId={}, HTTP {}", batchId, code);
                     return new PollResult(null, false);
                 }
                 if (code != 200) {
@@ -213,28 +212,31 @@ class AnthropicBatchClient {
     /** 결과 JSONL. 실패면 null. 결과는 29일 보관이라 비용을 낸 뒤 실패해도 다시 받을 수 있다. */
     String download(String resultsUrl) {
         try {
-            // 결과는 요청 수만큼의 JSONL이라 청크가 커질수록 길어진다.
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(resultsUrl))
-                    .header("x-api-key", apiKey)
-                    .header("anthropic-version", "2023-06-01")
-                    .timeout(Duration.ofMinutes(RESULTS_DOWNLOAD_TIMEOUT_MINUTES))
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-
-            if (response.statusCode() != 200) {
-                log.error("배치 결과 조회 실패 - HTTP {}", response.statusCode());
-                return null;
+            URI uri = URI.create(resultsUrl);
+            for (int redirect = 0; redirect <= 3; redirect++) {
+                if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                        || uri.getUserInfo() != null || (uri.getPort() != -1 && uri.getPort() != 443)) return null;
+                HttpRequest.Builder request = HttpRequest.newBuilder(uri)
+                        .timeout(Duration.ofMinutes(RESULTS_DOWNLOAD_TIMEOUT_MINUTES));
+                // 서명된 파일 주소는 자체 인증되므로 원 공급자의 키를 보내지 않는다.
+                if ("api.anthropic.com".equalsIgnoreCase(uri.getHost())) {
+                    request.header("x-api-key", apiKey).header("anthropic-version", "2023-06-01");
+                }
+                HttpResponse<String> response = httpClient.send(request.GET().build(), HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() == 200) return response.body();
+                var location = response.headers().firstValue("location");
+                if (response.statusCode() < 300 || response.statusCode() >= 400 || location.isEmpty()) {
+                    log.error("배치 결과 조회 실패 - HTTP {}", response.statusCode());
+                    return null;
+                }
+                uri = uri.resolve(location.get());
             }
-            return response.body();
-
+            return null;
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            log.error("배치 결과 다운로드 중 예외: {}", e.getMessage(), e);
+            log.error("배치 결과 다운로드 실패: {}", e.getClass().getSimpleName());
             return null;
         }
     }

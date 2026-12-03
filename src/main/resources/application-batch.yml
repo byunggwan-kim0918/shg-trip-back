@@ -97,6 +97,8 @@ batch:
     regions: ${BATCH_EMBEDDING_REGIONS:}   # 비우면 전 지역. 로컬 확인용으로 지역을 좁힐 때 (예: Jeju,Seoul,Busan)
     # 미임베딩이 이만큼 이상일 때만 근사 검색 인덱스를 내렸다가 다시 만든다(내린 동안 운영 검색이 느려진다)
     ann-rebuild-min-pending: ${BATCH_EMBEDDING_ANN_REBUILD_MIN_PENDING:200000}
+    # 실행당 임베딩할 장소 수 상한(0=무제한). 상시 수집(place-pipeline llm_budget)이 남은 비용으로 정한다
+    max-places: ${BATCH_EMBEDDING_MAX_PLACES:0}
   enrich:
     chunk-size: 1000
     # LLM 보강 실행 여부 (기본 false — 초기엔 임베딩만 수행)
@@ -154,29 +156,43 @@ batch:
     enabled: ${BATCH_TOURAPI_ENABLED:false}
     # data.go.kr 발급 서비스키 — URL 인코딩된 키를 그대로 입력
     service-key: ${TOUR_API_SERVICE_KEY:}
-    # 기능별 하루 한도. 사용량은 api_call_usage에 날짜별로 쌓여 실행이 나뉘어도 같은 날 합계로 센다(TourApiClient).
-    # 증량(기능별 일 100,000건)은 raised-until까지이고, 지나면 daily-limit(개발 계정 기본 1,000건)으로 돌아간다.
-    # reserve-ratio만큼은 같은 날 수동 조회·다른 실행 몫으로 남긴다.
+    # report에서는 장소·원천 연결·사실·상세 대기열·커서를 쓰지 않는다.
+    mode: ${BATCH_TOURAPI_MODE:report}
+    report-only: ${BATCH_TOURAPI_REPORT_ONLY:false}
     daily-limit: ${BATCH_TOURAPI_DAILY_LIMIT:1000}
     raised-daily-limit: ${BATCH_TOURAPI_RAISED_DAILY_LIMIT:100000}
-    raised-until: ${BATCH_TOURAPI_RAISED_UNTIL:2026-12-31}
+    raised-until: ${BATCH_TOURAPI_RAISED_UNTIL:}
+    # 공급자 문서 또는 승인 응답으로 확인한 경우에만 IANA 시간대와 현지 시각을 함께 지정한다.
+    korean-reset-zone: ${BATCH_TOURAPI_KOREAN_RESET_ZONE:}
+    korean-reset-time: ${BATCH_TOURAPI_KOREAN_RESET_TIME:}
+    # 별도 승인 확인이 끝난 기능만 operation=limit 형식으로 지정한다.
+    operation-limits: ${BATCH_TOURAPI_OPERATION_LIMITS:}
     reserve-ratio: ${BATCH_TOURAPI_RESERVE_RATIO:0.05}
-    # 공식 원문(searchKeyword2 매칭 → detailIntro2·detailCommon2·detailImage2). 실행당 상한(0이면 오늘 남은 한도)까지 하고
-    # 다음 실행이 이어 간다. regions에 ALL을 주면 한국 전 지역이다.
+    max-calls-per-second: ${BATCH_TOURAPI_MAX_CALLS_PER_SECOND:5}
+    cache-hours: ${BATCH_TOURAPI_CACHE_HOURS:6}
+    concurrency: ${BATCH_TOURAPI_CONCURRENCY:2}
+    list-max-pages: ${BATCH_TOURAPI_LIST_MAX_PAGES:60}
     detail:
       enabled: ${BATCH_TOURAPI_DETAIL_ENABLED:false}
       regions: ${BATCH_TOURAPI_DETAIL_REGIONS:}
-      max-search-calls: ${BATCH_TOURAPI_DETAIL_MAX_SEARCH_CALLS:0}
-      max-detail-calls: ${BATCH_TOURAPI_DETAIL_MAX_DETAIL_CALLS:0}
-      max-common-calls: ${BATCH_TOURAPI_DETAIL_MAX_COMMON_CALLS:0}
+      max-search-calls: ${BATCH_TOURAPI_DETAIL_MAX_SEARCH_CALLS:80}
+      max-detail-calls: ${BATCH_TOURAPI_DETAIL_MAX_DETAIL_CALLS:200}
+      max-common-calls: ${BATCH_TOURAPI_DETAIL_MAX_COMMON_CALLS:25}
       max-image-calls: ${BATCH_TOURAPI_DETAIL_MAX_IMAGE_CALLS:0}
-      max-info-calls: ${BATCH_TOURAPI_DETAIL_MAX_INFO_CALLS:0}
-      # 후보로 나온 적 없는 장소까지 잇는다. 기본 한도로 돌아가면 끈다.
-      match-all: ${BATCH_TOURAPI_DETAIL_MATCH_ALL:true}
-    # 변경 목록(areaBasedSyncList2)으로 바뀐 콘텐츠만 다시 받는다. 진행 지점은 batch_cursors에 남는다.
+      max-info-calls: ${BATCH_TOURAPI_DETAIL_MAX_INFO_CALLS:120}
+      match-all: ${BATCH_TOURAPI_DETAIL_MATCH_ALL:false}
+    review-max-calls: ${BATCH_TOURAPI_REVIEW_MAX_CALLS:80}
+    accessibility:
+      enabled: ${BATCH_TOURAPI_ACCESSIBILITY_ENABLED:false}
+      service-key: ${TOUR_API_ACCESSIBILITY_SERVICE_KEY:${TOUR_API_SERVICE_KEY:}}
+      valid-from: ${BATCH_TOURAPI_ACCESSIBILITY_VALID_FROM:2026-12-02}
+      valid-until: ${BATCH_TOURAPI_ACCESSIBILITY_VALID_UNTIL:2028-12-02}
+      daily-limit: ${BATCH_TOURAPI_ACCESSIBILITY_DAILY_LIMIT:1000}
+      max-pages: ${BATCH_TOURAPI_ACCESSIBILITY_MAX_PAGES:4}
+      max-calls: ${BATCH_TOURAPI_ACCESSIBILITY_MAX_CALLS:50}
     sync:
       enabled: ${BATCH_TOURAPI_SYNC_ENABLED:false}
-    # 축제·행사(searchFestival2) → place_events.
+      max-pages: ${BATCH_TOURAPI_SYNC_MAX_PAGES:40}
     events:
       enabled: ${BATCH_TOURAPI_EVENTS_ENABLED:false}
     # 시딩 대상 (쉼표 구분): "areaCode" 또는 "areaCode-sigunguCode"

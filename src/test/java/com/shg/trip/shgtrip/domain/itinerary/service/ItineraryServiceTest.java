@@ -23,7 +23,11 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.util.ReflectionUtils;
 
+import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -58,6 +62,7 @@ class ItineraryServiceTest {
     @Mock private com.shg.trip.shgtrip.domain.planning.service.QualityGate qualityGate;
     @Mock private com.shg.trip.shgtrip.domain.place.enrich.PromotedPlaceEnricher placeEnricher;
     @Mock private com.shg.trip.shgtrip.domain.planning.service.TripRoutes tripRoutes;
+    @Mock private com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader placeFactsReader;
     @Mock private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
 
     @InjectMocks private ItineraryService itineraryService;
@@ -88,6 +93,7 @@ class ItineraryServiceTest {
         ));
         itinerary = Itinerary.builder()
                 .id(ITINERARY_ID)
+                .version(1)
                 .userId(USER_ID)
                 .title("제주 여행")
                 .destination("제주")
@@ -107,7 +113,7 @@ class ItineraryServiceTest {
                 .build();
         return ItineraryStep.builder()
                 .id(id).dayNumber(day).stepOrder(order)
-                // order별 distinct 시간 → 재정렬 시 "시간 슬롯 고정((b))"과 "시간이 스텝에 붙어 이동((a))"이 구분된다.
+                // order마다 시각이 달라 다시 잰 시각과 원래 시각이 구분된다.
                 .startTime(String.format("%02d:00", 9 + order)).endTime(String.format("%02d:00", 10 + order))
                 .place(place)
                 .transportationMode("WALK")            // 초기값 있음 → 재계산 후 첫 스텝이 null 되는지 확인
@@ -161,24 +167,217 @@ class ItineraryServiceTest {
     }
 
     @Test
-    @DisplayName("재정렬 후 day 첫 스텝 교통정보는 비고, 이후 스텝은 재계산된다 (시간은 자리 고정)")
+    @DisplayName("재정렬 후 첫 스텝 교통정보는 비고, 하루 시작은 그대로 두고 스텝마다 제 머무는 시간과 새 이동으로 시각을 다시 잰다")
     void recalculatesTransportationAfterReorder() {
         mockFind();
+        Map<Long, Integer> stays = new java.util.HashMap<>();
+        itinerary.getSteps().forEach(x -> stays.put(x.getId(), minutes(x.getEndTime()) - minutes(x.getStartTime())));
+
         ItineraryResponse res = itineraryService.reorderSteps(ITINERARY_ID, USER_ID, 1, List.of(12L, 10L, 11L));
 
         var m = byId(res);
-        // 새 첫 스텝 C(order0): 인바운드 leg 없음 → null
         assertThat(m.get(12L).transportationMode()).isNull();
         assertThat(m.get(12L).transportationDuration()).isNull();
-        // 이후 스텝 A(order1), B(order2): 재계산되어 mode 채워짐
         assertThat(m.get(10L).transportationMode()).isNotNull();
         assertThat(m.get(11L).transportationMode()).isNotNull();
-        // 시간 슬롯 고정((b)): 이동한 스텝은 그 위치(슬롯)의 시간을 물려받는다.
-        // [C(원래 11:00) A(09:00) B(10:00)] → 슬롯 시간 [09,10,11]에 재배치.
-        // (a) 스텝에 시간이 붙어 이동이면 C=11:00으로 남아 실패 → 이 단언이 (b)를 못박는다.
-        assertThat(m.get(12L).startTime()).isEqualTo("09:00"); // slot0 (원래 C는 11:00)
-        assertThat(m.get(10L).startTime()).isEqualTo("10:00"); // slot1 (원래 A는 09:00)
-        assertThat(m.get(11L).startTime()).isEqualTo("11:00"); // slot2 (원래 B는 10:00)
+        assertThat(m.get(12L).startTime()).isEqualTo("09:00");
+        for (long id : List.of(12L, 10L, 11L)) {
+            assertThat(minutes(m.get(id).endTime()) - minutes(m.get(id).startTime())).isEqualTo(stays.get(id));
+        }
+        assertThat(minutes(m.get(10L).startTime()))
+                .isEqualTo(minutes(m.get(12L).endTime()) + m.get(10L).transportationDuration());
+        assertThat(minutes(m.get(11L).startTime()))
+                .isEqualTo(minutes(m.get(10L).endTime()) + m.get(11L).transportationDuration());
+    }
+
+    @Test
+    @DisplayName("장소를 넣으면 그날 덜 돌아가는 자리에 끼우고 그날 순서·이동·시각을 다시 맞춘다")
+    void addStepInsertsAndRetimesDay() {
+        mockFind();
+        Place cafe = Place.builder().id(999L).name("해변 카페").address("해변 카페 주소")
+                .latitude(BigDecimal.valueOf(33.30)).longitude(BigDecimal.valueOf(126.45))
+                .category("Dining and Drinking > Cafe").region("제주").country("Korea").active(true).build();
+        when(placeRepository.findById(999L)).thenReturn(Optional.of(cafe));
+
+        ItineraryResponse res = itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 999L);
+
+        List<ItineraryStepResponse> day2 = res.steps().stream().filter(x -> x.dayNumber() == 2).toList();
+        assertThat(day2).extracting(x -> x.place().name()).containsExactly("호텔", "해변 카페", "해변");
+        assertThat(res.steps()).extracting(ItineraryStepResponse::stepOrder).containsExactly(0, 1, 2, 3, 4, 5, 6);
+        assertThat(day2.get(0).startTime()).isEqualTo("12:00");
+        assertThat(minutes(day2.get(1).startTime()))
+                .isEqualTo(minutes(day2.get(0).endTime()) + day2.get(1).transportationDuration());
+        assertThat(minutes(day2.get(2).startTime())).isGreaterThan(minutes(day2.get(1).endTime()));
+        assertThat(onlyEvent().getType()).isEqualTo(ItineraryEditEvent.Type.ADD_STEP);
+    }
+
+    @Test
+    @DisplayName("이미 일정에 있는 장소는 다시 넣지 않는다")
+    void addStepRejectsDuplicatePlace() {
+        mockFind();
+        Place existing = itinerary.getSteps().get(0).getPlace();
+        when(placeRepository.findById(existing.getId())).thenReturn(Optional.of(existing));
+
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID, 2, existing.getId()))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    @DisplayName("다른 날로 옮기면 두 날의 순서·시각을 다시 맞추고 일정 전체 순서를 일차 순으로 다시 매긴다")
+    void moveStepToAnotherDay() {
+        mockFind();
+
+        ItineraryResponse res = itineraryService.moveStep(ITINERARY_ID, USER_ID, 12L, 3);
+
+        var m = byId(res);
+        assertThat(m.get(12L).dayNumber()).isEqualTo(3);
+        assertThat(res.steps().stream().filter(x -> x.dayNumber() == 1).map(ItineraryStepResponse::id).toList())
+                .containsExactly(10L, 11L);
+        assertThat(res.steps().stream().filter(x -> x.dayNumber() == 3).toList()).hasSize(2);
+        assertThat(res.steps()).extracting(ItineraryStepResponse::stepOrder).containsExactly(0, 1, 2, 3, 4, 5);
+        assertThat(res.steps().stream().filter(x -> x.dayNumber() == 3).findFirst().orElseThrow().startTime())
+                .isEqualTo("14:00");
+        assertThat(onlyEvent().getType()).isEqualTo(ItineraryEditEvent.Type.MOVE_STEP);
+    }
+
+    @Test
+    @DisplayName("여행 날짜 밖 일차로는 옮기지 않는다")
+    void moveStepRejectsDayOutsideTrip() {
+        mockFind();
+
+        assertThatThrownBy(() -> itineraryService.moveStep(ITINERARY_ID, USER_ID, 12L, 4))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    private Place visit(long id, String name, double lat, double lng, String role) {
+        return Place.builder().id(id).name(name).address(name + " 주소")
+                .latitude(BigDecimal.valueOf(lat)).longitude(BigDecimal.valueOf(lng))
+                .category("Landmarks and Outdoors > Scenic Lookout").placeRole(role).region("제주").country("Korea")
+                .active(true).build();
+    }
+
+    private ItineraryStep stepWithId(long id) {
+        return itinerary.getSteps().stream().filter(x -> x.getId() == id).findFirst().orElseThrow();
+    }
+
+    @Test
+    @DisplayName("확정한 일정도 소유자만 편집한다")
+    void finalizedEditsRequireOwner() {
+        mockFind();
+        itinerary.complete();
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID + 1, 2, 999L))
+                .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.ITINERARY_ACCESS_DENIED);
+    }
+
+    @Test
+    @DisplayName("숙소는 장소로 넣지 않고, 그날 동선에서 하루에 오갈 수 없는 장소도 넣지 않는다")
+    void addStepRejectsLodgingAndFarPlace() {
+        mockFind();
+        when(placeRepository.findById(901L)).thenReturn(Optional.of(visit(901L, "호텔", 33.45, 126.56, "LODGING")));
+        when(placeRepository.findById(902L)).thenReturn(Optional.of(visit(902L, "남산", 37.55, 126.99, "SIGHT")));
+
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 901L))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("숙소");
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 902L))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("너무 먼");
+    }
+
+    @Test
+    @DisplayName("넣으면 자정을 넘기는 날에는 장소를 넣지 않는다")
+    void addStepRejectsOverflowingDay() {
+        mockFind();
+        when(placeRepository.findById(903L)).thenReturn(Optional.of(visit(903L, "새 전망대", 33.25, 126.42, "SIGHT")));
+        stepWithId(20L).retime("21:30", "22:30");
+        stepWithId(21L).retime("23:00", "23:50");
+
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 903L))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("자정");
+    }
+
+    @Test
+    @DisplayName("편집으로 그 시각에 들어갈 수 없는 장소가 새로 생기면 받지 않고, 편집 전부터 있던 위반은 다른 편집을 막지 않는다")
+    void addStepRejectsNewlyClosedVisit() {
+        mockFind();
+        when(placeRepository.findById(904L)).thenReturn(Optional.of(visit(904L, "월요일 휴관 미술관", 33.25, 126.42, "SIGHT")));
+        var old = new com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Violation(
+                com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Rule.CLOSED_DAY, 3, "박물관 휴무",
+                List.of("박물관"), null);
+        var added = new com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Violation(
+                com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Rule.CLOSED_DAY, 2, "월요일 휴관 미술관 휴무",
+                List.of("월요일 휴관 미술관"), null);
+        when(qualityGate.editBlocking(itinerary)).thenReturn(List.of(old), List.of(old, added));
+
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 904L))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("이렇게 바꾸면 2일차에 들어갈 수 없는 곳이 생겨 바꾸지 않았어요(월요일 휴관 미술관 휴무).");
+    }
+
+    @Test
+    @DisplayName("대안 미리보기는 적용이 거부할 새 위반을 같은 기준으로 알린다")
+    void previewTellsBlockedSwap() {
+        mockFind();
+        Place other = Place.builder().id(778L).name("월요일 휴관관").address("주소").latitude(BigDecimal.valueOf(33.45))
+                .longitude(BigDecimal.valueOf(126.56)).category("Arts and Entertainment > Museum").region("제주")
+                .country("Korea").build();
+        stepById(11L).addAlternative(com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption.builder()
+                .id(6L).place(other).optionOrder(1).build());
+        var closed = new com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Violation(
+                com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Rule.CLOSED_DAY, 1, "월요일 휴관관 휴무일",
+                List.of("월요일 휴관관"), null);
+        when(qualityGate.previewSwap(eq(itinerary), eq(stepById(11L)), eq(other), any(), eq(stepById(12L)), any()))
+                .thenReturn(new com.shg.trip.shgtrip.domain.planning.service.QualityGate.SwapPreview(List.of(),
+                        List.of(closed)));
+
+        AlternativePreviewResponse preview = itineraryService.previewAlternative(ITINERARY_ID, 11L, 6L, USER_ID);
+
+        assertThat(preview.blockedReason()).contains("1일차", "월요일 휴관관 휴무일");
+        assertThat(preview.nights()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("편집 전부터 있던 휴무 위반은 그날의 다른 편집을 막지 않는다")
+    void existingBlockingDoesNotRejectEdit() {
+        mockFind();
+        when(placeRepository.findById(904L)).thenReturn(Optional.of(visit(904L, "해안 산책로", 33.25, 126.42, "SIGHT")));
+        var old = new com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Violation(
+                com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Rule.CLOSED_DAY, 2, "해변 휴무",
+                List.of("해변"), null);
+        when(qualityGate.editBlocking(itinerary)).thenReturn(List.of(old));
+
+        assertThat(itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 904L).steps())
+                .anyMatch(x -> x.place().name().equals("해안 산책로"));
+    }
+
+    @Test
+    @DisplayName("하루 상한을 채운 날에는 장소를 넣지 않는다")
+    void addStepRejectsFullDay() {
+        mockFind();
+        when(placeRepository.findById(903L)).thenReturn(Optional.of(visit(903L, "새 전망대", 33.25, 126.42, "SIGHT")));
+        for (int i = 0; i < ItineraryService.MAX_STEPS_PER_DAY; i++) {
+            ItineraryStep extra = step(400L + i, 2, 10 + i, "추가" + i, 33.24, 126.41);
+            extra.setItinerary(itinerary);
+            itinerary.getSteps().add(extra);
+        }
+        assertThatThrownBy(() -> itineraryService.addStep(ITINERARY_ID, USER_ID, 2, 903L))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("더 넣을 수 없어요");
+    }
+
+    @Test
+    @DisplayName("숙소는 다른 날로 옮기지 않고, 옮길 날 동선에서 하루에 오갈 수 없으면 옮기지 않는다")
+    void moveStepRejectsAnchorAndFarDay() {
+        mockFind();
+        ReflectionTestUtils.setField(stepWithId(10L), "place", visit(100L, "호텔", 33.51, 126.49, "LODGING"));
+        assertThatThrownBy(() -> itineraryService.moveStep(ITINERARY_ID, USER_ID, 10L, 2))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("숙소");
+
+        ReflectionTestUtils.setField(stepWithId(30L), "place", visit(300L, "남산", 37.55, 126.99, "SIGHT"));
+        assertThatThrownBy(() -> itineraryService.moveStep(ITINERARY_ID, USER_ID, 12L, 3))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("너무 먼");
+    }
+
+    private static int minutes(String hhmm) {
+        String[] p = hhmm.split(":");
+        return Integer.parseInt(p[0]) * 60 + Integer.parseInt(p[1]);
     }
 
     private static com.shg.trip.shgtrip.domain.planning.dto.TransportRoute checkedRoute(long fromPlaceId,
@@ -218,6 +417,49 @@ class ItineraryServiceTest {
         assertThat(m.get(12L).travelEstimated()).isTrue();
     }
 
+    @Test
+    @DisplayName("재배치로 출발 시각이 바뀐 구간은 저장된 소요시간을 기준으로 새 응답의 유효성을 검사한다")
+    void replacesRouteWhenStoredDurationDiffersFromDistanceEstimate() {
+        mockFind();
+        routeWithEngine();
+        stepById(12L).updateTransportation("BUS", 75, BigDecimal.valueOf(8), BigDecimal.valueOf(1550),
+                checkedRoute(110L, 120L, "2026-08-01T11:00+09:00").toJson());
+        Place alternative = visit(999L, "새 첫 장소", 33.48, 126.51, "SIGHT");
+        stepById(10L).addAlternative(com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption.builder()
+                .id(6L).place(alternative).optionOrder(1).build());
+
+        var result = byId(itineraryService.selectAlternative(ITINERARY_ID, 10L, 6L, USER_ID));
+
+        var rescheduled = result.get(12L).transportationRoute();
+        assertThat(rescheduled).isNotNull();
+        assertThat(rescheduled.status()).isEqualTo("NOT_COVERED");
+        assertThat(rescheduled.departAt()).startsWith("2026-08-01T" + result.get(11L).endTime());
+    }
+
+    @Test
+    @DisplayName("같은 날 도보 구간은 출발 시각만 바뀌면 보행 경로와 소요시간을 보존한다")
+    void keepsRoadPathWhenOnlyWalkingDepartureChanges() {
+        mockFind();
+        var walk = new com.shg.trip.shgtrip.domain.planning.dto.TransportRoute.Leg(
+                "WALK", null, null, "카페", "오름", "2026-08-01T11:00+09:00", "2026-08-01T11:24+09:00", 24);
+        var route = new com.shg.trip.shgtrip.domain.planning.dto.TransportRoute(
+                "ESTIMATED", "ROAD_NETWORK", "FOUND", "valhalla", null, 110L, 120L,
+                walk.departAt(), walk.arriveAt(), null, 0, List.of(walk), null, null, null, null);
+        stepById(12L).updateTransportation("WALK", 24, BigDecimal.valueOf(2), BigDecimal.ZERO, route.toJson());
+        Place alternative = visit(999L, "새 첫 장소", 33.48, 126.51, "SIGHT");
+        stepById(10L).addAlternative(com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption.builder()
+                .id(6L).place(alternative).optionOrder(1).build());
+
+        var result = byId(itineraryService.selectAlternative(ITINERARY_ID, 10L, 6L, USER_ID));
+
+        var retained = result.get(12L).transportationRoute();
+        assertThat(retained.provider()).isEqualTo("valhalla");
+        assertThat(retained.departAt()).isNotEqualTo(walk.departAt());
+        assertThat(retained.departAt()).startsWith("2026-08-01T" + result.get(11L).endTime());
+        assertThat(retained.legs().getFirst().departAt()).isEqualTo(retained.departAt());
+        assertThat(result.get(12L).transportationDuration()).isEqualTo(24);
+    }
+
     private List<com.shg.trip.shgtrip.domain.routing.RouteQuery> routeWithEngine() {
         return routeWithEngine(() -> {});
     }
@@ -226,7 +468,7 @@ class ItineraryServiceTest {
     private List<com.shg.trip.shgtrip.domain.routing.RouteQuery> routeWithEngine(Runnable duringRouting) {
         var engine = org.mockito.Mockito.mock(com.shg.trip.shgtrip.domain.routing.RouteEngine.class);
         when(engine.enabled()).thenReturn(true);
-        List<com.shg.trip.shgtrip.domain.routing.RouteQuery> asked = new ArrayList<>();
+        List<com.shg.trip.shgtrip.domain.routing.RouteQuery> asked = java.util.Collections.synchronizedList(new ArrayList<>());
         when(engine.route(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenAnswer(inv -> {
             asked.add(inv.getArgument(0));
             duringRouting.run();
@@ -236,14 +478,46 @@ class ItineraryServiceTest {
         var routes = new com.shg.trip.shgtrip.domain.planning.service.TripRoutes(engine, java.time.Clock.systemUTC());
         when(tripRoutes.editSession(org.mockito.ArgumentMatchers.any())).thenAnswer(inv -> routes.editSession("KR"));
         when(tripRoutes.editRoutingAllowed(org.mockito.ArgumentMatchers.any())).thenReturn(true);
+        when(tripRoutes.editRoutingEnabled()).thenReturn(true);
+        mockPreviewRollback(() -> {});
         return asked;
+    }
+
+    private void mockPreviewRollback(Runnable onTransaction) {
+        lenient().doAnswer(inv -> {
+            onTransaction.run();
+            List<Runnable> rollback = new ArrayList<>();
+            snapshot(itinerary, rollback);
+            itinerary.getSteps().forEach(step -> {
+                snapshot(step, rollback);
+                step.getAlternatives().forEach(option -> snapshot(option, rollback));
+            });
+            TransactionStatus status = org.mockito.Mockito.mock(TransactionStatus.class);
+            Object response = inv.<TransactionCallback<?>>getArgument(0).doInTransaction(status);
+            if (response == null) {
+                verify(status).setRollbackOnly();
+                rollback.forEach(Runnable::run);
+            }
+            return response;
+        }).when(transactionTemplate).execute(any());
+    }
+
+    private static void snapshot(Object row, List<Runnable> rollback) {
+        ReflectionUtils.doWithFields(row.getClass(), field -> {
+            ReflectionUtils.makeAccessible(field);
+            Object value = ReflectionUtils.getField(field, row);
+            Object before = value instanceof List<?> list ? new ArrayList<>(list) : value;
+            rollback.add(() -> ReflectionUtils.setField(field, row, before));
+        }, field -> !Modifier.isStatic(field.getModifiers()) && !Modifier.isFinal(field.getModifiers()));
     }
 
     @Test
     @DisplayName("사용자별 편집 경로 한도를 넘으면 경로를 묻지 않고 거리 추정으로 둔다")
     void editRoutingOverUserLimitKeepsEstimates() {
         mockFind();
+        when(tripRoutes.editRoutingEnabled()).thenReturn(true);
         when(tripRoutes.editRoutingAllowed(USER_ID)).thenReturn(false);
+        mockPreviewRollback(() -> {});
 
         var m = byId(itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L));
 
@@ -256,24 +530,25 @@ class ItineraryServiceTest {
     @DisplayName("경로를 잠금 밖에서 묻는 사이 다른 편집이 그 구간을 바꾸면 늦게 온 결과를 적지 않는다")
     void staleRouteIsNotWrittenOverNewerEdit() {
         mockFind();
-        routeWithEngine(() -> stepById(10L).assignSlot(0, "09:00", "10:30"));
+        routeWithEngine(() -> ReflectionTestUtils.setField(itinerary, "version", 2));
 
-        var m = byId(itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L));
-
-        assertThat(m.get(12L).transportationRoute()).as("앞 스텝 끝 시각이 바뀐 구간").isNull();
-        assertThat(m.get(12L).travelEstimated()).isTrue();
+        assertThatThrownBy(() -> itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("다른 곳에서 수정");
+        assertThat(stepById(11L)).isNotNull();
     }
 
     @Test
-    @DisplayName("경로를 묻는 사이 일정이 확정되면 경로만 적지 못하고 이미 커밋된 편집 결과를 돌려준다")
-    void editStillSucceedsWhenItineraryFinalizedDuringRouting() {
+    @DisplayName("경로를 묻는 사이 일정이 확정되면 편집안을 커밋하지 않는다")
+    void editCannotCommitWhenItineraryFinalizedDuringRouting() {
         mockFind();
-        routeWithEngine(() -> itinerary.complete());
+        routeWithEngine(() -> {
+            itinerary.complete();
+            ReflectionTestUtils.setField(itinerary, "version", 2);
+        });
 
-        var m = byId(itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L));
-
-        assertThat(m).doesNotContainKey(11L);
-        assertThat(m.get(12L).transportationRoute()).isNull();
+        assertThatThrownBy(() -> itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L))
+                .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.ITINERARY_VERSION_CONFLICT);
+        assertThat(stepById(11L)).isNotNull();
     }
 
     @Test
@@ -281,11 +556,8 @@ class ItineraryServiceTest {
     void routesAfterLockedTransaction() {
         mockFind();
         List<String> order = new ArrayList<>();
-        org.mockito.Mockito.doAnswer(inv -> {
-            order.add("tx");
-            return inv.<org.springframework.transaction.support.TransactionCallback<?>>getArgument(0).doInTransaction(null);
-        }).when(transactionTemplate).execute(org.mockito.ArgumentMatchers.any());
         routeWithEngine(() -> order.add("route"));
+        mockPreviewRollback(() -> order.add("tx"));
 
         itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L);
 
@@ -300,8 +572,53 @@ class ItineraryServiceTest {
 
         itineraryService.reorderSteps(ITINERARY_ID, USER_ID, 1, List.of(12L, 10L, 11L));
 
-        assertThat(asked).extracting(com.shg.trip.shgtrip.domain.routing.RouteQuery::mode)
-                .first().as("오름 → 제주공항 15km, 예전 수단은 도보").isEqualTo(com.shg.trip.shgtrip.domain.routing.TravelMode.CAR);
+        assertThat(asked).filteredOn(q -> q.origin().lat() == 33.400)
+                .extracting(com.shg.trip.shgtrip.domain.routing.RouteQuery::mode)
+                .containsExactly(com.shg.trip.shgtrip.domain.routing.TravelMode.CAR);
+    }
+
+    @Test
+    @DisplayName("아침 구간이 시간 초과였으면 같은 날 편집에서 개점 대기 전 숙소 출발 시각으로 다시 묻는다")
+    void retriesUnchangedMorningFromLodgingAtSavedDeparture() {
+        mockFind();
+        var asked = routeWithEngine();
+        ReflectionTestUtils.setField(stepById(12L).getPlace(), "placeRole", "LODGING");
+        ItineraryStep first = stepById(20L);
+        first.retime("10:30", "11:30");
+        var unavailable = new com.shg.trip.shgtrip.domain.planning.dto.TransportRoute("UNAVAILABLE", null,
+                "UNAVAILABLE", "otp-kr", null, 120L, 200L, "2026-08-02T08:50+09:00", null, null, null,
+                List.of(), null, null, null, "timeout");
+        first.updateTransportation("BUS", 24, BigDecimal.valueOf(5), null, unavailable.toJson());
+
+        var result = byId(itineraryService.deleteStep(ITINERARY_ID, USER_ID, 21L));
+
+        assertThat(asked).anyMatch(q -> q.origin().lat() == 33.400 && q.destination().lat() == 33.480
+                && q.departAt().toLocalDateTime().toString().equals("2026-08-02T08:50"));
+        assertThat(result.get(20L).transportationRoute().status()).isEqualTo("UNAVAILABLE");
+        assertThat(result.get(20L).startTime()).isEqualTo("10:30");
+    }
+
+    @Test
+    @DisplayName("숙소 교체 뒤 첫 장소의 개점을 기다려도 아침 경로를 저장한다")
+    void morningRouteSurvivesWaitForOpening() {
+        mockFind();
+        routeWithEngine();
+        ItineraryStep previousNight = stepById(12L);
+        ReflectionTestUtils.setField(previousNight.getPlace(), "placeRole", "LODGING");
+        ItineraryStep first = stepById(20L);
+        first.retime("09:00", "09:40");
+        ReflectionTestUtils.setField(first.getPlace(), "openingHours", "일요일: 10:30 ~ 18:00");
+        Place otherLodging = Place.builder().id(1000L).name("두 번째 숙소").category("Travel and Transportation > Lodging")
+                .placeRole("LODGING").region("제주").country("Korea").latitude(BigDecimal.valueOf(33.47))
+                .longitude(BigDecimal.valueOf(126.51)).build();
+        previousNight.addAlternative(com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption.builder()
+                .id(6L).place(otherLodging).optionOrder(1).build());
+
+        var result = byId(itineraryService.selectAlternative(ITINERARY_ID, 12L, 6L, USER_ID));
+
+        assertThat(result.get(20L).startTime()).isEqualTo("10:30");
+        assertThat(result.get(20L).transportationRoute()).isNotNull();
+        assertThat(result.get(20L).transportationRoute().departAt()).startsWith("2026-08-02T08:50");
     }
 
     @Test
@@ -509,23 +826,18 @@ class ItineraryServiceTest {
     // ── 확정·공유 ──
 
     @Test
-    @DisplayName("확정된 일정은 재정렬·삭제·대안 선택을 막고 제목·태그 수정은 허용한다")
-    void finalizedItineraryLocksSteps() {
+    @DisplayName("소유자가 확정 후 장소와 제목을 바꾸어도 확정 상태를 유지한다")
+    void ownerCanEditFinalizedItinerary() {
         mockFind();
         itinerary.complete();
 
-        assertThatThrownBy(() -> itineraryService.reorderSteps(ITINERARY_ID, USER_ID, 1, List.of(12L, 10L, 11L)))
-                .isInstanceOf(BusinessException.class)
-                .extracting("errorCode").isEqualTo(ErrorCode.ITINERARY_FINALIZED);
-        assertThatThrownBy(() -> itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L))
-                .isInstanceOf(BusinessException.class)
-                .extracting("errorCode").isEqualTo(ErrorCode.ITINERARY_FINALIZED);
-        assertThatThrownBy(() -> itineraryService.selectAlternative(ITINERARY_ID, 11L, 1L, USER_ID))
-                .isInstanceOf(BusinessException.class)
-                .extracting("errorCode").isEqualTo(ErrorCode.ITINERARY_FINALIZED);
+        ItineraryResponse reordered = itineraryService.reorderSteps(ITINERARY_ID, USER_ID, 1, List.of(12L, 10L, 11L));
+        assertThat(reordered.status()).isEqualTo("FINALIZED");
+        ItineraryResponse deleted = itineraryService.deleteStep(ITINERARY_ID, USER_ID, 11L);
+        assertThat(deleted.steps()).extracting(ItineraryStepResponse::id).doesNotContain(11L);
 
         ItineraryResponse res = itineraryService.updateItinerary(ITINERARY_ID, USER_ID,
-                new com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryUpdateRequest("새 제목", List.of("태그")));
+                new com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryUpdateRequest("새 제목", List.of("태그"), null));
         assertThat(res.title()).isEqualTo("새 제목");
     }
 
@@ -664,7 +976,7 @@ class ItineraryServiceTest {
                 .id(5L).place(other).optionOrder(1).estimatedCost(BigDecimal.valueOf(7000)).build());
         when(qualityGate.previewSwap(eq(itinerary), eq(stepById(11L)), eq(other), any(), eq(stepById(12L)), any()))
                 .thenReturn(new com.shg.trip.shgtrip.domain.planning.service.QualityGate.SwapPreview(
-                        List.of("1일차에 점심 식사가 없어요.")));
+                        List.of("1일차에 점심 식사가 없어요."), List.of()));
 
         AlternativePreviewResponse preview = itineraryService.previewAlternative(ITINERARY_ID, 11L, 5L, USER_ID);
         itineraryService.selectAlternative(ITINERARY_ID, 11L, 5L, USER_ID);
@@ -704,8 +1016,8 @@ class ItineraryServiceTest {
     }
 
     @Test
-    @DisplayName("다른 날 일정에 이미 있는 장소로 바꾸려 하면 그날을 알려 주고, 확정한 일정은 미리보기를 막는다")
-    void previewWarnsDuplicateAndRespectsFinalize() {
+    @DisplayName("확정 전후 모두 대안 미리보기에 중복 방문 날짜를 표시한다")
+    void previewWarnsDuplicateAfterFinalize() {
         mockFind();
         stepById(11L).addAlternative(com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption.builder()
                 .id(6L).place(stepById(30L).getPlace()).optionOrder(1).build());
@@ -713,8 +1025,7 @@ class ItineraryServiceTest {
         assertThat(itineraryService.previewAlternative(ITINERARY_ID, 11L, 6L, USER_ID).alreadyOnDay()).isEqualTo(3);
 
         itineraryService.finalizeItinerary(ITINERARY_ID, USER_ID);
-        assertThatThrownBy(() -> itineraryService.previewAlternative(ITINERARY_ID, 11L, 6L, USER_ID))
-                .isInstanceOf(BusinessException.class);
+        assertThat(itineraryService.previewAlternative(ITINERARY_ID, 11L, 6L, USER_ID).alreadyOnDay()).isEqualTo(3);
     }
 
     @Test

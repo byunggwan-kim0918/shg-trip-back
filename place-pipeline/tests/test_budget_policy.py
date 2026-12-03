@@ -89,3 +89,35 @@ def test_small_destination_gets_floor_and_rows_outside_destinations_are_dropped(
     assert {"town_meal", "town_sight"} <= kept
     assert "nowhere" not in kept
     assert len(kept) == 6
+
+
+def test_gateway_adds_only_nearby_lodging_outside_city_with_per_gateway_cap():
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE rows AS SELECT * FROM (VALUES
+        ('src','city',35.0,136.0), ('src','hotel1',35.1,136.0), ('src','hotel2',35.11,136.0),
+        ('src','food',35.1,136.0), ('src','far',36.0,136.0),
+        ('src','train',35.13,136.0), ('src','parking',35.11,136.0)
+    ) t(source,source_id,lat,lon)""")
+    con.execute("""CREATE TABLE vals AS SELECT source,source_id,source_id='hotel1' AS famous,
+        1 AS value, CASE WHEN source_id='food' THEN 'meal' WHEN source_id IN ('train','parking') THEN 'transit'
+                         ELSE 'lodging' END AS kind_class,
+        CASE WHEN source_id='train' THEN 'Travel and Transportation > Transport Hub > Rail Station'
+             WHEN source_id='parking' THEN 'Travel and Transportation > Parking' ELSE '' END AS kind FROM rows""")
+    con.execute("CREATE TABLE regular AS SELECT 'src' AS source,'city' AS source_id,'City' AS region")
+    con.execute("CREATE TABLE gateways AS SELECT 'Airport' AS name,35.10 AS lat,136.0 AS lon,9 AS km")
+    result = budget_policy.add_gateway_lodging(con, "regular", "rows", "vals", "gateways", 1)
+    assert con.execute(f"SELECT source_id,region FROM {result} ORDER BY source_id").fetchall() == [
+        ("city", "City"), ("hotel1", "gateway:Airport")]
+    result = budget_policy.add_gateway_lodging(con, "regular", "rows", "vals", "gateways", 1, max_transit=1)
+    assert con.execute(f"SELECT source_id,region FROM {result} ORDER BY source_id").fetchall() == [
+        ("city", "City"), ("hotel1", "gateway:Airport"), ("train", "gateway:Airport")]
+
+
+def test_region_radius_matches_across_international_date_line():
+    con = duckdb.connect(config={"threads": "1"})
+    con.execute("""CREATE TABLE venues AS SELECT * FROM (VALUES
+        ('src','near',-16.0,-179.99), ('src','outside',-16.0,-179.8)
+    ) t(source,source_id,lat,lon)""")
+    con.execute("CREATE TABLE hubs AS SELECT 'Hub' AS name,-16.0 AS lat,179.99 AS lon,9 AS km")
+    result = budget_policy.assign_destinations(con, "venues", "hubs", temp=True)
+    assert con.execute(f"SELECT source_id,region FROM {result}").fetchall() == [("near", "Hub")]

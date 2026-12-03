@@ -2,10 +2,14 @@ package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
+import com.shg.trip.shgtrip.domain.place.name.LocalNameCheck;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
 import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
+import com.shg.trip.shgtrip.domain.planning.dto.AlternativeData;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftEdit;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.TripCities;
@@ -15,6 +19,8 @@ import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput.CompanionType;
 import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants.SearchRole;
+import com.shg.trip.shgtrip.domain.routing.TravelMode;
+import com.shg.trip.shgtrip.global.util.GeoUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -22,6 +28,7 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -35,6 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.TreeMap;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -53,12 +61,17 @@ public class DraftItineraryPlanner {
 
     /** 이름 없는 끼니·카페를 찾는 반경. 도보는 걸어갈 만한 거리, 차는 한 동네를 넘는 거리. */
     private static final double WALK_SEARCH_KM = 1.5;
+    /** 식사 가능 시간이 확인된 저녁 대안을 우선할 범위. 직전 방문에서 짧게 걸을 수 있어야 한다. */
+    private static final double NEARBY_DINNER_KM = 0.4;
     private static final double TRANSIT_SEARCH_KM = 3.0;
     private static final double CAR_SEARCH_KM = 4.0;
     private static final double LODGING_SEARCH_KM = 6.0;
+    private static final double LODGING_ALTERNATIVE_KM = 3.0;
     private static final int LODGING_LIMIT = 20;
     /** 도시 하나를 덮는 반경. 동선 가까운 숙소를 모두 놓쳤을 때 마지막으로 찾는 범위다. */
     private static final double CITY_WIDE_LODGING_KM = 30.0;
+    /** 숙소 자리 조건을 넓혀 찾는 끝. 공항에서 가까운 도시(신치토세→삿포로) 거리다. */
+    private static final double NEED_WIDEN_KM = 60.0;
     private static final int SEARCH_LIMIT = 40;
     private static final LocalTime DEFAULT_START = LocalTime.of(9, 30);
     private static final LocalTime SLOW_START = LocalTime.of(10, 0);
@@ -67,6 +80,8 @@ public class DraftItineraryPlanner {
     /** 출발 시각을 모르는 마지막 날의 끝. 사람이 짠 일정은 이른 오후에 출발지 근처에서 끝난다. */
     static final LocalTime LAST_DAY_END = LocalTime.of(17, 0);
     private static final int ARRIVAL_LEAD = 30;
+    private static final double GATEWAY_LODGING_RADIUS_KM = 30;
+    static final String ARRIVAL_STAY_NOTICE = "1일차 밤은 공항 쪽에서 쉬고 다음 날 여행지로 이동해요.";
     /** 점심을 넣을 수 있는 가장 늦은 하루 시작. */
     private static final int LUNCH_LATEST = 13 * 60 + 30;
     /** 음식 이름이 든 식당은 근처 반경의 이 배수까지 찾는다. 요청한 음식이 동선에서 조금 먼 것은 감수한다. */
@@ -77,11 +92,22 @@ public class DraftItineraryPlanner {
     private static final double WANTED_DISH_KM = 15.0;
     /** 숙소를 옮기는 거리. 하루만 옮기면 짐을 들고 오가는 비용이 이동 절약보다 커서 두 밤 이상 묵을 곳만 옮긴다. */
     private static final double LODGING_SPLIT_KM = 10;
+    /** 여행 예산 중 숙소에 쓰는 몫. 국내외 자유여행 지출에서 숙박이 차지하는 대략의 비중이다. */
+    private static final double LODGING_BUDGET_SHARE = 0.5;
+    /** 한 밤 예산을 이만큼 넘을 때마다 숙소를 1km 먼 것처럼 본다. */
+    private static final long WON_PER_LODGING_KM = 10_000;
+    /** 점심·저녁 가운데 시각. 이 앞뒤 30분에 여는 식당이라야 그 끼니에 들를 수 있다. */
+    private static final int LUNCH_MIDDLE = 12 * 60 + 30;
+    private static final int DINNER_MIDDLE = 19 * 60;
+    private static final int MEAL_HALF_HOUR = 30;
     private static final double CAR_LODGING_SPLIT_KM = 25;
     private static final int MIN_NIGHTS_TO_MOVE = 2;
     /** 일반 여행자가 묵기 어렵거나 동선에서 외진 숙소. */
     private static final java.util.regex.Pattern REMOTE_LODGING = java.util.regex.Pattern.compile(
             "골프텔|골프장|컨트리클럽|CC|연수원|수련원|기숙사|교육원");
+    private static final java.util.regex.Pattern TRAIL_SHELTER = java.util.regex.Pattern.compile(
+            "小屋$|대피소$|산악대피소|mountain hut|wilderness hut|alpine shelter",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
     /** 숙소 분류로 적재된 구역 이름("보문관광단지"). 예약할 수 있는 숙소가 아니다. */
     private static final java.util.regex.Pattern LODGING_DISTRICT = java.util.regex.Pattern.compile(
             "관광단지$|관광특구$|단지$|휴양지$|지구$");
@@ -90,12 +116,10 @@ public class DraftItineraryPlanner {
     /** 어두우면 볼 것이 없는 자연 야외. 케이블카·전망대·다리처럼 밤에 가는 명소는 넣지 않는다. */
     private static final java.util.regex.Pattern NATURE_OUTDOOR = java.util.regex.Pattern.compile(
             "Beach|Park|Mountain|Trail|Island|Waterfall|Garden|Forest|Volcano|Nature Preserve");
-    /** 저녁을 겸하는 밤 일정. */
-    private static final java.util.regex.Pattern FOOD_NIGHT = java.util.regex.Pattern.compile("야시장|포차");
 
     /** 식당으로 적재됐지만 한 끼가 아닌 간식·포장 가게. 요청한 음식이 아니면 끼니 칸에 두지 않는다. */
     private static final java.util.regex.Pattern SNACK_SHOP = java.util.regex.Pattern.compile(
-            "꽈배기|떡집|모찌|닭강정|도넛|도나스|호떡|십원빵|고로케|핫도그|마카롱|와플|붕어빵|젤라또|만쥬|어묵");
+            "꽈배기|떡집|모찌|닭강정|도넛|도나스|호떡|십원빵|고로케|핫도그|마카롱|와플|붕어빵|젤라또|만쥬|어묵|製菓|和菓子|洋菓子");
 
     /** 현지 식당·카페를 찾는 요청에서 전국 체인은 뒤로 미룬다. */
     private static final java.util.regex.Pattern CHAIN = java.util.regex.Pattern.compile(
@@ -128,7 +152,17 @@ public class DraftItineraryPlanner {
                           PlaceCandidate departureHub, List<String> mustDo, List<UserWant> userWants,
                           Map<String, PlaceCandidate> pinned, PlaceCandidate bookedLodging, TripExclusions exclusions,
                           Map<Integer, LodgingNeed> lodgingNeeds, Set<Integer> eveningTransfers,
-                          List<String> avoidPlaceNames, Layout layout) {
+                          List<String> avoidPlaceNames, Layout layout, List<Reservation> reservations, TripConditions conditions,
+                          List<String> explicitWishLists) {
+
+        public Request(VectorEnrichedInput input, DraftPlan draft, List<Destination> cities,
+                       LocalTime arrival, LocalTime departure, PlaceCandidate arrivalHub, PlaceCandidate departureHub,
+                       List<String> mustDo, List<UserWant> userWants, Map<String, PlaceCandidate> pinned,
+                       PlaceCandidate bookedLodging, TripExclusions exclusions, Map<Integer, LodgingNeed> lodgingNeeds,
+                       Set<Integer> eveningTransfers, List<String> avoidPlaceNames, Layout layout, List<Reservation> reservations) {
+            this(input, draft, cities, arrival, departure, arrivalHub, departureHub, mustDo, userWants, pinned,
+                    bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames, layout, reservations, null, List.of());
+        }
 
         public Request(VectorEnrichedInput input, DraftPlan draft, List<Destination> cities, LocalTime arrival,
                        LocalTime departure, PlaceCandidate arrivalHub, PlaceCandidate departureHub, List<String> mustDo,
@@ -139,7 +173,18 @@ public class DraftItineraryPlanner {
                     bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames, Layout.NONE);
         }
 
+        public Request(VectorEnrichedInput input, DraftPlan draft, List<Destination> cities, LocalTime arrival,
+                       LocalTime departure, PlaceCandidate arrivalHub, PlaceCandidate departureHub, List<String> mustDo,
+                       List<UserWant> userWants, Map<String, PlaceCandidate> pinned, PlaceCandidate bookedLodging,
+                       TripExclusions exclusions, Map<Integer, LodgingNeed> lodgingNeeds, Set<Integer> eveningTransfers,
+                       List<String> avoidPlaceNames, Layout layout) {
+            this(input, draft, cities, arrival, departure, arrivalHub, departureHub, mustDo, userWants, pinned,
+                    bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames, layout, List.of());
+        }
+
         public Request {
+            explicitWishLists = List.copyOf(explicitWishLists);
+            reservations = reservations == null ? List.of() : List.copyOf(reservations);
             layout = layout == null ? Layout.NONE : layout;
             if (cities == null || cities.isEmpty()) throw new IllegalArgumentException("여행 도시가 없다");
             cities = List.copyOf(cities);
@@ -152,16 +197,22 @@ public class DraftItineraryPlanner {
             avoidPlaceNames = avoidPlaceNames == null ? List.of() : List.copyOf(avoidPlaceNames);
         }
 
+        public Request withInput(VectorEnrichedInput newInput) {
+            return new Request(newInput, draft, cities, arrival, departure, arrivalHub, departureHub, mustDo,
+                    userWants, pinned, bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames,
+                    layout, reservations, conditions, explicitWishLists);
+        }
+
         public Request withDraft(DraftPlan newDraft) {
             return new Request(input, newDraft, cities, arrival, departure, arrivalHub, departureHub, mustDo,
                     userWants, pinned, bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames,
-                    layout);
+                    layout, reservations, conditions, explicitWishLists);
         }
 
         public Request with(DraftPlan newDraft, Map<String, PlaceCandidate> newPinned,
-                            Map<Integer, LodgingNeed> needs, Set<Integer> transfers) {
+                            Map<Integer, LodgingNeed> needs, Set<Integer> transfers, TripConditions conditions) {
             return new Request(input, newDraft, cities, arrival, departure, arrivalHub, departureHub, mustDo,
-                    userWants, newPinned, bookedLodging, exclusions, needs, transfers, avoidPlaceNames, layout);
+                    userWants, newPinned, bookedLodging, exclusions, needs, transfers, avoidPlaceNames, layout, reservations, conditions, explicitWishLists);
         }
 
         /** 도시 한국어 이름. 초안 이름 앞의 도시명을 떼는 데 쓴다. */
@@ -177,6 +228,8 @@ public class DraftItineraryPlanner {
             return cities.get(0).country();
         }
     }
+
+    record Reservation(VisitReservation spec, PlaceCandidate place) {}
 
     /**
      * 요청 구조화 필드(꼭 할 경험·고른 장소)의 요구.
@@ -286,7 +339,10 @@ public class DraftItineraryPlanner {
     }
 
     /** 요청 장소를 마지막으로 시도한 날과 그날 넣지 못한 이유. */
-    public record Omission(int day, PlaceCandidate place, String reason, MissCause cause) {
+    public record Omission(int day, PlaceCandidate place, String reason, MissCause cause, DayBuilder.Stop stop) {
+        public Omission(int day, PlaceCandidate place, String reason, MissCause cause) {
+            this(day, place, reason, cause, null);
+        }
     }
 
     /** 요청 장소를 넣지 못한 까닭의 갈래. 여행자에게 알릴 말과 평가가 이 갈래로 나눈다. */
@@ -320,10 +376,10 @@ public class DraftItineraryPlanner {
         for (LocalDate d = input.startDate(); !d.isAfter(input.endDate()); d = d.plusDays(1)) {
             if (!d.equals(input.startDate())) sb.append(" / ");
             String holiday = TripCalendar.holidayName(req.country(), d);
-            int sunset = SolarClock.sunset(d, center[0], center[1], req.country());
+            Integer sunset = SolarClock.sunset(d, center[0], center[1], req.country());
             sb.append(d).append('(').append(WEEKDAYS[d.getDayOfWeek().getValue() - 1])
                     .append(holiday == null ? "" : ", " + holiday).append(") 일몰 ")
-                    .append(ScheduleTimes.formatMinutes(sunset));
+                    .append(sunset == null ? "미확인" : ScheduleTimes.formatMinutes(sunset));
         }
         sb.append('\n');
         CompanionType companion = input.companionType() == null ? CompanionType.UNKNOWN : input.companionType();
@@ -348,6 +404,13 @@ public class DraftItineraryPlanner {
             // 이름 하나가 줄을 바꿔 다른 프롬프트 항목처럼 보이지 않게 한다.
             sb.append("가지 않을 곳: ").append(String.join(", ", req.avoidPlaceNames().stream()
                     .map(n -> n.replaceAll("\\s+", " ").strip()).toList())).append('\n');
+        }
+        for (Reservation reserved : req.reservations()) {
+            VisitReservation spec = reserved.spec();
+            sb.append("시간이 정해진 방문: ").append(spec.name().replaceAll("\\s+", " ").strip())
+                    .append(" / ").append(spec.displayTime());
+            if (spec.durationMinutes() != null) sb.append(" / ").append(spec.durationMinutes()).append("분");
+            sb.append('\n');
         }
         for (String m : req.mustDo()) sb.append("꼭 할 것: ").append(m).append('\n');
         return sb.toString();
@@ -424,13 +487,15 @@ public class DraftItineraryPlanner {
 
     public Result plan(Request req) {
         Registry registry = new Registry(factsReader, req.cityNames(), vectorSearch.nearSearch(req.input()),
-                req.cities());
+                req.cities(), req.conditions());
         List<String> notes = new ArrayList<>();
         Map<Long, String> reasons = new HashMap<>();
         VectorEnrichedInput input = req.input();
         TripExclusions exclusions = req.exclusions();
         List<DraftPlan.Day> days = req.draft().days() == null ? List.of() : req.draft().days();
         Map<String, DraftPlan.Want> wants = wantsById(req.draft());
+        Set<String> morningVisits = req.conditions() == null ? Set.of() : req.conditions().wants().stream()
+                .filter(w -> "morning".equals(w.timing())).map(TripConditions.Want::text).collect(Collectors.toSet());
         int dayCount = (int) (input.endDate().toEpochDay() - input.startDate().toEpochDay()) + 1;
         boolean slow = slowCompanion(input.companionType());
         String pace = input.pace() == null ? "normal" : input.pace();
@@ -449,12 +514,12 @@ public class DraftItineraryPlanner {
         for (int d = 1; d <= dayCount; d++) {
             usedEateries.on(d, input.startDate().plusDays(d - 1));
             DraftPlan.Day day = dayOf(days, d);
-            List<DraftPlan.Item> items = day == null || day.items() == null ? List.of()
-                    : day.items().stream().map(i -> mealSlot(timed(i, wants.get(i.want())))).toList();
+            List<DraftPlan.Item> items = mealSlots(day, wants);
             List<DraftPlan.Item> spareItems = day == null || day.spares() == null ? List.of() : day.spares();
             // 같은 이름 장소가 여럿(성심당 본점·지점)이면 그날 권역에 가까운 곳을 고른다.
             Map<DraftPlan.Item, PlaceCandidate> named = resolveNamed(items, wants, input, req, areaAnchor(day, req),
                     registry, notes, d);
+            usedEateries.setVisits(d, named.values());
             double[] anchor = centroid(named.values().stream()
                     .filter(c -> CandidatePolicy.roleOf(c) != CandidatePolicy.Role.MEAL).toList());
             if (anchor == null) anchor = centroid(named.values());
@@ -469,27 +534,55 @@ public class DraftItineraryPlanner {
                 boolean asked = want != null || requested(req, item.name(), null);
                 PlaceCandidate place = named.get(item);
                 List<PlaceCandidate> alternatives = List.of();
+                PlaceCandidate plain = null;
                 if (isEatery(item) || isFoodWant(want)) {
                     String excluded = place == null ? null : exclusions.violatedBy(place);
                     if (excluded != null) {
                         notes.add(d + "일차 뺌: " + place.name() + "(" + excluded + ")");
                         place = null;
                     }
+                    // 같은 장소 요청에 관람과 한 끼가 함께 연결돼도 시설 본체를 식당으로 쓰지 않는다.
+                    if ("meal".equals(item.kind()) && place != null && !place.mealEligible()
+                            && CandidatePolicy.roleOf(place) != CandidatePolicy.Role.CAFE) {
+                        PlaceCandidate venue = place;
+                        boolean visitingVenue = named.entrySet().stream().anyMatch(e -> !isEatery(e.getKey())
+                                && Objects.equals(e.getValue().placeId(), venue.placeId()));
+                        List<PlaceCandidate> inside = insideMeals(venue, visitingVenue, item, req, usedEateries, registry);
+                        if (inside.isEmpty()) {
+                            notes.add(INSIDE_MEAL_NOTICE + d + "일차 " + venue.displayName()
+                                    + " 안에서 이 끼니에 이용할 식당을 찾지 못했어요. 시설 안의 식사 가능 시간이나 인근 식당을 확인해 주세요.");
+                            place = null;
+                        } else {
+                            place = inside.getFirst();
+                            alternatives = inside.subList(1, inside.size());
+                        }
+                    }
                     if (place == null) {
-                        double[] near = mealNear(cities, areaPoint(item.area(), req),
-                                last != null ? coordsOf(last) : anchor);
+                        double[] previous = last != null ? coordsOf(last) : anchor;
+                        double[] near = mealNear(cities, areaPoint(item.area(), req, previous), previous);
                         Dish dish = dishOf(item, want, req);
                         String kind = isFoodWant(want) ? "meal" : item.kind();
-                        List<PlaceCandidate> picks = pickEatery(kind, dish, input, req, near, exclusions,
-                                usedEateries, registry);
+                        List<PlaceCandidate> picks = pickEatery(kind, item.slot(), dish, input, req, near,
+                                exclusions, usedEateries, registry);
+                        if (canFillAsRegularMeal(item, want, picks, stops)) {
+                            // 다른 끼니에서 이미 먹는 음식이다. 간식집을 더 들르지 않고 withMeals가 동선에 맞는 정규 식당을 고른다.
+                            continue;
+                        }
                         if (picks.isEmpty() && dish.required()) {
                             notes.add(d + "일차 요청 음식 '" + dish.text() + "'을(를) 내는 식당을 찾지 못함");
                             asked = false;
-                            picks = pickEatery(kind, Dish.NONE, input, req, near, exclusions, usedEateries, registry);
+                            picks = pickEatery(kind, item.slot(), Dish.NONE, input, req, near, exclusions,
+                                    usedEateries, registry);
                         }
                         if (!picks.isEmpty()) {
                             place = picks.get(0);
                             alternatives = picks.subList(1, picks.size());
+                        }
+                        // 요청 음식 식당은 드물어 그 끼니 시각에 모두 닫혀 있을 수 있다. 그러면 요청은 못 지켜도 끼니는 남긴다.
+                        if (asked && dish.required() && !picks.isEmpty()) {
+                            List<PlaceCandidate> found = picks;
+                            plain = pickEatery(kind, item.slot(), Dish.NONE, input, req, near, exclusions, usedEateries,
+                                    registry).stream().filter(c -> !found.contains(c)).findFirst().orElse(null);
                         }
                     }
                     if (place == null) {
@@ -499,7 +592,11 @@ public class DraftItineraryPlanner {
                     usedEateries.add(place);
                 } else {
                     if (place == null) place = resolveOne(item, input, req, anchor, registry, notes, d);
-                    asked = asked || place != null && requested(req, null, place.displayName());
+                    boolean transit = CandidatePolicy.roleOf(place) == CandidatePolicy.Role.TRANSIT;
+                    boolean stationVisit = transit && requestedTransitVisit(req, item, place);
+                    if (transit && !stationVisit
+                            || place == null && !asked && DraftPlaceResolver.hubName(item.name(), item.kind())) continue;
+                    asked = stationVisit || asked || place != null && requested(req, null, place.displayName());
                     String why = place == null ? "장소를 찾지 못함"
                             : whyNotSight(place, asked, exclusions, registry, tripSights);
                     if (asked && Registry.ALREADY_VISITED.equals(why)) {
@@ -521,8 +618,18 @@ public class DraftItineraryPlanner {
                     tripSights.add(registry.canonical(place));
                 }
                 if (item.reason() != null && place.placeId() != null) reasons.putIfAbsent(place.placeId(), item.reason());
-                DayBuilder.Stop stop = new DayBuilder.Stop(place, kindOf(item, place), slotOf(item, place),
-                        alternatives, asked);
+                String kind = kindOf(item, place);
+                String slot = slotOf(item, place);
+                if (want != null && "morning".equals(want.time()) && morningVisits.contains(want.text()) && !isEatery(item)) {
+                    place = place.withIntentTime("morning");
+                }
+                if ("cafe".equals(kind) && "evening".equals(slot) && isFoodWant(want)
+                        && TripSkeletonPlanner.timing(want.time()) == null && DayBuilder.closedInEvening(place)) {
+                    // 초안이 배정한 저녁은 사용자 조건이 아니다. 닫기 전에 가되 원래 점심·저녁은 건드리지 않는다.
+                    slot = "afternoon";
+                }
+                DayBuilder.Stop stop = new DayBuilder.Stop(place, kind, slot,
+                        alternatives, asked, plain);
                 stops.add(stop);
                 if (!isEatery(item) && !isFoodWant(want)) {
                     sightHolders.merge(registry.canonical(place), stop,
@@ -572,14 +679,21 @@ public class DraftItineraryPlanner {
                 ? registry.add(req.departureHub())
                 : req.departure() == null || drivesHome ? null
                 : hubOf(cityByDay.get(dayCount - 1), input, registry);
+        AirportCarReturn carReturn = TripHubs.isAirport(departureHubOf) && "car".equals(input.transportPref())
+                ? AirportCarReturn.fromBooking(input.description(), input.endDate()) : null;
+        if (carReturn != null) notes.add(carReturn.notice());
         registry.useHubs(arrivalHubOf, departureHubOf);
         Map<Integer, LodgingNeed> needs = withinPlannedCities(req.lodgingNeeds(), req.layout().nights(), notes);
+        registry.useLodgingBudget(input, stopsByDay);
         Map<Integer, PlaceCandidate> lodgingByNight = chooseLodging(dayCount, stopsByDay, anchors, cityByDay,
                 transfers, input, registry, needs, req.layout().nights(), exclusions, notes);
         keepPlannedNights(lodgingByNight, req, needs, registry, notes);
         keepBookedLodging(lodgingByNight, req, cityByDay, transfers, registry);
         moveOffShortDepartureDay(stopsByDay, cityByDay, lodgingByNight.get(dayCount - 1), departureHubOf, drivesHome,
                 req, input, notes);
+        TransportLeg gatewayMorningLeg = stayNearLateArrival(req, arrivalHubOf, lodgingByNight, registry, routes, notes);
+        Map<Integer, VisitReservation> checkIns = applyReservations(req, registry, stopsByDay, sparesByDay,
+                lodgingByNight, dayCount);
         // 출발일은 출발지 근처에서 마친다. 그날 권역 예비 장소만 두면 출발 허브에서 먼 곳으로 오전을 채운다. 전날 밤을
         // 허브 가까이 묵으면 그날 권역이 멀어 숙소 근처 명소가 아니면 오전에 들를 곳이 없다.
         if (departureHubOf != null && coordsOf(departureHubOf) != null) {
@@ -610,8 +724,8 @@ public class DraftItineraryPlanner {
             boolean last = d == dayCount;
             String dayMode = cityMode(req, cityByDay.get(d - 1));
             double[] anchor = anchors.get(d - 1);
-            int sunset = SolarClock.sunset(date, anchor[0], anchor[1], req.country());
-            int sunrise = SolarClock.sunrise(date, anchor[0], anchor[1], req.country());
+            Integer sunset = SolarClock.sunset(date, anchor[0], anchor[1], req.country());
+            Integer sunrise = SolarClock.sunrise(date, anchor[0], anchor[1], req.country());
             List<DayBuilder.Stop> stops = stopsByDay.get(d - 1);
             int start = minutes(slow ? SLOW_START : DEFAULT_START);
             PlaceCandidate arrivalHub = null;
@@ -620,8 +734,9 @@ public class DraftItineraryPlanner {
                 arrivalHub = arrivalHubOf;
                 if (arrivalHub == null) start += ARRIVAL_LEAD;
             }
-            TransportLeg transfer = null;
-            if (!first && cityByDay.get(d - 1) != cityByDay.get(d - 2) && !transfers.contains(d - 1)) {
+            TransportLeg transfer = d == 2 ? gatewayMorningLeg : null;
+            if (transfer == null && !first && cityByDay.get(d - 1) != cityByDay.get(d - 2)
+                    && !transfers.contains(d - 1)) {
                 transfer = intercity(cityByDay.get(d - 2), cityByDay.get(d - 1), input);
                 if (transfer != null) {
                     notes.add(d + "일차 도시 이동: " + cityByDay.get(d - 2).nameKo() + " → "
@@ -637,7 +752,7 @@ public class DraftItineraryPlanner {
                 }
             }
             boolean sunriseDay = stops.stream().anyMatch(DayBuilder.Stop::sunrise);
-            if (sunriseDay && !(first && req.arrival() != null)) start = sunrise - DayBuilder.SUNRISE_LEAD - 30;
+            if (sunriseDay && sunrise != null && !(first && req.arrival() != null)) start = sunrise - DayBuilder.SUNRISE_LEAD - 30;
             int lodgingBy = minutes(slow ? SLOW_LODGING_BY : LODGING_BY);
             int end = lodgingBy - 30;
             if (lastLeg != null) {
@@ -651,6 +766,7 @@ public class DraftItineraryPlanner {
                 if (req.departure() != null) {
                     hubDeadline = TripHubs.departureDeadline(req.departure(), departureHubOf, drivesHome,
                             req.country());
+                    if (carReturn != null) hubDeadline = carReturn.approachDeadline(hubDeadline);
                     PlaceCandidate lastNight = first ? null : lodgingByNight.get(d - 1);
                     TransportLeg toHub = drivesHome ? null : hubLeg(req, lastNight, departureHubOf,
                             cityByDay.get(d - 1), slow);
@@ -669,7 +785,7 @@ public class DraftItineraryPlanner {
                 }
             }
             usedEateries.on(d, input.startDate().plusDays(d - 1));
-            // 야시장·포차를 저녁으로 세어 끼니를 넣지 않은 뒤 지을 때 앞날과 겹쳐 빠지면 저녁이 없어진다.
+            // 이전 날짜와 겹쳐 빠질 방문은 끼니 위치를 고르기 전에 거른다.
             List<DayBuilder.Stop> fresh = new ArrayList<>();
             for (DayBuilder.Stop x : stops) {
                 if (!x.meal() && !x.protect() && DayBuilder.sameSpotAsAny(x.place(), earlier)) {
@@ -696,15 +812,20 @@ public class DraftItineraryPlanner {
                     }
                 }
             }
-            stops = withMeals(stops, start, end, input, req, anchor, farLodging ? lodging : null, exclusions,
-                    usedEateries, registry);
+            stops = withMeals(stops, start, end, input, req, anchor,
+                    farLodging || prefersShortWalks(req) ? lodging : null, exclusions, usedEateries, registry);
+            boolean shortReturnDay = last && carReturn != null && carReturn.tooShortForExtraVisits(start, end,
+                    stops.stream().filter(DayBuilder.Stop::meal).mapToInt(s -> DayBuilder.minutesOf(s, stayFactor)).sum());
             PlaceCandidate startAt = first ? null : lodgingByNight.get(d - 1);
             DayBuilder.Frame planned = new DayBuilder.Frame(d, date, start, end, lodgingBy, sunset, sunrise, startAt,
                     arrivalHub, endAt, endIsHub, last, transfer, slow, dayMode,
-                    sparesNotVisited(sparesByDay.get(d - 1), earlier, registry),
+                    shortReturnDay ? List.of() : sparesNotVisited(sparesByDay.get(d - 1), earlier, registry),
                     List.copyOf(earlier), maxSights, stayFactor, lastLeg, req.country(), hubDeadline, req.layout());
+            VisitReservation checkIn = checkIns.get(d);
+            if (checkIn != null && checkIn.earliestStart().getHour() >= 18) planned = planned.withCheckIn(checkIn);
+            planned = routes.withHubLegs(planned, stops);
             DayBuilder.Built built = DayBuilder.build(planned, stops);
-            if (onlyEateries(stops) && onlyEateries(built.stops())) {
+            if (!shortReturnDay && onlyEateries(stops) && onlyEateries(built.stops())) {
                 List<DayBuilder.Stop> wider = new ArrayList<>(planned.spares());
                 knownSightsNear(req, anchor, registry, exclusions, date, req.country(), MIN_THIN_DAY_FILL_VALUE,
                         fillDirection(input, stops)).stream()
@@ -717,15 +838,46 @@ public class DraftItineraryPlanner {
                     built = retry;
                 }
             }
-            TripRoutes.Day routed = routes.route(planned, built);
+            built = DayBuilder.recoverMealSlots(planned, stops, built);
+            built = recoverDepartureLunch(planned, stops, built, req, usedEateries, registry);
+            DayBuilder.Frame regularFrame = planned;
+            DayBuilder.Built regularDay = built;
+            boolean needsGatewayRoute = d == 2 && gatewayMorningLeg != null;
+            TripRoutes.Day early = null;
+            if (!steps.isEmpty()) {
+                early = needsGatewayRoute
+                        ? earlierGatewayDay(planned, built, stops, steps.getLast(), input, routes)
+                        : earlierDriveForLunch(planned, built, stops, steps.getLast(), input);
+            }
+            if (early != null) {
+                planned = early.frame();
+                built = early.built();
+            }
+            TripRoutes.Day routed = routes.route(planned, built, stops);
+            if (early != null && (!keepsProtectedStopsAndMeals(built, routed.built())
+                    || (needsGatewayRoute && !verifiedFirstHop(routed.built(), planned.date()))
+                    || (!needsGatewayRoute && !reachesHub(routed.frame(), routed.built())))) {
+                routed = routes.route(regularFrame, regularDay, stops);
+            } else if (early != null) {
+                notes.add(d + "일차 " + (needsGatewayRoute ? "아침 방문을" : "점심과 귀환 여유를")
+                        + " 위해 숙소 출발을 " + ScheduleTimes.formatMinutes(planned.startMin()) + "으로 앞당겼어요.");
+            }
             built = routed.built();
             DayBuilder.Frame frame = routed.frame();
             built.dropped().forEach(x -> notes.add(frame.dayNumber() + "일차 뺌: " + x));
+            Set<Long> recordedMeals = built.stops().stream().filter(DayBuilder.Stop::meal)
+                    .map(stop -> stop.place().placeId()).collect(Collectors.toSet());
+            for (DayBuilder.Drop dropped : built.drops()) {
+                DayBuilder.Stop stop = dropped.stop();
+                if (stop.meal() && stop.protect() && recordedMeals.add(stop.place().placeId())) {
+                    omissions.add(new Omission(d, stop.place(), dropped.reason(), dropped.cause(), stop));
+                }
+            }
             for (DayBuilder.Drop miss : built.missed()) {
-                Integer to = miss.cause() == MissCause.ROUTE ? null
+                Integer to = miss.stop().reservation() != null || miss.cause() == MissCause.ROUTE ? null
                         : laterDayFor(miss.stop().place(), d, cityByDay, req, dayCount);
                 if (to == null) {
-                    omissions.add(new Omission(d, miss.stop().place(), miss.reason(), miss.cause()));
+                    omissions.add(new Omission(d, miss.stop().place(), miss.reason(), miss.cause(), miss.stop()));
                     continue;
                 }
                 stopsByDay.get(to - 1).add(miss.stop());
@@ -738,8 +890,102 @@ public class DraftItineraryPlanner {
             placed.add(placedOf(built));
         }
         routes.notes().forEach(n -> notes.add("이동: " + n));
-        return new Result(AlternativeBuilder.pruneUsedAndRenumber(steps), registry.list(), notes, frames, placed,
+        if (input.budget() != null && !registry.pricedMeals.isEmpty()
+                && TripBudget.costs(PartyCosts.scale(steps, input.partySize()), registry.list(), input.startDate(),
+                        AccessFares.forCandidates(steps, registry.list(), input.partySize()))
+                .total().compareTo(input.budget()) > 0) {
+            Set<Long> inPlan = steps.stream().filter(s -> s.place() != null).map(s -> s.place().placeId())
+                    .collect(Collectors.toSet());
+            for (int i = 0; i < placed.size(); i++) {
+                LocalDate date = frames.get(i).date();
+                placed.set(i, placed.get(i).stream()
+                        .map(p -> withPricedMeal(p, registry, inPlan, date, req.country())).toList());
+            }
+        }
+        return new Result(AlternativeBuilder.pruneUsedAndRenumber(withLodgingOptions(steps, frames, req, registry, exclusions)),
+                registry.list(), notes, frames, placed,
                 reasons, omissions, routes);
+    }
+
+    /** 다른 날의 검색에서도 확보한 메뉴 가격을 재사용해 같은 동선·음식 종류의 대안을 비교한다. */
+    private static Placed withPricedMeal(Placed placed, Registry registry, Set<Long> inPlan, LocalDate date,
+                                         String country) {
+        DayBuilder.Stop stop = placed.stop();
+        if (!stop.meal() || stop.protect() || stop.reservation() != null || stop.place().userSelected()) return placed;
+        Integer cost = stop.place().visit() == null ? null : stop.place().visit().mealWon();
+        if (cost == null) return placed;
+        var near = coordsOf(stop.place());
+        String cuisine = CandidatePolicy.cuisineOf(stop.place());
+        if (near == null || cuisine == null || cuisine.isBlank()) return placed;
+        var cheaper = registry.pricedMeals.values().stream()
+                .filter(p -> !inPlan.contains(p.placeId()) && p.visit().mealWon() < cost
+                        && !Boolean.TRUE.equals(p.visit().reservationRequired())
+                        && cuisine.equals(CandidatePolicy.cuisineOf(p)) && kmTo(p, near) <= NEARBY_DINNER_KM
+                        && !closedOn(p, date, country) && !closedAtSlot(p, stop.slot(), date))
+                .min(Comparator.comparingInt((PlaceCandidate p) -> p.visit().mealWon())
+                        .thenComparingDouble(p -> kmTo(p, near)).thenComparing(PlaceCandidate::placeId)).orElse(null);
+        if (cheaper == null) return placed;
+        List<PlaceCandidate> alternatives = new ArrayList<>();
+        alternatives.add(registry.add(cheaper));
+        stop.alternatives().stream().filter(p -> !Objects.equals(p.placeId(), cheaper.placeId())).forEach(alternatives::add);
+        var replacement = new DayBuilder.Stop(stop.place(), stop.kind(), stop.slot(), List.copyOf(alternatives),
+                stop.protect(), stop.plain(), stop.durationLimit(), stop.reservation());
+        return new Placed(replacement, placed.at());
+    }
+
+    /** 영향을 받는 날만 다시 짓는다. 나머지 날짜의 시각과 실제 경로는 그대로 재사용한다. */
+    Result rebuildWindow(Result prior, Map<Integer, List<DayBuilder.Stop>> changed,
+                         Map<Integer, DayBuilder.Frame> anchors, boolean verifyRoutes) {
+        List<DayBuilder.Frame> frames = new ArrayList<>(prior.frames());
+        List<List<Placed>> placed = new ArrayList<>(prior.placed());
+        List<StepData> steps = new ArrayList<>();
+        List<Omission> omissions = new ArrayList<>(prior.omissions());
+        List<PlaceCandidate> earlier = new ArrayList<>();
+        Map<Integer, List<StepData>> old = prior.steps().stream().collect(Collectors.groupingBy(StepData::dayNumber));
+        TripRoutes.Session routes = prior.routes();
+        for (int i = 0; i < frames.size(); i++) {
+            int date = i;
+            if (!changed.containsKey(i)) {
+                steps.addAll(old.getOrDefault(i + 1, List.of()));
+            } else {
+                DayBuilder.Frame original = prior.frames().get(i);
+                var frame = anchors.getOrDefault(i, original).withSpares(List.of(), List.copyOf(earlier));
+                List<DayBuilder.Stop> intended = changed.get(i);
+                if (verifyRoutes && routes != null) frame = routes.withHubLegs(frame, intended);
+                DayBuilder.Built day = DayBuilder.build(frame, intended);
+                if (verifyRoutes && routes != null) {
+                    TripRoutes.Day routed = routes.route(frame, day, intended);
+                    frame = routed.frame();
+                    day = routed.built();
+                }
+                // 예비 후보는 탐색에 쓰되 이 재조립이 예정에 없던 장소를 추가하지 않게 한다.
+                frames.set(i, frame.withSpares(original.spares(), List.copyOf(earlier)));
+                placed.set(i, placedOf(day));
+                steps.addAll(withExistingLodgingOptions(day.steps(), prior, frame));
+                day.missed().forEach(m -> {
+                    if (omissions.stream().noneMatch(o -> Objects.equals(o.place().placeId(), m.stop().place().placeId()))) {
+                        omissions.add(new Omission(date + 1, m.stop().place(), m.reason(), m.cause(), m.stop()));
+                    }
+                });
+            }
+            placed.get(i).forEach(p -> earlier.add(p.stop().place()));
+        }
+        Set<Long> included = earlier.stream().map(PlaceCandidate::placeId).collect(Collectors.toSet());
+        omissions.removeIf(o -> included.contains(o.place().placeId()));
+        return new Result(AlternativeBuilder.pruneUsedAndRenumber(steps), prior.candidates(), prior.notes(), frames,
+                placed, prior.reasons(), omissions, routes);
+    }
+
+    private static List<StepData> withExistingLodgingOptions(List<StepData> steps, Result prior, DayBuilder.Frame frame) {
+        if (frame.endIsHub() || frame.endAt() == null || steps.isEmpty()) return steps;
+        Long id = frame.endAt().placeId();
+        List<AlternativeData> choices = prior.steps().stream().filter(s -> s.dayNumber() == frame.dayNumber()
+                        && s.place() != null && Objects.equals(id, s.place().placeId()))
+                .map(StepData::alternatives).filter(Objects::nonNull).findFirst().orElse(List.of());
+        if (choices.isEmpty()) return steps;
+        List<StepData> copy = new ArrayList<>(steps);
+        copy.set(copy.size() - 1, copy.getLast().withAlternatives(choices));
+        return copy;
     }
 
     /**
@@ -843,6 +1089,14 @@ public class DraftItineraryPlanner {
         return new Dish(item.name(), wanted, wanted, List.of(), List.of());
     }
 
+    static boolean canFillAsRegularMeal(DraftPlan.Item item, DraftPlan.Want want,
+                                        List<PlaceCandidate> picks, List<DayBuilder.Stop> day) {
+        if (!isFoodWant(want) || want.time() != null || item.placeNamed() || !"meal".equals(item.kind())
+                || picks.stream().anyMatch(PlaceCandidate::mealEligible)) return false;
+        return day.stream().filter(s -> s.meal() && s.place().mealEligible() && !s.slot().equals(item.slot()))
+                .anyMatch(s -> WantMatcher.serves(want.food(), want.foodAliases(), want.satisfy(), s.place()));
+    }
+
     /** 앞서 넣은 장소가 이미 그 요청을 채우는지. 검사가 요구를 채운 것으로 보는 기준과 같다. */
     static boolean servesRequest(DayBuilder.Stop holder, TripConditions.Want asking, PlaceFactsReader.PlaceFact fact) {
         return holder != null && (WantMatcher.matches(asking, holder.place()) || WantMatcher.partOf(asking, fact));
@@ -875,7 +1129,8 @@ public class DraftItineraryPlanner {
                                       Registry registry, Set<String> tripSights) {
         String excluded = exclusions.violatedBy(place);
         if (excluded != null) return excluded;
-        if (DraftPlaceResolver.notAVisit(place.name(), place.category())) return "방문할 곳 아님";
+        if (DraftPlaceResolver.notAVisit(place.name(), place.category())
+                && !(asked && CandidatePolicy.roleOf(place) == CandidatePolicy.Role.TRANSIT)) return "방문할 곳 아님";
         String why = registry.whyNotVisit(place, tripSights);
         // 방문 가치는 모델 추정이라 요청한 장소는 관광지가 아니라는 판정만으로 빼지 않는다.
         return NOT_A_SIGHT.equals(why) && asked ? null : why;
@@ -955,8 +1210,24 @@ public class DraftItineraryPlanner {
      * 채우지 않는다. 다시 지으면 코드의 채우기가 모델이 뺀 장소를 되살린다.
      */
     public Result applyEdits(Request req, Result prior, List<DraftEdit> edits) {
+        return applyEdits(req, prior, edits, true);
+    }
+
+    record BudgetSwap(int day, PlaceCandidate from, PlaceCandidate to, boolean lodging) {}
+
+    Result applyBudgetSwap(Request req, Result prior, BudgetSwap swap) {
+        return applyEdits(req, prior, List.of(), false, swap);
+    }
+
+    private Result applyEdits(Request req, Result prior, List<DraftEdit> edits, boolean fillOpenTime) {
+        return applyEdits(req, prior, edits, fillOpenTime, null);
+    }
+
+    private Result applyEdits(Request req, Result prior, List<DraftEdit> edits, boolean fillOpenTime, BudgetSwap swap) {
         Registry registry = new Registry(factsReader, req.cityNames(), vectorSearch.nearSearch(req.input()),
-                req.cities());
+                req.cities(), req.conditions());
+        registry.useLodgingBudget(req.input(), prior.placed().stream()
+                .map(day -> day.stream().map(Placed::stop).toList()).toList());
         prior.candidates().forEach(registry::add);
         if (!prior.frames().isEmpty()) {
             DayBuilder.Frame lastFrame = prior.frames().get(prior.frames().size() - 1);
@@ -965,15 +1236,17 @@ public class DraftItineraryPlanner {
         List<String> notes = new ArrayList<>(prior.notes());
         TripExclusions exclusions = req.exclusions();
         List<List<Placed>> days = new ArrayList<>();
+        prior.placed().forEach(day -> days.add(new ArrayList<>(day)));
+        List<DayBuilder.Frame> fixedFrames = new ArrayList<>(prior.frames());
+        if (swap != null) applyBudgetSwap(days, fixedFrames, swap);
         MealLedger used = new MealLedger();
-        for (int d = 0; d < prior.placed().size(); d++) {
+        for (int d = 0; d < days.size(); d++) {
             used.on(d + 1, null);
-            days.add(new ArrayList<>(prior.placed().get(d)));
-            for (Placed p : prior.placed().get(d)) {
+            used.setVisits(d + 1, days.get(d).stream().map(p -> p.stop().place()).toList());
+            for (Placed p : days.get(d)) {
                 if (p.stop().meal() || "cafe".equals(p.stop().kind())) used.add(p.stop().place());
             }
         }
-        List<DayBuilder.Frame> fixedFrames = new ArrayList<>(prior.frames());
         Set<Long> removed = new HashSet<>();
         TripRoutes.Session routes = prior.routes() != null ? prior.routes() : tripRoutes.session(req.country());
         Set<String> knownNotes = new HashSet<>(routes.notes());
@@ -1002,16 +1275,19 @@ public class DraftItineraryPlanner {
             List<DayBuilder.Stop> current = day.stream().map(Placed::stop).toList();
             double[] anchor = centroid(current.stream().map(DayBuilder.Stop::place).toList());
             used.on(dayNumber, f.date());
+            used.setVisits(dayNumber, current.stream().map(DayBuilder.Stop::place).toList());
             List<DayBuilder.Stop> withMeals = withMeals(current, f.startMin(), f.endMin(), req.input(), req,
-                    anchor == null ? req.cityCenter() : anchor, null, exclusions, used, registry);
+                    anchor == null ? req.cityCenter() : anchor,
+                    prefersShortWalks(req) && !f.endIsHub() && f.endAt() != null ? coordsOf(f.endAt()) : null,
+                    exclusions, used, registry);
             for (DayBuilder.Stop meal : withMeals.subList(current.size(), withMeals.size())) {
                 // 저녁은 야경·밤 일정보다 앞에 둔다. 다시 지을 때 정한 순서대로 돌기 때문이다.
                 int when = "dinner".equals(meal.slot()) ? DayBuilder.DINNER_EARLIEST - 1 : SLOT_AT.get(meal.slot());
                 day.add(new Placed(meal, when));
             }
             // 모델이 뺀 장소를 빼고 남은 예비 장소로 빈 시간을 채운다.
-            List<DayBuilder.Stop> spares = f.spares().stream()
-                    .filter(x -> !removed.contains(x.place().placeId())).toList();
+            List<DayBuilder.Stop> spares = fillOpenTime ? f.spares().stream()
+                    .filter(x -> !removed.contains(x.place().placeId())).toList() : List.of();
             DayBuilder.Frame frame = f.withSpares(sparesNotVisited(spares, earlier, registry), List.copyOf(earlier));
             List<DayBuilder.Stop> stops = day.stream()
                     .sorted(Comparator.comparingInt(Placed::at)).map(Placed::stop).toList();
@@ -1032,8 +1308,19 @@ public class DraftItineraryPlanner {
         prior.omissions().stream().filter(o -> !kept.contains(o.place().placeId())
                 && omissions.stream().noneMatch(x -> Objects.equals(x.place().placeId(), o.place().placeId())))
                 .forEach(omissions::add);
-        return new Result(AlternativeBuilder.pruneUsedAndRenumber(steps), registry.list(), notes, frames, placed,
+        return new Result(AlternativeBuilder.pruneUsedAndRenumber(withLodgingOptions(steps, frames, req, registry, exclusions)),
+                registry.list(), notes, frames, placed,
                 prior.reasons(), omissions, routes);
+    }
+
+    private static void applyBudgetSwap(List<List<Placed>> days, List<DayBuilder.Frame> frames, BudgetSwap swap) {
+        if (swap.lodging()) {
+            replaceLodging(frames, swap.from(), swap.to());
+            return;
+        }
+        List<Placed> day = days.get(swap.day() - 1);
+        day.replaceAll(p -> Objects.equals(p.stop().place().placeId(), swap.from().placeId())
+                ? new Placed(new DayBuilder.Stop(swap.to(), p.stop().kind(), p.stop().slot(), List.of()), p.at()) : p);
     }
 
     /** @return 반영하지 못한 이유. 반영했으면 null */
@@ -1057,7 +1344,7 @@ public class DraftItineraryPlanner {
                 String slot = e.slot() != null ? e.slot() : p.stop().slot();
                 DayBuilder.Stop s = p.stop();
                 days.get(e.toDay() - 1).add(new Placed(new DayBuilder.Stop(s.place(), s.kind(), slot,
-                        s.alternatives(), s.protect()), SLOT_AT.getOrDefault(slot, SLOT_AT.get("afternoon"))));
+                        s.alternatives(), s.protect(), s.plain()), SLOT_AT.getOrDefault(slot, SLOT_AT.get("afternoon"))));
                 return null;
             }
             case "replace", "add" -> {
@@ -1151,6 +1438,11 @@ public class DraftItineraryPlanner {
             chosen = pick == null ? null : registry.add(pick);
         }
         if (chosen == null) return "숙소를 찾지 못함";
+        replaceLodging(frames, old, chosen);
+        return null;
+    }
+
+    private static void replaceLodging(List<DayBuilder.Frame> frames, PlaceCandidate old, PlaceCandidate chosen) {
         for (int i = 0; i < frames.size(); i++) {
             DayBuilder.Frame f = frames.get(i);
             boolean end = f.endAt() != null && !f.endIsHub() && Objects.equals(f.endAt().placeId(), old.placeId());
@@ -1158,7 +1450,6 @@ public class DraftItineraryPlanner {
             if (!end && !start) continue;
             frames.set(i, f.withLodging(start ? chosen : f.startAt(), end ? chosen : f.endAt()));
         }
-        return null;
     }
 
     private DayBuilder.Stop stopFor(DraftPlan.Item item, Request req, double[] near, TripExclusions exclusions,
@@ -1167,17 +1458,22 @@ public class DraftItineraryPlanner {
         if (isEatery(item) && !item.placeNamed()) {
             boolean wanted = requested(req, item.name(), null);
             Dish dish = new Dish(item.name(), wanted, wanted, List.of(), List.of());
-            List<PlaceCandidate> picks = pickEatery(item.kind(), dish, input, req, near, exclusions, used, registry);
+            List<PlaceCandidate> picks = pickEatery(item.kind(), item.slot(), dish, input, req, near, exclusions,
+                    used, registry);
             if (picks.isEmpty()) return null;
             used.add(picks.get(0));
             return new DayBuilder.Stop(picks.get(0), item.kind(), item.slot(), picks.subList(1, picks.size()), true);
         }
         DraftPlaceResolver.Resolution r = resolver.resolveNamed(item.name(), item.localNames(), item.kind(),
                 input.regions(), req.cityNames(), near);
-        if (r.place() == null) return null;
+        if (r.place() == null || namesOnlyArea(r, item, req)) return null;
         PlaceCandidate place = registry.add(r.place());
         if (exclusions.violatedBy(place) != null) return null;
-        if (!isEatery(item) && DraftPlaceResolver.notAVisit(place.name(), place.category())) return null;
+        if (!isEatery(item)) {
+            boolean permitted = CandidatePolicy.roleOf(place) == CandidatePolicy.Role.TRANSIT
+                    ? requestedTransitVisit(req, item, place) : !DraftPlaceResolver.notAVisit(place.name(), place.category());
+            if (!permitted) return null;
+        }
         if (isEatery(item)) used.add(place);
         // 모델이 고쳐 넣은 장소는 요청 장소처럼 지킨다. 코드의 판단 규칙은 영업시간·시각 같은 사실만 넘지 못한다.
         return new DayBuilder.Stop(place, kindOf(item, place), slotOf(item, place), List.of(), true);
@@ -1218,9 +1514,9 @@ public class DraftItineraryPlanner {
 
     /**
      * 점심·저녁 칸이 비어 있으면 그날 동선 근처 식당으로 채운다. 초안이 끼니를 빠뜨리거나 연결에 실패한 날 끼니 없이
-     * 숙소로 들어가는 일정이 된다. 야시장·포차 같은 먹거리 저녁 일정이 있으면 저녁을 따로 넣지 않는다.
+     * 숙소로 들어가는 일정이 된다. 야시장 관람만으로 한 끼 식사를 대체하지 않는다.
      *
-     * @param dinnerAt 저녁을 찾을 곳. null이면 오후 동선 근처다
+     * @param dinnerAt 저녁을 찾을 곳. null이면 저녁 방문, 없으면 오후 방문 근처에서 찾는다
      */
     private List<DayBuilder.Stop> withMeals(List<DayBuilder.Stop> stops, int start, int end,
                                             VectorEnrichedInput input, Request req, double[] anchor,
@@ -1229,24 +1525,67 @@ public class DraftItineraryPlanner {
         List<DayBuilder.Stop> out = new ArrayList<>(stops);
         boolean hasLunch = stops.stream().anyMatch(s -> s.meal() && "lunch".equals(s.slot()));
         boolean hasDinner = stops.stream().anyMatch(s -> s.meal() && "dinner".equals(s.slot()))
-                || stops.stream().anyMatch(s -> s.evening() && FOOD_NIGHT.matcher(s.place().displayName()).find());
+                || stops.stream().anyMatch(s -> s.evening() && CandidatePolicy.roleOf(s.place()) == CandidatePolicy.Role.MEAL);
         if (!hasLunch && start <= LUNCH_LATEST && end >= DayBuilder.LUNCH_EARLIEST + DayBuilder.MEAL_MINUTES) {
             double[] near = nearSlot(stops, "morning", anchor);
-            List<PlaceCandidate> picks = pickEatery("meal", Dish.NONE, input, req, near, exclusions, used, registry);
+            List<PlaceCandidate> picks = pickEatery("meal", "lunch", Dish.NONE, input, req, near, exclusions, used,
+                    registry);
             if (!picks.isEmpty()) {
                 used.add(picks.get(0));
                 out.add(new DayBuilder.Stop(picks.get(0), "meal", "lunch", picks.subList(1, picks.size())));
             }
         }
         if (!hasDinner && end >= DayBuilder.DINNER_EARLIEST + DayBuilder.MEAL_MINUTES) {
-            double[] near = dinnerAt != null ? dinnerAt : nearSlot(stops, "afternoon", anchor);
-            List<PlaceCandidate> picks = pickEatery("meal", Dish.NONE, input, req, near, exclusions, used, registry);
+            double[] near = dinnerAt != null ? dinnerAt : nearSlot(stops, "evening", nearSlot(stops, "afternoon", anchor));
+            List<PlaceCandidate> picks = pickEatery("meal", "dinner", Dish.NONE, input, req, near, exclusions, used,
+                    registry);
             if (!picks.isEmpty()) {
                 used.add(picks.get(0));
                 out.add(new DayBuilder.Stop(picks.get(0), "meal", "dinner", picks.subList(1, picks.size())));
             }
         }
         return out;
+    }
+
+    private DayBuilder.Built recoverDepartureLunch(DayBuilder.Frame frame, List<DayBuilder.Stop> stops,
+                                                    DayBuilder.Built built, Request req, MealLedger used,
+                                                    Registry registry) {
+        if (!frame.endIsHub() || frame.startAt() == null || DayBuilder.hasLunch(built)
+                || stops.stream().anyMatch(s -> DayBuilder.isLunch(s) && (s.protect() || s.place().userSelected()))) {
+            return built;
+        }
+        PlaceCandidate before = built.stops().isEmpty() ? frame.startAt() : built.stops().getLast().place();
+        if (DayBuilder.endLimit(frame, before) < DayBuilder.LUNCH_EARLIEST + DayBuilder.MEAL_MINUTES) return built;
+        // 공항 직전의 마지막 관광지와 점심 무렵 끝나는 방문은 서로 먼 곳일 수 있다.
+        List<PlaceCandidate> anchors = new ArrayList<>();
+        for (StepData step : built.steps()) {
+            Integer end = ScheduleTimes.toMinutesOrNull(step.endTime());
+            if (step.place() != null && end != null && end >= DayBuilder.LUNCH_EARLIEST - 30
+                    && end <= DayBuilder.LUNCH_LATEST_START) {
+                built.stops().stream().map(DayBuilder.Stop::place)
+                        .filter(p -> Objects.equals(p.placeId(), step.place().placeId()))
+                        .findFirst().ifPresent(anchors::add);
+                if (!anchors.isEmpty()) break;
+            }
+        }
+        if (!anchors.contains(before)) anchors.add(before);
+        Set<Long> tried = new HashSet<>();
+        for (PlaceCandidate anchor : anchors) {
+            if (coordsOf(anchor) == null) continue;
+            List<PlaceCandidate> near = pickEatery("meal", "lunch", Dish.NONE, req.input(), req,
+                    coordsOf(anchor), req.exclusions(), used, registry);
+            for (PlaceCandidate restaurant : near) {
+                if (!tried.add(restaurant.placeId()) || !restaurant.mealEligible()) continue;
+                List<DayBuilder.Stop> retry = new ArrayList<>(built.stops());
+                retry.addFirst(new DayBuilder.Stop(restaurant, "meal", "lunch", List.of()));
+                DayBuilder.Built revised = DayBuilder.build(frame.withSpares(List.of(), frame.earlier()), retry);
+                if (!DayBuilder.hasLunch(revised) || !keepsProtectedStopsAndMeals(built, revised)) continue;
+                List<DayBuilder.Drop> drops = new ArrayList<>(built.drops());
+                drops.addAll(revised.drops());
+                return new DayBuilder.Built(revised.steps(), drops, revised.placed(), revised.stops(), revised.hops());
+            }
+        }
+        return built;
     }
 
     private static double[] nearSlot(List<DayBuilder.Stop> stops, String slot, double[] anchor) {
@@ -1259,7 +1598,7 @@ public class DraftItineraryPlanner {
     }
 
     /**
-     * 요청 문장이나 꼭 할 것에 나온 장소인지. 이름 앞 세 글자 이상이 요청에 있으면 요청한 것으로 본다.
+     * 요청 문장이나 꼭 할 것에 나온 장소인지. 같은 지명으로 시작하는 역·식당을 다른 필수 장소로 고정하지 않는다.
      */
     private static boolean requested(Request req, String itemName, String placeName) {
         String wanted = PlaceNames.exactKey(Objects.toString(req.input().description(), "")
@@ -1268,34 +1607,76 @@ public class DraftItineraryPlanner {
         for (String name : List.of(Objects.toString(itemName, ""), Objects.toString(placeName, ""))) {
             if (TripExclusions.namesAvoided(name, req.avoidPlaceNames())) continue;
             String k = DraftPlaceResolver.queryKey(name, req.cityNames());
-            if (k.length() >= 3 && (wanted.contains(k) || wanted.contains(k.substring(0, 3)))) return true;
+            if (k.length() >= 3 && wanted.contains(k)) return true;
         }
         return false;
+    }
+
+    /** 넓은 지역을 가고 싶다는 요구는 초안이 고른 그 지역의 역을 별도 관광으로 고정하지 않는다. */
+    private static boolean requestedTransitVisit(Request req, DraftPlan.Item item, PlaceCandidate place) {
+        String itemName = DraftPlaceResolver.hubName(item.name(), null) ? item.name() : null;
+        return place.userSelected() || requested(req, itemName, place.displayName());
     }
 
     /**
      * 요청 장소가 그날 쉬면 같은 도시의 연 날로 옮긴다. 날짜를 옮기지 않으면 그 장소가 일정에서 빠진다.
      * 낮 시간이 넉넉한 날 가운데 원래 날에 가까운 날을 고른다. 저녁 도착일로 옮기면 들어갈 시간이 없어 빠진다.
      */
-    private static void moveClosedRequests(List<List<DayBuilder.Stop>> stopsByDay, List<Destination> cityByDay,
+    static void moveClosedRequests(List<List<DayBuilder.Stop>> stopsByDay, List<Destination> cityByDay,
                                            LocalDate startDate, Request req, List<String> notes) {
         int dayCount = stopsByDay.size();
         for (int d = 0; d < dayCount; d++) {
             for (DayBuilder.Stop stop : List.copyOf(stopsByDay.get(d))) {
-                if (!stop.protect() || !closedOn(stop.place(), startDate.plusDays(d), req.country())) continue;
+                if (!stop.protect() || stop.reservation() != null) continue;
+                String reason = unavailableVisit(stop, req, startDate, d);
+                if (reason == null) continue;
                 int from = d;
                 java.util.Optional<Integer> to = java.util.stream.IntStream.range(0, dayCount).boxed()
                         .filter(o -> o != from && cityByDay.get(o) == cityByDay.get(from))
-                        .filter(o -> !closedOn(stop.place(), startDate.plusDays(o), req.country()))
+                        .filter(o -> unavailableVisit(stop, req, startDate, o) == null)
                         .min(Comparator.comparing((Integer o) -> daytimeMinutes(req, o, dayCount) < MIN_MOVE_DAYTIME)
                                 .thenComparingInt(o -> Math.abs(o - from))
                                 .thenComparingInt(o -> -daytimeMinutes(req, o, dayCount)));
                 if (to.isEmpty()) continue;
                 stopsByDay.get(d).remove(stop);
-                stopsByDay.get(to.get()).add(stop);
-                notes.add((d + 1) + "일차 " + stop.place().name() + ": 휴무라 " + (to.get() + 1) + "일차로 옮김");
+                stopsByDay.get(to.get()).add("morning".equals(stop.place().intentTime()) || arrivesAfterDaylight(stop, req, d)
+                        ? 0 : stopsByDay.get(to.get()).size(), stop);
+                notes.add((d + 1) + "일차 " + stop.place().name() + ": " + reason + " " + (to.get() + 1) + "일차로 옮김");
             }
         }
+    }
+
+    private static String unavailableVisit(DayBuilder.Stop stop, Request req, LocalDate startDate, int day) {
+        LocalDate date = startDate.plusDays(day);
+        if (closedOn(stop.place(), date, req.country())) return "휴무라";
+        if (arrivesAfterDaylight(stop, req, day)) return "일몰 뒤 도착해";
+        int earliest = day == 0 && req.arrival() != null ? minutes(req.arrival()) +
+                (req.arrivalHub() == null ? ARRIVAL_LEAD : TripHubs.arrivalMinutes(req.arrivalHub(), req.country())) : 0;
+        String hoursText = DayTiming.openingHoursOn(stop.place(), date);
+        var hours = OpeningHoursText.rangesFor(hoursText, date.getDayOfWeek());
+        if (earliest > 0 && !stop.meal() && hours != null) {
+            Integer lastEntry = DayTiming.lastEntryOn(stop.place(), hoursText, date.getDayOfWeek());
+            int dwell = DayBuilder.minutesOf(stop, STAY_FACTOR.getOrDefault(Objects.toString(req.input().pace(), "normal"), 1.0));
+            boolean fits = hours.stream().anyMatch(r -> {
+                int begin = Math.max(earliest, r[0]);
+                return (lastEntry == null || begin <= lastEntry) && begin + dwell <= r[1];
+            });
+            if (!fits) return "도착 후 관람시간이 부족해";
+        }
+        if (!"morning".equals(stop.place().intentTime())) return null;
+        if (earliest >= ScheduleTuning.LOCAL_NOON || hours != null && hours.stream().noneMatch(r ->
+                Math.max(r[0], earliest) < Math.min(r[1], ScheduleTuning.LOCAL_NOON))) return "오전 방문 시간이 없어";
+        return null;
+    }
+
+    private static boolean arrivesAfterDaylight(DayBuilder.Stop stop, Request req, int day) {
+        if (day != 0 || req.arrival() == null || stop.evening() || stop.sunrise()
+                || !DayTiming.requiresDaylight(stop.place())) return false;
+        double[] at = coordsOf(stop.place());
+        if (at == null) return false;
+        Integer sunset = SolarClock.sunset(req.input().startDate(), at[0], at[1], req.country());
+        int arrival = minutes(req.arrival()) + TripHubs.arrivalMinutes(req.arrivalHub(), req.country());
+        return sunset != null && arrival >= sunset;
     }
 
     /**
@@ -1315,10 +1696,11 @@ public class DraftItineraryPlanner {
         int leave = drivesHome ? deadline : TripHubs.latestLeave(deadline, toHub == null ? null : toHub.durationMin());
         int window = leave - minutes(DEFAULT_START);
         for (DayBuilder.Stop stop : List.copyOf(stopsByDay.get(last))) {
-            if (!stop.protect() || stop.meal()) continue;
+            if (!stop.protect() || stop.meal() || stop.reservation() != null) continue;
             if (window >= DayTiming.resolveVisitMinutes(stop.place()) + DEPARTURE_DAY_SLACK) continue;
             java.util.Optional<Integer> to = java.util.stream.IntStream.range(0, last).boxed()
                     .filter(o -> cityByDay.get(o) == cityByDay.get(last))
+                    .filter(o -> unavailableVisit(stop, req, input.startDate(), o) == null)
                     .max(Comparator.comparingInt((Integer o) -> daytimeMinutes(req, o, dayCount)).thenComparingInt(o -> o));
             if (to.isEmpty()) continue;
             stopsByDay.get(last).remove(stop);
@@ -1391,7 +1773,8 @@ public class DraftItineraryPlanner {
     /** 구역 안에서 저녁을 먹을 식당. 관광지가 없는 번화가는 저녁 식당이 그 구역에 간 것이다. */
     private DayBuilder.Stop districtDinner(Request req, double[] center, TripConditions.Area area, MealLedger used,
                                            Registry registry) {
-        PlaceCandidate pick = pickEatery("meal", Dish.NONE, req.input(), req, center, req.exclusions(), used, registry)
+        PlaceCandidate pick = pickEatery("meal", "dinner", Dish.NONE, req.input(), req, center, req.exclusions(), used,
+                        registry)
                 .stream().filter(c -> area.kmTo(coordsOf(c)) <= area.radiusKm()).findFirst().orElse(null);
         if (pick == null) return null;
         used.add(pick);
@@ -1462,7 +1845,7 @@ public class DraftItineraryPlanner {
     /** 여행지 목록 도시를 검사·짓기 공용 지역으로. 반경이 없는 국내 도시는 도시 범위를 반경으로, 도시 안 구역은 구역 반경을 범위로 쓴다. */
     static TripConditions.Area areaOf(Destination d) {
         double range = DraftRequestFactory.isDistrict(d) ? d.radiusKm() : cityRangeKm(d, CITY_KM);
-        return new TripConditions.Area(d.nameKo(), d.lat(), d.lng(), d.radiusKm() > 0 ? d.radiusKm() : range, range);
+        return new TripConditions.Area(d.nameKo(), d.lat(), d.lng(), d.radiusKm() > 0 ? d.radiusKm() : range, range, d.name(), d.parent());
     }
 
     /** 출발일 시간 판단과 그날 짓기가 같은 식으로 허브 구간을 재야 출발 전 쓸 시간이 맞는다. */
@@ -1487,16 +1870,188 @@ public class DraftItineraryPlanner {
     }
 
     private static boolean closedOn(PlaceCandidate c, LocalDate date, String country) {
+        if (c.visit() != null && c.visit().closedOn(date)) return true;
         if (TripCalendar.museumsClosed(country, date) && DayBuilder.isMuseum(c)) return true;
-        return OpeningHoursText.isClosedOnDay(DayTiming.openingHoursOf(c), date.getDayOfWeek());
+        return OpeningHoursText.isClosedOnDay(DayTiming.openingHoursOn(c, date), date.getDayOfWeek());
     }
 
-    /** 같은 칸에 끼니가 둘이면 요청한 끼니를, 없으면 앞의 것을 남긴다. 저녁 두 번은 초안이 끼니를 다른 칸에 잘못 적은 경우다. */
+    /** 식사 없이 끝나는 출발일에는 숙소에서 기본값보다 조금 먼저 나서는 자가용 일정도 비교한다. */
+    private static TripRoutes.Day earlierDriveForLunch(DayBuilder.Frame frame, DayBuilder.Built original,
+                                                       List<DayBuilder.Stop> intended, StepData previousNight,
+                                                       VectorEnrichedInput input) {
+        if (!frame.endIsHub() || frame.startAt() == null || frame.firstLeg() != null
+                || frame.startMin() != minutes(frame.slowWalk() ? SLOW_START : DEFAULT_START)
+                || !"car".equals(frame.modeFrom(frame.startAt())) || DayBuilder.hasLunch(original)
+                || intended.stream().noneMatch(DayBuilder::isLunch)) return null;
+        Integer rested = earliestAfterRest(previousNight, input, frame);
+        if (rested == null) return null;
+        for (int shift : List.of(30, 60)) {
+            int start = frame.startMin() - shift;
+            if (start < rested) break;
+            // 앞당긴 출발에는 기존 시각에 조회한 일반 구간을 쓸 수 없다. 마감 도착편은 그대로 유효하다.
+            DayBuilder.Frame early = frame.withStart(start).withRoutes(Map.of(), frame.deadlineRoutes());
+            DayBuilder.Built built = DayBuilder.build(early, intended);
+            if (DayBuilder.hasLunch(built) && keepsProtectedStopsAndMeals(original, built) && reachesHub(early, built)) {
+                return new TripRoutes.Day(early, built);
+            }
+        }
+        return null;
+    }
+
+    private static boolean reachesHub(DayBuilder.Frame frame, DayBuilder.Built built) {
+        if (built.steps().isEmpty()) return false;
+        StepData last = built.steps().getLast();
+        Integer at = ScheduleTimes.toMinutesOrNull(last.startTime());
+        return at != null && last.place() != null && Objects.equals(frame.endAt().placeId(), last.place().placeId())
+                && TripHubs.arrivalDelay(at, frame.hubDeadline(), last.transportationDuration(), last.transportationRoute()) <= 0;
+    }
+
+    private static Integer earliestAfterRest(StepData previousNight, VectorEnrichedInput input, DayBuilder.Frame frame) {
+        Integer end = ScheduleTimes.toMinutesOrNull(previousNight.endTime());
+        if (end == null) return null;
+        int rest = input.companionType() == CompanionType.FAMILY || frame.slowWalk() ? 9 * 60 : 8 * 60;
+        return Math.max(6 * 60 + 30, end + rest - 24 * 60);
+    }
+
+    private static TripRoutes.Day earlierGatewayDay(DayBuilder.Frame frame, DayBuilder.Built original,
+                                                        List<DayBuilder.Stop> intended, StepData previousNight,
+                                                        VectorEnrichedInput input, TripRoutes.Session routes) {
+        Integer leave = earliestAfterRest(previousNight, input, frame);
+        if (!routes.enabled() || leave == null) return null;
+        if (frame.startMin() - leave < 30) return null;
+        for (DayBuilder.Drop drop : original.missed().stream().limit(2).toList()) {
+            DayBuilder.Stop stop = drop.stop();
+            if (stop.evening() || stop.reservation() != null || drop.cause() == MissCause.CLOSED) continue;
+            String key = DayBuilder.hopKey(frame.startAt(), stop.place());
+            if (key == null) continue;
+            TransportLeg leg = routes.gatewayRoute(frame.dayNumber(), frame.date(), frame.startAt(), stop.place(),
+                    leave, frame.firstLeg(), frame.modeFrom(frame.startAt()));
+            if (!verifiedGatewayLeg(leg, frame.date())) continue;
+            // 출발 시각을 당겼으므로 이전 시각의 경로를 함께 넘기면 환승 시각이 섞일 수 있다.
+            DayBuilder.Frame early = frame.withStart(leave).withRoutes(Map.of(key, leg), frame.deadlineRoutes());
+            DayBuilder.Built built = DayBuilder.build(early, intended);
+            Set<Long> kept = built.placed().stream().map(PlaceCandidate::placeId).collect(Collectors.toSet());
+            if (!kept.contains(stop.place().placeId()) || !keepsProtectedStopsAndMeals(original, built)
+                    || !verifiedFirstHop(built, frame.date())) continue;
+            return new TripRoutes.Day(early, built);
+        }
+        return null;
+    }
+
+    private static boolean keepsProtectedStopsAndMeals(DayBuilder.Built before, DayBuilder.Built after) {
+        Set<Long> kept = after.placed().stream().map(PlaceCandidate::placeId).collect(Collectors.toSet());
+        return before.stops().stream().filter(s -> s.protect() || s.place().userSelected() || s.meal())
+                .allMatch(s -> kept.contains(s.place().placeId()));
+    }
+
+    private static boolean verifiedFirstHop(DayBuilder.Built built, LocalDate date) {
+        return !built.hops().isEmpty() && verifiedGatewayLeg(built.hops().getFirst().leg(), date);
+    }
+
+    private static boolean verifiedGatewayLeg(TransportLeg leg, LocalDate date) {
+        if (leg == null || leg.unreachable() || leg.route() == null) return false;
+        var route = leg.route();
+        if (!"FOUND".equals(route.status()) || route.estimated() || route.departAt() == null
+                || !route.departAt().startsWith(date + "T") || route.arriveAt() == null
+                || !route.arriveAt().startsWith(date + "T")) return false;
+        if (TripRoutes.travelMode(leg.mode()) != TravelMode.TRANSIT) return true;
+        return switch (java.util.Objects.toString(route.basis(), "")) {
+            case "GTFS_SCHEDULE", "OFFICIAL_SCHEDULE", "REALTIME" -> true;
+            default -> false;
+        };
+    }
+
+    /** 자정을 넘어 도착할 첫날 숙소는 공항 근처에서 쉬고 다음 날 이동할 수 있는지 본다. */
+    private TransportLeg stayNearLateArrival(Request req, PlaceCandidate airport, Map<Integer, PlaceCandidate> lodging,
+                                             Registry registry, TripRoutes.Session routes, List<String> notes) {
+        PlaceCandidate original = lodging.get(1);
+        if (req.arrival() == null || airport == null || original == null || !TripHubs.isAirport(airport)
+                || req.bookedLodging() != null || original.userSelected() || req.layout().nights().containsKey(1)
+                || req.lodgingNeeds().containsKey(1)
+                || req.reservations().stream().anyMatch(r -> req.input().startDate().equals(r.spec().date()))) return null;
+        double[] at = coordsOf(airport);
+        if (at == null) return null;
+        String mode = req.input().transportPref();
+        TransportLeg direct = DayBuilder.layoutLeg(req.layout(), airport, original, mode, false);
+        int ready = minutes(req.arrival()) + TripHubs.arrivalMinutes(airport, req.country());
+        if (direct != null && ready + direct.durationMin() + DayBuilder.LODGING_MINUTES
+                <= ScheduleTuning.END_OF_DAY_MINUTES) return null;
+        TransportLeg confirmed = direct == null ? null
+                : routes.gatewayRoute(1, req.input().startDate(), airport, original, ready, direct, mode);
+        if (verifiedGatewayLeg(confirmed, req.input().startDate())
+                && ready + confirmed.durationMin() + DayBuilder.LODGING_MINUTES <= ScheduleTuning.END_OF_DAY_MINUTES) {
+            return null;
+        }
+        CompanionType companion = req.input().companionType();
+        for (PlaceCandidate candidate : candidateSupplement.lodgingNearGateway(req.country(), at, GATEWAY_LODGING_RADIUS_KM)) {
+            if (kmTo(candidate, at) > GATEWAY_LODGING_RADIUS_KM) continue;
+            if (!lodgingAllowed(candidate, companion, req.exclusions(), false)) continue;
+            TransportLeg local = DayBuilder.layoutLeg(req.layout(), airport, candidate, mode, false);
+            TransportLeg onward = DayBuilder.legOf(coordsOf(candidate), coordsOf(original), true, mode, false);
+            if (local == null || onward == null
+                    || ready + local.durationMin() + DayBuilder.LODGING_MINUTES > ScheduleTuning.END_OF_DAY_MINUTES) continue;
+            lodging.put(1, registry.add(candidate));
+            notes.add(ARRIVAL_STAY_NOTICE + " 원래 여행지 숙소에 자정 전에 닿는 이동을 확인하지 못했어요. "
+                    + candidate.displayName() + "의 늦은 체크인과 공항에서 가는 교통편을 확인해 주세요.");
+            return onward;
+        }
+        return null;
+    }
+
+    private static Map<Integer, VisitReservation> applyReservations(Request req, Registry registry,
+            List<List<DayBuilder.Stop>> stops, List<List<DayBuilder.Stop>> spares,
+            Map<Integer, PlaceCandidate> lodging, int dayCount) {
+        Map<Integer, VisitReservation> checkIns = new HashMap<>();
+        for (Reservation reservation : req.reservations()) {
+            VisitReservation spec = reservation.spec();
+            PlaceCandidate place = reservation.place();
+            if (place == null || !spec.isValidTimeWindow()) continue;
+            long offset = java.time.temporal.ChronoUnit.DAYS.between(req.input().startDate(), spec.date());
+            if (offset < 0 || offset >= dayCount) continue;
+            int day = (int) offset + 1;
+            CandidatePolicy.Role role = CandidatePolicy.roleOf(place);
+            if (role == CandidatePolicy.Role.LODGING) {
+                if (day < dayCount && !checkIns.containsKey(day)) {
+                    PlaceCandidate hotel = registry.add(place);
+                    lodging.put(day, hotel);
+                    checkIns.put(day, spec);
+                    if (spec.earliestStart().getHour() < 18) {
+                        stops.get(day - 1).add(new DayBuilder.Stop(hotel, "checkIn", "afternoon",
+                                List.of(), true, null, null, spec));
+                    }
+                }
+                continue;
+            }
+            if (role == CandidatePolicy.Role.TRANSIT || role == CandidatePolicy.Role.NOT_VISITABLE) continue;
+            stops.forEach(list -> list.removeIf(s -> spec.placeId().equals(s.place().placeId())
+                    && s.reservation() == null));
+            spares.forEach(list -> list.removeIf(s -> spec.placeId().equals(s.place().placeId())));
+            boolean meal = role == CandidatePolicy.Role.MEAL;
+            int hour = spec.earliestStart().getHour();
+            String slot = meal && hour >= 16 ? "dinner" : meal ? "lunch"
+                    : hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening";
+            stops.get(day - 1).add(new DayBuilder.Stop(registry.add(place), meal ? "meal" : "sight", slot,
+                    List.of(), true, null, null, spec));
+        }
+        return checkIns;
+    }
+
     private static void dropDuplicateMeals(List<DayBuilder.Stop> stops) {
         Set<String> asked = new HashSet<>();
         for (DayBuilder.Stop s : stops) if (s.meal() && s.protect()) asked.add(s.slot());
         Set<String> seen = new HashSet<>();
         stops.removeIf(s -> s.meal() && (asked.contains(s.slot()) && !s.protect() || !seen.add(s.slot())));
+    }
+
+    private static List<DraftPlan.Item> mealSlots(DraftPlan.Day day, Map<String, DraftPlan.Want> wants) {
+        if (day == null || day.items() == null) return List.of();
+        var timedItems = day.items().stream().map(i -> timed(i, wants.get(i.want()))).toList();
+        // 서로 다른 요청 음식을 아침과 점심에 배치한 초안은 두 요청을 하나의 점심으로 접지 않는다.
+        var lunchWants = timedItems.stream().filter(i -> "lunch".equals(i.slot()) && isFoodWant(wants.get(i.want())))
+                .map(DraftPlan.Item::want).collect(java.util.stream.Collectors.toSet());
+        return timedItems.stream().map(i -> "morning".equals(i.slot()) && "meal".equals(i.kind())
+                && isFoodWant(wants.get(i.want())) && lunchWants.stream().anyMatch(w -> !w.equals(i.want()))
+                ? i : mealSlot(i)).toList();
     }
 
     /** 끼니는 점심·저녁 칸에만 둔다. 아침 칸 식사는 숙소 아침이 아니라 점심 바로 앞의 두 번째 식사가 된다. */
@@ -1517,11 +2072,17 @@ public class DraftItineraryPlanner {
         if ("evening".equals(item.slot()) && NATURE_OUTDOOR.matcher(Objects.toString(place.category(), "")).find()) {
             return "afternoon";
         }
+        // 저녁에 닫는 실내(상점·박물관)를 저녁 칸에 두면 해 진 뒤로 밀려 어느 날에도 들어가지 못한다.
+        if ("evening".equals(item.slot()) && !"night".equals(item.kind()) && DayBuilder.closedInEvening(place)) {
+            return "afternoon";
+        }
         return item.slot();
     }
 
     private static String kindOf(DraftPlan.Item item, PlaceCandidate place) {
-        if (isEatery(item)) return item.kind();
+        if (isEatery(item)) {
+            return CandidatePolicy.roleOf(place) == CandidatePolicy.Role.CAFE ? "cafe" : item.kind();
+        }
         if (eveningWant(item)) return "night";
         if ("sunrise".equals(item.kind()) || isSunrise(item.name())) return "sunrise";
         if ("evening".equals(slotOf(item, place)) && !"market".equals(item.kind())
@@ -1552,7 +2113,11 @@ public class DraftItineraryPlanner {
      */
     static boolean servesCity(PlaceCandidate hub, Destination city, List<Destination> cities) {
         double[] at = hub == null ? null : coordsOf(hub);
-        return at != null && city != null && nearestCity(cities, at) == city;
+        if (at == null || city == null) return false;
+        if (nearestCity(cities, at) == city) return true;
+        return TripHubs.isAirport(hub) && "KR".equals(city.country())
+                && hub.region() != null && com.shg.trip.shgtrip.domain.place.destination.DomesticCities.isIsland(hub.region())
+                && cities.stream().anyMatch(d -> d.name().equals(hub.region()) && areaOf(d).covers(new double[]{city.lat(), city.lng()}));
     }
 
     /** 차로 온 국내 여행은 마지막 장소에서 바로 떠난다. 해외와 섬은 렌터카를 공항에 돌려주고 비행기를 탄다. */
@@ -1573,13 +2138,37 @@ public class DraftItineraryPlanner {
 
     private static Destination cityNamed(List<Destination> cities, String area) {
         if (cities.size() < 2 || area == null) return null;
-        return cities.stream().filter(c -> area.contains(c.nameKo())).findFirst().orElse(null);
+        Destination exact = namedDistrict(cities, area);
+        if (exact != null) return exact;
+        String words = " " + area.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}\\p{M}]+", " ") + " ";
+        return cities.stream().filter(c -> c.nameKo() != null && !c.nameKo().isBlank() && area.contains(c.nameKo())
+                || c.name() != null && words.contains(" " + c.name().toLowerCase(Locale.ROOT) + " "))
+                .findFirst().orElse(null);
+    }
+
+    static Destination namedDistrict(Collection<Destination> areas, String area) {
+        String key = PlaceNames.exactKey(area);
+        if (key.isEmpty()) return null;
+        Destination match = null;
+        for (Destination d : areas) {
+            if (!key.equals(PlaceNames.exactKey(d.name())) && !key.equals(PlaceNames.exactKey(d.nameKo()))
+                    && d.aliases().stream().noneMatch(alias -> key.equals(PlaceNames.exactKey(alias)))) continue;
+            if (match != null) return null;
+            match = d;
+        }
+        return match;
     }
 
     /** 여러 도시 여행에서 초안이 칸에 적은 구역의 좌표. 도시 이름이면 그 도시 중심, 동네 이름이면 그 동네다. */
-    private double[] areaPoint(String area, Request req) {
+    private double[] areaPoint(String area, Request req, double[] previous) {
         if (req.cities().size() < 2 || area == null) return null;
         Destination named = cityNamed(req.cities(), area);
+        if (named == null && previous != null) {
+            // 같은 이름의 동네·시장·구시가지는 여러 도시에 있다. 명시한 이동 목적지나 여행자가 지정한 권역만
+            // 식사를 위해 도시를 건너갈 근거가 된다. 일반 장소 검색 결과를 이런 지시로 해석하지 않는다.
+            Destination district = namedDistrict(req.layout().areas().keySet(), area);
+            return district == null ? previous : new double[]{district.lat(), district.lng()};
+        }
         double[] at = areaAnchor(area, req);
         // 도시 이름을 뗀 동네 이름("한옥마을")은 다른 도시의 같은 이름으로 연결될 수 있어 적힌 도시 안일 때만 쓴다.
         if (named == null) return at;
@@ -1591,7 +2180,8 @@ public class DraftItineraryPlanner {
      * 찾으면 옛 도시에서 저녁을 먹고 밤에야 새 도시로 옮긴다.
      */
     static double[] mealNear(List<Destination> cities, double[] areaPoint, double[] near) {
-        if (areaPoint == null || near == null || nearestCity(cities, near) == nearestCity(cities, areaPoint)) {
+        if (near == null) return areaPoint;
+        if (areaPoint == null || nearestCity(cities, near) == nearestCity(cities, areaPoint)) {
             return near;
         }
         return areaPoint;
@@ -1599,7 +2189,7 @@ public class DraftItineraryPlanner {
 
     private static Destination nearestCity(List<Destination> cities, double[] at) {
         return cities.stream().min(Comparator.comparingDouble(c ->
-                com.shg.trip.shgtrip.global.util.GeoUtils.haversine(at, new double[]{c.lat(), c.lng()}))).orElse(null);
+                GeoUtils.haversine(at, new double[]{c.lat(), c.lng()}))).orElse(null);
     }
 
     static TripCities.City city(Destination d) {
@@ -1624,13 +2214,22 @@ public class DraftItineraryPlanner {
             if (want != null) want.localNames().stream().filter(l -> !locals.contains(l)).forEach(locals::add);
             DraftPlaceResolver.Resolution r = resolver.resolveNamed(item.name(), locals, item.kind(),
                     input.regions(), req.cityNames(), anchor);
-            // 초안이 요구를 채울 장소 이름을 데이터에 없는 이름으로 적으면 요구에 쓴 다른 이름으로 다시 찾는다.
             for (String other : want == null ? List.<String>of() : wantNames(want)) {
-                if (r.place() != null) break;
-                if (!other.equals(item.name())) r = resolver.resolveNamed(other, locals, item.kind(),
-                        input.regions(), req.cityNames(), anchor);
+                if (other.equals(item.name())) continue;
+                if (r.place() == null) {
+                    r = resolver.resolveNamed(other, locals, item.kind(), input.regions(), req.cityNames(), anchor);
+                    continue;
+                }
+                if (r.match() != PlaceNames.Match.FUZZY || !"sight".equals(item.kind())) break;
+                // 동네 이름 일부가 같은 가게보다, 초안이 요청에 명시한 정확한 관광지 이름을 우선한다.
+                if (want.satisfy() == null || !want.satisfy().contains(other) || !expandsPlaceName(item.name(), other)) continue;
+                var precise = resolver.resolveNamed(other, List.of(), item.kind(), input.regions(), req.cityNames(), anchor);
+                if (precise.match() == PlaceNames.Match.EXACT || precise.match() == PlaceNames.Match.ALIAS) {
+                    var role = CandidatePolicy.roleOf(SavedItineraryFacts.candidateOf(precise.place()));
+                    if (role == CandidatePolicy.Role.SIGHT || role == CandidatePolicy.Role.ACTIVITY) r = precise;
+                }
             }
-            if (r.place() != null && namesOnlyArea(r.place(), item.name(), req)) {
+            if (r.place() != null && namesOnlyArea(r, item, req)) {
                 notes.add(day + "일차 '" + item.name() + "': 지역 이름뿐인 장소 '" + r.place().getName() + "'에는 잇지 않음");
             } else if (r.place() != null) {
                 noteLooseLink(item.name(), DraftPlaceResolver.shownName(r.place()), req, notes, day);
@@ -1648,12 +2247,18 @@ public class DraftItineraryPlanner {
         return out.stream().filter(n -> n != null && !n.isBlank()).distinct().toList();
     }
 
+    private static boolean expandsPlaceName(String name, String candidate) {
+        String key = PlaceNames.exactKey(name);
+        String other = PlaceNames.exactKey(candidate);
+        return key.length() >= 2 && other.length() > key.length() && other.startsWith(key);
+    }
+
     private PlaceCandidate resolveOne(DraftPlan.Item item, VectorEnrichedInput input, Request req, double[] anchor,
                                       Registry registry, List<String> notes, int day) {
         if (!isPlaceKind(item) && !item.placeNamed()) return null;
         DraftPlaceResolver.Resolution r = resolver.resolveNamed(item.name(), item.localNames(), item.kind(),
                 input.regions(), req.cityNames(), anchor);
-        if (r.place() == null || namesOnlyArea(r.place(), item.name(), req)) {
+        if (r.place() == null || namesOnlyArea(r, item, req)) {
             log.debug("초안 이름 미연결 day={} {} ({})", day, item.name(), r.status());
             return null;
         }
@@ -1665,7 +2270,10 @@ public class DraftItineraryPlanner {
      * 연결된 장소 이름이 여행 도시·말한 지역 이름 그 자체이고 초안 이름은 그보다 구체적인지. "오타루 덴구야마 로프웨이"를
      * "오타루"라는 이름의 지점에 이으면 그 지역 어딘가의 엉뚱한 좌표로 간다.
      */
-    static boolean namesOnlyArea(Place place, String asked, Request req) {
+    private static boolean namesOnlyArea(DraftPlaceResolver.Resolution hit, DraftPlan.Item item, Request req) {
+        Place place = hit.place();
+        String asked = item.name();
+        if (hit.match() == PlaceNames.Match.FUZZY && lacksFacilityName(asked, item.area(), place)) return true;
         Set<String> areas = new HashSet<>();
         req.cityNames().forEach(n -> areas.add(PlaceNames.exactKey(n)));
         if (req.input().regions() != null) req.input().regions().forEach(n -> areas.add(PlaceNames.exactKey(n)));
@@ -1677,6 +2285,19 @@ public class DraftItineraryPlanner {
         String askedKey = PlaceNames.exactKey(asked);
         return java.util.stream.Stream.of(place.getName(), place.getNameKo()).map(PlaceNames::exactKey)
                 .anyMatch(k -> areas.contains(k) && askedKey.length() > k.length());
+    }
+
+    /** 명시한 동네와 업종만 같은 이웃 시설. 정확한 원천 별칭으로 찾은 경우에는 호출하지 않는다. */
+    static boolean lacksFacilityName(String asked, String area, Place place) {
+        String district = PlaceNames.exactKey(area);
+        String full = PlaceNames.exactKey(asked);
+        if (district.isEmpty() || !full.startsWith(district)) return false;
+        String[] words = asked.strip().split("\\s+");
+        if (words.length < 3 || !district.equals(PlaceNames.exactKey(words[0]))) return false;
+        String type = PlaceNames.exactKey(words[words.length - 1]);
+        if (!LocalNameCheck.isGenericWord(type) || full.length() <= district.length() + type.length()) return false;
+        return java.util.stream.Stream.of(place.getName(), place.getNameKo()).map(PlaceNames::exactKey)
+                .anyMatch(n -> n.equals(district + type));
     }
 
     /** 초안 이름과 연결된 장소 이름이 다르면 수정 단계가 정식 이름으로 다시 쓰거나 다른 장소로 바꾸게 알린다. */
@@ -1692,9 +2313,11 @@ public class DraftItineraryPlanner {
      * 음식 종류에 맞는 식당을 근처에서 고른다. 이름에 음식 이름이 든 식당을 먼저 찾고, 없으면 근처 식당 가운데 음식 종류가
      * 맞는 곳, 그다음 이름난 곳이다. 같은 식당은 다시 쓰지 않고, 다른 도시 이름을 단 식당(경주의 "제주흑돼지")은 뺀다.
      * 요청한 음식이면 그 음식을 내는 것이 이름·메뉴로 확인된 식당만 쓴다.
+     *
+     * @param slot 끼니 칸(lunch·dinner). 그 시간에 닫는다고 적힌 식당은 뒤로 미룬다. 모르면 null
      */
-    private List<PlaceCandidate> pickEatery(String kind, Dish dish, VectorEnrichedInput input, Request req,
-                                            double[] near, TripExclusions exclusions, MealLedger used,
+    private List<PlaceCandidate> pickEatery(String kind, String slot, Dish dish, VectorEnrichedInput input,
+                                            Request req, double[] near, TripExclusions exclusions, MealLedger used,
                                             Registry registry) {
         if (near == null) return List.of();
         double radius = switch (Objects.toString(modeNear(req, near), "any")) {
@@ -1703,39 +2326,86 @@ public class DraftItineraryPlanner {
             default -> TRANSIT_SEARCH_KM;
         };
         boolean cafe = "cafe".equals(kind);
+        List<String> regions = mealRegions(input.regions(), input.country(), near, radius, used.visits());
         List<PlaceCandidate> dishPool = new ArrayList<>();
         if (!cafe) {
+            double maxDishKm = dishRadius(dish, radius, MAX_MEAL_WIDEN);
             for (String token : dishWords(dish.text(), dish.aliases())) {
-                resolver.findMealsByDish(token, input.regions(), near).forEach(p -> dishPool.add(PlaceCandidates.of(p, 0)));
+                resolver.findMealsByDish(token, regions, near, maxDishKm)
+                        .forEach(p -> dishPool.add(PlaceCandidates.of(p, 0)));
             }
         }
         for (String name : dish.named()) {
-            DraftPlaceResolver.Resolution r = resolver.resolve(name, "meal", input.regions(), req.cityNames(), near);
+            DraftPlaceResolver.Resolution r = resolver.resolve(name, "meal", regions, req.cityNames(), near);
             if (r.place() != null) dishPool.add(PlaceCandidates.of(r.place(), 0));
+            else if (dish.required()) {
+                resolver.findMealsByDish(name, regions, near, dishRadius(dish, radius, MAX_MEAL_WIDEN))
+                        .forEach(p -> dishPool.add(PlaceCandidates.of(p, 0)));
+            }
         }
         // 산사·호수처럼 식당이 드문 곳에서 끝난 칸은 넓혀 찾는다. 못 찾으면 끼니가 빠진 하루가 된다.
         for (int widen = 1; widen <= MAX_MEAL_WIDEN; widen *= 2) {
-            List<PlaceCandidate> picks = pickEateryWithin(cafe, dish, dishPool, input, req, near, radius * widen,
-                    widen, exclusions, used, registry);
+            List<PlaceCandidate> picks = pickEateryWithin(cafe, slot, dish, dishPool, regions, input, req, near,
+                    radius * widen, widen, exclusions, used, registry);
             if (!picks.isEmpty()) return picks;
         }
         return List.of();
     }
 
+    /** 근교의 행정 경계 밖에 숙소가 있어도, 서로 다른 당일 방문지 두 곳이 뒷받침하는 권역에서 식당을 찾는다. */
+    static List<String> mealRegions(List<String> regions, String country, double[] near, double radius,
+                                    List<PlaceCandidate> visits) {
+        if (regions == null || regions.isEmpty() || country == null || visits.isEmpty()) return regions;
+        Map<String, Long> firstVisit = new HashMap<>();
+        Set<String> extra = new TreeSet<>();
+        for (PlaceCandidate place : visits) {
+            String region = place.region();
+            if (region == null || region.isBlank() || regions.contains(region) || place.placeId() == null
+                    || !country.equalsIgnoreCase(place.country()) || kmTo(place, near) > radius) continue;
+            Long first = firstVisit.putIfAbsent(region, place.placeId());
+            if (first != null && !first.equals(place.placeId())) extra.add(region);
+        }
+        if (extra.isEmpty()) return regions;
+        List<String> result = new ArrayList<>(regions);
+        result.addAll(extra);
+        return List.copyOf(result);
+    }
+
+    static final String INSIDE_MEAL_NOTICE = "시설 내부 식사 확인 필요 · ";
+
+    private List<PlaceCandidate> insideMeals(PlaceCandidate venue, boolean visitingVenue, DraftPlan.Item item,
+                                             Request req, MealLedger used, Registry registry) {
+        List<PlaceCandidate> children = resolver.diningInside(venue.placeId(), visitingVenue).stream()
+                .map(p -> PlaceCandidates.of(p, 0)).toList();
+        return registry.withClosures(children).stream().filter(PlaceCandidate::mealEligible)
+                .filter(c -> !used.contains(c.placeId()) && req.exclusions().violatedBy(c) == null)
+                .filter(c -> coordsOf(c) != null && !closedOn(c, used.date, req.country())
+                        && !closedAtSlot(c, item.slot(), used.date))
+                .sorted(Comparator.comparingDouble(c -> DayBuilder.distanceKm(venue, c)))
+                .limit(3).map(registry::add).toList();
+    }
+
+    private static double dishRadius(Dish dish, double radius, int widen) {
+        return dish.wanted() ? WANTED_DISH_KM * widen : radius * DISH_RADIUS_FACTOR;
+    }
+
     /** @param dishPool 이름·메뉴로 찾은 그 음식 식당 */
-    private List<PlaceCandidate> pickEateryWithin(boolean cafe, Dish dish, List<PlaceCandidate> dishPool,
-                                                  VectorEnrichedInput input, Request req, double[] near, double radius,
+    private List<PlaceCandidate> pickEateryWithin(boolean cafe, String slot, Dish dish, List<PlaceCandidate> dishPool,
+                                                  List<String> regions, VectorEnrichedInput input, Request req, double[] near, double radius,
                                                   int widen, TripExclusions exclusions, MealLedger used,
                                                   Registry registry) {
         List<String> tokens = dishWords(dish.text(), dish.aliases());
         // 요청한 음식은 동선에서 조금 멀어도 찾아간다.
-        double dishRadius = dish.wanted() ? WANTED_DISH_KM * widen : radius * DISH_RADIUS_FACTOR;
-        List<PlaceCandidate> pool = new ArrayList<>(dishPool.stream().filter(c -> kmTo(c, near) <= dishRadius).toList());
-        pool.addAll(candidateSupplement.enrichFromDb(registry.around(
-                cafe ? SearchRole.CAFE : SearchRole.RESTAURANT, near, radius, SEARCH_LIMIT)));
+        double maxDishKm = dishRadius(dish, radius, widen);
+        List<PlaceCandidate> pool = new ArrayList<>(dishPool.stream().filter(c -> kmTo(c, near) <= maxDishKm).toList());
+        SearchRole role = cafe ? SearchRole.CAFE : SearchRole.RESTAURANT;
+        List<PlaceCandidate> nearby = Objects.equals(regions, input.regions())
+                ? registry.around(role, near, radius, SEARCH_LIMIT)
+                : registry.near.search(role, near, radius, SEARCH_LIMIT, 1, regions);
+        pool.addAll(candidateSupplement.enrichFromDb(nearby, registry.details));
         Map<Long, PlaceCandidate> unique = new LinkedHashMap<>();
         pool.forEach(c -> unique.putIfAbsent(c.placeId(), c));
-        return registry.withClosures(unique.values()).stream()
+        List<PlaceCandidate> ranked = registry.withClosures(unique.values()).stream()
                 .filter(c -> c.placeId() != null && !used.contains(c.placeId()))
                 // 요청한 음식은 쉬는 날이어도 남겨 두면 다른 날로 옮긴다(moveClosedRequests). 여는 곳이 있으면 그쪽이 먼저다.
                 .filter(c -> dish.required() || used.date == null || !closedOn(c, used.date, req.country()))
@@ -1743,23 +2413,66 @@ public class DraftItineraryPlanner {
                 // 요청한 음식이 빵·디저트면 그 가게는 카페로 분류돼 있다. 끼니로만 찾으면 요청이 빠진다.
                 .filter(c -> cafe ? CandidatePolicy.roleOf(c) == CandidatePolicy.Role.CAFE
                         : CandidatePolicy.roleOf(c) == CandidatePolicy.Role.MEAL
-                        && PlaceCategoryConstants.isMealPlace(c.name(), c.category(), c.tags())
+                        && (c.visit() != null && Boolean.TRUE.equals(c.visit().regularMeal()) ? c.mealEligible()
+                        : PlaceCategoryConstants.isMealPlace(c.name(), c.category(), c.tags()))
                         || dish.required() && CandidatePolicy.roleOf(c) == CandidatePolicy.Role.CAFE)
                 .filter(c -> !DraftPlaceResolver.notAVisit(c.name(), c.category()))
                 .filter(c -> !namesOtherCity(c.name(), req))
                 .filter(c -> !GENERIC_NAMES.contains(PlaceNames.exactKey(c.name())))
-                .filter(c -> !dish.required() || WantMatcher.serves(dish.text(), dish.aliases(), dish.named(), c))
-                .filter(c -> cafe || dish.required() || !SNACK_SHOP.matcher(Objects.toString(c.displayName(), "")).find())
+                .filter(c -> !dish.required() || WantMatcher.serves(dish.text(), dish.aliases(), dish.named(), c)
+                        && (c.visit() == null || c.visit().allowsDishAt(slot, dish.text(), dish.aliases())))
+                .filter(c -> cafe || dish.required() || !SNACK_SHOP.matcher(c.displayName() + " " + c.name()).find())
                 .sorted(Comparator.comparing((PlaceCandidate c) -> used.date != null
                                 && closedOn(c, used.date, req.country()))
+                        .thenComparing(c -> closedAtSlot(c, slot, used.date))
+                        // 소개 글이 다른 가게 것으로 잘못 붙은 카페가 요청 음식으로 맞아도 끼니 칸에는 식당이 먼저다.
+                        .thenComparing(c -> !cafe && CandidatePolicy.roleOf(c) == CandidatePolicy.Role.CAFE)
+                        .thenComparing(used::likelySameVenue)
                         .thenComparing(c -> !matchesDish(c, tokens))
                         .thenComparing(used::repeats)
+                        // 저녁에 도보권에서 영업 구간까지 확인된 후보가 있으면 시간이 불명인 후보보다 먼저 견준다.
+                        .thenComparing(c -> "dinner".equals(slot) && used.date != null
+                                && (kmTo(c, near) > NEARBY_DINNER_KM
+                                || OpeningHoursText.rangesFor(c.openingHours(), used.date.getDayOfWeek()) == null))
                         .thenComparing(c -> CHAIN.matcher(c.name() == null ? "" : c.name()).find())
                         .thenComparing(c -> -PlaceProminence.of(c))
                         .thenComparingDouble(c -> kmTo(c, near)))
-                .limit(3)
-                .map(registry::add)
                 .toList();
+        if (!cafe && input.budget() != null) {
+            for (PlaceCandidate meal : ranked) {
+                if (meal.mealEligible() && meal.visit() != null && meal.visit().mealWon() != null) {
+                    registry.pricedMeals.putIfAbsent(meal.placeId(), meal);
+                }
+            }
+        }
+        return ranked.stream().limit(3).map(registry::add).map(c -> {
+            if (!dish.wanted() || c.visit() == null) return c;
+            Integer price = c.visit().dishPrice(slot, dish.text(), dish.aliases());
+            return price == null ? c : c.withVisit(c.visit().forMeal(price));
+        }).toList();
+    }
+
+    /** 영업시간 글이 그 끼니 한가운데에 닫혀 있다고 적은 식당. 영업시간을 모르면 연다고 본다. */
+    static boolean closedAtSlot(PlaceCandidate c, String slot, LocalDate date) {
+        if (date == null || slot == null) return false;
+        int mid = switch (slot) {
+            case "morning" -> 9 * 60;
+            case "lunch" -> LUNCH_MIDDLE;
+            case "dinner" -> DINNER_MIDDLE;
+            default -> -1;
+        };
+        if (mid < 0) return false;
+        if (!DayTiming.isOpenDuring(c, date, mid - MEAL_HALF_HOUR, mid + MEAL_HALF_HOUR)) return true;
+        // 마지막 주문이 점심 무렵인 식당(점심 영업만 하는 집)은 영업시간 글이 비어 있어도 저녁에 들어갈 수 없다.
+        Integer lastOrder = DayTiming.lastEntryOn(c, DayTiming.openingHoursOn(c, date), date.getDayOfWeek());
+        return lastOrder != null && lastOrder < mid - MEAL_HALF_HOUR;
+    }
+
+    private static boolean prefersShortWalks(Request req) {
+        if (req.conditions() != null && req.conditions().lowMobility()) return true;
+        String description = Objects.toString(req.input().description(), "");
+        return Arrays.stream(description.split(" / ")).anyMatch(s -> s.startsWith("걷기: ")
+                && (s.contains("긴 도보 피") || s.contains("장거리 보행 피") || s.contains("적게 걷")));
     }
 
     /** 국내 식당은 다른 도시 이름을 단 가게가 흔하다. 해외 식당 이름에는 한국어 도시 이름이 들어가지 않는다. */
@@ -1812,7 +2525,7 @@ public class DraftItineraryPlanner {
                 input.themes() == null ? "" : String.join(",", input.themes().stream().sorted().toList()));
         double radius = "car".equals(modeNear(req, anchor)) ? CAR_SEARCH_KM : TRANSIT_SEARCH_KM;
         List<PlaceCandidate> eligible = registry.withClosures(candidateSupplement.enrichFromDb(
-                registry.around(SearchRole.ATTRACTION, anchor, radius, SEARCH_LIMIT))).stream()
+                registry.around(SearchRole.ATTRACTION, anchor, radius, SEARCH_LIMIT), registry.details)).stream()
                 .filter(c -> !TripCalendar.isKorea(c.country()) || HANGUL.matcher(Objects.toString(c.name(), "")).find())
                 .filter(c -> !DraftPlaceResolver.notAVisit(c.name(), c.category()))
                 .filter(c -> {
@@ -1909,9 +2622,25 @@ public class DraftItineraryPlanner {
                 pick = null;
             }
             if (pick == null) pick = pickLodging(registry, center, LODGING_SEARCH_KM, LODGING_LIMIT, companion, exclusions);
+            if (need == null && pick != null && registry.overBudgetKm(pick) > 0) {
+                PlaceCandidate cheaper = candidateSupplement.budgetLodgingNear(input.country(), center, LODGING_SEARCH_KM)
+                        .stream().filter(c -> kmTo(c, center) <= LODGING_SEARCH_KM)
+                        .filter(c -> lodgingAllowed(c, companion, exclusions, true))
+                        .min(lodgingOrder(registry, center, companion)).orElse(null);
+                if (cheaper != null && registry.overBudgetKm(cheaper) < registry.overBudgetKm(pick)) pick = cheaper;
+            }
             // 가까운 후보가 모두 동행 조건에 걸리는 동네(한옥마을의 게스트하우스)는 더 넓게 찾는다.
             if (pick == null) {
                 pick = pickLodging(registry, center, 2 * LODGING_SEARCH_KM, 4 * LODGING_LIMIT, companion, exclusions);
+            }
+            // 꼭 지켜야 하는 자리(도시에 묵으면 출발편에 못 닿는 공항) 둘레에 숙소가 없으면 그 자리에 가장 가까운 숙소가 낫다.
+            // 지키면 좋은 자리까지 넓히면 교토 여행의 마지막 밤이 공항 건너편 고베로 간다.
+            if (pick == null && need != null && need.hard()) {
+                pick = pickLodging(registry, center, NEED_WIDEN_KM, 4 * LODGING_LIMIT, companion, exclusions);
+                if (pick != null) {
+                    notes.add(group.get(0) + "일차 숙소: " + need.reason() + " 숙소가 없어 가장 가까운 숙소("
+                            + Math.round(kmTo(pick, center)) + "km)로 정함");
+                }
             }
             Destination city = nightCity.get(group.get(0) - 1);
             if (pick == null && city != null) {
@@ -1937,13 +2666,29 @@ public class DraftItineraryPlanner {
      */
     private void keepPlannedNights(Map<Integer, PlaceCandidate> byNight, Request req, Map<Integer, LodgingNeed> needs,
                                    Registry registry, List<String> notes) {
+        List<Destination> stayCities = req.layout().nights().values().stream().distinct().toList();
         req.layout().nights().forEach((night, city) -> {
             TripConditions.Area area = areaOf(city);
             PlaceCandidate chosen = byNight.get(night);
             // 숙소 자리 조건이 있는 밤은 짓는 쪽이 이미 두 조건을 함께 보고 골랐다. 여기서 바꾸면 그 조건이 깨진다.
-            if (chosen != null && area.covers(coordsOf(chosen)) || needs.containsKey(night)) return;
+            java.util.function.Predicate<PlaceCandidate> inPlannedCity = c -> {
+                if (!area.coversNight(c, req.layout().areas().values())) return false;
+                if (stayCities.size() == 1) return true;
+                if ("KR".equals(city.country()) && c.subRegion() != null && c.subRegion().endsWith("시")) {
+                    String municipality = c.subRegion().substring(0, c.subRegion().length() - 1);
+                    for (Destination other : stayCities) {
+                        if (municipality.equals(other.nameKo())) return city.equals(other);
+                    }
+                }
+                return city.equals(nearestCity(stayCities, coordsOf(c)));
+            };
+            if (chosen != null && inPlannedCity.test(chosen)) return;
+            LodgingNeed need = needs.get(night);
+            if (need != null && need.hard()) {
+                inPlannedCity = inPlannedCity.and(c -> kmTo(c, need.center()) <= need.maxKm());
+            }
             PlaceCandidate inCity = pickLodging(registry, new double[]{city.lat(), city.lng()}, area.rangeKm(),
-                    4 * LODGING_LIMIT, req.input().companionType(), req.exclusions(), false, area::coversPlace);
+                    4 * LODGING_LIMIT, req.input().companionType(), req.exclusions(), false, inPlannedCity);
             if (inCity != null) {
                 byNight.put(night, inCity);
                 notes.add(night + "일차 밤: 묵기로 한 " + city.nameKo() + " 안 숙소로 바꿈(" + inCity.name() + ")");
@@ -1979,18 +2724,74 @@ public class DraftItineraryPlanner {
     private PlaceCandidate pickLodging(Registry registry, double[] center, double radiusKm, int limit,
                                        CompanionType companion, TripExclusions exclusions, boolean preferredOnly,
                                        Predicate<PlaceCandidate> accept) {
+        return lodgingCandidates(registry, center, radiusKm, limit, companion, exclusions, preferredOnly)
+                .filter(accept).min(lodgingOrder(registry, center, companion)).orElse(null);
+    }
+
+    private java.util.stream.Stream<PlaceCandidate> lodgingCandidates(Registry registry, double[] center,
+                                                                       double radiusKm, int limit,
+                                                                       CompanionType companion,
+                                                                       TripExclusions exclusions,
+                                                                       boolean preferredOnly) {
         return candidateSupplement.enrichFromDb(
-                        registry.around(SearchRole.ACCOMMODATION, center, radiusKm, limit)).stream()
-                .filter(accept)
-                .filter(c -> exclusions.violatedBy(c) == null)
-                .filter(c -> companion == null || !companion.avoidsDormLodging()
-                        || !PlaceCategoryConstants.isDormLodging(c.name(), c.category(), c.tags()))
-                .filter(c -> c.placeRole() == null || "LODGING".equals(c.placeRole()))
-                .filter(c -> !preferredOnly || !REMOTE_LODGING.matcher(Objects.toString(c.displayName(), "")).find())
-                .filter(c -> !preferredOnly || !LODGING_DISTRICT.matcher(Objects.toString(c.displayName(), "")).find())
-                .min(Comparator.comparingDouble((PlaceCandidate c) -> kmTo(c, center)
-                        + lodgingPenaltyKm(c, companion) - 2 * PlaceProminence.of(c)))
-                .orElse(null);
+                        registry.around(SearchRole.ACCOMMODATION, center, radiusKm, limit), registry.details).stream()
+                .filter(c -> lodgingAllowed(c, companion, exclusions, preferredOnly));
+    }
+
+    private static boolean lodgingAllowed(PlaceCandidate c, CompanionType companion, TripExclusions exclusions,
+                                          boolean preferredOnly) {
+        String name = Objects.toString(c.displayName(), "");
+        return !TRAIL_SHELTER.matcher(Objects.toString(c.name(), "")).find()
+                && !TRAIL_SHELTER.matcher(Objects.toString(c.category(), "")).find()
+                && exclusions.violatedBy(c) == null && (companion == null || !companion.avoidsDormLodging()
+                || !PlaceCategoryConstants.isDormLodging(c.name(), c.category(), c.tags()))
+                && (!preferredOnly || !REMOTE_LODGING.matcher(name).find() && !LODGING_DISTRICT.matcher(name).find());
+    }
+
+    private static Comparator<PlaceCandidate> lodgingOrder(Registry registry, double[] center, CompanionType companion) {
+        return Comparator.<PlaceCandidate, Boolean>comparing(c -> !"LODGING".equals(PlaceCategoryConstants.majorCategory(c.category())))
+                .thenComparing(c -> registry.overBudgetKm(c) > 0)
+                .thenComparingDouble(c -> kmTo(c, center) + lodgingPenaltyKm(c, companion)
+                + registry.overBudgetKm(c) - 2 * PlaceProminence.of(c));
+    }
+
+    private List<StepData> withLodgingOptions(List<StepData> steps, List<DayBuilder.Frame> frames, Request req,
+                                              Registry registry, TripExclusions exclusions) {
+        Map<Integer, PlaceCandidate> stays = new HashMap<>();
+        frames.stream().filter(f -> f.endAt() != null && !f.endIsHub())
+                .forEach(f -> stays.put(f.dayNumber(), f.endAt()));
+        Set<Long> used = steps.stream().map(StepData::place).filter(Objects::nonNull)
+                .map(p -> p.placeId()).filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<Long, List<AlternativeData>> options = new HashMap<>();
+        CompanionType companion = req.input().companionType();
+        return steps.stream().map(step -> {
+            PlaceCandidate stay = stays.get(step.dayNumber());
+            if (stay == null || stay.placeId() == null || stay.userSelected() || step.place() == null
+                    || !stay.placeId().equals(step.place().placeId()) || coordsOf(stay) == null) return step;
+            List<AlternativeData> alternatives = options.computeIfAbsent(stay.placeId(), id -> {
+                double[] center = coordsOf(stay);
+                List<PlaceCandidate> near = lodgingCandidates(registry, center, LODGING_ALTERNATIVE_KM, LODGING_LIMIT,
+                        companion, exclusions, true)
+                        .filter(c -> c.placeId() != null && !used.contains(c.placeId())
+                                && Objects.equals(stay.region(), c.region()))
+                        .sorted(lodgingOrder(registry, center, companion)).toList();
+                if (near.size() < 2) return near.stream().map(registry::add).map(DayBuilder::alternativeOf).toList();
+                PlaceCandidate closest = near.getFirst();
+                PlaceCandidate second = near.get(1);
+                if (req.input().budget() != null && CostEstimator.estimate(stay).won() != null) {
+                    PlaceCandidate cheaper = near.stream().skip(1)
+                            .filter(c -> CostEstimator.estimate(c).won() != null)
+                            .min(Comparator.comparing(c -> CostEstimator.estimate(c).won())).orElse(null);
+                    if (cheaper != null && CostEstimator.estimate(cheaper).won()
+                            .compareTo(CostEstimator.estimate(stay).won()) < 0) {
+                        second = cheaper;
+                    }
+                }
+                return java.util.stream.Stream.of(closest, second)
+                        .map(registry::add).map(DayBuilder::alternativeOf).toList();
+            });
+            return alternatives.isEmpty() ? step : step.withAlternatives(alternatives);
+        }).toList();
     }
 
     /** 초안이 그날 권역에 적은 동네의 좌표. 도시 이름만 적었거나 다른 도시의 같은 이름이면 null이다. */
@@ -2024,7 +2825,7 @@ public class DraftItineraryPlanner {
     }
 
     private static double kmBetween(double[] a, double[] b) {
-        return com.shg.trip.shgtrip.global.util.GeoUtils.haversine(a, b);
+        return GeoUtils.haversine(a, b);
     }
 
     /**
@@ -2059,7 +2860,8 @@ public class DraftItineraryPlanner {
         }
         double[] next = tomorrow.stream().filter(s -> !s.meal()).map(s -> coordsOf(s.place()))
                 .filter(inCity).findFirst().orElse(null);
-        return next == null ? end : new double[]{(end[0] + next[0]) / 2, (end[1] + next[1]) / 2};
+        if (end == null) return next;
+        return next == null ? end : GeoUtils.sphericalCenter(List.of(end, next));
     }
 
     /** 해외 여행지는 목록의 배정 반경이 더 넓으면 그 반경까지 그 도시다. */
@@ -2083,6 +2885,8 @@ public class DraftItineraryPlanner {
     /** 다른 표기는 통째로만 찾는다. "めんたいこ"의 앞 두 글자 "めん"은 면 요리 전체에 걸린다. */
     static List<String> dishWords(String dish, List<String> aliases) {
         List<String> out = new ArrayList<>(dishTokens(dish));
+        String key = PlaceNames.exactKey(dish);
+        if (WantMatcher.isSingleLetterDish(key)) out.add(key);
         aliases.forEach(a -> out.add(a.toLowerCase(Locale.ROOT)));
         return out.stream().distinct().toList();
     }
@@ -2091,11 +2895,11 @@ public class DraftItineraryPlanner {
         if (dish == null) return List.of();
         List<String> out = new ArrayList<>();
         for (String t : dish.split("[\\s,·/]+")) {
-            if (t.length() >= 2) out.add(t.toLowerCase(Locale.ROOT));
+            if (t.codePointCount(0, t.length()) >= 2) out.add(t.toLowerCase(Locale.ROOT));
         }
         // "막창구이"를 파는 곳은 이름이 "○○막창"인 경우가 많아 앞 두 글자로도 찾는다.
         for (String t : List.copyOf(out)) {
-            if (t.length() >= 4) out.add(t.substring(0, 2));
+            if (t.codePointCount(0, t.length()) >= 4) out.add(t.substring(0, t.offsetByCodePoints(0, 2)));
         }
         return out;
     }
@@ -2104,29 +2908,21 @@ public class DraftItineraryPlanner {
         if (tokens.isEmpty()) return false;
         String menu = c.attributes() == null || c.attributes().official() == null ? ""
                 : String.join(" ", c.attributes().official().values());
+        if (c.visit() != null) menu += " " + String.join(" ", c.visit().dishes());
         String text = String.join(" ", Objects.toString(c.name(), ""), Objects.toString(c.nameKo(), ""),
                 Objects.toString(c.cuisine(), ""),
                 c.tags() == null ? "" : String.join(" ", c.tags()), menu).toLowerCase(Locale.ROOT);
-        return tokens.stream().anyMatch(text::contains);
+        return tokens.stream().anyMatch(token -> WantMatcher.isSingleLetterDish(token)
+                ? WantMatcher.hasExactDishTag(c, token) : text.contains(token));
     }
 
     private static double kmTo(PlaceCandidate c, double[] at) {
         double[] x = coordsOf(c);
-        return x == null || at == null ? Double.MAX_VALUE : com.shg.trip.shgtrip.global.util.GeoUtils.haversine(x, at);
+        return x == null || at == null ? Double.MAX_VALUE : GeoUtils.haversine(x, at);
     }
 
     private static double[] centroid(java.util.Collection<PlaceCandidate> places) {
-        double lat = 0;
-        double lon = 0;
-        int n = 0;
-        for (PlaceCandidate p : places) {
-            double[] c = coordsOf(p);
-            if (c == null) continue;
-            lat += c[0];
-            lon += c[1];
-            n++;
-        }
-        return n == 0 ? null : new double[]{lat / n, lon / n};
+        return GeoUtils.sphericalCenter(places.stream().map(CandidateGeo::coordsOf).filter(Objects::nonNull).toList());
     }
 
     private static DraftPlan.Day dayOf(List<DraftPlan.Day> days, int number) {
@@ -2144,6 +2940,16 @@ public class DraftItineraryPlanner {
     /** 이름표만 있는 식당 행("식사", "맛집"). */
     private static final Set<String> GENERIC_NAMES = Set.of("식사", "맛집", "식당", "카페", "커피", "restaurant", "cafe");
 
+    private static final java.util.regex.Pattern ADDRESS_NUMBERS = java.util.regex.Pattern.compile("\\p{Nd}+");
+
+    /** 표시 이름이 같은 식당 후보끼리만 비교한다. 추천 순위를 조정하는 근거이며 장소를 병합하지 않는다. */
+    static boolean sameMealAddress(PlaceCandidate a, PlaceCandidate b) {
+        if (a.address() == null || b.address() == null || DayBuilder.distanceKm(a, b) > 0.05) return false;
+        var aNumbers = ADDRESS_NUMBERS.matcher(a.address()).results().map(java.util.regex.MatchResult::group).toList();
+        return !aNumbers.isEmpty() && aNumbers.equals(ADDRESS_NUMBERS.matcher(b.address()).results()
+                .map(java.util.regex.MatchResult::group).toList());
+    }
+
     /**
      * 끼니 장부. 같은 식당을 두 번 쓰지 않고, 같은 날 같은 음식 종류와 여행 전체 세 번째 같은 종류를 뒤로 미룬다.
      * 초안이 쌈밥·구이를 연달아 적어도 근처에 다른 종류가 있으면 그쪽을 고른다.
@@ -2151,8 +2957,10 @@ public class DraftItineraryPlanner {
     private static final class MealLedger {
         private static final int TRIP_KIND_LIMIT = 2;
         private final Set<Long> ids = new HashSet<>();
+        private final Map<String, List<PlaceCandidate>> venuesByName = new HashMap<>();
         private final Map<String, Integer> tripKinds = new HashMap<>();
         private final Map<Integer, Set<String>> dayKinds = new HashMap<>();
+        private final Map<Integer, List<PlaceCandidate>> visitsByDay = new HashMap<>();
         int day;
         /** 끼니를 고르는 날. 그날 쉬는 식당은 고르지 않는다. 모르면 null이다 */
         LocalDate date;
@@ -2162,16 +2970,32 @@ public class DraftItineraryPlanner {
             this.date = date;
         }
 
+        void setVisits(int day, Collection<PlaceCandidate> places) {
+            visitsByDay.put(day, places.stream().filter(p -> CandidatePolicy.roleOf(p).isVisit()).toList());
+        }
+
+        List<PlaceCandidate> visits() {
+            return visitsByDay.getOrDefault(day, List.of());
+        }
+
         boolean contains(Long id) {
             return id != null && ids.contains(id);
         }
 
         void add(PlaceCandidate c) {
-            if (c.placeId() != null) ids.add(c.placeId());
+            if (c.placeId() != null && ids.add(c.placeId())) {
+                String name = PlaceNames.exactKey(c.displayName());
+                if (!name.isEmpty()) venuesByName.computeIfAbsent(name, k -> new ArrayList<>()).add(c);
+            }
             String kind = CandidatePolicy.cuisineOf(c);
             if (kind == null) return;
             tripKinds.merge(kind, 1, Integer::sum);
             dayKinds.computeIfAbsent(day, k -> new HashSet<>()).add(kind);
+        }
+
+        boolean likelySameVenue(PlaceCandidate c) {
+            List<PlaceCandidate> matches = venuesByName.get(PlaceNames.exactKey(c.displayName()));
+            return matches != null && matches.stream().anyMatch(p -> sameMealAddress(c, p));
         }
 
         boolean repeats(PlaceCandidate c) {
@@ -2185,8 +3009,10 @@ public class DraftItineraryPlanner {
     /** 장소를 한 번만 후보로 만들고 index를 목록 위치와 맞춘다. */
     static final class Registry {
         private static final java.util.regex.Pattern BRACKETS = java.util.regex.Pattern.compile("[(\\[（【].*?[)\\]）】]");
+        private final Map<Long, PlaceCandidate> pricedMeals = new LinkedHashMap<>();
         private final Map<Long, PlaceCandidate> byId = new LinkedHashMap<>();
         private final Map<Long, PlaceFactsReader.PlaceFact> facts = new HashMap<>();
+        private final Map<Long, CandidateSupplement.Details> details = new HashMap<>();
         private final PlaceFactsReader factsReader;
         private final List<String> cityNames;
         /** 이 계획의 근처 검색. 끼니·숙소·빈 시간 후보를 찾을 때마다 질의를 다시 임베딩하지 않는다. */
@@ -2195,13 +3021,42 @@ public class DraftItineraryPlanner {
 
         Registry(PlaceFactsReader factsReader, List<String> cityNames, VectorSearchQueryService.NearSearch near,
                  List<Destination> cities) {
+            this(factsReader, cityNames, near, cities, null);
+        }
+
+        Registry(PlaceFactsReader factsReader, List<String> cityNames, VectorSearchQueryService.NearSearch near,
+                 List<Destination> cities, TripConditions conditions) {
+            this.conditions = conditions;
             this.factsReader = factsReader;
             this.cityNames = cityNames == null ? List.of() : cityNames;
             this.near = near;
             this.cities = cities == null ? List.of() : cities;
         }
 
+        private final TripConditions conditions;
         private final List<double[]> hubs = new ArrayList<>();
+        /** 숙소 한 밤에 쓸 만한 예산(원). 예산을 모르면 null이고 값으로 숙소를 가리지 않는다. */
+        private Long lodgingNightBudget;
+
+        void useLodgingBudget(VectorEnrichedInput input, List<List<DayBuilder.Stop>> planned) {
+            if (input.budget() == null || input.startDate() == null || input.endDate() == null) return;
+            long nights = Math.max(1, java.time.temporal.ChronoUnit.DAYS.between(input.startDate(), input.endDate()));
+            // 이미 고른 관광·식사의 알려진 인원 전체 비용을 먼저 남긴다. 미확인 금액은 예산 충족 근거가 아니다.
+            var visits = planned.stream().flatMap(Collection::stream).map(s -> CostEstimator.estimate(s.place()).won())
+                    .filter(Objects::nonNull).reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
+            int party = Math.max(1, Objects.requireNonNullElse(input.partySize(), 1));
+            var remaining = input.budget().subtract(visits.multiply(java.math.BigDecimal.valueOf(party)));
+            lodgingNightBudget = input.budget().multiply(java.math.BigDecimal.valueOf(LODGING_BUDGET_SHARE))
+                    .min(remaining.max(java.math.BigDecimal.ZERO)).divide(java.math.BigDecimal.valueOf(nights), java.math.RoundingMode.HALF_UP).longValue();
+        }
+
+        /** 한 밤 예산을 넘는 만큼 숙소를 멀리 있는 것처럼 본다. 가까운 숙소가 모두 비싸면 그대로 고른다. */
+        double overBudgetKm(PlaceCandidate lodging) {
+            if (lodgingNightBudget == null) return 0;
+            java.math.BigDecimal won = CostEstimator.estimate(lodging).won();
+            if (won == null) return 0;
+            return Math.max(0, won.longValue() - lodgingNightBudget) / (double) WON_PER_LODGING_KM;
+        }
 
         /** 이 여행이 들고 나는 공항·역. 그 둘레는 여행지 지역 밖이어도 찾는다. */
         void useHubs(PlaceCandidate... tripHubs) {
@@ -2238,12 +3093,16 @@ public class DraftItineraryPlanner {
             return facts.get(c.placeId());
         }
 
-        /** 영업시간이 비어 있으면 장소 사실의 휴무 요일을 붙인다. 하루 짜기·옮기기·판정이 모두 영업시간으로 휴무를 본다. */
+        /**
+         * 영업시간이 비어 있으면 장소 사실의 휴무 요일을 붙이고, 웹 사실(입장료·마지막 입장·식사 가격)을 후보에 싣는다.
+         * 하루 짜기·옮기기·판정이 모두 영업시간으로 휴무를 보고, 비용·마지막 입장은 후보의 사실을 본다.
+         */
         PlaceCandidate withClosures(PlaceCandidate c) {
             PlaceFactsReader.PlaceFact f = fact(c);
-            if (f == null) return c;
+            if (f == null) return c.visit() == null ? c.withVisit(VisitFacts.NONE) : c;
             String hours = OpeningHoursText.withClosedDays(c.openingHours(), f.closedDays());
-            return Objects.equals(hours, c.openingHours()) ? c : c.withOpeningHours(hours);
+            PlaceCandidate withHours = Objects.equals(hours, c.openingHours()) ? c : c.withOpeningHours(hours);
+            return withHours.withVisit(conditions == null ? f.visit() : conditions.visitFacts(c.placeId(), f.visit()));
         }
 
         List<PlaceCandidate> withClosures(Collection<PlaceCandidate> cs) {
@@ -2269,6 +3128,7 @@ public class DraftItineraryPlanner {
         String whyNotVisit(PlaceCandidate c, Set<String> visited) {
             PlaceFactsReader.PlaceFact f = fact(c);
             if (f != null && Boolean.FALSE.equals(f.reachable())) return "들어갈 수 없는 곳";
+            if (CandidatePolicy.roleOf(c) == CandidatePolicy.Role.TRANSIT) return NOT_A_SIGHT;
             if (f != null && f.notWorthVisiting()) return NOT_A_SIGHT;
             if (visited.contains(canonical(c))) return ALREADY_VISITED;
             return null;

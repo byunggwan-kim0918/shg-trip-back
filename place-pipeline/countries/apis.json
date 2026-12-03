@@ -8,5 +8,7 @@
   "naver_blog": {"budget_id": "naver-hub-search", "daily": 24000, "monthly": 750000, "zone": "Asia/Seoul"},
   "naver_local": {"budget_id": "naver-hub-search", "daily": 24000, "monthly": 750000, "zone": "Asia/Seoul"},
   "naver_image": {"budget_id": "naver-hub-search", "daily": 24000, "monthly": 750000, "zone": "Asia/Seoul"},
-  "hotpepper": {"budget_id": "hotpepper-gourmet", "per_minute": 30, "daily": 3000, "zone": "Asia/Tokyo"}
+  "hotpepper": {"budget_id": "hotpepper-gourmet", "per_minute": 30, "daily": 3000, "zone": "Asia/Tokyo"},
+  "llm_enrich": {"budget_id": "llm-enrich", "daily_usd": 0.5, "monthly_usd": 5.0, "zone": "Asia/Seoul"},
+  "llm_embedding": {"budget_id": "llm-embedding", "daily_usd": 0.1, "monthly_usd": 1.0, "zone": "Asia/Seoul"}
 }

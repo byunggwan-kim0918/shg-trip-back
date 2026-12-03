@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import os
 import re
@@ -27,7 +28,7 @@ import urllib.request
 from .. import countries
 from ..wikidata import USER_AGENT
 from .budget import CallBudget
-from .fetch import pinned_opener
+from .fetch import BlockedHost, UnknownHost, pinned_opener
 
 PROVIDER_INTERVAL_SECONDS = 20.0
 MAX_RESULTS = 8
@@ -94,7 +95,8 @@ class Provider:
             if e.code == 401 and self.quota_api:
                 return [], "AUTH_REQUIRED"
             return [], "BLOCKED" if e.code in (403, 429) else "ERROR"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException,
+                UnknownHost, BlockedHost):
             self.stats["errors"] += 1
             return [], "ERROR"
         # 정상 결과 페이지도 스크립트에 captcha 같은 낱말을 담아, 결과를 읽지 못했을 때만 차단 안내로 본다.

@@ -38,6 +38,10 @@ final class CandidateLookup {
     /** 저장 관문은 장소 id가 없는 스텝을 버리므로, 생성 중 판정도 id로만 찾아야 저장 뒤 판정과 같다. */
     PlaceCandidate byPlaceId(StepData step) {
         Long placeId = step.place() == null ? null : step.place().placeId();
+        return byId(placeId);
+    }
+
+    PlaceCandidate byId(Long placeId) {
         return placeId == null ? null : byId.get(placeId);
     }
 

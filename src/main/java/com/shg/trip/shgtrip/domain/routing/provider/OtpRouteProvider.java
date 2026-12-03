@@ -23,6 +23,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -69,6 +70,8 @@ public class OtpRouteProvider extends AbstractRouteProvider {
               }
             }""";
 
+    private static final String ARRIVE_BY_QUERY = QUERY.replace("earliestDeparture:", "latestArrival:");
+
     private static final String STOPS_IN_BBOX = """
             query Stops($minLat: Float!, $minLon: Float!, $maxLat: Float!, $maxLon: Float!) {
               stopsByBbox(minLat: $minLat, minLon: $minLon, maxLat: $maxLat, maxLon: $maxLon) {
@@ -89,6 +92,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private static final int MAX_MODE_PAIRS = 3;
     /** 대중교통 요청에 이보다 긴 도보만 나오면 끝점이 정류장과 끊겼을 수 있다. 도시 안 도보 이동 한도에 맞춘다. */
     private static final int WALK_ONLY_SUSPECT_SECONDS = 30 * 60;
+    private static final int LOCAL_LEG_METERS = 15_000;
     /** 하루 몇 편뿐인 지방 노선도 다음 편을 찾는 범위. */
     private static final String WIDE_SEARCH_WINDOW = "PT6H";
     /** OTP 기본 보행 속도. 출발지를 정류장으로 옮기면 그만큼 걸어간 뒤 떠나는 편을 고른다. */
@@ -130,16 +134,23 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private final ThreadLocal<Instant> deadline = new ThreadLocal<>();
 
     @Override
+    public boolean supportsArriveBy() {
+        return !settings.stopToStop();
+    }
+
+    @Override
     protected RouteResult call(RouteQuery q) throws IOException {
         deadline.set(clock.instant().plus(settings.timeout().multipliedBy(CALL_DEADLINE_TIMEOUTS)));
         try {
             Optional<ServiceRange> range = serviceRange();
             Instant at = q.departAt().toInstant();
             if (range.isPresent() && (at.isBefore(range.get().start()) || at.isAfter(range.get().end()))) {
+                if (q.arriveBy()) return status(RouteStatus.NOT_COVERED, "outside service period until " + range.get().end());
                 return projected(q, range.get());
             }
-            RouteResult r = settings.stopToStop() ? stopToStop(q) : coordinates(q);
-            RouteResult valid = range.map(sr -> withValidity(r, sr, true, q.departAt().toLocalDate())).orElse(r);
+            RouteResult r = q.arriveBy() ? plan(q, coordinate(q.origin()), coordinate(q.destination()))
+                    : settings.stopToStop() ? stopToStop(q) : coordinates(q);
+            RouteResult valid = range.map(sr -> withValidity(r, sr, true, q.departAt().withZoneSameInstant(zone(q)).toLocalDate())).orElse(r);
             return withFeedCoverage(valid, q);
         } finally {
             deadline.remove();
@@ -159,16 +170,20 @@ public class OtpRouteProvider extends AbstractRouteProvider {
      */
     private RouteResult projected(RouteQuery q, ServiceRange range) throws IOException {
         ZoneId zone = zone(q);
+        ZonedDateTime requested = q.departAt().withZoneSameInstant(zone);
         java.time.LocalDate last = range.end().atZone(zone).toLocalDate().minusDays(1);
         java.time.LocalDate first = range.start().atZone(zone).toLocalDate().plusDays(1);
         java.time.LocalDate day = last;
-        while (day.getDayOfWeek() != q.departAt().getDayOfWeek() && day.isAfter(first)) day = day.minusDays(1);
-        if (day.getDayOfWeek() != q.departAt().getDayOfWeek()) {
+        while (day.getDayOfWeek() != requested.getDayOfWeek() && day.isAfter(first)) day = day.minusDays(1);
+        if (day.getDayOfWeek() != requested.getDayOfWeek()) {
             return status(RouteStatus.NOT_COVERED, "outside service period until " + range.end());
         }
-        long shiftDays = java.time.temporal.ChronoUnit.DAYS.between(day, q.departAt().toLocalDate());
-        RouteQuery borrowed = new RouteQuery(q.origin(), q.destination(),
-                q.departAt().with(day), q.mode());
+        ZonedDateTime borrowedTime = requested.with(day);
+        if (!borrowedTime.toLocalTime().equals(requested.toLocalTime())) {
+            return status(RouteStatus.NOT_COVERED, "local departure time absent on reference date " + day);
+        }
+        Duration shift = Duration.between(borrowedTime, requested);
+        RouteQuery borrowed = new RouteQuery(q.origin(), q.destination(), borrowedTime, q.mode());
         RouteResult r = settings.stopToStop() ? stopToStop(borrowed) : coordinates(borrowed);
         if (r.status() == RouteStatus.UNAVAILABLE) return r;
         // 빌린 날이 감편일이면 연결이 없을 수 있다. 요청 날짜는 시간표가 없는 것이지 이동 불가능이 아니다.
@@ -177,26 +192,26 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     + day + " " + r.status());
         }
         RouteSource.ScheduleValidity validity = new RouteSource.ScheduleValidity(range.start(), range.end(), false, day);
-        List<RouteItinerary> shifted = r.itineraries().stream().map(it -> shiftDays(it, shiftDays, zone, validity))
+        List<RouteItinerary> shifted = r.itineraries().stream().map(it -> projectTimes(it, shift, zone, validity))
                 .toList();
         return new RouteResult(RouteStatus.FOUND, shifted, id, "projected from " + day + " timetable; requested date "
-                + q.departAt().toLocalDate() + " is outside service period until " + range.end(), List.of());
+                + requested.toLocalDate() + " is outside service period until " + range.end(), List.of());
     }
 
-    private static RouteItinerary shiftDays(RouteItinerary it, long days, ZoneId zone,
+    private static RouteItinerary projectTimes(RouteItinerary it, Duration shift, ZoneId zone,
                                             RouteSource.ScheduleValidity validity) {
-        List<RouteLeg> legs = it.legs().stream().map(l -> l.shifted(plusLocalDays(l.departure(), days, zone),
-                plusLocalDays(l.arrival(), days, zone))).toList();
+        List<RouteLeg> legs = it.legs().stream().map(l -> l.shifted(projectTime(l.departure(), shift, zone),
+                projectTime(l.arrival(), shift, zone))).toList();
         RouteSource s = it.source();
-        return new RouteItinerary(plusLocalDays(it.departure(), days, zone), plusLocalDays(it.arrival(), days, zone),
+        return new RouteItinerary(projectTime(it.departure(), shift, zone), projectTime(it.arrival(), shift, zone),
                 it.durationSeconds(),
                 it.transfers(), legs, it.fares(), new RouteSource(s.providerId(), RouteBasis.ESTIMATED, s.officialData(),
                 s.attribution(), s.observedAt(), s.expiresAt(), validity), it.endpointGapMeters());
     }
 
-    /** 일광절약시간을 건너도 현지 시각이 같게 옮긴다. */
-    static OffsetDateTime plusLocalDays(OffsetDateTime t, long days, ZoneId zone) {
-        return t.atZoneSameInstant(zone).plusDays(days).toOffsetDateTime();
+    /** 요청과 기준 출발의 시차를 모든 구간에 똑같이 적용해 시계가 바뀌는 날도 환승·이동 소요를 보존한다. */
+    private static OffsetDateTime projectTime(OffsetDateTime time, Duration shift, ZoneId zone) {
+        return time.toInstant().plus(shift).atZone(zone).toOffsetDateTime();
     }
 
     /** 근처 피드가 그날 운행 기간 밖이면 그 운행이 빠진 경로라 시간표를 확정하지 않는다. */
@@ -301,7 +316,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         int[] snapped = {0, 0};
         ObjectNode originNode = coordinate(current.origin());
         ObjectNode destinationNode = coordinate(current.destination());
-        RouteResult result = plan(current, originNode, destinationNode);
+        RouteResult result = initialCoordinatePlan(q, originNode, destinationNode);
         while (snaps.size() < MAX_SNAPS && settings.snapToStopMeters() > 0 && unlinkedEndpoint(result) != null) {
             boolean origin = "FROM".equals(unlinkedEndpoint(result));
             GeoPoint from = origin ? current.origin() : current.destination();
@@ -340,8 +355,14 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         }
         // 공항·항만 정류장은 길에 붙어도 걸어 닿지 못하는 섬에 놓여, 좌표 조회가 연결 없음이나 먼 도보로 이어진다.
         if (settings.snapToStopMeters() > 0 && (result.status() == RouteStatus.NO_CONNECTION || longWalkAtEnds(q, result))) {
-            RouteResult viaStops = stopToStopByMode(q);
-            if (viaStops.status() == RouteStatus.FOUND && arrivesEarlier(viaStops, result)) return viaStops;
+            try {
+                RouteResult viaStops = stopToStopByMode(q);
+                if (viaStops.status() == RouteStatus.FOUND && arrivesEarlier(viaStops, result)) return viaStops;
+            } catch (RoutingHttp.CallFailed | IOException failure) {
+                if (Thread.currentThread().isInterrupted() || result.itineraries().stream().noneMatch(RouteItinerary::usesTransit)) {
+                    throw failure;
+                }
+            }
         }
         return result;
     }
@@ -371,6 +392,19 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private static RouteQuery afterWalk(RouteQuery q, int meters) {
         return new RouteQuery(q.origin(), q.destination(),
                 q.departAt().plusSeconds(Math.round(meters / WALK_METERS_PER_SECOND)), q.mode());
+    }
+
+    /** 근거리 출발편은 기한이 짧을 때 임박한 편을 먼저 찾는다. 빈 결과로 저빈도 노선을 배제하지 않는다. */
+    private RouteResult initialCoordinatePlan(RouteQuery q, ObjectNode origin, ObjectNode destination) throws IOException {
+        Duration window = settings.initialDepartureWindow();
+        if (window.isPositive() && q.mode() == TravelMode.TRANSIT && meters(q.origin(), q.destination()) <= LOCAL_LEG_METERS
+                && RoutingHttp.clamp(settings.timeout()).compareTo(settings.timeout()) < 0) {
+            RouteResult near = plan(q, origin, destination, window.toString());
+            if (near.status() != RouteStatus.FOUND && near.status() != RouteStatus.NO_CONNECTION) return near;
+            if (near.itineraries().stream().anyMatch(it -> it.usesTransit()
+                    || it.durationSeconds() <= window.toSeconds())) return near;
+        }
+        return plan(q, origin, destination);
     }
 
     /** 배차가 몇 시간에 한 편인 노선은 기본 탐색 범위 밖에 다음 편이 있어 한 번 넓혀 다시 묻는다. */
@@ -489,7 +523,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     ObjectNode requestBody(RouteQuery q) {
         ObjectNode body = mapper.createObjectNode();
-        body.put("query", QUERY);
+        body.put("query", q.arriveBy() ? ARRIVE_BY_QUERY : QUERY);
         ObjectNode v = body.putObject("variables");
         v.put("dt", q.departAt().toOffsetDateTime().toString());
         v.put("first", ITINERARIES);
@@ -510,7 +544,9 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         JsonNode plan = root.path("data").path("planConnection");
         List<RouteItinerary> all = new ArrayList<>();
         for (JsonNode edge : plan.path("edges")) all.add(itinerary(edge.path("node")));
-        List<RouteItinerary> itineraries = q.mode() == TravelMode.TRANSIT ? dropSlowerThanTransit(all) : all;
+        List<RouteItinerary> itineraries = q.arriveBy()
+                ? all.stream().filter(it -> !it.arrival().isAfter(q.departAt().toOffsetDateTime())).toList()
+                : q.mode() == TravelMode.TRANSIT ? dropSlowerThanTransit(all) : all;
         if (!itineraries.isEmpty()) return RouteResult.found(id, itineraries);
         // 연결 없음으로 분류하면 데이터 공백인데도 끝점 옮기기가 일어나지 않고 그대로 캐시된다.
         String firstCode = null;
@@ -628,8 +664,9 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     /** OTP 노선 id는 "피드id:노선id"다. */
     private boolean unverified(String routeId, String operator) {
         int sep = routeId.indexOf(':');
-        return sep > 0 && settings.unverifiedFeeds().contains(routeId.substring(0, sep))
-                || settings.unverifiedAgencies().contains(operator);
+        boolean uncertainOperator = !settings.unverifiedAgencies().isEmpty()
+                && (operator == null || settings.unverifiedAgencies().contains(operator));
+        return uncertainOperator || sep > 0 && settings.unverifiedFeeds().contains(routeId.substring(0, sep));
     }
 
     /** 예측 시각이 있으면 그것을, 없으면 시간표 시각을 쓴다. */

@@ -42,7 +42,7 @@ class TourApiSeederTest {
 
     @BeforeEach
     void setUp() {
-        seeder = new TourApiSeeder(placeRepository, new ObjectMapper());
+        seeder = new TourApiSeeder(placeRepository, org.mockito.Mockito.mock(TourApiClient.class));
     }
 
     private Place imageless(String name) {

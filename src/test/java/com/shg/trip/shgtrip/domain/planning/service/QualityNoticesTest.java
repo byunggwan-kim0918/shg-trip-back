@@ -16,6 +16,23 @@ class QualityNoticesTest {
     private static final LocalDate START = LocalDate.of(2026, 11, 20);
 
     @Test
+    void unresolvedDinnerDoesNotHideTheDepartureConflict() {
+        var meal = new Violation(Rule.REQUIRED_FOOD_MISSING, 0, "요청 음식 없음", List.of("수프"), "식당을 확인해 주세요.");
+        var visit = new Violation(Rule.REQUIRED_NO_SLOT, 0, "체류 부족", List.of("야경"));
+        var reason = QualityNotices.rejection(verdict(meal, visit), null);
+        assertThat(reason.cause()).containsSubsequence("야경", "수프");
+        assertThat(reason.action()).contains("도착을 앞당기", "식당을 확인");
+    }
+
+    @Test
+    void lateLunchShowsTheMealActuallyPlanned() {
+        var verdict = verdict(new Violation(Rule.LUNCH_MISSING, 1, "day1 점심 없음",
+                List.of("lateMeal", "역 앞 식당", "14:18")));
+        assertThat(QualityNotices.of(verdict, context(2, null))).singleElement().asString()
+                .contains("14:18", "역 앞 식당").doesNotContain("점심 식사가 없어요");
+    }
+
+    @Test
     @DisplayName("고칠 수 있는 위반만 일차를 앞에 둔 안내가 되고, 여행 전체 위반은 날짜별 안내 뒤에 온다")
     void fixableViolationsBecomeDayNotices() {
         Verdict verdict = verdict(

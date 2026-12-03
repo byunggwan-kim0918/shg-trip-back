@@ -104,7 +104,9 @@ public class TripGenerationExecutor {
                 () -> requestFactory.prepare(request, enriched.enrichedInput()));
         DraftItineraryPlanner.Request base = prepared.request();
         VectorEnrichedInput input = prepared.input();
-        String prompt = DraftItineraryPlanner.prompt(base);
+        String prompt = DraftItineraryPlanner.prompt(base) + (request.revision() == null ? ""
+                : "\n[이전 일정] 요청한 변경을 반영하고 직접 선택한 날짜·순서와 제외 장소를 지켜 주세요.\n"
+                + request.revision().summary());
 
         if (cancellationRegistry.isCancelled(jobId)) return;
         sendProgress(emitter, "SELECTING", 50, "날짜별 장소를 선택하고 있습니다...");
@@ -134,7 +136,8 @@ public class TripGenerationExecutor {
         planned.built().tripNotes().forEach(n -> {
             if (!fixed.contains(n)) fixed.add(n);
         });
-        QualityGate.PlanContext context = new QualityGate.PlanContext(rules, fixed, input.partySize());
+        QualityGate.PlanContext context = new QualityGate.PlanContext(rules, fixed, input.partySize(),
+                request.budgetPolicy(), tripPlanner.budgetOption(planned.built()), request.consultation());
         ItineraryRules.Verdict preview = previewQuality(steps, result.candidates(), rules, planned.built().facts());
         if (cancellationRegistry.isCancelled(jobId)) return;
         sendProgress(emitter, "VALIDATING", 80, "일정을 검증하고 있습니다...");
@@ -157,12 +160,6 @@ public class TripGenerationExecutor {
             return;
         }
 
-        sendStepStream(emitter, steps);
-        // 저장에서 거부될 일정에 바꿔 달라는 안내를 먼저 보내지 않는다.
-        if (preview == null || !preview.hard()) {
-            sendQualityNotices(emitter, preview == null ? fixed : QualityGate.mergedNotices(preview, context));
-        }
-
         if (cancellationRegistry.isCancelled(jobId)) return;
         sendProgress(emitter, "SAVING", 90, "일정을 저장하고 있습니다...");
         String destination = input.normalizedDestination() != null ? input.normalizedDestination() : input.destination();
@@ -174,10 +171,11 @@ public class TripGenerationExecutor {
         List<double[]> centers = base.cities().stream().map(c -> new double[]{c.lat(), c.lng()}).toList();
         ItinerarySaveHelper.Saved saved;
         try {
-            saved = saveHelper.save(data, legacyInput(input), userId, centers, context);
+            saved = request.revision() == null ? saveHelper.save(data, legacyInput(input), userId, centers, context)
+                    : saveHelper.save(data, legacyInput(input), userId, centers, context, request.revision());
         } catch (QualityGate.Rejected e) {
             traceRecorder.recordTrip(null, userId, jobId, request, input, timed(traceRun, started), e.verdict(), null);
-            sendError(emitter, e.getErrorCode().getCode(), rejectionMessage(e, userId));
+            sendError(emitter, e.getErrorCode().getCode(), rejectionMessage(e, userId, rules, result), e.review());
             return;
         }
         Itinerary itinerary = saved.itinerary();
@@ -187,6 +185,9 @@ public class TripGenerationExecutor {
 
         resultStore.save(jobId, itinerary.getId(), userId);
         generationPolicyService.recordSuccess(userId, jobId);
+        // 저장 관문을 통과한 일정만 완성 화면에 넘긴다. 거부된 안은 사유와 조건 수정만 안내한다.
+        sendStepStream(emitter, steps);
+        sendQualityNotices(emitter, itinerary.getQualityNotices());
         sendProgress(emitter, "COMPLETE", 100, "일정 생성이 완료되었습니다.");
         sendCompleteKeepOpen(emitter, itinerary.getId());
         log.info("일정 생성 완료: jobId={}, itineraryId={}, days={}, 편집={}건, sonnet in/out={}/{}, {}ms",
@@ -226,9 +227,11 @@ public class TripGenerationExecutor {
     }
 
     /** 이번 거부로 미차감 한도에 닿았으면 다시 만들라는 말 대신 한도 안내를 쓴다. */
-    private String rejectionMessage(QualityGate.Rejected e, Long userId) {
+    private String rejectionMessage(QualityGate.Rejected e, Long userId, ItineraryRules.Context rules,
+                                    DraftItineraryPlanner.Result result) {
         boolean atLimit = generationPolicyService.recordUnbilled(userId);
-        return QualityGate.rejectionMessage(e.reason(),
+        var reason = e.verdict().hard() ? QualityNotices.rejection(e.verdict(), rules, result) : e.reason();
+        return QualityGate.rejectionMessage(reason,
                 atLimit ? generationPolicyService.unbilledLimitNotice(userId) : null);
     }
 
@@ -324,9 +327,16 @@ public class TripGenerationExecutor {
     }
 
     private void sendError(GenerationStream emitter, String errorCode, String message) {
+        sendError(emitter, errorCode, message, List.of());
+    }
+
+    private void sendError(GenerationStream emitter, String errorCode, String message,
+                           List<CriticalConnectionReview> review) {
         try {
+            Map<String, Object> payload = new HashMap<>(Map.of("status", "error", "errorCode", errorCode, "message", message));
+            if (!review.isEmpty()) payload.put("conditionalConnections", review);
             emitter.send(SseEmitter.event().name("error")
-                    .data(Map.of("status", "error", "errorCode", errorCode, "message", message)));
+                    .data(payload));
             emitter.complete();
         } catch (IOException | IllegalStateException e) {
             log.debug("SSE 에러 이벤트 전송 실패: {}", e.getMessage());

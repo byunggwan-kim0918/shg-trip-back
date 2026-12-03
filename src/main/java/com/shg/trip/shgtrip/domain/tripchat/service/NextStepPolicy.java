@@ -141,6 +141,12 @@ public final class NextStepPolicy {
         LocalDate start = range.start();
         LocalDate end = range.end();
         if (start == null || end == null) return null;
+        var overlap = TripRequestMapper.reservationConflict(TripRequestMapper.reservations(draft, java.util.Map.of()));
+        if (overlap != null && !askedKeys.contains("CRITICAL:" + overlap.key())) {
+            return QuestionBank.followUp(Slot.ANCHORS, "CRITICAL:" + overlap.key(), overlap.description(),
+                    overlap.title(), "두 일정 사이에 이동시간이 필요할 수도 있어요.",
+                    overlap.placeholder(), overlap.examples());
+        }
         for (Item item : TripRequestMapper.userItems(draft, DraftField.BOOKED)) {
             LocalDate d = TripRequestMapper.parseDate(item.date());
             if (d == null || (!d.isBefore(start) && !d.isAfter(end))) continue;

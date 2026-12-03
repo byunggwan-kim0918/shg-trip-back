@@ -2,28 +2,42 @@ package com.shg.trip.shgtrip.domain.place.enrich;
 
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.core.RequestOptions;
+import com.anthropic.errors.RateLimitException;
 import com.anthropic.models.messages.ContentBlock;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.TextBlock;
 import com.shg.trip.shgtrip.domain.place.catalog.CatalogPlace;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
+import com.shg.trip.shgtrip.domain.place.destination.Destinations;
 import com.shg.trip.shgtrip.domain.place.embedding.EmbeddingService;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.vector.PlaceVectorSearchService;
+import com.shg.trip.shgtrip.domain.place.vector.VectorSearchRequest;
+import com.shg.trip.shgtrip.domain.planning.service.DraftPlaceResolver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Answers;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.support.TransactionTemplate;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -37,10 +51,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -87,7 +103,7 @@ class PromotedPlaceEnrichIntegrationTest {
     @Autowired
     StringRedisTemplate redis;
 
-    @Autowired
+    @SpyBean
     PlaceEnrichRequests requests;
 
     @Autowired
@@ -115,7 +131,7 @@ class PromotedPlaceEnrichIntegrationTest {
         when(embeddingService.embedBatch(anyList())).thenAnswer(inv -> {
             List<String> texts = inv.getArgument(0);
             List<float[]> out = new ArrayList<>();
-            for (int i = 0; i < texts.size(); i++) out.add(new float[768]);
+            for (int i = 0; i < texts.size(); i++) out.add(fixtureVector());
             return out;
         });
         when(anthropicClient.withOptions(any())).thenReturn(anthropicClient);
@@ -123,9 +139,119 @@ class PromotedPlaceEnrichIntegrationTest {
                 .thenAnswer(inv -> {
                     haikuCalls.incrementAndGet();
                     Thread.sleep(HAIKU_LATENCY.toMillis());
-                    if (haikuFails) throw new RuntimeException("overloaded_error");
+                    if (haikuFails) throw mock(RateLimitException.class);
                     return message(haikuResponse);
                 });
+    }
+
+    private static float[] fixtureVector() {
+        float[] vector = new float[768];
+        vector[0] = 1;
+        return vector;
+    }
+
+    @Autowired PlaceVectorSearchService search;
+    @Autowired TransactionTemplate transactions;
+
+    @Test
+    void discoveredCatalogPlaceBecomesSearchableWithoutManualProcessing(@TempDir Path dir) throws Exception {
+        String name = "검증별빛전시관";
+        try (var c = DriverManager.getConnection("jdbc:duckdb:"); var sql = c.createStatement()) {
+            sql.execute("SET threads=1");
+            sql.execute("""
+                    COPY (SELECT '검증별빛전시관' AS name, '검증별빛전시관' AS name_key, '검증별빛전시관' AS name_ko,
+                                 '검증별빛전시관' AS name_ko_key, '시험주소' AS address, 33.47 AS latitude, 126.51 AS longitude,
+                                 'Arts and Entertainment > Museum' AS category, 'Jeju' AS region, 'KR' AS country,
+                                 'promote-enrich-it' AS source, NULL::VARCHAR AS fsq_place_id, NULL::VARCHAR AS wikidata_id,
+                                 NULL::INTEGER AS wikidata_sitelinks, NULL::VARCHAR AS place_role, NULL::VARCHAR AS cuisine,
+                                 NULL::VARCHAR AS description, []::VARCHAR[] AS tags, NULL::VARCHAR AS embedding)
+                    TO '%s' (FORMAT parquet)
+                    """.formatted(dir.resolve("kr.parquet").toString().replace("'", "''")));
+        }
+        try (var catalog = new PlaceCatalog(dir.toString())) {
+            var resolver = new DraftPlaceResolver(placeRepository,
+                    Destinations.fromClasspath(), catalog, promoter);
+            haikuResponse = "{\"tags\":[\"전시\"],\"description\":\"별빛 전시를 관람한다.\",\"place_role\":\"SIGHT\"}";
+            long id = resolver.resolve(name, null, List.of("Jeju"), List.of(), null).place().getId();
+            assertThat(enricher.awaitEnriched(List.of(id), Duration.ofSeconds(12))).containsExactly(id);
+            var query = new VectorSearchRequest(fixtureVector(), "KR",
+                    List.of("Jeju"), List.of(), List.of(), null, 5);
+            assertThat(search.search(query)).extracting(r -> r.placeId()).contains(id);
+            assertThat(resolver.resolve(name, null, List.of("Jeju"), List.of(), null).place().getId()).isEqualTo(id);
+            assertThat(haikuCalls.get()).isOne();
+            Mockito.verify(embeddingService).embedBatch(anyList());
+        }
+    }
+
+    @Test
+    void rolledBackPromotionDoesNotDispatch() {
+        transactions.executeWithoutResult(tx -> {
+            promoter.promote(catalog("검증롤백", null, "Arts and Entertainment > Museum")).orElseThrow();
+            tx.setRollbackOnly();
+        });
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM places WHERE source = ?", Integer.class, SOURCE)).isZero();
+        assertThat(haikuCalls.get()).isZero();
+        Mockito.verifyNoInteractions(embeddingService);
+    }
+
+    @Test
+    void lostSuccessfulResponseIsNotBoughtAgainByEitherWorker() {
+        when(anthropicClient.messages().create(any(MessageCreateParams.class), any(RequestOptions.class))).thenAnswer(inv -> {
+            haikuCalls.incrementAndGet();
+            throw new UncheckedIOException(new SocketTimeoutException("fixture reply lost"));
+        });
+        long id = promoter.promote(catalog("검증응답유실", null, "Arts and Entertainment > Museum")).orElseThrow().getId();
+        enricher.awaitEnriched(List.of(id), Duration.ofSeconds(10));
+        retryNow(id);
+        wikidataMatched(id);
+        assertThat(enricher.process(id)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_CLAIMED);
+        assertThat(batchTargets(id)).isEmpty();
+        assertThat(jdbc.queryForObject("select provider_stage from place_enrich_requests where place_id=?", String.class,id))
+                .isEqualTo("enrichment");
+        assertThat(haikuCalls.get()).isOne();
+    }
+
+    @Test
+    void failedProjectionReusesStoredProviderReply() {
+        var first = new AtomicBoolean(true);
+        Mockito.doAnswer(inv -> {
+            if (first.getAndSet(false)) {
+                transactions.executeWithoutResult(tx -> {
+                    Place place = inv.getArgument(0);
+                    jdbc.update("update places set description='rollback fixture' where id=?", place.getId());
+                    jdbc.execute("select 1 / 0");
+                });
+            }
+            return inv.callRealMethod();
+        }).when(requests).writeAndBeginEmbedding(any(Place.class), anyInt());
+        long id = promoter.promote(catalog("검증저장복구", null, "Retail > Shopping Mall")).orElseThrow().getId();
+        enricher.awaitEnriched(List.of(id), Duration.ofSeconds(10));
+        assertThat(row(id).get("description")).isNull();
+        assertThat(jdbc.queryForObject("select provider_stage from place_enrich_requests where place_id=?", String.class, id))
+                .isEqualTo("answered");
+        retryNow(id);
+        enricher.sweep();
+        assertThat(enricher.awaitEnriched(List.of(id), Duration.ofSeconds(10))).containsExactly(id);
+        assertThat(row(id).get("embedded")).isEqualTo(true);
+        assertThat(haikuCalls.get()).isOne();
+        Mockito.verify(embeddingService).embedBatch(anyList());
+    }
+
+    @Test
+    void embeddingResponseLossKeepsEnrichmentAndBlocksBothRetries() {
+        when(embeddingService.embedBatch(anyList())).thenThrow(new RuntimeException("fixture embedding response lost"));
+        long id = promoter.promote(catalog("검증벡터유실", null, "Retail > Shopping Mall")).orElseThrow().getId();
+        enricher.awaitEnriched(List.of(id), Duration.ofSeconds(10));
+        assertThat(row(id).get("enriched_at")).isNotNull();
+        assertThat(row(id).get("embedded")).isEqualTo(false);
+        assertThat(jdbc.queryForObject("select provider_stage from place_enrich_requests where place_id=?", String.class, id))
+                .isEqualTo("embedding");
+        retryNow(id);
+        assertThat(enricher.process(id)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_CLAIMED);
+        assertThat(placeRepository.findByEmbeddingIsNullAndActiveTrueAndRegionIn(List.of("Nagoya"),
+                org.springframework.data.domain.PageRequest.of(0, 100)).getContent()).extracting(Place::getId).doesNotContain(id);
+        assertThat(haikuCalls.get()).isOne();
+        Mockito.verify(embeddingService).embedBatch(anyList());
     }
 
     @AfterEach
@@ -259,7 +385,7 @@ class PromotedPlaceEnrichIntegrationTest {
         assertThat(jdbc.queryForObject("SELECT enrich_attempts FROM places WHERE id = ?", Short.class, id)).isZero();
 
         haikuFails = false;
-        jdbc.update("UPDATE place_enrich_requests SET next_attempt_at = now() WHERE place_id = ?", id);
+        jdbc.update("UPDATE place_enrich_requests SET next_attempt_at = now(), claimed_until = NULL WHERE place_id = ?", id);
         long started = System.nanoTime();
         enricher.sweep();
         assertThat(enricher.awaitEnriched(List.of(id), Duration.ofSeconds(10))).containsExactly(id);
@@ -387,7 +513,7 @@ class PromotedPlaceEnrichIntegrationTest {
     }
 
     private void retryNow(long id) {
-        jdbc.update("UPDATE place_enrich_requests SET next_attempt_at = now() WHERE place_id = ?", id);
+        jdbc.update("UPDATE place_enrich_requests SET next_attempt_at = now(), claimed_until = NULL WHERE place_id = ?", id);
     }
 
     @Test
@@ -453,5 +579,23 @@ class PromotedPlaceEnrichIntegrationTest {
         assertThat(haikuCalls.get()).isEqualTo(3);
         wikidataMatched(id);
         assertThat(batchTargets(id)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("8. 구축 때 Wikidata와 견준 카탈로그 행은 승격 즉시 월간 배치 대상이라, 즉시 보강이 계속 실패해도 배치가 이어받는다")
+    void wikidataCheckedCatalogRowIsABatchTargetRightAfterPromotion() {
+        haikuFails = true;
+        CatalogPlace base = catalog("大須商店街", null, "Retail > Shopping Mall");
+        CatalogPlace checked = new CatalogPlace(base.name(), null, base.address(), base.latitude(), base.longitude(),
+                base.category(), base.region(), base.country(), SOURCE, null, "Q11396985", 12, null, null, null, List.of(),
+                null, List.of(), List.of(), List.of(), true);
+        long checkedId = promoter.promote(checked).orElseThrow().getId();
+        long uncheckedId = promoter.promote(bangkok("Wat Arun")).orElseThrow().getId();
+        enricher.awaitEnriched(List.of(checkedId, uncheckedId), Duration.ofSeconds(10));
+
+        assertThat(jdbc.queryForObject("SELECT wikidata_matched_at IS NOT NULL FROM places WHERE id = ?", Boolean.class,
+                checkedId)).isTrue();
+        assertThat(batchTargets(checkedId, uncheckedId)).containsExactly(checkedId);
+        assertThat(request(checkedId)).as("즉시 보강 요청도 남아 재시도한다").isNotNull();
     }
 }

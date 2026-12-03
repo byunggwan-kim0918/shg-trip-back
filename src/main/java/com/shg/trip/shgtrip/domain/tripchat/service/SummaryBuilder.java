@@ -145,7 +145,7 @@ public final class SummaryBuilder {
             List<String> when = new ArrayList<>();
             LocalDate d = TripRequestMapper.parseDate(b.date());
             if (d != null) when.add(d.getMonthValue() + "/" + d.getDayOfMonth());
-            if (b.time() != null) when.add(b.time());
+            if (b.time() != null) when.add(b.timeLabel());
             parts.add("예약: " + b.text() + (when.isEmpty() ? "" : " " + String.join(" ", when)));
         }
         return parts.isEmpty() ? null : String.join(" · ", parts);
@@ -157,7 +157,9 @@ public final class SummaryBuilder {
         if (budget != null) {
             String scope = draft.value(DraftField.BUDGET_SCOPE);
             String prefix = "per_person".equals(scope) ? "1인 " : "excluding_lodging".equals(scope) ? "숙박 제외 " : "일행 전체 ";
-            parts.add("예산 " + prefix + TripRequestMapper.won(budget));
+            String type = TripRequestMapper.userValue(draft, DraftField.BUDGET_POLICY);
+            parts.add("예산 " + prefix + TripRequestMapper.won(budget)
+                    + ("cap".equals(type) ? " 상한" : "target".equals(type) ? " 목표" : ""));
         }
         String arrival = draft.value(DraftField.ARRIVAL_TIME);
         parts.add(arrival != null ? "첫날 " + arrival + " 도착" : draft.value(DraftField.ARRIVAL_NOTE));

@@ -1,0 +1,76 @@
+{
+  "country": "TW",
+  "enabled": false,
+  "languages": [
+    "zh-Hant"
+  ],
+  "local_script": "han",
+  "timezone": "Asia/Taipei",
+  "currency": "TWD",
+  "database": {
+    "dsn_env": "PLACE_DSN_TW",
+    "java_command_env": "PLACE_BATCH_JAVA_TW"
+  },
+  "admin": {},
+  "sources": {
+    "overture": "build/sources/overture/taiwan-taipei.parquet",
+    "osm": "build/sources/osm/taiwan.parquet",
+    "atp": "build/sources/atp-tw/*_tw.geojson"
+  },
+  "releases": {
+    "overture": {
+      "scope": "taiwan-taipei",
+      "where": "bbox.xmin BETWEEN 121.50 AND 121.58 AND bbox.ymin BETWEEN 25.02 AND 25.07 AND addresses[1].country = 'TW'"
+    },
+    "osm": {
+      "pbf_url": "https://download.geofabrik.de/asia/taiwan-latest.osm.pbf",
+      "min_age": "30d"
+    },
+    "atp": {
+      "suffix": "_tw"
+    }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": ["recommend", "situational"],
+      "exponent": 0.5,
+      "quota_roles": ["food", "general"],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [21.8, 25.4],
+    "name_ko_from_name": false,
+    "db_outcomes": ["recommend"],
+    "sync_mode": "report",
+    "max_new_per_run": 0
+  },
+  "catalog": null,
+  "public_apis": {},
+  "search": {
+    "providers": [],
+    "fanout": 1,
+    "queries_per_run": 0,
+    "field_words": {
+      "opening_hours": "營業時間",
+      "closed_days": "公休",
+      "menu": "菜單",
+      "admission_fee": "門票",
+      "website": "官網"
+    },
+    "daily_limits": {}
+  },
+  "sites": [],
+  "limits": {
+    "workers": 4,
+    "places_per_run": 0
+  },
+  "java_stages": {},
+  "cadence": {},
+  "refresh": {
+    "complete": "30d",
+    "needs_more": ["7d", "30d", "90d"],
+    "temp_failed": "1d",
+    "quota_wait": "12h"
+  },
+  "english_name": "Taiwan"
+}

@@ -1,6 +1,8 @@
 package com.shg.trip.shgtrip.domain.itinerary.dto;
 
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
+import com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals;
+import com.shg.trip.shgtrip.domain.planning.service.AccessFares;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -11,11 +13,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 class CostSummaryTest {
 
     private static ItineraryStepResponse step(int day, String mode, String cost, String placeCost, TransportRoute.Fare fare) {
+        return step(day, mode, cost, placeCost, fare, placeCost == null ? null : "ESTIMATED");
+    }
+
+    private static ItineraryStepResponse step(int day, String mode, String cost, String placeCost, TransportRoute.Fare fare,
+                                              String costBasis) {
         TransportRoute route = fare == null ? null : new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND",
                 "otp", null, null, null, null, null, 0, 0, List.of(), fare, null, null, null);
         return new ItineraryStepResponse(1L, 1, day, "10:00", "11:00", null, mode, mode == null ? null : 20,
                 BigDecimal.ONE, cost == null ? null : new BigDecimal(cost), null, null, null,
-                placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route);
+                placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route, costBasis, false, null, List.of());
+    }
+
+    @Test
+    void accessChargeCountsOnceInDailyAndOverallBudgetWithoutConfirmingTravel() {
+        var ticket = TransportRoute.Fare.of(BigDecimal.valueOf(1800), "JPY", "PERSON", "ESTIMATED",
+                "transport_access", null, null, List.of()).forParty(2, 1);
+        var costs = ItineraryResponse.CostSummary.of(List.of(step(2, "TRAM", "2000", "30000", null)),
+                BigDecimal.valueOf(60000), List.of(new AccessFares.Charge(2, 1, "GONDOLA", ticket)));
+        assertThat(costs.days().getFirst().transportCost()).isEqualByComparingTo("32240");
+        assertThat(costs.total()).isEqualByComparingTo("62240");
+        assertThat(costs.overBudget()).isTrue();
+        assertThat(costs.transportConfirmed()).isFalse();
     }
 
     @Test
@@ -37,6 +56,22 @@ class CostSummaryTest {
         assertThat(c.overBudget()).as("아는 금액만으로 예산을 넘는다").isTrue();
         assertThat(c.days()).extracting(ItineraryResponse.CostSummary.Day::unknownTransportLegs).containsExactly(0, 1);
         assertThat(c.fareBasis()).containsEntry("PUBLIC_DATA", 1).containsEntry("UNKNOWN", 1);
+    }
+
+    @Test
+    void 시설_입장료가_확인돼도_내부_식사비는_별도로_미확인이다() {
+        var lunch = new EmbeddedMeals.Break(1, EmbeddedMeals.Meal.LUNCH, EmbeddedMeals.Setting.INSIDE_FACILITY,
+                "12:00", "12:40", "테마파크", "UNKNOWN");
+        var day = new ItineraryStepResponse(1L, 1, 1, "10:00", "18:00", null, null, null,
+                null, null, null, null, null, BigDecimal.valueOf(55_000), List.of(),
+                false, null, "CONFIRMED", false, null, List.of(lunch));
+        var costs = ItineraryResponse.CostSummary.of(List.of(day), BigDecimal.valueOf(85_000));
+
+        assertThat(costs.total()).isEqualByComparingTo("55000");
+        assertThat(costs.unknownPlaceCosts()).isEqualTo(1);
+        assertThat(costs.days().getFirst().unknownPlaceCosts()).isEqualTo(1);
+        assertThat(costs.complete()).isFalse();
+        assertThat(costs.overBudget()).isNull();
     }
 
     @Test
@@ -95,5 +130,30 @@ class CostSummaryTest {
 
         assertThat(legacy.transportConfirmed()).isFalse();
         assertThat(taxi.transportConfirmed()).isFalse();
+    }
+
+    @Test
+    void 입장료를_모르는_장소는_0원으로_더하지_않고_세어_합계를_확정하지_않는다() {
+        ItineraryResponse.CostSummary c = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "WALK", "0", "15000", null, "CONFIRMED"),
+                step(1, "WALK", "0", null, null, "UNKNOWN"),
+                step(2, "WALK", "0", "9000", null, "CONFIRMED")), new BigDecimal("100000"));
+
+        assertThat(c.unknownPlaceCosts()).isEqualTo(1);
+        assertThat(c.placeCost()).isEqualByComparingTo("24000");
+        assertThat(c.complete()).isFalse();
+        assertThat(c.overBudget()).as("모르는 입장료가 있어 예산 안이라고 판단하지 않는다").isNull();
+        assertThat(c.days()).extracting(ItineraryResponse.CostSummary.Day::unknownPlaceCosts).containsExactly(1, 0);
+        assertThat(c.placeConfirmed()).isTrue();
+    }
+
+    @Test
+    void 추정_장소_비용이_하나라도_있으면_장소_비용을_확정으로_보지_않는다() {
+        ItineraryResponse.CostSummary c = ItineraryResponse.CostSummary.of(List.of(
+                step(1, "WALK", "0", "15000", null, "CONFIRMED"),
+                step(1, "WALK", "0", "13000", null, "ESTIMATED")), null);
+
+        assertThat(c.placeConfirmed()).isFalse();
+        assertThat(c.unknownPlaceCosts()).isZero();
     }
 }

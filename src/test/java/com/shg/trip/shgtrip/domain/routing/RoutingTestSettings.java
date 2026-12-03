@@ -82,6 +82,6 @@ public final class RoutingTestSettings {
                 s.cacheTtl(), s.noConnectionTtl(), s.cacheBucket(), s.officialData(), s.attribution(), s.timezone(),
                 s.snapToStopMeters(), s.stopToStop(), s.stopModes(), s.unverifiedAgencies(), s.transferMinutes(),
                 s.monthlyLimit(), s.commercialUse(), s.external(), s.verifiers(), s.unverifiedFeeds(),
-                s.feedCoverageFile(), max);
+                s.feedCoverageFile(), max, s.initialDepartureWindow());
     }
 }

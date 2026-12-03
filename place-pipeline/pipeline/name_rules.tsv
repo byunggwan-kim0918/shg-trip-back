@@ -163,5 +163,7 @@ TW	same_kind	^(遺址|舊址)$
 *	tail_filler	^(official|officiel|officielle|offiziell|oficial|ufficiale|officialsite|siteofficiel)$
 # 항목 이름과 그 뒤 지명 사이의 전치사(긴 것부터)
 *	place_preposition	^(des|del|dei|della|du|de|di|da|do|in|im|at|en|au|aux|a|à|of)
+# 위키백과 봇이 좌표 항목마다 만든 설명형 이름(Pongsu-san (berg i Sydkorea …)). 실제 지형이 섞여 지우지 않고 검토로 둔다.
+*	review	\((berg|bergstopp|bergspass|kulle|dal|ö|udde|vattendrag|sjö) i[ ]
 # 역 이름 앞 운영사·노선(정확 키 전체)
 JP	operator_prefix	^(jr|jr東日本|jr西日本|jr東海|jr九州|jr北海道|jr四国|東京メトロ|都営|都営地下鉄|京王|京王電鉄|小田急|西武|東武|東急|京急|京成|相鉄|近鉄|阪急|阪神|南海|京阪|名鉄|西鉄|大阪メトロ|osakametro|市営地下鉄|地下鉄)(線)?$

@@ -21,14 +21,20 @@ public record AlternativeData(
         String notes,
         BigDecimal estimatedCost,
         @JsonProperty(access = JsonProperty.Access.READ_ONLY) Long placeId,
-        String nameKo
+        String nameKo,
+        CostBasis costBasis
 ) {
     public AlternativeData(String name, String address, String category, String region, String country,
                            String notes, BigDecimal estimatedCost) {
-        this(name, address, category, region, country, notes, estimatedCost, null, null);
+        this(name, address, category, region, country, notes, estimatedCost, null, null, null);
+    }
+
+    public AlternativeData(String name, String address, String category, String region, String country,
+                           String notes, BigDecimal estimatedCost, Long placeId, String nameKo) {
+        this(name, address, category, region, country, notes, estimatedCost, placeId, nameKo, null);
     }
 
     public AlternativeData withEstimatedCost(BigDecimal cost) {
-        return new AlternativeData(name, address, category, region, country, notes, cost, placeId, nameKo);
+        return new AlternativeData(name, address, category, region, country, notes, cost, placeId, nameKo, costBasis);
     }
 }

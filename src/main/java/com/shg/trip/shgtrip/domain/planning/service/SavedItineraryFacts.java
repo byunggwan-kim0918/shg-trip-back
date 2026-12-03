@@ -5,9 +5,11 @@ import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.place.destination.KrwRates;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
+import com.shg.trip.shgtrip.domain.planning.dto.CostBasis;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
+import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 
 import java.util.ArrayList;
@@ -45,12 +47,19 @@ public final class SavedItineraryFacts {
                             ? new StepData(s.getStepOrder(), s.getDayNumber(), s.getStartTime(), s.getEndTime(), place,
                                     List.of(), s.getTransportationMode(), s.getTransportationDuration(),
                                     s.getTransportationDistance(), s.getTransportationCost(), s.getNotes(),
-                                    s.getEstimatedCost())
+                                    s.getEstimatedCost(), s == target || s == next ? null
+                                            : TransportRoute.fromJson(s.getTransportationRoute()), costBasis(s.getCostBasis()))
                             : new StepData(s.getStepOrder(), s.getDayNumber(), s.getStartTime(), s.getEndTime(), place,
                                     List.of(), leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(), s.getNotes(),
                                     s.getEstimatedCost());
                 })
                 .toList();
+    }
+
+    private static CostBasis costBasis(String stored) {
+        if ("CONFIRMED".equals(stored)) return CostBasis.CONFIRMED;
+        if ("ESTIMATED".equals(stored)) return CostBasis.ESTIMATED;
+        return "UNKNOWN".equals(stored) ? CostBasis.UNKNOWN : null;
     }
 
     /**
@@ -60,7 +69,8 @@ public final class SavedItineraryFacts {
      */
     public static GeoUtils.TransportLeg legBetween(Place from, Place to) {
         if (from == null || to == null) return null;
-        if (from.getLatitude() == null || to.getLatitude() == null) return null;
+        if (from.getLatitude() == null || from.getLongitude() == null
+                || to.getLatitude() == null || to.getLongitude() == null) return null;
         if (GeoUtils.isZeroCoord(from.getLatitude(), from.getLongitude())
                 || GeoUtils.isZeroCoord(to.getLatitude(), to.getLongitude())) return null;
         boolean hubTransfer = PlaceCategoryConstants.isOverseasHub(from.getCountry(), from.getCategory())
@@ -69,6 +79,15 @@ public final class SavedItineraryFacts {
                 new double[]{from.getLatitude().doubleValue(), from.getLongitude().doubleValue()},
                 new double[]{to.getLatitude().doubleValue(), to.getLongitude().doubleValue()},
                 "any", ScheduleTuning.maxLegKm(hubTransfer), hubTransfer);
+    }
+
+    public static GeoUtils.TransportLeg legBetween(Place from, Place to, String preference) {
+        if (preference == null) return legBetween(from, to);
+        if (from == null || to == null || from.getLatitude() == null || from.getLongitude() == null
+                || to.getLatitude() == null || to.getLongitude() == null || GeoUtils.isZeroCoord(from.getLatitude(), from.getLongitude())
+                || GeoUtils.isZeroCoord(to.getLatitude(), to.getLongitude())) return null;
+        var leg = DayBuilder.legOf(candidate(from), candidate(to), preference, false);
+        return leg == null ? null : new GeoUtils.TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost());
     }
 
     /** 스텝 장소의 현재 DB 사실. 생성 때 후보도 같은 DB 값이라 스텝 판정은 생성 직후와 같다. */

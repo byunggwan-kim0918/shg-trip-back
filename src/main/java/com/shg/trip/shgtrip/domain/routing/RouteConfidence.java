@@ -19,6 +19,8 @@ public enum RouteConfidence {
     public static RouteConfidence of(RouteResult result) {
         if (result.status() != RouteStatus.FOUND) return UNAVAILABLE;
         RouteItinerary best = result.earliestArrival().orElseThrow();
+        // 정류장 사이 운행은 확인해도, 직선거리로 보충한 승하차 전후 구간은 전체 여정의 확인 근거가 없다.
+        if (best.endpointGapMeters() > 0) return ESTIMATED;
         return switch (best.source().basis()) {
             case REALTIME -> best.source().officialData() ? OFFICIAL_SCHEDULE : GTFS_SCHEDULE;
             case OFFICIAL_SCHEDULE -> OFFICIAL_SCHEDULE;

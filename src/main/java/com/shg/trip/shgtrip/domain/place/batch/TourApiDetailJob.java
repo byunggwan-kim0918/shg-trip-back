@@ -61,6 +61,7 @@ public class TourApiDetailJob {
             39, List.of("treatmenu", "firstmenu", "parkingfood", "reservationfood", "infocenterfood", "packing"));
 
     private static final Pattern PARKING_NO = Pattern.compile("^(없음|불가|주차\\s*불가|주차장\\s*없음|X)");
+    private static final Pattern PARKING_YES = Pattern.compile("주차\\s*가능|주차장\\s*(있음|이용)|^가능$|^있음$|[0-9,]+\\s*대");
     private static final Pattern RESERVATION_REQUIRED = Pattern.compile("필수|예약제|사전\\s*예약|예약\\s*후");
     private static final Pattern RESERVATION_NOT_NEEDED = Pattern.compile("^(없음|불필요|불가|X)");
     private static final Pattern HREF = Pattern.compile("href=[\"']([^\"']+)[\"']|(https?://[^\\s\"'<>]+)");
@@ -69,33 +70,39 @@ public class TourApiDetailJob {
     private final ObjectMapper objectMapper;
     private final TourApiClient client;
     private final NamedParameterJdbcTemplate jdbc;
+    private final TourApiIdentity identity;
 
     @Value("${batch.tourapi.detail.regions:}")
     private String regionsRaw;
 
-    /** 실행당 기능별 상한. 0 이하면 오늘 남은 한도까지 쓴다. */
-    @Value("${batch.tourapi.detail.max-search-calls:0}")
-    private int maxSearchCalls;
+    /** 실행별 작업량을 제한해 일정에 필요한 사실부터 확인한다. 0은 이 기능을 쉰다. */
+    @Value("${batch.tourapi.detail.max-search-calls:80}")
+    private int maxSearchCalls = 80;
 
-    @Value("${batch.tourapi.detail.max-detail-calls:0}")
-    private int maxDetailCalls;
+    @Value("${batch.tourapi.detail.max-detail-calls:200}")
+    private int maxDetailCalls = 200;
 
-    @Value("${batch.tourapi.detail.max-common-calls:0}")
-    private int maxCommonCalls;
+    @Value("${batch.tourapi.detail.max-common-calls:25}")
+    private int maxCommonCalls = 25;
 
     @Value("${batch.tourapi.detail.max-image-calls:0}")
     private int maxImageCalls;
 
-    @Value("${batch.tourapi.detail.max-info-calls:0}")
-    private int maxInfoCalls;
+    @Value("${batch.tourapi.detail.max-info-calls:120}")
+    private int maxInfoCalls = 120;
 
     /** 후보로 나온 적 없는 장소까지 잇는다. 기본 한도(일 1,000건)에서는 끈다. */
-    @Value("${batch.tourapi.detail.match-all:true}")
-    private boolean matchAll = true;
+    @Value("${batch.tourapi.detail.match-all:false}")
+    private boolean matchAll;
 
     /** 동시에 보내는 호출 수. 공급처 초당 처리량 안에서 실행 시간을 줄인다. */
-    @Value("${batch.tourapi.concurrency:8}")
-    private int concurrency = 8;
+    @Value("${batch.tourapi.concurrency:2}")
+    private int concurrency = 2;
+
+    private static final List<String> DAYS = List.of("mon", "tue", "wed", "thu", "fri", "sat", "sun");
+    private static final Pattern LAST_ENTRY = Pattern.compile(
+            "입장\\s*마감\\s*[:：]?\\s*([01]?\\d|2[0-3]):([0-5]\\d)");
+    private static final Pattern BEFORE_CLOSE = Pattern.compile("(?:마감|폐장)\\s*(\\d{1,2})분\\s*전까지\\s*입장");
 
     private final Map<String, Integer> calls = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -105,42 +112,38 @@ public class TourApiDetailJob {
         this.objectMapper = objectMapper;
         this.client = client;
         this.jdbc = jdbc;
+        this.identity = new TourApiIdentity(jdbc);
     }
 
     public record Counts(int matched, int notFound, int intro, int hours, int fees, int common, int images,
-                         int infos, Map<String, Integer> calls) {}
+                         int infos, Map<String, Integer> requests, Map<String, Integer> facts) {}
 
-    public Counts run() {
+    public Counts run(boolean apply, List<String> changedIds) {
         List<String> regions = regions();
         if (!client.configured() || regions.isEmpty()) {
             log.warn("TourAPI 상세: 서비스키 또는 batch.tourapi.detail.regions가 없어 건너뜁니다");
-            return new Counts(0, 0, 0, 0, 0, 0, 0, 0, Map.of());
+            return new Counts(0, 0, 0, 0, 0, 0, 0, 0, Map.of(), Map.of());
         }
         calls.clear();
-        int[] c = new int[8]; // 연결, 못 찾음, 상세, 영업시간, 요금, 공통, 이미지, 반복 정보
-        String failure = null;
+        int[] counts = new int[8];
+        Map<String, Integer> facts = new java.util.TreeMap<>();
         try {
-            fetchIntros(regions, c);
-            fetchCommons(regions, c);
-            fetchImages(regions, c);
-            fetchInfos(regions, c);
-            matchPlaces(regions, c);
-            fetchIntros(regions, c);
-            fetchCommons(regions, c);
-            fetchImages(regions, c);
-            fetchInfos(regions, c);
+            fetchIntros(regions, counts, apply, changedIds, facts);
+            fetchInfos(regions, counts, apply, changedIds, facts);
+            matchPlaces(regions, counts, apply);
+            if (apply) {
+                fetchIntros(regions, counts, true, List.of(), facts);
+                fetchInfos(regions, counts, true, List.of(), facts);
+            }
+            fetchCommons(regions, counts, apply);
+            fetchImages(regions, counts, apply);
         } catch (TourApiClient.Unavailable e) {
-            failure = e.getMessage();
-            log.error("TourAPI 상세 중단: {}", failure);
+            throw new BatchStageFailed("TourAPI 상세 중단: " + e.getMessage());
         }
-        Counts counts = new Counts(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], Map.copyOf(calls));
-        log.info("TourAPI 상세 완료 - 호출 {}, 연결 {}건·못 찾음 {}건, 소개 {}건(영업시간 {}·요금 {}), 공통 {}건, 이미지 {}곳, "
-                        + "반복 정보 {}건 (오늘 남은 한도 상세 {}·공통 {}·이미지 {}·반복 {}·검색 {})", calls, c[0], c[1], c[2], c[3],
-                c[4], c[5], c[6], c[7], client.remainingToday("detailIntro2"), client.remainingToday("detailCommon2"),
-                client.remainingToday("detailImage2"), client.remainingToday("detailInfo2"),
-                client.remainingToday("searchKeyword2"));
-        if (failure != null) throw new BatchStageFailed("TourAPI 상세 중단: " + failure);
-        return counts;
+        Counts result = new Counts(counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6],
+                counts[7], Map.copyOf(calls), Map.copyOf(facts));
+        log.info("TourAPI 상세 {} - {}", apply ? "apply" : "report", result);
+        return result;
     }
 
     private List<String> regions() {
@@ -180,7 +183,7 @@ public class TourApiDetailJob {
 
     private boolean budgetLeft(String operation, int runCap) {
         int used = calls.getOrDefault(operation, 0);
-        return (runCap <= 0 || used < runCap) && client.remainingToday(operation) > 0;
+        return used < runCap && client.remainingToday(operation) > 0;
     }
 
     private Optional<JsonNode> call(String operation, String query) throws TourApiClient.Unavailable {
@@ -194,14 +197,14 @@ public class TourApiDetailJob {
         }
     }
 
-    private void matchPlaces(List<String> regions, int[] counts) throws TourApiClient.Unavailable {
+    private void matchPlaces(List<String> regions, int[] counts, boolean apply) throws TourApiClient.Unavailable {
         while (budgetLeft("searchKeyword2", maxSearchCalls)) {
-            List<Object[]> rows = matchAll ? matchTargets(regions) : placeRepository.findTourApiMatchTargets(regions, PAGE);
+            List<Object[]> rows = matchTargets(regions);
             if (rows.isEmpty()) return;
             List<Object[]> searchable = new ArrayList<>();
             for (Object[] row : rows) {
                 if (TourApiMatcher.keyword((String) row[1]).length() < 2) {
-                    placeRepository.writeTourApiMatch(((Number) row[0]).longValue(), null, null);
+                    if (apply) placeRepository.writeTourApiMatch(((Number) row[0]).longValue(), null, null);
                     counts[1]++;
                 } else {
                     searchable.add(row);
@@ -209,7 +212,7 @@ public class TourApiDetailJob {
             }
             List<Object[]> targets = limit(searchable, "searchKeyword2", maxSearchCalls);
             if (targets.isEmpty()) {
-                if (searchable.isEmpty()) continue;
+                if (apply && searchable.isEmpty()) continue;
                 return;
             }
             List<Optional<JsonNode>> roots = callAll("searchKeyword2", targets.stream()
@@ -223,13 +226,26 @@ public class TourApiDetailJob {
                         ((Number) row[4]).doubleValue(), hits(roots.get(i).get()));
                 if (match.isPresent()) {
                     TourApiMatcher.Hit hit = match.get().hit();
-                    placeRepository.writeTourApiMatch(id, hit.contentId(), (short) hit.contentType());
-                    counts[0]++;
+                    var common = call("detailCommon2", "contentId=" + hit.contentId());
+                    if (common.isEmpty()) return;
+                    var items = TourApiClient.items(common.get());
+                    if (items.size() == 1 && hit.contentId().equals(items.getFirst().path("contentid").asText())) {
+                        var source = TourApiIdentity.Source.from(items.getFirst(), items.getFirst());
+                        var decision = identity.resolve(source, false, false);
+                        if (decision.status() == TourApiIdentity.Status.LINKED && java.util.Objects.equals(decision.placeId(), id)) {
+                            if (apply) placeRepository.writeTourApiMatch(id, hit.contentId(), (short) hit.contentType());
+                            counts[0]++;
+                            continue;
+                        }
+                    }
+                    if (apply) placeRepository.writeTourApiMatch(id, null, null);
+                    counts[1]++;
                 } else {
-                    placeRepository.writeTourApiMatch(id, null, null);
+                    if (apply) placeRepository.writeTourApiMatch(id, null, null);
                     counts[1]++;
                 }
             }
+            if (!apply) return;
         }
     }
 
@@ -237,7 +253,10 @@ public class TourApiDetailJob {
     private List<Object[]> matchTargets(List<String> regions) {
         return jdbc.query("""
                 SELECT p.id, p.name, p.category, p.latitude, p.longitude FROM places p
-                WHERE p.active AND p.region IN (:regions)
+                WHERE p.active AND p.country = 'KR' AND p.merged_into_id IS NULL AND p.region IN (:regions)
+                  AND p.source IN ('fsq', 'overture', 'tourapi', 'tourism', 'wikidata')
+                  AND (:matchAll OR p.last_candidate_at IS NOT NULL OR p.wikidata_sitelinks > 0
+                       OR EXISTS (SELECT 1 FROM itinerary_steps s WHERE s.place_id = p.id))
                   AND p.tourapi_content_id IS NULL AND p.tourapi_checked_at IS NULL
                   AND (p.place_role IS NULL OR p.place_role NOT IN ('NOT_VISITABLE', 'TRANSIT', 'LODGING'))
                   AND p.category NOT ILIKE '%lodging%' AND p.category NOT LIKE 'Travel and Transportation%'
@@ -246,14 +265,15 @@ public class TourApiDetailJob {
                          p.last_candidate_at DESC NULLS LAST, COALESCE(p.wikidata_sitelinks, 0) DESC,
                          CASE WHEN p.place_role IN ('SIGHT', 'ACTIVITY', 'MARKET') THEN 0 ELSE 1 END, p.id
                 LIMIT :limit
-                """, new MapSqlParameterSource("regions", regions).addValue("limit", PAGE),
+                """, new MapSqlParameterSource("regions", regions).addValue("limit", PAGE).addValue("matchAll", matchAll),
                 (rs, i) -> new Object[]{rs.getLong(1), rs.getString(2), rs.getString(3), rs.getBigDecimal(4),
                         rs.getBigDecimal(5)});
     }
 
-    private void fetchIntros(List<String> regions, int[] counts) throws TourApiClient.Unavailable {
+    private void fetchIntros(List<String> regions, int[] counts, boolean apply, List<String> changedIds,
+                            Map<String, Integer> facts) throws TourApiClient.Unavailable {
         while (budgetLeft("detailIntro2", maxDetailCalls)) {
-            List<Object[]> targets = limit(placeRepository.findTourApiDetailTargets(regions, PAGE), "detailIntro2",
+            List<Object[]> targets = limit(factTargets(regions, changedIds, false), "detailIntro2",
                     maxDetailCalls);
             if (targets.isEmpty()) return;
             List<Optional<JsonNode>> roots = callAll("detailIntro2", targets.stream()
@@ -265,21 +285,46 @@ public class TourApiDetailJob {
                 int type = ((Number) targets.get(i)[2]).intValue();
                 List<JsonNode> list = TourApiClient.items(roots.get(i).get());
                 JsonNode item = list.isEmpty() ? objectMapper.createObjectNode() : list.get(0);
-                Map<String, String> official = officialText(item, type);
-                String[] f = FIELDS.get(type);
-                String hours = type == 32 ? null : OfficialHoursParser.toOpeningHours(item.path(f[0]).asText(null),
-                        item.path(f[1]).asText(null));
-                Integer fee = f[2] == null ? null : OfficialHoursParser.admissionFee(item.path(f[2]).asText(null));
-                writeDetail(id, official, hours, fee);
-                writeIntroClaims(id, contentId, official);
+                var intro = storeIntro(id, contentId, type, item, apply, facts);
                 counts[2]++;
-                if (hours != null) counts[3]++;
-                if (fee != null) counts[4]++;
+                if (intro.hours()) {
+                    counts[3]++;
+                    facts.merge("opening_hours", 1, Integer::sum);
+                }
+                if (intro.fee()) counts[4]++;
             }
+            if (!apply) return;
         }
     }
 
-    private void fetchCommons(List<String> regions, int[] counts) throws TourApiClient.Unavailable {
+    record IntroResult(boolean hours, boolean fee) {}
+
+    IntroResult storeIntro(long id, String contentId, int type, JsonNode item, boolean apply,
+                           Map<String, Integer> facts) {
+        if ((!item.isEmpty() && !contentId.equals(item.path("contentid").asText())) || !FIELDS.containsKey(type)) {
+            return new IntroResult(false, false);
+        }
+        Map<String, String> official = officialText(item, type);
+        String hours = officialHours(official, type);
+        Integer fee = officialFee(official, type);
+        String[] fields = FIELDS.get(type);
+        if (apply) {
+            if (official.isEmpty()) {
+                jdbc.update("UPDATE places SET tourapi_detail_at = coalesce(tourapi_detail_at, now()) WHERE id = :id",
+                        new MapSqlParameterSource("id", id));
+            } else {
+                writeDetail(id, official, hours, fee);
+            }
+        }
+        List<String[]> claims = new ArrayList<>(introClaims(official));
+        String rest = type == 32 ? null : official.get(fields[1]);
+        addScheduleClaims(claims, official.get(fields[0]), rest, official.get("spendtime"));
+        if (fee != null) claims.add(feeClaim(fee, official.get(fields[2])));
+        storeFacts(id, "tourapi:" + contentId, claims, apply, facts);
+        return new IntroResult(hours != null, fee != null);
+    }
+
+    private void fetchCommons(List<String> regions, int[] counts, boolean apply) throws TourApiClient.Unavailable {
         while (budgetLeft("detailCommon2", maxCommonCalls)) {
             List<Object[]> targets = limit(targets(regions, "tourapi_common_at"), "detailCommon2", maxCommonCalls);
             if (targets.isEmpty()) return;
@@ -289,15 +334,16 @@ public class TourApiDetailJob {
                 if (roots.get(i).isEmpty()) return;
                 long id = ((Number) targets.get(i)[0]).longValue();
                 List<JsonNode> list = TourApiClient.items(roots.get(i).get());
-                if (!list.isEmpty()) writeCommon(id, (String) targets.get(i)[1], list.get(0));
-                jdbc.update("UPDATE places SET tourapi_common_at = now() WHERE id = :id",
+                if (apply && !list.isEmpty()) writeCommon(id, (String) targets.get(i)[1], list.get(0));
+                if (apply) jdbc.update("UPDATE places SET tourapi_common_at = now() WHERE id = :id",
                         new MapSqlParameterSource("id", id));
                 counts[5]++;
             }
+            if (!apply) return;
         }
     }
 
-    private void fetchImages(List<String> regions, int[] counts) throws TourApiClient.Unavailable {
+    private void fetchImages(List<String> regions, int[] counts, boolean apply) throws TourApiClient.Unavailable {
         while (budgetLeft("detailImage2", maxImageCalls)) {
             List<Object[]> targets = limit(targets(regions, "tourapi_images_at"), "detailImage2", maxImageCalls);
             if (targets.isEmpty()) return;
@@ -308,13 +354,14 @@ public class TourApiDetailJob {
                 long id = ((Number) targets.get(i)[0]).longValue();
                 int added = 0;
                 for (JsonNode img : TourApiClient.items(roots.get(i).get())) {
-                    added += addImage(id, img.path("originimgurl").asText(""), img.path("cpyrhtDivCd").asText(""),
+                    if (apply) added += addImage(id, img.path("originimgurl").asText(""), img.path("cpyrhtDivCd").asText(""),
                             "tourapi_extra", 0.55);
                 }
-                jdbc.update("UPDATE places SET tourapi_images_at = now() WHERE id = :id",
+                if (apply) jdbc.update("UPDATE places SET tourapi_images_at = now() WHERE id = :id",
                         new MapSqlParameterSource("id", id));
                 if (added > 0) counts[6]++;
             }
+            if (!apply) return;
         }
     }
 
@@ -322,9 +369,10 @@ public class TourApiDetailJob {
      * detailInfo2의 항목(입장료·이용 안내·화장실…)을 출처별 사실로 남긴다. 소개 정보에 요금이 없던 장소는 입장료 항목에서
      * 공식 요금을 읽는다(웹·모델 값이 있던 요금은 writeOfficialFee가 덮지 않는다).
      */
-    private void fetchInfos(List<String> regions, int[] counts) throws TourApiClient.Unavailable {
+    private void fetchInfos(List<String> regions, int[] counts, boolean apply, List<String> changedIds,
+                            Map<String, Integer> facts) throws TourApiClient.Unavailable {
         while (budgetLeft("detailInfo2", maxInfoCalls)) {
-            List<Object[]> targets = limit(infoTargets(regions), "detailInfo2", maxInfoCalls);
+            List<Object[]> targets = limit(factTargets(regions, changedIds, true), "detailInfo2", maxInfoCalls);
             if (targets.isEmpty()) return;
             List<Optional<JsonNode>> roots = callAll("detailInfo2", targets.stream()
                     .map(r -> "contentId=" + r[1] + "&contentTypeId=" + ((Number) r[2]).intValue()).toList());
@@ -334,29 +382,58 @@ public class TourApiDetailJob {
                 String contentId = (String) targets.get(i)[1];
                 List<Map<String, String>> items = infoItems(TourApiClient.items(roots.get(i).get()));
                 if (!items.isEmpty()) {
-                    claim(id, contentId, "tourapi_info", objectMapper.valueToTree(Map.of("items", items)).toString(),
-                            "detailInfo2");
+                    if (apply) claim(id, contentId, "tourapi_info",
+                            objectMapper.valueToTree(Map.of("items", items)).toString(), "detailInfo2");
+                    var claims = new ArrayList<String[]>();
+                    for (Map<String, String> item : items) {
+                        String name = item.get("name");
+                        String value = item.get("text");
+                        addScheduleClaims(claims, value, name.contains("휴무") ? value : null,
+                                name.replace(" ", "").contains("소요시간") ? value : null);
+                        if (name.contains("주차")) claims.addAll(introClaims(Map.of("parking", value)));
+                        if (name.contains("예약")) claims.addAll(introClaims(Map.of("reservation", value)));
+                    }
                     Integer fee = feeOf(items);
-                    if (fee != null && placeRepository.writeOfficialFee(id, fee) > 0) counts[4]++;
+                    if (fee != null) {
+                        claims.add(feeClaim(fee, "detailInfo2 입장·관람·이용 요금"));
+                        if (apply) placeRepository.writeOfficialFee(id, fee);
+                        counts[4]++;
+                    }
+                    storeFacts(id, "tourapi:" + contentId + "/detailInfo2", claims, apply, facts);
                 }
-                jdbc.update("UPDATE places SET tourapi_info_at = now() WHERE id = :id",
+                if (apply) jdbc.update("UPDATE places SET tourapi_info_at = now() WHERE id = :id",
                         new MapSqlParameterSource("id", id));
                 counts[7]++;
             }
+            if (!apply) return;
         }
     }
 
-    /** 숙박(32)·여행 코스(25)의 반복 정보는 객실·코스 구간이라 방문 사실이 아니다. */
-    private List<Object[]> infoTargets(List<String> regions) {
+    private List<Object[]> factTargets(List<String> regions, List<String> changedIds, boolean extra) {
         return jdbc.query("""
-                SELECT p.id, p.tourapi_content_id, p.tourapi_content_type FROM places p
-                WHERE p.active AND p.region IN (:regions) AND p.tourapi_content_id IS NOT NULL
-                  AND p.tourapi_info_at IS NULL AND p.tourapi_content_type IN (12, 14, 15, 28, 38, 39)
+                SELECT p.id, p.tourapi_content_id, p.tourapi_content_type
+                FROM places p
+                WHERE p.active AND p.country = 'KR' AND p.merged_into_id IS NULL
+                  AND p.region IN (:regions) AND p.tourapi_content_id IS NOT NULL
+                  AND p.tourapi_content_type IN (12, 14, 28, 32, 38, 39)
+                  AND (p.%s IS NULL OR p.tourapi_content_id IN (:changed))
+                  AND (%s)
                 ORDER BY EXISTS (SELECT 1 FROM itinerary_steps s WHERE s.place_id = p.id) DESC,
+                         p.tourapi_content_id IN (:changed) DESC,
+                         (p.opening_hours_source IS NULL OR p.admission_fee_source IS NULL) DESC,
                          p.last_candidate_at DESC NULLS LAST, COALESCE(p.wikidata_sitelinks, 0) DESC, p.id
                 LIMIT :limit
-                """, new MapSqlParameterSource("regions", regions).addValue("limit", PAGE),
+                """.formatted(extra ? "tourapi_info_at" : "tourapi_detail_at", extra ? """
+                p.admission_fee_source IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM place_fact_claims f WHERE f.place_id = p.id AND f.field = 'last_entry'
+                      AND f.superseded_at IS NULL)
+                """ : "true"), factParams(regions, changedIds),
                 (rs, i) -> new Object[]{rs.getLong(1), rs.getString(2), rs.getInt(3)});
+    }
+
+    private MapSqlParameterSource factParams(List<String> regions, List<String> changedIds) {
+        return new MapSqlParameterSource("regions", regions).addValue("changed", changedIds.isEmpty() ? List.of("") : changedIds)
+                .addValue("limit", PAGE);
     }
 
     /** 반복 정보 이름·내용. 비어 있거나 판독할 수 없는 항목은 뺀다. */
@@ -385,8 +462,7 @@ public class TourApiDetailJob {
 
     /** 이번 실행 상한·오늘 남은 한도 안으로 대상을 자른다. */
     private List<Object[]> limit(List<Object[]> targets, String operation, int runCap) {
-        int left = client.remainingToday(operation);
-        if (runCap > 0) left = Math.min(left, runCap - calls.getOrDefault(operation, 0));
+        int left = Math.min(client.remainingToday(operation), runCap - calls.getOrDefault(operation, 0));
         return left <= 0 ? List.of() : targets.subList(0, Math.min(targets.size(), left));
     }
 
@@ -397,13 +473,15 @@ public class TourApiDetailJob {
     private List<Optional<JsonNode>> callAll(String operation, List<String> queries) throws TourApiClient.Unavailable {
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(Math.max(1, concurrency));
         try {
-            List<java.util.concurrent.Future<Optional<JsonNode>>> futures = new ArrayList<>();
-            for (String q : queries) futures.add(pool.submit(() -> call(operation, q)));
+            Map<String, java.util.concurrent.Future<Optional<JsonNode>>> requested = new LinkedHashMap<>();
+            for (String query : queries) {
+                requested.computeIfAbsent(query, key -> pool.submit(() -> call(operation, key)));
+            }
             List<Optional<JsonNode>> out = new ArrayList<>();
             boolean exhausted = false;
-            for (var f : futures) {
+            for (String query : queries) {
                 try {
-                    Optional<JsonNode> r = f.get();
+                    Optional<JsonNode> r = requested.get(query).get();
                     exhausted |= r.isEmpty();
                     out.add(exhausted ? Optional.empty() : r);
                 } catch (java.util.concurrent.ExecutionException e) {
@@ -424,7 +502,8 @@ public class TourApiDetailJob {
     private List<Object[]> targets(List<String> regions, String column) {
         return jdbc.query("""
                 SELECT p.id, p.tourapi_content_id FROM places p
-                WHERE p.active AND p.region IN (:regions) AND p.tourapi_content_id IS NOT NULL AND p.%s IS NULL
+                WHERE p.active AND p.country = 'KR' AND p.merged_into_id IS NULL
+                  AND p.region IN (:regions) AND p.tourapi_content_id IS NOT NULL AND p.%s IS NULL
                 ORDER BY EXISTS (SELECT 1 FROM itinerary_steps s WHERE s.place_id = p.id) DESC,
                          p.last_candidate_at DESC NULLS LAST, COALESCE(p.wikidata_sitelinks, 0) DESC, p.id
                 LIMIT :limit
@@ -465,7 +544,9 @@ public class TourApiDetailJob {
         official.forEach((field, text) -> {
             if (field.startsWith("parking")) {
                 boolean no = PARKING_NO.matcher(text.strip()).find();
-                out.add(new String[]{"parking", "{\"available\": " + !no + "}", text});
+                if (no || PARKING_YES.matcher(text.strip()).find()) {
+                    out.add(new String[]{"parking", "{\"available\": " + !no + "}", text});
+                }
             } else if (field.startsWith("reservation")) {
                 if (RESERVATION_REQUIRED.matcher(text).find()) {
                     out.add(new String[]{"reservation", "{\"required\": true}", text});
@@ -480,8 +561,48 @@ public class TourApiDetailJob {
         return out;
     }
 
-    private void writeIntroClaims(long id, String contentId, Map<String, String> official) {
-        for (String[] c : introClaims(official)) claim(id, contentId, c[0], c[1], c[2]);
+    void addScheduleClaims(List<String[]> claims, String hours, String rest, String duration) {
+        if (rest != null) {
+            boolean none = rest.matches("연중\\s*무휴|휴무일\\s*없음");
+            boolean conditional = rest.matches("(?s).*(공휴일|격주|명절|계절|임시|첫째|둘째|셋째|넷째|마지막).*");
+            List<String> days = conditional ? List.of()
+                    : OfficialHoursParser.closedDays(rest).stream().map(DAYS::get).toList();
+            if (none || !days.isEmpty()) {
+                var value = objectMapper.valueToTree(Map.of("days", days, "none", none, "irregular", false));
+                claims.add(new String[]{"closed_days", value.toString(), rest});
+            }
+        }
+        if (hours != null) {
+            if (!hours.matches("(?s).*(계절|동절기|하절기|주말|평일|공휴일|부터|까지.*까지).*")) {
+                Matcher last = LAST_ENTRY.matcher(hours);
+                Matcher before = BEFORE_CLOSE.matcher(hours);
+                if (last.find()) {
+                    int minute = Integer.parseInt(last.group(1)) * 60 + Integer.parseInt(last.group(2));
+                    if (!last.find()) claims.add(new String[]{"last_entry",
+                            objectMapper.createObjectNode().put("minute", minute).toString(), hours});
+                } else if (before.find()) {
+                    int minutes = Integer.parseInt(before.group(1));
+                    if (!before.find()) claims.add(new String[]{"last_entry",
+                            objectMapper.createObjectNode().put("before_close", minutes).toString(), hours});
+                }
+            }
+        }
+        if (duration != null) claims.add(new String[]{"visit_duration",
+                objectMapper.createObjectNode().put("text", duration).toString(), duration});
+    }
+
+    private String[] feeClaim(int amount, String evidence) {
+        return new String[]{"admission_fee", objectMapper.createObjectNode().put("amount", amount)
+                .put("currency", "KRW").put("free", amount == 0).toString(), evidence};
+    }
+
+    private void storeFacts(long id, String sourceRef, List<String[]> claims, boolean apply, Map<String, Integer> counts) {
+        Map<String, String[]> byField = new LinkedHashMap<>();
+        for (String[] value : claims) byField.putIfAbsent(value[0], value);
+        byField.forEach((field, value) -> {
+            if (apply) claimFrom(id, sourceRef, field, value[1], value[2]);
+            counts.merge(field, 1, Integer::sum);
+        });
     }
 
     private void writeCommon(long id, String contentId, JsonNode item) {
@@ -506,13 +627,20 @@ public class TourApiDetailJob {
     }
 
     private void claim(long id, String contentId, String field, String value, String evidence) {
+        claimFrom(id, "tourapi:" + contentId, field, value, evidence);
+    }
+
+    private void claimFrom(long id, String sourceRef, String field, String value, String evidence) {
         jdbc.update("""
                 INSERT INTO place_fact_claims (place_id, field, value, source_kind, source_ref, method, evidence)
                 VALUES (:id, :field, CAST(:value AS jsonb), 'TOURISM', :ref, 'dataset', :evidence)
                 ON CONFLICT (place_id, field, source_ref, method) DO UPDATE SET value = EXCLUDED.value,
                     evidence = EXCLUDED.evidence, observed_at = now(), superseded_at = NULL
+                WHERE place_fact_claims.value IS DISTINCT FROM EXCLUDED.value
+                   OR place_fact_claims.evidence IS DISTINCT FROM EXCLUDED.evidence
+                   OR place_fact_claims.superseded_at IS NOT NULL
                 """, new MapSqlParameterSource("id", id).addValue("field", field).addValue("value", value)
-                .addValue("ref", "tourapi:" + contentId)
+                .addValue("ref", sourceRef)
                 .addValue("evidence", evidence.length() > 500 ? evidence.substring(0, 500) : evidence));
     }
 

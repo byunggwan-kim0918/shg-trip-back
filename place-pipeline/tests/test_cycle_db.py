@@ -230,7 +230,7 @@ def test_opendata_resumes_from_the_file_where_the_catalog_refused(conn, monkeypa
         asked.append(url)
         if urls.index(url) >= refuse_from:
             raise opendata.Refused("403")
-        return "名称,緯度,経度\n".encode()
+        return "名称,緯度,経度\nzz-none,0,0\n".encode()
     config = SimpleNamespace(code=COUNTRY, raw={"opendata": {"catalogs": ["https://zz.example"], "titles": ["t"]}})
     with pytest.raises(RuntimeError):
         opendata.run(Store(conn), config, fetch=lambda u: fetch(u, 2), log=lambda m: None)
@@ -285,3 +285,14 @@ def test_stored_excerpt_without_the_name_is_reread_instead_of_rejected(conn):
     store.link(a, page, "TOURISM", "search:naver_api", 0.9, "CONFIRMED")
     revalidate.run(store, COUNTRY, log=lambda m: None)
     assert conn.execute("SELECT status, match_score FROM place_web_sources WHERE page_id = %s", (page,)).fetchone() == ("CONFIRMED", None)
+
+
+def test_nul_from_json_ld_is_dropped_instead_of_failing_the_page(conn):
+    a = place(conn, "cycle-nul")
+    store = Store(conn)
+    page_id = store.page_id("https://example.jp/menu-nul", "example.jp")
+    menu = facts.Claim("menu", {"items": [{"name": "\x00", "price": 3960}, {"name": "オイル\x00", "price": 500}]}, "json_ld", "menu\x00")
+    store.add_claims(a, [menu], "OFFICIAL", "https://example.jp/menu-nul")
+    store.save_search("ddg", "nul-query", [{"title": "a\x00b"}], "OK")
+    value = conn.execute("SELECT value FROM place_fact_claims WHERE place_id = %s", (a,)).fetchone()[0]
+    assert value["items"][1]["name"] == "オイル" and page_id

@@ -78,6 +78,7 @@ class TripChatServiceTest {
     @Mock private ActiveUserGuard activeUserGuard;
     @Mock private DestinationCandidates destinationCandidates;
     @Mock private DestinationRecommender recommender;
+    @Mock private SavedTripFollowUp followUps;
 
     private final Map<UUID, TripChatSession> db = new HashMap<>();
     private TripChatService service;
@@ -93,7 +94,7 @@ class TripChatServiceTest {
                         .buildValidatorFactory().getValidator(), om,
                 new TransactionTemplate(new NoResourceTransactionManager()), clock,
                 new PlanningCountries(List.of("KR", "JP"), Destinations.fromClasspath(), null), destinationCandidates,
-                recommender);
+                recommender, followUps);
 
         lenient().when(repository.saveAndFlush(any())).thenAnswer(inv -> {
             if (failNextSave) {
@@ -112,6 +113,15 @@ class TripChatServiceTest {
                 Optional.ofNullable(db.get((UUID) inv.getArgument(0)))
                         .filter(s -> s.getUserId().equals(inv.getArgument(1))));
         lenient().when(placeMatcher.match(any())).thenReturn(Map.of());
+    }
+
+    @Test
+    void aClientRequestIdCannotImpersonateASavedTripSession() {
+        var itinerary = org.mockito.Mockito.mock(com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary.class);
+        given(followUps.owned(USER, 42L)).willReturn(itinerary);
+        service.create(USER, "itinerary:42:0");
+        assertThatThrownBy(() -> service.continueItinerary(USER, 42L))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("진행 중인 다른 상담");
     }
 
     // ---- 대화 ----
@@ -304,6 +314,19 @@ class TripChatServiceTest {
     }
 
     @Test
+    void editingOnlyDepartureDateKeepsArrivalDate() {
+        TripChatResponse review = toReview();
+        TripChatResponse editing = service.edit(USER, id(review), review.version(), Slot.DATES);
+        String text = "마지막 날만 11월 26일로 늦출게";
+        given(interpreter.interpret(anyString(), eq(text))).willReturn(result(new Interpretation(
+                List.of(upd("END_DATE", "2026-11-26", "user", "11월 26일")), "answered", null, "answer", null)));
+        TripChatResponse after = answer(editing, text);
+        assertThat(after.status()).isEqualTo("REVIEW");
+        assertThat(after.summary().fixes()).isEmpty();
+        assertThat(row(after, Slot.DATES)).contains("20", "26");
+    }
+
+    @Test
     @DisplayName("수정을 취소하면 확인 화면으로 돌아간다")
     void cancelEditReturnsToReview() {
         TripChatResponse review = toReview();
@@ -381,6 +404,19 @@ class TripChatServiceTest {
                 "fix:dates_missing", "turn-fix", "text", "11월 20일부터 2박"));
 
         verify(interpreter, times(2)).interpret(anyString(), anyString());
+        assertThat(fixed.summary().ready()).isTrue();
+    }
+
+    @Test
+    void aFieldCancellationAndSlotOutcomeCanPrecedeTheRequestedFix() {
+        TripChatResponse review = reviewWithoutDates();
+        String answer = "출발편은 취소하고 11월 20일부터 2박이에요";
+        given(interpreter.interpret(anyString(), eq(answer))).willReturn(result(new Interpretation(List.of(
+                new Interpretation.Update("DEPARTURE_TIME", "clear", "", "none", "user", "출발편은 취소", "", ""),
+                upd("START_DATE", "2026-11-20", "user", "11월 20일부터"),
+                upd("NIGHTS", "2", "user", "2박")), "answered", null, "answer", null)));
+        TripChatResponse fixed = service.answer(USER, id(review), new TripChatAnswerRequest(
+                "fix:dates_missing", "turn-with-cancellation", "text", answer));
         assertThat(fixed.summary().ready()).isTrue();
     }
 
@@ -672,8 +708,6 @@ class TripChatServiceTest {
         assertThat(asked.question().title()).isEqualTo("다른 곳으로 갈까요?");
         assertThat(asked.question().examples()).contains("그대로 둘게");
 
-        given(interpreter.interpret(anyString(), eq("그대로 둘게")))
-                .willReturn(result(new Interpretation(List.of(), "answered", null, "answer", null)));
         TripChatResponse next = answer(asked, "그대로 둘게");
         while ("ASKING".equals(next.status())) {
             assertThat(next.question().title()).doesNotContain("다른 곳으로 갈까요");
@@ -705,8 +739,6 @@ class TripChatServiceTest {
                 add("MUST_VISIT", "흰여울 폭포", "user", "흰여울 폭포는 꼭 가고 싶어"),
                 new Interpretation.Update("LODGING_STATE", "set", "", "none", "user", "정해둔 건 없어", "", "")),
                 "answered", null, "answer", null)));
-        given(interpreter.interpret(anyString(), eq("그대로 둘게")))
-                .willReturn(result(new Interpretation(List.of(), "answered", null, "answer", null)));
         given(interpreter.interpret(anyString(), eq(ENOUGH)))
                 .willReturn(result(new Interpretation(List.of(), "none", null, "answer", null)));
 
@@ -720,6 +752,7 @@ class TripChatServiceTest {
         given(travelPlannerService.startGeneration(any(), eq(REQUESTER))).willReturn(new GenerateJobResponse("job-1"));
         service.confirm(REQUESTER, id(next), next.version());
 
+        verify(interpreter, never()).interpret(anyString(), eq("그대로 둘게"));
         assertThat(askedLeads).hasSize(2);
         ArgumentCaptor<ItineraryGenerateRequest> captor = ArgumentCaptor.forClass(ItineraryGenerateRequest.class);
         verify(travelPlannerService).startGeneration(captor.capture(), eq(REQUESTER));

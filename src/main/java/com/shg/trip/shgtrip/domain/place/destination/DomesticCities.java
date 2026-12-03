@@ -1,12 +1,11 @@
 package com.shg.trip.shgtrip.domain.place.destination;
 
+import java.text.Normalizer;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
  * 국내 도시. 해외 목록({@link Destinations})은 적재 배치와 보강 프롬프트도 읽어 국내 도시를 넣지 않고 여기 둔다.
@@ -31,8 +30,11 @@ public final class DomesticCities {
             city("Jeonju", "전주", 35.8182, 127.1418),
             city("Yeosu", "여수", 34.7413, 127.7258));
 
-    private static final Map<String, Destination> BY_NAME = ALL.stream()
-            .collect(Collectors.toMap(Destination::name, Function.identity()));
+    private static final Map<String, String> CITY_ALIASES = Map.ofEntries(
+            Map.entry("제주도", "Jeju"), Map.entry("제주특별자치도", "Jeju"),
+            Map.entry("済州", "Jeju"),
+            Map.entry("부산광역시", "Busan"), Map.entry("釜山", "Busan"), Map.entry("プサン", "Busan"),
+            Map.entry("강릉시", "Gangneung"), Map.entry("カンヌン", "Gangneung"));
 
     /** 다른 도시와 오가려면 비행기를 타야 하는 섬. */
     private static final Set<String> ISLANDS = Set.of("Jeju");
@@ -60,10 +62,10 @@ public final class DomesticCities {
 
     public static Optional<Destination> find(String name) {
         if (name == null) return Optional.empty();
-        String trimmed = name.trim();
-        Destination byName = BY_NAME.get(trimmed);
-        if (byName != null) return Optional.of(byName);
-        return ALL.stream().filter(d -> d.nameKo().equals(trimmed)).findFirst();
+        String key = Normalizer.normalize(name.strip(), Normalizer.Form.NFKC);
+        String canonical = CITY_ALIASES.getOrDefault(key, key);
+        return ALL.stream().filter(d -> d.name().equalsIgnoreCase(canonical) || d.nameKo().equals(canonical))
+                .findFirst();
     }
 
     public static boolean isIsland(String name) {

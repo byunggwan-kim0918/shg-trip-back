@@ -87,6 +87,8 @@ routing:
       enabled: ${ROUTING_OTP_KR_ENABLED:true}
       priority: 10
       base-url: ${ROUTING_OTP_KR_URL:http://127.0.0.1:8110}
+      # 편집처럼 기한이 짧은 근거리 조회의 첫 출발 탐색 범위. 0이면 그래프 기본값을 쓴다.
+      initial-departure-window: ${ROUTING_OTP_KR_INITIAL_DEPARTURE_WINDOW:20m}
       feed-coverage-file: kr/serving/feeds-coverage.json
       modes: [TRANSIT]
       coverage-areas: [KR]

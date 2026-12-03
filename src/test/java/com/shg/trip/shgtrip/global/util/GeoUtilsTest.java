@@ -3,6 +3,8 @@ package com.shg.trip.shgtrip.global.util;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -12,6 +14,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 class GeoUtilsTest {
 
     private static final double MAX_LEG = 200.0;
+
+    @Test
+    void dayAndOvernightCentersKeepBothSidesOfTheDateLineNearby() {
+        var west = new double[]{0, 179.99};
+        var east = new double[]{0, -179.99};
+        var center = GeoUtils.sphericalCenter(List.of(west, east));
+        assertThat(GeoUtils.haversine(west, center)).isBetween(1.0, 1.2);
+        assertThat(GeoUtils.haversine(east, center)).isBetween(1.0, 1.2);
+        assertThat(GeoUtils.sphericalCenter(List.of(new double[]{0, 90}, new double[]{0, -90})))
+                .containsExactly(0, 90);
+        assertThat(GeoUtils.haversine(-87.5, 0, 87.5, 180)).isBetween(20_010.0, 20_020.0);
+        assertThat(Math.abs(GeoUtils.medianLongitude(List.of(-179.99, 179.99)))).isEqualTo(180);
+        assertThat(Math.abs(GeoUtils.medianLongitude(List.of(-179.99, 179.99, 0.0)))).isGreaterThan(179);
+        assertThat(GeoUtils.medianLongitude(List.of(-3.0, -2.0, 1.0))).isEqualTo(-2);
+    }
 
     @Test
     @DisplayName("1km 미만은 WALK(비용 0), 이상은 CAR")

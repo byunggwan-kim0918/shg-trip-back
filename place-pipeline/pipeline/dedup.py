@@ -67,9 +67,23 @@ def build(con, evidence="evidence", candidates="candidates", roles="selection", 
     return run_id
 
 
+def judge(con):
+    """dd_rows 표의 행끼리 쌍 관계를 판정해 dedup_pairs(a_rid, b_rid, relation, rule, meters, …)를 만든다.
+    dd_rows 열: rid, source, source_id, pool_basis, pool_category, name, name_key, names(value 구조체 목록), lat, lon, country,
+    phones(끝자리 목록), address_key, own_host, wd_qid, wd_meters, role, large_feature, container, info_rank.
+    풀 안 병합과 카탈로그 ↔ 장소 DB 대조(sync)가 같은 규칙을 쓴다."""
+    _pairs(con, load_name_rules())
+
+
+def feature_flags(category):
+    """분류 열 식 → (넓은 지형, 다른 시설을 품는 분류) SQL 식."""
+    large = " OR ".join(f"starts_with({category}, '{_literal(p)}')" for p in LARGE_FEATURE_PREFIXES)
+    container = " OR ".join(f"starts_with({category}, '{_literal(p)}')" for p in CONTAINER_PREFIXES)
+    return f"({large})", f"({container})"
+
+
 def _rows(con, evidence, candidates, roles):
-    large = " OR ".join(f"starts_with(e.pool_category, '{_literal(p)}')" for p in LARGE_FEATURE_PREFIXES)
-    container = " OR ".join(f"starts_with(e.pool_category, '{_literal(p)}')" for p in CONTAINER_PREFIXES)
+    large, container = feature_flags("e.pool_category")
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE dd_rows AS
         SELECT row_number() OVER (ORDER BY e.source, e.source_id) AS rid, e.source, e.source_id, e.pool_basis,

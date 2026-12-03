@@ -46,7 +46,8 @@ class EmbeddingBatchJobTest {
     @BeforeEach
     void setUp() {
         embeddingBatchJob = new EmbeddingBatchJob(placeRepository, placeVectorSearchService,
-                new PlaceEmbedder(placeRepository, embeddingService, placeVectorSearchService));
+                new PlaceEmbedder(placeRepository, embeddingService, placeVectorSearchService,
+                        org.springframework.transaction.support.TransactionOperations.withoutTransaction()));
         ReflectionTestUtils.setField(embeddingBatchJob, "batchSize", 100);
         ReflectionTestUtils.setField(embeddingBatchJob, "annRebuildMinPending", 10_000L);
     }
@@ -98,6 +99,24 @@ class EmbeddingBatchJobTest {
         order.verify(placeVectorSearchService).dropAnnIndex();
         order.verify(placeVectorSearchService).storeBatch(any());
         order.verify(placeVectorSearchService).createAnnIndex();
+    }
+
+    @Test
+    @DisplayName("실행당 상한이 있으면 그만큼만 임베딩하고 남은 장소는 다음 실행으로 넘긴다")
+    void execute_stopsAtMaxPlaces() {
+        ReflectionTestUtils.setField(embeddingBatchJob, "maxPlaces", 1L);
+        Place place1 = createPlace(1L, "센소지", "관광");
+        Place place2 = createPlace(2L, "메이지신궁", "관광");
+        when(placeRepository.findByEmbeddingIsNullAndActiveTrue(any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(place1, place2), PageRequest.of(0, 100), 2))
+                .thenReturn(new PageImpl<>(List.of(place2), PageRequest.of(0, 100), 1));
+        when(embeddingService.embedBatch(anyList())).thenReturn(List.of(new float[]{0.1f}));
+
+        embeddingBatchJob.execute();
+
+        ArgumentCaptor<List<String>> texts = ArgumentCaptor.forClass(List.class);
+        verify(embeddingService, times(1)).embedBatch(texts.capture());
+        assertThat(texts.getValue()).hasSize(1);
     }
 
     @Test

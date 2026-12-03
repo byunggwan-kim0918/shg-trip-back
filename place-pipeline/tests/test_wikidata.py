@@ -79,10 +79,10 @@ def test_class_lookup_rejects_values_that_are_not_qids():
         wikidata.brand_qids(["Q1", "Q2 } ?x ?y ?z {"], lambda q: [])
 
 
-def test_area_items_follow_one_subclass_step_and_population():
+def test_area_items_follow_two_subclass_steps_and_population():
     asked = []
     wikidata.area_qids(["Q1"], lambda q: asked.append(q) or [])
-    assert "wdt:P31/wdt:P279?" in asked[0] and "wdt:P1082" in asked[0]
+    assert "wdt:P31/wdt:P279?/wdt:P279?" in asked[0] and "wdt:P1082" in asked[0]
 
 
 def test_query_asks_local_labels_and_aliases_for_the_country():
@@ -113,7 +113,9 @@ def test_area_items_include_towns_and_leave_out_built_structures():
     asked = []
     wikidata.area_qids(["Q1"], lambda q: asked.append(q) or [])
     assert "wd:Q3957" in asked[0]
-    assert "FILTER NOT EXISTS" in asked[0] and "wd:Q811979" in asked[0]
+    excluded = asked[0].split("FILTER NOT EXISTS")[1]
+    for visitable_class in ("Q811979", "Q1081138", "Q160742", "Q177380", "Q185113"):
+        assert f"wd:{visitable_class}" in excluded
 
 
 def test_repeated_gateway_timeouts_split_the_tile(monkeypatch):

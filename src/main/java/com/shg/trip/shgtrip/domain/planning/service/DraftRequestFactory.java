@@ -84,12 +84,10 @@ public class DraftRequestFactory {
         requirePlaceData(listed, cities);
         VectorEnrichedInput input = withTownRegions(listed, cities, areas);
 
-        List<Place> selected = selectedPlaces(request, notices);
+        List<Place> selected = selectedPlaces(request);
         List<String> unresolved = new ArrayList<>();
         selected.addAll(customPlaces(request, cities, unresolved));
-        if (!unresolved.isEmpty()) {
-            notices.add(quoted(unresolved) + "은(는) 장소를 찾지 못해 일정에 넣지 못했어요.");
-        }
+        selected = representativePlaces(selected);
         placeRegionValidator.validate(selected, input);
         selected = collapseSamePlaces(selected);
 
@@ -109,32 +107,44 @@ public class DraftRequestFactory {
             wants.add(new DraftItineraryPlanner.UserWant(c.displayName(), c.name(), null, c));
         }
         if (!extraLodgings.isEmpty()) {
-            notices.add(quoted(extraLodgings) + "은(는) 숙소를 하나만 고정할 수 있어 '" + booked.displayName()
-                    + "'에 묵는 일정으로 짰어요.");
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "'" + booked.displayName() + "'와 "
+                    + quoted(extraLodgings) + "이(가) 함께 선택됐어요. 고정할 숙소 한 곳을 선택하거나 날짜별 숙박 조건을 확인해 주세요.");
         }
         Map<String, String> accepted = new LinkedHashMap<>();
         for (String name : nz(request.acceptedUnmet())) accepted.putIfAbsent(PlaceNames.exactKey(name), name);
+        for (String name : unresolved) {
+            mustDo.add(name);
+            wants.add(new DraftItineraryPlanner.UserWant(name, name, null, null,
+                    accepted.containsKey(PlaceNames.exactKey(name))));
+        }
         for (ItineraryGenerateRequest.RequiredExperience x : nz(request.requiredExperiences())) {
             String time = timeOf(x.timing(), x.text());
             mustDo.add(x.text() + ("morning".equals(x.timing()) ? " (아침)" : "evening".equals(x.timing()) ? " (저녁)" : ""));
             wants.add(new DraftItineraryPlanner.UserWant(x.text(), x.areaKeyword(), time, null,
-                    accepted.remove(PlaceNames.exactKey(x.text())) != null));
+                    accepted.containsKey(PlaceNames.exactKey(x.text()))));
         }
-        // 넣어 보기만 할 지역은 그대로 두기로 한 요구로 둔다. 초안이 같은 요구를 적어도 빠지면 안내만 하고 저장을 막지 않는다.
+        // 지역을 찾지 못했거나 멀다는 판단은 사용자가 누락에 동의했다는 뜻이 아니다.
         for (String area : unlistedAreas) {
             mustDo.add(area);
-            wants.add(new DraftItineraryPlanner.UserWant(area, area, null, null, true));
+            wants.add(new DraftItineraryPlanner.UserWant(area, area, null, null, accepted.containsKey(PlaceNames.exactKey(area))));
         }
         // 그대로 두기로 한 요구도 조건에 남겨야 일정에 없는 것이 동의 없이 뺀 것과 구별된다.
+        Set<String> recorded = wants.stream().map(w -> PlaceNames.exactKey(w.text())).collect(Collectors.toSet());
         for (String name : accepted.values()) {
+            if (recorded.contains(PlaceNames.exactKey(name))) continue;
             wants.add(new DraftItineraryPlanner.UserWant(name, name, timeOf(null, name), null, true));
         }
 
         TransportationHub hub = input.transportationHub();
-        Place arrivalHub = hub == null ? null : hubs.named(hub.arrivalHub(), cities, input.regions());
-        Place departureHub = hub == null ? null : hubs.named(hub.departureHub(), cities, input.regions());
+        var endpoints = request.endpoints();
+        String arrivalName = endpoints == null ? null : endpoints.arrival();
+        String departureName = endpoints == null ? null : endpoints.departure();
+        Place arrivalHub = hubs.named(arrivalName != null ? arrivalName : hub == null ? null : hub.arrivalHub(), cities, input.regions());
+        Place departureHub = hubs.named(departureName != null ? departureName : hub == null ? null : hub.departureHub(), cities, input.regions());
         // 짓는 쪽은 도착 시각이 있어야 도착 허브를, 출발 시각이 있고 차로 돌아가지 않아야 출발 허브를 쓴다.
         Destination lastCity = areas.lastNight(tripNights(input)).orElse(cities.get(cities.size() - 1));
+        requireNamedHub(arrivalName, arrivalHub, cities.get(0), cities);
+        requireNamedHub(departureName, departureHub, lastCity, cities);
         boolean drivesHome = "car".equals(input.transportPref()) && !hubs.flies(lastCity);
         if (request.arrivalTime() != null) {
             noticeUnusedHub(hub == null ? null : hub.arrivalHub(), arrivalHub, cities.get(0), cities, "도착", notices);
@@ -148,12 +158,14 @@ public class DraftRequestFactory {
                         request.avoidPlaceNames(),
                         token -> addressShare(input.regions(), token)),
                 displacedBySelection(selected));
+        List<DraftItineraryPlanner.Reservation> reservations = reservations(request, input);
         DraftItineraryPlanner.Request draftRequest = new DraftItineraryPlanner.Request(input, null, cities,
                 time(request.arrivalTime()), time(request.departureTime()),
                 arrivalHub == null ? null : PlaceCandidates.of(arrivalHub, 0),
                 departureHub == null ? null : PlaceCandidates.of(departureHub, 0), mustDo, wants, Map.of(), booked,
                 exclusions, Map.of(), Set.of(), request.avoidPlaceNames(),
-                new DraftItineraryPlanner.Layout(areas.visitAreas(), areas.nights(), areas.transports()));
+                new DraftItineraryPlanner.Layout(areas.visitAreas(), areas.nights(), areas.transports()),
+                reservations, null, request.revision() == null ? ExplicitWishScope.confirmedLists(request.description()) : List.of());
         return new Prepared(draftRequest, input, notices);
     }
 
@@ -191,6 +203,7 @@ public class DraftRequestFactory {
                 if (!unlisted.contains(name)) unlisted.add(name);
                 notices.add("'" + name + "'은(는) 지역 정보가 없어 장소 이름으로만 찾아 넣어요.");
             } else if (!isDistrict(d.get()) && !hasSights(d.get())) {
+                if (!unlisted.contains(name)) unlisted.add(name);
                 notices.add("'" + name + "'은(는) 아직 장소 정보가 없어 일정에 넣지 못했어요.");
             } else if (!visits.contains(d.get())) {
                 visits.add(d.get());
@@ -202,8 +215,10 @@ public class DraftRequestFactory {
         int night = 1;
         for (TripLayout.Stay stay : layout.stays()) {
             Optional<Destination> d = destinations.resolveArea(stay.area(), country)
-                    .or(() -> towns.resolve(stay.area(), country));
-            if (d.isEmpty()) notices.add("'" + stay.area() + "' 숙박은 지역을 찾지 못해 일정 동선에 맞춰 숙소를 잡았어요.");
+                    .or(() -> towns.resolveRegion(stay.area(), country))
+                    .or(() -> visits.stream().filter(v -> v.nameKo().equals(stay.area())).findFirst());
+            if (night <= tripNights && d.isEmpty()) throw new BusinessException(ErrorCode.INVALID_INPUT,
+                    "'" + stay.area() + "' 숙박 지역을 찾지 못했어요. 예약한 숙소나 정확한 지역 이름을 확인해 주세요.");
             int firstNight = night;
             for (int i = 0; i < stay.nights() && night <= tripNights; i++, night++) {
                 if (d.isPresent()) nights.put(night, d.get());
@@ -217,8 +232,8 @@ public class DraftRequestFactory {
             Optional<Destination> d = destinations.resolveArea(t.area(), country)
                     .or(() -> towns.resolve(t.area(), country));
             if (d.isEmpty()) {
-                notices.add("'" + t.area() + "'은(는) 지역을 찾지 못해 이동 방법을 여행 전체 기준으로 짰어요.");
-                continue;
+                throw new BusinessException(ErrorCode.INVALID_INPUT, "'" + t.area()
+                        + "'에서 지정한 이동수단을 적용할 권역을 찾지 못했어요. 지역 이름을 확인해 주세요.");
             }
             boolean drives = "car".equals(t.mode());
             if (drives && noDriving) {
@@ -247,6 +262,7 @@ public class DraftRequestFactory {
         String lowered = name.strip().toLowerCase(Locale.ROOT);
         List<double[]> points = placeRepository.searchByKeywordInRegions(PlaceService.escapeLike(lowered), lowered, key,
                         input.regions(), PageRequest.of(0, DISTRICT_SEARCH_LIMIT)).stream()
+                .filter(p -> Boolean.TRUE.equals(p.getActive()))
                 .filter(p -> PlaceNames.exactKey(p.getName()).contains(key) || PlaceNames.exactKey(p.getNameKo()).contains(key))
                 .filter(p -> p.getLatitude() != null && p.getLongitude() != null)
                 .map(p -> new double[]{p.getLatitude().doubleValue(), p.getLongitude().doubleValue()})
@@ -263,8 +279,8 @@ public class DraftRequestFactory {
     /** 점들이 한 구역에 모였으면 [위도, 경도, 반경 km]. 중심은 중앙값이라 멀리 떨어진 같은 이름 지점에 끌리지 않는다. */
     static Optional<double[]> district(List<double[]> points) {
         if (points.size() < DISTRICT_MIN_PLACES) return Optional.empty();
-        double lat = median(points.stream().mapToDouble(p -> p[0]).toArray());
-        double lng = median(points.stream().mapToDouble(p -> p[1]).toArray());
+        double lat = GeoUtils.median(points.stream().map(p -> p[0]).toList());
+        double lng = GeoUtils.medianLongitude(points.stream().map(p -> p[1]).toList());
         double[] center = {lat, lng};
         double[] near = points.stream().mapToDouble(p -> GeoUtils.haversine(center, p))
                 .filter(km -> km <= DISTRICT_MAX_KM).sorted().toArray();
@@ -274,13 +290,6 @@ public class DraftRequestFactory {
 
     static boolean isDistrict(Destination d) {
         return "district".equals(d.kind());
-    }
-
-    private static double median(double[] values) {
-        double[] sorted = values.clone();
-        Arrays.sort(sorted);
-        int mid = sorted.length / 2;
-        return sorted.length % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
     }
 
     /**
@@ -344,6 +353,14 @@ public class DraftRequestFactory {
      * 말한 공항·역을 찾지 못했거나 그 도시의 허브가 아니면 짓는 단계가 대표 허브로 바꾼다. 바꾼 사실을 알리지 않으면 여행자는
      * 말한 곳에서 출발하는 일정으로 안다.
      */
+    private static void requireNamedHub(String name, Place found, Destination city, List<Destination> cities) {
+        if (name == null) return;
+        if (found == null || !DraftItineraryPlanner.servesCity(PlaceCandidates.of(found, 0), city, cities)) {
+            throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA,
+                    "지정한 교통 거점 '" + name + "'의 위치를 해당 여행 권역에서 확인할 수 없어요. 현지 정식 이름이나 승하차 지점을 확인해 주세요.");
+        }
+    }
+
     private static void noticeUnusedHub(String named, Place found, Destination city, List<Destination> cities,
                                         String which, List<String> notices) {
         if (named == null || named.isBlank()) return;
@@ -358,6 +375,13 @@ public class DraftRequestFactory {
         VectorEnrichedInput.CompanionType chosen = VectorEnrichedInput.companionOf(request.companion());
         VectorEnrichedInput input = enriched.withRestrictions(request.restrictions()).withCompanion(chosen,
                 request.partySize() != null ? request.partySize() : VectorEnrichedInput.defaultPartySize(chosen));
+        if (request.transportPref() != null && !"any".equals(request.transportPref())) {
+            input = input.withTransportPref(request.transportPref());
+        }
+        // 이전 대화 기록은 확정한 대중교통 선택을 설명에만 보존한 경우가 있다.
+        if ("any".equals(input.transportPref()) && request.description() != null
+                && Arrays.stream(request.description().split(" / ")).map(String::trim)
+                .anyMatch("이동: 대중교통(차 없음)"::equals)) input = input.withTransportPref("transit");
         if (!"car".equals(input.transportPref()) || input.country() == null) return input;
         String country = input.country().trim().toUpperCase(Locale.ROOT);
         if (!TripFeasibility.drivingNotAllowed(country)) return input;
@@ -460,13 +484,32 @@ public class DraftRequestFactory {
         return all == 0 ? 0 : (double) placeRepository.countActiveByRegionsAndAddressContaining(regions, token) / all;
     }
 
+    private List<DraftItineraryPlanner.Reservation> reservations(ItineraryGenerateRequest request,
+                                                                   VectorEnrichedInput input) {
+        var specs = nz(request.reservations());
+        List<Long> ids = specs.stream().map(r -> r.placeId()).filter(Objects::nonNull).distinct().toList();
+        Map<Long, Place> places = new LinkedHashMap<>();
+        if (!ids.isEmpty()) {
+            List<Place> found = placeRepository.findAllById(ids);
+            placeRegionValidator.validate(found, input);
+            found.forEach(p -> places.put(p.getId(), p));
+        }
+        return specs.stream().map(spec -> {
+            Place place = places.get(spec.placeId());
+            PlaceCandidate candidate = place == null ? null : PlaceCandidates.of(place, 0).asUserSelected();
+            return new DraftItineraryPlanner.Reservation(spec, candidate);
+        }).toList();
+    }
+
     /** 검색 뒤 삭제된 장소는 이름을 알 수 없어 개수로 알린다. 화면의 임시 장소(음수 id)는 고른 장소가 아니다. */
-    private List<Place> selectedPlaces(ItineraryGenerateRequest request, List<String> notices) {
+    private List<Place> selectedPlaces(ItineraryGenerateRequest request) {
         List<Long> ids = nz(request.selectedPlaceIds()).stream().filter(id -> id != null && id > 0).distinct().toList();
         if (ids.isEmpty()) return new ArrayList<>();
         List<Place> found = new ArrayList<>(placeRepository.findAllById(ids));
         if (found.size() < ids.size()) {
-            notices.add("고른 장소 중 " + (ids.size() - found.size()) + "곳은 찾을 수 없어 일정에서 뺐어요.");
+            Set<Long> foundIds = found.stream().map(Place::getId).collect(Collectors.toSet());
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "선택한 장소 " + ids.stream()
+                    .filter(id -> !foundIds.contains(id)).toList() + "을(를) 찾을 수 없어요. 장소를 확인하고 다시 선택해 주세요.");
         }
         return found;
     }
@@ -503,6 +546,17 @@ public class DraftRequestFactory {
                     "직접 입력한 장소를 하나도 찾지 못했습니다. 장소명을 확인하거나 검색으로 선택해주세요.");
         }
         return out;
+    }
+
+    /** 기존 선택이 가리키는 SAME 별칭도 대표 장소의 영업·가격 사실을 사용한다. PART 시설은 독립 방문이다. */
+    private List<Place> representativePlaces(List<Place> selected) {
+        Set<Long> ids = selected.stream().map(Place::samePlaceRepresentativeId).filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (ids.isEmpty()) return selected;
+        Map<Long, Place> representatives = placeRepository.findAllById(ids).stream()
+                .filter(p -> Boolean.TRUE.equals(p.getActive()) && p.getMergedIntoId() == null)
+                .collect(Collectors.toMap(Place::getId, p -> p));
+        return selected.stream().map(p -> representatives.getOrDefault(p.samePlaceRepresentativeId(), p)).toList();
     }
 
     /** 같은 곳(SAME)의 여러 행을 함께 골랐으면 한 행만 남긴다. 대표 행을 골랐으면 그 행, 아니면 먼저 고른 행이다. */

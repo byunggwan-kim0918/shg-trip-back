@@ -1,5 +1,8 @@
 package com.shg.trip.shgtrip.domain.tripchat.service;
 
+import com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation;
+import com.shg.trip.shgtrip.domain.place.destination.Destination;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
@@ -88,6 +91,47 @@ public class TripChatService {
     private final DestinationCandidates destinationCandidates;
     private final DestinationRecommender recommender;
 
+    private final SavedTripFollowUp followUps;
+
+    public TripChatResponse continueItinerary(Long userId, Long itineraryId) {
+        return inTx(() -> {
+            activeUserGuard.lockActive(userId);
+            var itinerary = followUps.owned(userId, itineraryId);
+            var conditions = followUps.conditions(itinerary);
+            var active = repository.findActive(userId);
+            String key = "itinerary:" + itineraryId + ":" + itinerary.getVersion();
+            if (active.isPresent()) {
+                var other = active.get();
+                if (other.getStatus() != TripChatStatus.CONFIRMED && other.getExpiresAt().isAfter(now())) {
+                    ChatState current = readOrConflict(other);
+                    var source = current.getSavedTrip();
+                    if (source == null || source.itineraryId() != itineraryId) {
+                        throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT, "진행 중인 다른 상담을 먼저 마쳐 주세요.");
+                    }
+                    if (source.version() == itinerary.getVersion()) return view(other, current);
+                    throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
+                            "상담 중 원본 일정이 바뀌었어요. 진행 중인 상담을 종료한 뒤 최신 일정에서 다시 열어 주세요.");
+                }
+                other.archive();
+                repository.flush();
+            }
+            ChatState st = conditions == null ? readOrConflict(followUps.originalChat(itinerary)) : conditions.resume();
+            st.setMatchSignature(PlaceMatcher.signature(DraftFolder.fold(st.getEvents())));
+            st.setSavedTrip(followUps.snapshot(itinerary, st.getSavedTrip()));
+            st.setPending(null);
+            st.setResume(null);
+            st.setOpenQuestion(null);
+            st.setConfirmedVersion(null);
+            st.setHaikuCalls(0);
+            st.getTurns().clear();
+            var encoded = write(st);
+            var expiry = now().plus(SESSION_TTL);
+            var session = TripChatSession.start(userId, key, encoded, expiry);
+            session.update(TripChatStatus.REVIEW, encoded, expiry);
+            return view(repository.saveAndFlush(session), st);
+        });
+    }
+
     public TripChatResponse current(Long userId) {
         return inTx(() -> repository.findActive(userId).map(session -> {
             ChatState st = read(session);
@@ -166,6 +210,13 @@ public class TripChatService {
                 applyButton(session, st, question, req.kind(), req.clientTurnId());
                 return Prepared.done(view(session, st));
             }
+            Set<String> accepted = TripFeasibilityQuestions.accept(DraftFolder.fold(st.getEvents()), question, text);
+            if (!accepted.isEmpty()) {
+                st.getAcceptedFeasibilityKeys().addAll(accepted);
+                recordTurn(st, question, text, "text", req.clientTurnId());
+                advance(session, st, question, null, "text", false, null);
+                return Prepared.done(view(session, st));
+            }
             // 생성에 꼭 필요한 정보의 보완 답은 상한에서 뺀다. 막히면 대화를 끝낼 수 없다.
             if (st.getHaikuCalls() >= MAX_HAIKU_PER_SESSION && question.kind() != QuestionKind.FIX) {
                 addNote(st, text, text);
@@ -178,13 +229,17 @@ public class TripChatService {
                     abuseCount, GenerationPolicyService.MAX_TRIP_CHAT_ABUSE);
             st.setPending(new PendingTurn(req.clientTurnId(), text, now()));
             save(session, session.getStatus(), st);
-            return Prepared.interpret(question, context, session.getState());
+            var fix = (FIX_PREFIX + "visit_time").equals(question.id())
+                    ? TimedVisitFix.pending(DraftFolder.fold(st.getEvents()), st.getMatches()) : null;
+            return new Prepared(null, question, context, session.getState(),
+                    fix == null ? null : fix.structuredAnswer(text));
         });
         if (prepared.view() != null) return fillRecommendation(userId, id, prepared.view());
 
         TripChatInterpreter.Result result;
         try {
-            result = interpreter.interpret(prepared.context(), text);
+            result = prepared.direct() == null ? interpreter.interpret(prepared.context(), text)
+                    : new TripChatInterpreter.Result(prepared.direct(), new TripChatInterpreter.Usage(0, 0, 0, 0));
         } catch (RuntimeException e) {
             releasePending(userId, id, req.clientTurnId(),
                     e instanceof TripChatInterpreter.InterpretException ie && ie.answeredButTruncated());
@@ -193,6 +248,12 @@ public class TripChatService {
             throw new BusinessException(ErrorCode.TRIP_CHAT_UNAVAILABLE);
         }
         rejectIfNotUsable(userId, id, req.clientTurnId(), prepared.question(), result.interpretation());
+        if ((FIX_PREFIX + "visit_time").equals(prepared.question().id())
+                && TimedVisitFix.needsClearerAnswer(result.interpretation(), text)) {
+            releasePending(userId, id, req.clientTurnId(), prepared.direct() == null);
+            throw new BusinessException(ErrorCode.VALIDATION_FAILED,
+                    "방문 장소·시각을 구분하지 못했어요. ‘장소명 | YYYY-MM-DD | HH:mm | 체류시간(분)’으로 알려주세요.");
+        }
         Matches matches = previewMatches(prepared, text, result.interpretation());
 
         TripChatResponse applied;
@@ -203,22 +264,22 @@ public class TripChatService {
                 PendingTurn pending = st.getPending();
                 if (pending == null || !pending.clientTurnId().equals(req.clientTurnId())) throw conflict();
                 st.setPending(null);
-                st.setHaikuCalls(st.getHaikuCalls() + 1);
+                if (prepared.direct() == null) st.setHaikuCalls(st.getHaikuCalls() + 1);
                 List<DraftEvent> events = appendEvents(st, prepared.question(), text, result.interpretation());
                 boolean datesTouched = prepared.question().slot() == Slot.DATES
                         || events.stream().anyMatch(e -> e.slot() == Slot.DATES);
                 recordTurn(st, prepared.question(), text, "text", req.clientTurnId());
                 advance(session, st, prepared.question(), result.interpretation(), "text", datesTouched, matches);
                 TripChatInterpreter.Usage u = result.usage();
-                log.info("대화 턴 session={} q={}:{} haiku=1 in={} out={} cacheRead={} ms={} 결과={}", id,
-                        prepared.question().slot(), prepared.question().kind(), u.inputTokens(), u.outputTokens(),
+                log.info("대화 턴 session={} q={}:{} haiku={} in={} out={} cacheRead={} ms={} 결과={}", id,
+                        prepared.question().slot(), prepared.question().kind(), prepared.direct() == null ? 1 : 0, u.inputTokens(), u.outputTokens(),
                         u.cacheReadTokens(), u.millis(), result.interpretation().isAnswer() ? events.size() + "건"
                                 : result.interpretation().kind());
                 return view(session, st);
             });
         } catch (RuntimeException e) {
             // 반영이 실패해도 처리 중 표시는 지워야 같은 답을 다시 보낼 수 있다.
-            releasePending(userId, id, req.clientTurnId(), true);
+            releasePending(userId, id, req.clientTurnId(), prepared.direct() == null);
             if (e instanceof BusinessException be) throw be;
             log.warn("대화 턴 반영 실패 session={}: {}", id, e.getMessage());
             throw new BusinessException(ErrorCode.TRIP_CHAT_UNAVAILABLE);
@@ -304,11 +365,16 @@ public class TripChatService {
             Draft draft = DraftFolder.fold(st.getEvents());
             Optional<String> closed = closedDestination(draft);
             if (closed.isPresent()) throw new BusinessException(ErrorCode.VALIDATION_FAILED, closed.get());
-            TripRequestMapper.Result mapping = TripRequestMapper.map(draft, st.getMatches(), today(), st.getAskedKeys());
+            TripRequestMapper.Result mapping = TripRequestMapper.map(draft, st.getMatches(), today(), st.getAcceptedFeasibilityKeys());
             if (!mapping.ready()) {
                 throw new BusinessException(ErrorCode.VALIDATION_FAILED, mapping.blockers().get(0).description());
             }
-            Set<ConstraintViolation<ItineraryGenerateRequest>> violations = validator.validate(mapping.request());
+            var request = mapping.request().fromConsultation(st.getSavedTrip(), SavedConsultation.from(draft, st));
+            if (st.getSavedTrip() != null && followUps.owned(userId, st.getSavedTrip().itineraryId()).getVersion()
+                    != st.getSavedTrip().version()) {
+                throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT, "원본 일정이 수정됐어요. 최신 일정에서 상담을 다시 열어 주세요.");
+            }
+            Set<ConstraintViolation<ItineraryGenerateRequest>> violations = validator.validate(request);
             if (!violations.isEmpty()) {
                 ConstraintViolation<ItineraryGenerateRequest> v = violations.iterator().next();
                 log.warn("대화 생성 요청 검증 실패 session={} field={} message={}", id, v.getPropertyPath(), v.getMessage());
@@ -316,7 +382,7 @@ public class TripChatService {
             }
             st.setPending(new PendingTurn(CONFIRM_TURN, null, now()));
             save(session, session.getStatus(), st);
-            return Confirming.start(mapping.request());
+            return Confirming.start(request);
         });
         if (c.view() != null) return c.view();
 
@@ -357,15 +423,22 @@ public class TripChatService {
     /** 수정·보완 질문은 새 답에 그 항목 정보가 있을 때만 기존 값을 지운다. 무관한 답으로 원래 값이 사라지면 안 된다. */
     private static List<DraftEvent> appendEvents(ChatState st, OpenQuestion q, String text, Interpretation it) {
         if (!it.isAnswer()) return List.of();
+        it = TimedVisitFix.preserveFixedVisit(st.getSavedTrip(), text, it);
         AtomicLong probeSeq = new AtomicLong();
         List<DraftEvent> probe = UpdateSanitizer.toEvents(it, q.slot(), text, probeSeq::incrementAndGet);
         if (changesDestination(DraftFolder.fold(st.getEvents()), probe)) clearLayout(st);
         if (q.kind() == QuestionKind.EDIT && probe.stream().anyMatch(e -> e.slot() == q.slot())) {
-            clearSlot(st, q.slot());
+            boolean exactDate = probe.stream().anyMatch(e -> e.field() == DraftField.START_DATE || e.field() == DraftField.END_DATE);
+            if (q.slot() == Slot.DATES && exactDate) {
+                st.getEvents().add(DraftEvent.clearField(st.nextSeq(), DraftField.DATE_APPROX));
+                st.getEvents().add(DraftEvent.clearField(st.nextSeq(), DraftField.NIGHTS));
+            } else if (q.slot() != Slot.EXTRAS) {
+                clearSlot(st, q.slot());
+            }
         }
         if (q.kind() == QuestionKind.FIX && q.askKey() != null) {
             List<DraftField> replace = TripRequestMapper.fieldsToReplace(q.askKey().substring(FIX_PREFIX.length()));
-            if (probe.stream().anyMatch(e -> replace.contains(e.field()))) {
+            if (probe.stream().anyMatch(e -> e.field() != null && replace.contains(e.field()))) {
                 replace.forEach(f -> st.getEvents().add(DraftEvent.clearField(st.nextSeq(), f)));
             }
         }
@@ -417,10 +490,11 @@ public class TripChatService {
         boolean modelFirst = NextStepPolicy.modelAsksCritical(it);
         String country = planningCountries.countryOf(draft.value(DraftField.DESTINATION),
                 TripRequestMapper.visitAreas(draft));
+        Destination tripCity = placeMatcher.cityOf(PlaceMatcher.scope(draft)).orElse(null);
         OpenQuestion infeasible = modelFirst ? null : TripFeasibilityQuestions.next(draft,
                 currentMatches ? st.getMatches() : null, currentMatches ? st.getMatchSuggestions() : null,
-                st.getAskedKeys(), country, placeMatcher.cityOf(PlaceMatcher.scope(draft)).orElse(null),
-                name -> placeMatcher.areaOf(name, country));
+                st.getAskedKeys(), country, tripCity, name -> placeMatcher.areaOf(name, country),
+                placeMatcher.gatewayOf(tripCity));
         if (infeasible != null) {
             st.setResume(null);
             open(st, infeasible);
@@ -559,7 +633,7 @@ public class TripChatService {
         if (questionId.startsWith(FIX_PREFIX)) {
             String key = questionId.substring(FIX_PREFIX.length());
             TripRequestMapper.Result mapping = TripRequestMapper.map(DraftFolder.fold(st.getEvents()),
-                    st.getMatches(), today(), st.getAskedKeys());
+                    st.getMatches(), today(), st.getAcceptedFeasibilityKeys());
             return mapping.blockers().stream().filter(b -> b.key().equals(key)).findFirst()
                     .map(b -> new OpenQuestion(questionId, b.slot(), QuestionKind.FIX, null, b.title(),
                             b.description(), b.placeholder(), b.examples(), true, null, FIX_PREFIX + b.key(),
@@ -572,7 +646,7 @@ public class TripChatService {
     TripChatResponse view(TripChatSession session, ChatState st) {
         LocalDate today = today();
         Draft draft = DraftFolder.fold(st.getEvents());
-        TripRequestMapper.Result mapping = TripRequestMapper.map(draft, st.getMatches(), today, st.getAskedKeys());
+        TripRequestMapper.Result mapping = TripRequestMapper.map(draft, st.getMatches(), today, st.getAcceptedFeasibilityKeys());
         TripChatStatus status = session.getStatus();
         OpenQuestion q = status == TripChatStatus.ASKING ? st.getOpenQuestion() : null;
 
@@ -724,13 +798,9 @@ public class TripChatService {
     /** @param suggestions 데이터에서 찾지 못한 꼭 갈 곳마다 비슷한 관광지 */
     private record Matches(String signature, Map<String, PlaceMatch> byKey, Map<String, String> suggestions) {}
 
-    private record Prepared(TripChatResponse view, OpenQuestion question, String context, String state) {
+    private record Prepared(TripChatResponse view, OpenQuestion question, String context, String state, Interpretation direct) {
         static Prepared done(TripChatResponse view) {
-            return new Prepared(view, null, null, null);
-        }
-
-        static Prepared interpret(OpenQuestion question, String context, String state) {
-            return new Prepared(null, question, context, state);
+            return new Prepared(view, null, null, null, null);
         }
     }
 

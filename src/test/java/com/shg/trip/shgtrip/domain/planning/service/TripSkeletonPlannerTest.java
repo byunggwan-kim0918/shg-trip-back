@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -28,6 +30,39 @@ class TripSkeletonPlannerTest {
 
     private static final com.shg.trip.shgtrip.domain.place.destination.Destinations REGISTRY =
             com.shg.trip.shgtrip.domain.place.destination.Destinations.fromClasspath();
+
+    @Test
+    void distinctPinsAndApprovedOmissionsKeepTheirOwnIdentity() {
+        var garden = mock(PlaceCandidate.class);
+        var annex = mock(PlaceCandidate.class);
+        given(garden.placeId()).willReturn(31L);
+        given(annex.placeId()).willReturn(52L);
+        var draft = new DraftPlan("", List.of(new DraftPlan.Want("site", "place", "Garden", "Garden", null, null, List.of()),
+                new DraftPlan.Want("meal", "food", "Soup", null, "Soup", null, List.of())), List.of());
+        Map<String, PlaceCandidate> pins = new HashMap<>();
+        Map<String, DraftItineraryPlanner.UserWant> users = new HashMap<>();
+        var result = TripSkeletonPlanner.withUserWants(draft, List.of(
+                new DraftItineraryPlanner.UserWant("Garden", "Garden", null, garden),
+                new DraftItineraryPlanner.UserWant("Garden Annex", "Garden Annex", null, annex),
+                new DraftItineraryPlanner.UserWant("Soup", "Soup", null, null, true),
+                new DraftItineraryPlanner.UserWant("Garden View", "Garden View", null, null, true)), pins, users, new ArrayList<>());
+        assertThat(pins).hasSize(2).containsEntry("site", garden).containsValue(annex);
+        assertThat(result.wants()).hasSize(4);
+        assertThat(users.get("meal").accepted()).isTrue();
+        assertThat(users.get("site").accepted()).isFalse();
+    }
+
+    @Test
+    void legacyRequiredListIsBoundToNamedWishesOnly() {
+        var wishes = List.of(new DraftPlan.Want("s", "place", "Botanic Garden", "Botanic Garden", null, null, List.of()),
+                new DraftPlan.Want("f", "food", "수프", null, "수프", null, List.of()),
+                new DraftPlan.Want("opt", "place", "시장", "시장", null, null, List.of()));
+        assertThat(ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: Botanic Garden과 수프는 반드시 포함해 주세요. / 동행: 친구"), wishes))
+                .containsExactlyInAnyOrder("s", "f");
+        assertThat(ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: 시장에 가고 싶어요. / 피할 음식: 수프는 꼭 넣어 주세요."), wishes)).isEmpty();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: 시장과 미술관은 꼭 넣어 주세요."), wishes))
+                .hasMessageContaining("미술관");
+    }
 
     @Test
     @DisplayName("홋카이도: 묵기로 한 도시를 밤마다 숙소 지역으로 두고, 마지막 날은 숙소를 두지 않는다")
@@ -254,11 +289,27 @@ class TripSkeletonPlannerTest {
 
         DraftPlan out = TripSkeletonPlanner.withAllWants(draft, 5, List.of("삿포로", "후라노"), new ArrayList<>(),
                 Map.of("w1", new double[]{43.4185, 142.4266}, "w2", new double[]{43.493, 142.614}),
-                List.of(sapporo, furano, biei));
+                List.of(sapporo, furano, biei), Map.of());
 
         assertThat(out.days().get(2).items()).extracting(DraftPlan.Item::want).containsExactly("w1");
         assertThat(out.days().get(3).items()).as("권역은 삿포로지만 항목이 비에이인 날").extracting(DraftPlan.Item::want)
                 .contains("w2");
+    }
+
+    @Test
+    void unrecognizedDistrictUsesAllocatedCityBeforeEveningHotelTransfer() {
+        var lyon = new Destination("FR", "Lyon", "리옹", 45.76, 4.84, 15, "city", null, List.of(), List.of());
+        var dijon = new Destination("FR", "Dijon", "디종", 47.32, 5.04, 15, "city", null, List.of(), List.of());
+        var market = new DraftPlan.Want("w1", "place", "시장 산책", "강변 시장", null, null, List.of());
+        var draft = new DraftPlan("두 도시", List.of(market), List.of(
+                new DraftPlan.Day(1, "리옹", "리옹", List.of(), List.of()),
+                new DraftPlan.Day(2, "Presqu’île", "디종", List.of(), List.of()),
+                new DraftPlan.Day(3, "디종", "디종", List.of(), List.of()),
+                new DraftPlan.Day(4, "디종", null, List.of(), List.of())));
+        var result = TripSkeletonPlanner.withAllWants(draft, 4, List.of("리옹", "디종"), new ArrayList<>(),
+                Map.of("w1", new double[]{45.77, 4.83}), List.of(lyon, dijon),
+                Map.of("1-2", List.of("Lyon"), "3-4", List.of("Dijon"), "unknown", List.of("Dijon")));
+        assertThat(result.days().get(1).items()).extracting(DraftPlan.Item::want).containsExactly("w1");
     }
 
     @Test
@@ -274,7 +325,7 @@ class TripSkeletonPlannerTest {
                 new DraftPlan.Day(4, "경주", null, List.of(), List.of())));
 
         DraftPlan out = TripSkeletonPlanner.withAllWants(draft, 4, List.of("부산", "경주"), new ArrayList<>(),
-                Map.of("w1", new double[]{gyeongju.lat(), gyeongju.lng()}), List.of(busan, gyeongju));
+                Map.of("w1", new double[]{gyeongju.lat(), gyeongju.lng()}), List.of(busan, gyeongju), Map.of());
 
         assertThat(out.days().get(1).items()).extracting(DraftPlan.Item::want).containsExactly("w1");
     }
@@ -328,6 +379,69 @@ class TripSkeletonPlannerTest {
         assertThat(kept.days().get(1).items()).singleElement().extracting(DraftPlan.Item::want).isEqualTo("w1");
     }
 
+    @Test
+    @DisplayName("하룻밤 여행은 떠나는 날이 짧아도 여행지 밖 공항 숙소로 옮기지 않는다")
+    void oneNightTripStaysInDestination() {
+        PlaceCandidate haneda = airport("Haneda Airport", 35.5494, 139.7798);
+
+        TripSkeletonPlanner.Skeleton out = new TripSkeletonPlanner(mock(DraftPlaceResolver.class),
+                mock(TripHubs.class), REGISTRY, mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).build(departing("하코네", LocalTime.of(15, 0), haneda));
+
+        assertThat(out.request().lodgingNeeds()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("여행지에서 묵으면 출발편에 닿지 못하는 날은 하룻밤 여행이어도 공항 가까이 묵는다")
+    void departureOutOfReachMovesNightToAirport() {
+        PlaceCandidate chitose = airport("New Chitose Airport", 42.7752, 141.6923);
+
+        TripSkeletonPlanner.Skeleton out = new TripSkeletonPlanner(mock(DraftPlaceResolver.class),
+                mock(TripHubs.class), REGISTRY, mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).build(departing("오타루", LocalTime.of(10, 0), chitose));
+
+        assertThat(out.request().lodgingNeeds()).containsKey(1);
+    }
+
+    private static PlaceCandidate airport(String name, double lat, double lng) {
+        return new PlaceCandidate(1, 1L, name, name, "Travel and Transportation > Transport Hub > Airport", List.of(),
+                null, "JP", BigDecimal.valueOf(lat), BigDecimal.valueOf(lng), null, null, 0.0, null, null, null, null,
+                false, null, null, null, null, "TRANSIT", null, false, null, null, null, null);
+    }
+
+    @Test
+    @DisplayName("초안이 이름으로 적은 근교 여행지는 검색 지역에 더하고, 다른 권역의 여행지는 더하지 않는다")
+    void namedDayTripAddsRegion() {
+        var takayama = REGISTRY.findByName("다카야마").orElseThrow();
+        DraftPlan draft = new DraftPlan("다카야마", List.of(), List.of(
+                new DraftPlan.Day(1, "다카야마", "다카야마", List.of(
+                        new DraftPlan.Item("morning", "sight", "시라카와고", "시라카와고", true, null, null, null),
+                        new DraftPlan.Item("afternoon", "sight", "교토", "교토", true, null, null, null)), List.of())));
+        VectorEnrichedInput input = new VectorEnrichedInput("다카야마", List.of("culture"), List.of("attraction"),
+                "normal", "transit", null, LocalDate.of(2027, 8, 12), LocalDate.of(2027, 8, 13), "다카야마", List.of(),
+                "다카야마", "JP", List.of("Takayama"), List.of(), Map.of(), null, null, null, null, Map.of(),
+                VectorEnrichedInput.CompanionType.FAMILY, 4, List.of());
+        DraftItineraryPlanner.Request base = new DraftItineraryPlanner.Request(input, draft, List.of(takayama), null,
+                null, null, null, List.of(), List.of(), Map.of(), null, null, Map.of(), Set.of(), List.of());
+
+        DraftItineraryPlanner.Request out = new TripSkeletonPlanner(mock(DraftPlaceResolver.class),
+                mock(TripHubs.class), REGISTRY, mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).withNamedDayTrips(base);
+
+        assertThat(out.input().regions()).containsExactly("Takayama", "Shirakawago");
+        assertThat(out.cities()).containsExactly(takayama);
+    }
+
+    private static DraftItineraryPlanner.Request departing(String cityName, LocalTime departure, PlaceCandidate hub) {
+        var city = REGISTRY.findByName(cityName).orElseThrow();
+        DraftPlan draft = new DraftPlan(cityName, List.of(), List.of(
+                new DraftPlan.Day(1, cityName, cityName, List.of(), List.of()),
+                new DraftPlan.Day(2, cityName, null, List.of(), List.of())));
+        VectorEnrichedInput input = new VectorEnrichedInput(cityName, List.of("culture"), List.of("attraction"),
+                "normal", "transit", null, LocalDate.of(2027, 7, 3), LocalDate.of(2027, 7, 4), cityName, List.of(),
+                cityName, "JP", List.of(city.name()), List.of(), Map.of(), null, null, null, null, Map.of(),
+                VectorEnrichedInput.CompanionType.COUPLE, 2, List.of());
+        return new DraftItineraryPlanner.Request(input, draft, List.of(city), null, departure, null, hub, List.of(),
+                List.of(), Map.of(), null, null, Map.of(), Set.of(), List.of());
+    }
+
     private static DraftItineraryPlanner.Request hokkaido(DraftItineraryPlanner.Layout layout) {
         VectorEnrichedInput input = new VectorEnrichedInput("홋카이도", List.of("nature"), List.of("attraction"), "normal",
                 "any", null, java.time.LocalDate.of(2027, 7, 15), java.time.LocalDate.of(2027, 7, 16), "홋카이도",
@@ -360,7 +474,7 @@ class TripSkeletonPlannerTest {
                         .orElseThrow()), null, null, null, null, List.of(), List.of(), Map.of(), null, null, Map.of(),
                 Set.of(), List.of());
 
-        TripSkeletonPlanner.Skeleton out = new TripSkeletonPlanner(resolver, mock(TripHubs.class)).build(base);
+        TripSkeletonPlanner.Skeleton out = new TripSkeletonPlanner(resolver, mock(TripHubs.class), REGISTRY, mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).build(base);
 
         assertThat(out.conditions().wants()).singleElement()
                 .satisfies(w -> assertThat(w.reach()).isEqualTo(TripConditions.Reach.NOT_FOUND));

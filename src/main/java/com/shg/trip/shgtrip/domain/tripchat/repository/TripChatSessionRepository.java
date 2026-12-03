@@ -22,6 +22,8 @@ public interface TripChatSessionRepository extends JpaRepository<TripChatSession
 
     Optional<TripChatSession> findByIdAndUserId(UUID id, Long userId);
 
+    Optional<TripChatSession> findFirstByUserIdAndJobId(Long userId, String jobId);
+
     @Modifying
     @Query("DELETE FROM TripChatSession s WHERE s.userId = :userId")
     int deleteByUserId(Long userId);

@@ -54,6 +54,10 @@ public class EmbeddingBatchJob {
     @Value("${batch.embedding.ann-rebuild-min-pending:200000}")
     private long annRebuildMinPending;
 
+    /** 실행당 임베딩할 장소 수 상한(0=무제한). 상시 수집이 하루 비용 상한 안에서 대기를 나눠 처리한다. */
+    @Value("${batch.embedding.max-places:0}")
+    private long maxPlaces;
+
     /**
      * 매번 첫 페이지를 다시 조회하며 이번 실행의 실패 ID를 거른다. 성공한 만큼 남은 건수가 줄어
      * 고정 offset을 늘리면 앞서 나가 처리 안 된 레코드를 남긴 채 조기 종료된다.
@@ -84,8 +88,14 @@ public class EmbeddingBatchJob {
                     indexDropped = true;
                 }
 
+                long left = maxPlaces > 0 ? maxPlaces - totalProcessed - totalFailed : Long.MAX_VALUE;
+                if (left <= 0) {
+                    log.info("실행당 상한 {}건에 닿아 남은 미임베딩 {}건은 다음 실행으로 넘김", maxPlaces, page.getTotalElements());
+                    break;
+                }
                 List<Place> places = page.getContent().stream()
                         .filter(p -> !excludedIds.contains(p.getId()))
+                        .limit(left)
                         .toList();
 
                 if (places.isEmpty()) {

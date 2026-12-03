@@ -18,6 +18,7 @@ import com.shg.trip.shgtrip.domain.planning.service.DraftItineraryPlanner;
 import com.shg.trip.shgtrip.domain.planning.service.DraftRequestFactory;
 import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
 import com.shg.trip.shgtrip.domain.planning.service.ai.OptimizedClaudeAIService;
+import com.shg.trip.shgtrip.global.llm.LlmUsageMeter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
@@ -80,6 +81,7 @@ class DraftEvalRunner implements CommandLineRunner {
     private final DraftRequestFactory requestFactory;
     private final Destinations destinations;
     private final OptimizedClaudeAIService enrichService;
+    private final LlmUsageMeter llmUsageMeter;
     private final ApplicationContext context;
 
     @Override
@@ -120,6 +122,7 @@ class DraftEvalRunner implements CommandLineRunner {
             targets.add(file);
         }
         inParallel(targets, file -> {
+            llmUsageMeter.requireOpen(false);
             String id = file.getFileName().toString().replace(".json", "");
             JsonNode row = byId.get(id);
             JsonNode req = row.get("request");
@@ -189,14 +192,16 @@ class DraftEvalRunner implements CommandLineRunner {
                         ? List.of(objectMapper.treeToValue(root.get("edits"), DraftEdit[].class)) : List.of();
                 long started = System.currentTimeMillis();
                 TripPlanner.Built trip = tripPlanner.build(base, plan, edits);
+                var budgetOption = tripPlanner.budgetOption(trip);
                 long buildMs = System.currentTimeMillis() - started;
+                log.info("여행 재구성 {} {}ms", id, buildMs);
                 DraftItineraryPlanner.Result result = trip.result();
                 int days = result.frames().size();
                 ItineraryRules.Context ran = trip.context();
                 ItineraryRules.Context expected = new ItineraryRules.Context(ran.pace(), ran.transportPref(),
                         ran.startDate(), days, ran.lastDayHubDeadline(), Map.of(),
                         withSatisfy(conditionsOf(root.path("expect"), req), trip.skeleton().conditions()),
-                        ran.country(), ran.cities());
+                        ran.country(), ran.cities(), ran.reservations());
                 List<ItineraryRules.Violation> violations = new ItineraryRules().evaluate(result.steps(),
                         result.candidates(), expected, trip.facts()).violations();
                 StringBuilder md = new StringBuilder(render(id, req, result));
@@ -215,6 +220,7 @@ class DraftEvalRunner implements CommandLineRunner {
                         Map.entry("omissions", result.omissions().stream().map(o -> Map.of("day", o.day(),
                                 "name", o.place().name(), "reason", o.reason(), "cause", o.cause())).toList()),
                         Map.entry("intent", TripPlanner.intentOf(trip)), Map.entry("problems", root.path("problems")),
+                        Map.entry("budgetOption", java.util.Optional.ofNullable(budgetOption)),
                         Map.entry("edits", edits.size()), Map.entry("finished", root.path("finished").asBoolean(true)),
                         Map.entry("ms", buildMs), Map.entry("routes", result.routes() == null ? Map.of()
                                 : result.routes().stats().summary())))});
@@ -253,6 +259,7 @@ class DraftEvalRunner implements CommandLineRunner {
             boolean required = w.required();
             boolean accepted = false;
             List<String> aliases = new ArrayList<>(w.foodAliases());
+            java.util.Set<Long> placeIds = new java.util.HashSet<>(w.placeIds());
             String k = w.text().replaceAll("\\s", "");
             for (TripConditions.Want d : designed.wants()) {
                 String dk = d.text().replaceAll("\\s", "");
@@ -261,6 +268,7 @@ class DraftEvalRunner implements CommandLineRunner {
                 localNames.addAll(d.localNames());
                 if (food == null && d.food() != null) food = d.food();
                 aliases.addAll(d.foodAliases());
+                placeIds.addAll(d.placeIds());
                 matched = true;
                 notFound &= d.reach() == TripConditions.Reach.NOT_FOUND;
                 noSlot |= d.reach() == TripConditions.Reach.NO_SLOT;
@@ -270,7 +278,7 @@ class DraftEvalRunner implements CommandLineRunner {
             TripConditions.Reach reach = noSlot ? TripConditions.Reach.NO_SLOT
                     : matched && notFound ? TripConditions.Reach.NOT_FOUND : TripConditions.Reach.PLACEABLE;
             wants.add(new TripConditions.Want(w.text(), w.timing(), satisfy, food, reach, required, accepted,
-                    localNames, aliases.stream().distinct().toList()));
+                    localNames, aliases.stream().distinct().toList(), placeIds));
         }
         return new TripConditions(wants, expect.cityDays(), expect.avoid(), expect.lowMobility(), expect.transport(),
                 expect.arrival(), expect.departure(), designed.pace(), designed.chosenPlaceIds(), designed.layout());
@@ -425,12 +433,14 @@ class DraftEvalRunner implements CommandLineRunner {
             row.put("role", c == null ? null : c.placeRole());
             row.put("lat", c == null ? null : c.latitude());
             row.put("lon", c == null ? null : c.longitude());
-            row.put("openingHours", c == null ? null : c.openingHours());
+            row.put("openingHours", c == null ? null : c.visit() == null
+                    ? c.openingHours() : c.visit().regularHours(c.openingHours()));
             row.put("mode", s.transportationMode());
             row.put("minutes", s.transportationDuration());
             row.put("km", s.transportationDistance());
             row.put("cost", s.transportationCost());
             row.put("placeCost", s.estimatedCost());
+            row.put("placeCostBasis", s.costBasis());
             row.put("route", s.transportationRoute());
             rows.add(row);
         }

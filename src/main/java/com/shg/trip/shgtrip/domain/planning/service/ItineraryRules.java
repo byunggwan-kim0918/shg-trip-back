@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
@@ -31,7 +32,7 @@ import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTuning.*;
 public final class ItineraryRules {
 
     /** 규칙이나 등급이 바뀌면 올린다. 다른 버전의 판정 기록끼리 비교하지 않기 위해서다. */
-    public static final int VERSION = 6;
+    public static final int VERSION = 10;
 
     public enum Severity {
         /** 지킬 수 없는 일정이다. 저장하지 않는다. */
@@ -49,6 +50,7 @@ public final class ItineraryRules {
         DEPARTURE_MISSED(Severity.HARD),
         WANT_MISSING(Severity.HARD),
         WANT_TIME(Severity.HARD),
+        RESERVATION_MISSED(Severity.HARD, true),
         CITY_DAYS(Severity.HARD),
         AREA_MISSING(Severity.HARD),
         /** 숙소는 묵기로 한 도시 안에서 고르므로 어긋나면 그 도시에 쓸 숙소가 없다. 편집은 숙소를 바꾸지 못한다. */
@@ -58,8 +60,10 @@ public final class ItineraryRules {
         AVOID(Severity.HARD),
         UNREACHABLE(Severity.HARD),
         TRAVEL_MISSING(Severity.HARD),
+        SCHEDULE_OVERLAP(Severity.HARD),
         NOT_ENDING_AT_LODGING(Severity.HARD),
         REQUIRED_NOT_FOUND(Severity.HARD, true),
+        REQUIRED_FOOD_MISSING(Severity.HARD),
         REQUIRED_NO_SLOT(Severity.HARD, true),
         LUNCH_MISSING(Severity.SOFT),
         DINNER_MISSING(Severity.SOFT),
@@ -88,7 +92,9 @@ public final class ItineraryRules {
         CONSECUTIVE_MEAL_KIND(Severity.SOFT),
         SAME_DAY_MEAL_GROUP(Severity.SOFT),
         MEAL_GROUP_REPEATED(Severity.SOFT),
-        HOURS_UNKNOWN(Severity.UNKNOWN);
+        HOURS_UNKNOWN(Severity.UNKNOWN),
+        SOLAR_TIME_UNKNOWN(Severity.UNKNOWN),
+        MEAL_VENUE_UNKNOWN(Severity.UNKNOWN);
 
         public final Severity severity;
         /** 요청 자체로 생긴 위반이라 일정 편집으로 고칠 수 없다. 대화에서 요청을 바꿔야 한다. */
@@ -144,11 +150,20 @@ public final class ItineraryRules {
      */
     public record Context(String pace, String transportPref, LocalDate startDate, int dayCount,
                           Integer lastDayHubDeadline, Map<Long, String> requiredExperiences,
-                          TripConditions conditions, String country, List<City> cities) {
+                          TripConditions conditions, String country, List<City> cities,
+                          List<VisitReservation> reservations) {
         public Context {
             requiredExperiences = requiredExperiences == null ? Map.of()
                     : Collections.unmodifiableMap(new LinkedHashMap<>(requiredExperiences));
             cities = cities == null ? List.of() : List.copyOf(cities);
+            reservations = reservations == null ? List.of() : List.copyOf(reservations);
+        }
+
+        public Context(String pace, String transportPref, LocalDate startDate, int dayCount,
+                       Integer lastDayHubDeadline, Map<Long, String> requiredExperiences,
+                       TripConditions conditions, String country, List<City> cities) {
+            this(pace, transportPref, startDate, dayCount, lastDayHubDeadline, requiredExperiences,
+                    conditions, country, cities, List.of());
         }
 
         public Context(String pace, String transportPref, LocalDate startDate, int dayCount,
@@ -216,6 +231,7 @@ public final class ItineraryRules {
             checkDay(day, entry.getValue(), first, last, limits, ctx, lookup, known, tally, out);
             previousDayEnd = checkTravel(day, entry.getValue(), previousDayEnd, lookup, ctx.conditions() != null, out);
         }
+        checkReservations(byDay, ctx, lookup, known, out);
         tally.checkTrip(byDay.size(), out);
         checkAddressRegion(byDay, out);
         if (ctx.conditions() == null) {
@@ -224,6 +240,54 @@ public final class ItineraryRules {
             TripConditionChecks.check(steps == null ? List.of() : steps, lookup, ctx, known, out);
         }
         return new Verdict(VERSION, out, tally.meals, tally.unknown);
+    }
+
+    private static void checkReservations(Map<Integer, List<StepData>> days, Context context,
+                                          CandidateLookup lookup, Map<Long, PlaceFactsReader.PlaceFact> facts,
+                                          List<Violation> out) {
+        if (context.reservations().isEmpty() || context.startDate() == null) return;
+        Set<StepData> used = new HashSet<>();
+        for (VisitReservation reservation : context.reservations().stream()
+                .sorted(Comparator.comparing(VisitReservation::lastStart)).toList()) {
+            int day = 1 + (int) java.time.temporal.ChronoUnit.DAYS.between(context.startDate(), reservation.date());
+            List<StepData> onDate = days.getOrDefault(day, List.of());
+            StepData matched = reservation.placeId() == null ? null : onDate.stream()
+                    .filter(s -> s.place() != null && reservation.placeId().equals(s.place().placeId()))
+                    .filter(s -> !used.contains(s) && reservation.permits(localTime(s.startTime()), localTime(s.endTime())))
+                    .findFirst().orElse(null);
+            boolean changedBookedHotel = matched != null && lookup.role(matched) == CandidatePolicy.Role.LODGING
+                    && (onDate.getLast().place() == null
+                        || !reservation.placeId().equals(onDate.getLast().place().placeId()));
+            if (matched != null && !changedBookedHotel) {
+                used.add(matched);
+            } else {
+                String reason = changedBookedHotel ? "예약한 숙소에서 그날 밤을 마쳐야 해요."
+                        : reservationFailure(reservation, context.reservations(), facts);
+                out.add(new Violation(Rule.RESERVATION_MISSED, day, reason,
+                        List.of(reservation.name(), reservation.displayTime()),
+                        "예약 장소·시각을 확인하거나 겹치는 일정을 조정해 다시 만들어 주세요."));
+            }
+        }
+    }
+
+    private static String reservationFailure(VisitReservation reservation, List<VisitReservation> bookings,
+                                             Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        if (reservation.placeId() == null) return "예약 장소를 확인하지 못했어요.";
+        for (VisitReservation other : bookings) {
+            if (other != reservation && reservation.overlaps(other)) {
+                return other.name() + " 예약(" + other.displayTime() + ")과 시간이 겹쳐요.";
+            }
+        }
+        PlaceFactsReader.PlaceFact place = facts.get(reservation.placeId());
+        if (place != null && place.visit() != null && place.visit().closedOn(reservation.date())) {
+            return "예약한 날짜에 휴무로 확인됐어요.";
+        }
+        return "영업시간과 이동시간을 함께 고려한 일정에서 지정된 방문 시간을 확보하지 못했어요.";
+    }
+
+    private static java.time.LocalTime localTime(String hhmm) {
+        Integer minutes = ScheduleTimes.toMinutesOrNull(hhmm);
+        return minutes == null ? null : java.time.LocalTime.of(minutes / 60, minutes % 60);
     }
 
     /**
@@ -237,6 +301,32 @@ public final class ItineraryRules {
         return mode.equals(fallback) ? tripLimits : ScheduleTuning.distanceLimits(mode, ctx.pace());
     }
 
+    private static List<String> lunchContext(List<StepData> steps, CandidateLookup lookup) {
+        for (StepData step : steps) {
+            int start = toMinutesOrZero(step.startTime());
+            if (start > LUNCH_END && start <= DayBuilder.LUNCH_LATEST_START + DayBuilder.LUNCH_GRACE
+                    && lookup.isMeal(step)) {
+                return List.of("lateMeal", CandidateLookup.name(step), step.startTime());
+            }
+        }
+        for (int index = 0; index < steps.size(); index++) {
+            StepData step = steps.get(index);
+            int start = toMinutesOrZero(step.startTime());
+            int end = toMinutesOrZero(step.endTime());
+            var place = lookup.of(step);
+            if (place != null && CandidateTraits.isThemePark(place) && start <= LUNCH_START && end >= LUNCH_END) {
+                return List.of("park", place.displayName());
+            }
+            if (step.transportationDuration() != null && start >= LUNCH_END) {
+                if (index > 0 && toMinutesOrZero(steps.get(index - 1).endTime()) <= 12 * 60
+                        && step.transportationDuration() >= LUNCH_END - LUNCH_START) {
+                    return List.of("transfer", CandidateLookup.name(steps.get(index - 1)), CandidateLookup.name(step));
+                }
+            }
+        }
+        return List.of();
+    }
+
     private void checkDay(int day, List<StepData> daySteps, boolean first, boolean last, double[] limits,
                           Context ctx, CandidateLookup lookup, Map<Long, PlaceFactsReader.PlaceFact> facts,
                           MealTally tally, List<Violation> out) {
@@ -247,12 +337,20 @@ public final class ItineraryRules {
         boolean endsAtHub = lookup.role(lastStep) == CandidatePolicy.Role.TRANSIT;
         int dayEnd = toMinutesOrZero(endsAtHub ? lastStep.startTime() : lastStep.endTime());
 
+        LocalDate date = ctx.startDate() == null ? null : ctx.startDate().plusDays(day - 1L);
+        List<EmbeddedMeals.Break> breaks = EmbeddedMeals.forDay(daySteps, lookup, date);
+        for (var meal : breaks) {
+            out.add(new Violation(Rule.MEAL_VENUE_UNKNOWN, day, "식사 시간 확보, 이용할 식당과 가격은 미확인",
+                    List.of(meal.meal().name(), meal.location(), meal.startTime(), meal.endTime())));
+        }
         // 오후 도착·오전 출발인 날은 그 끼니를 요구하지 않는다
         if (dayStart <= LUNCH_START && dayEnd >= LUNCH_END
+                && breaks.stream().noneMatch(meal -> meal.meal() == EmbeddedMeals.Meal.LUNCH)
                 && !InvariantChecker.hasMealInWindow(daySteps, LUNCH_START, LUNCH_END, lookup::isMeal)) {
-            out.add(new Violation(Rule.LUNCH_MISSING, day, "day" + day + " 점심 없음"));
+            out.add(new Violation(Rule.LUNCH_MISSING, day, "day" + day + " 점심 없음", lunchContext(daySteps, lookup)));
         }
         if (dayStart <= DINNER_START && dayEnd >= DINNER_END
+                && breaks.stream().noneMatch(meal -> meal.meal() == EmbeddedMeals.Meal.DINNER)
                 && !InvariantChecker.hasMealInWindow(daySteps, DINNER_START, DINNER_END, lookup::isMeal)) {
             out.add(new Violation(Rule.DINNER_MISSING, day, "day" + day + " 저녁 없음"));
         }
@@ -320,6 +418,16 @@ public final class ItineraryRules {
         boolean reported = false;
         for (int i = 0; i < daySteps.size(); i++) {
             StepData s = daySteps.get(i);
+            if (i > 0 && everyLeg) {
+                StepData prior = daySteps.get(i - 1);
+                Integer leave = ScheduleTimes.toMinutesOrNull(prior.endTime());
+                Integer arrive = ScheduleTimes.toMinutesOrNull(s.startTime());
+                int travel = s.transportationDuration() == null ? 0 : s.transportationDuration();
+                if (leave != null && arrive != null && leave + travel > arrive) {
+                    out.add(new Violation(Rule.SCHEDULE_OVERLAP, day, "이전 방문을 끝낸 뒤 제때 도착할 수 없음",
+                            List.of(shownName(prior), shownName(s)), "방문 순서를 바꾸거나 여유 시간을 확보해 주세요."));
+                }
+            }
             double[] to = CandidateGeo.coordsOf(lookup.of(s));
             // 도시 간 이동 구간은 앞 도시에서 넘어온 이동이라 그 앞 장소와 견주지 않는다.
             if (InvariantChecker.isIntercityLeg(s)) {
@@ -399,8 +507,23 @@ public final class ItineraryRules {
                 out.add(new Violation(Rule.CLOSED_DAY, day, shownName(s) + " 명절 휴관", List.of(shownName(s))));
                 continue;
             }
-            String hours = OpeningHoursText.withClosedDays(DayTiming.openingHoursOf(c),
+            if (fact != null && fact.visit().closedOn(date)) {
+                out.add(new Violation(Rule.CLOSED_DAY, day, shownName(s) + " 공지된 휴무 기간", List.of(shownName(s))));
+                continue;
+            }
+            PlaceCandidate withVisit = fact == null ? c : c.withVisit(fact.visit());
+            String hoursForEntry = OpeningHoursText.withClosedDays(DayTiming.openingHoursOn(withVisit, date),
                     fact == null ? null : fact.closedDays());
+            Integer lastEntry = fact == null ? null
+                    : DayTiming.lastEntryOn(withVisit, hoursForEntry, dow);
+            if (lastEntry != null && toMinutesOrZero(s.startTime()) > lastEntry) {
+                out.add(new Violation(Rule.OUTSIDE_HOURS, day, shownName(s) + " 입장 마감("
+                        + ScheduleTimes.formatMinutes(lastEntry) + ") 뒤 도착(" + s.startTime() + ")", List.of(shownName(s))));
+                continue;
+            }
+            boolean seasonal = withVisit.visit() != null && withVisit.visit().seasonalHoursOn(date) != null;
+            String hours = !seasonal && DayTiming.estimatedCorrection(c, fact)
+                    ? OpeningHoursText.withClosedDays(null, fact == null ? null : fact.closedDays()) : hoursForEntry;
             if (hours == null || hours.isBlank()) continue;
             if (OpeningHoursText.isClosedOnDay(hours, dow)) {
                 out.add(new Violation(Rule.CLOSED_DAY, day, shownName(s) + " 휴무일", List.of(shownName(s))));

@@ -84,12 +84,15 @@ def label_languages(country):
 
 
 # 지명(거주지·행정 구역·동네) 항목. 이 이름이 시설 이름에 들어 있어도 그 시설의 항목이 아니다.
-# 인구(P1082)가 있거나 P31이 한 단계 안에서 이 클래스에 닿으면 지명이다.
-# 하위 클래스를 끝까지 따라가면(P279*) 성·탑·사찰까지 행정 구역 계통에 닿아 한 단계만 본다.
+# P279를 끝까지 따라가면 성·탑·사찰까지 행정 구역 계통에 닿는다.
 # 도시·읍·마을 분류(Q515·Q3957·Q532 등)는 거주지에서 두 단계 아래라 따로 둔다. 인구가 없는 구역(Monte Carlo)이 여기 걸린다.
-AREA_CLASSES = ("Q486972", "Q56061", "Q123705", "Q515", "Q3957", "Q532", "Q5084", "Q7930989", "Q2983893", "Q188509")
-# 건축물·시설이기도 한 항목(주거·상업 단지)은 그 이름의 가게·몰 행 자체라 지명으로 보지 않는다.
-NOT_AREA_CLASSES = ("Q811979", "Q13226383")
+# 산맥(Q46831)·반도(Q34763)는 한 지점이 아닌 넓은 지명이라 가게·명소 행에 잇지 않는다.
+AREA_CLASSES = ("Q486972", "Q56061", "Q123705", "Q515", "Q3957", "Q532", "Q5084", "Q7930989", "Q2983893", "Q188509",
+                "Q46831", "Q34763")
+# 행정 구역 분류는 나라별 하위 분류(한국의 군·자치구)를 두 단계 거쳐 닿는다.
+AREA_CLASS_DEPTH = 2
+# 유적·수도원·온천·곶은 도시나 반도의 하위 분류에도 들어가므로 방문지 분류가 지명보다 우선한다.
+NOT_AREA_CLASSES = ("Q811979", "Q13226383", "Q1081138", "Q160742", "Q177380", "Q185113")
 # 브랜드 항목은 P31이 브랜드·체인 분류(한 단계 하위까지)와 법인 분류뿐인 항목이다. 호텔·미술관이 business 하위라 법인은 상위로 따라가지 않는다.
 # 법인 분류는 일반 법인 분류이거나 법적 형태(LEGAL_FORM_CLASSES)의 인스턴스인 분류(GmbH·kabushiki gaisha)다.
 BRAND_CLASSES = ("Q431289", "Q65553774", "Q507619", "Q65553754", "Q1631129")
@@ -104,7 +107,7 @@ _CLASS_QUERY = """
 SELECT DISTINCT ?item WHERE {{
   VALUES ?item {{ {items} }}
   {population}
-  {{ VALUES ?class {{ {classes} }} ?item wdt:P31/wdt:P279? ?class . }}
+  {{ VALUES ?class {{ {classes} }} ?item {path} ?class . }}
   {exclude}
 }}
 """
@@ -128,7 +131,7 @@ _QID = re.compile(r"Q[0-9]+")
 
 def area_qids(qids, fetch=None):
     """qids 가운데 지명 항목인 것의 집합. fetch(query) → SPARQL 결과 bindings 목록."""
-    return class_qids(qids, AREA_CLASSES, fetch, population=True, exclude=NOT_AREA_CLASSES)
+    return class_qids(qids, AREA_CLASSES, fetch, population=True, exclude=NOT_AREA_CLASSES, depth=AREA_CLASS_DEPTH)
 
 
 def business_qids(qids, fetch=None):
@@ -145,11 +148,12 @@ def brand_qids(qids, fetch=None):
                                                             legal_forms=legal_forms), fetch)
 
 
-def class_qids(qids, classes, fetch=None, population=False, exclude=()):
-    """qids 가운데 P31이 한 단계 안에서 classes에 닿는(population이면 인구가 있는 것도) 항목. exclude에 닿는 항목은 뺀다."""
+def class_qids(qids, classes, fetch=None, population=False, exclude=(), depth=1):
+    """qids 가운데 P31이 depth 단계 안에서 classes에 닿는(population이면 인구가 있는 것도) 항목. exclude(한 단계)에 닿는 항목은 뺀다."""
     names = " ".join(f"wd:{c}" for c in classes)
     excluded = _EXCLUDE.format(classes=" ".join(f"wd:{c}" for c in exclude)) if exclude else ""
-    return _batched(qids, lambda items: _CLASS_QUERY.format(items=items, classes=names, exclude=excluded,
+    path = "wdt:P31" + "/wdt:P279?" * depth
+    return _batched(qids, lambda items: _CLASS_QUERY.format(items=items, classes=names, exclude=excluded, path=path,
                                                             population=_POPULATION if population else ""), fetch)
 
 

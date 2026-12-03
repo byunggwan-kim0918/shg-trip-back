@@ -94,7 +94,8 @@ public class RouteProviderRegistry {
     }
 
     public List<RouteProvider> providersFor(RouteQuery q) {
-        return providers.stream().filter(p -> p.settings().covers(q, areas)).toList();
+        return providers.stream().filter(p -> !q.arriveBy() || p.supportsArriveBy())
+                .filter(p -> p.settings().covers(q, areas)).toList();
     }
 
     private static RouteProvider create(String id, RoutingProperties.ProviderSettings s, RoutingHttp http,

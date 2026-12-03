@@ -119,9 +119,10 @@ public class Itinerary extends BaseTimeEntity {
         return deletedAt != null;
     }
 
-    public void updateInfo(String title, List<String> tags) {
+    public void updateInfo(String title, List<String> tags, BigDecimal budget) {
         if (title != null && !title.isBlank()) this.title = title;
         if (tags != null) this.tags = tags;
+        if (budget != null) this.totalBudget = budget;
     }
 
     /**

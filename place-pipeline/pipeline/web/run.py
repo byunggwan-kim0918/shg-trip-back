@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import collections
 import heapq
+import http.client
 import itertools
 import json
 import os
@@ -29,7 +30,8 @@ from .. import countries
 from . import discover, excerpt, facts, geohint, hours, images, match, naver, pdf, queue, revalidate, search, subject
 from .budget import CallBudget
 from . import fetch as fetch_module
-from .fetch import Fetcher, Response, _NoRedirect, _Redirect, check_public, inflate, pinned_opener, read_limited
+from .fetch import (BlockedHost, Fetcher, Response, UnknownHost, _NoRedirect, _Redirect, check_public, inflate, pinned_opener,
+                    read_limited)
 from .hosts import NO_FETCH_KINDS, HostKinds, canonical, host_of
 from ..names import bare_key
 from .parse import looks_script_rendered, parse
@@ -57,7 +59,7 @@ IMAGES_PER_PAGE = 3
 # 같은 사진을 실행마다 다시 받지 않는다. 사이트가 사진을 바꾸거나 지우는 주기보다 짧게 둔다.
 IMAGE_RECHECK = timedelta(days=30)
 # 판정·추출 규칙(match·facts·images)을 바꾸면 올린다. 받은 페이지를 다음 실행에서 새 규칙으로 다시 읽는다.
-EXTRACTOR_VERSION = "11"
+EXTRACTOR_VERSION = "13"
 
 _TARGET_COLUMNS = ("id, name, name_ko, country, region, latitude, longitude, address, category, place_role, source, "
                    "fsq_place_id, source_url, wikidata_id, coalesce(wikidata_sitelinks, 0) AS sitelinks, "
@@ -389,7 +391,16 @@ def _fetch_round(store, fetcher, by_id, chain_hosts, stats, args, log, lap=None)
     render_q, render_thread, rendered = queue_module.SimpleQueue(), None, set()
     fetching, rendering = len(threads), 0
     while fetching or rendering:
-        result = done.get()
+        try:
+            result = done.get(timeout=RENDER_STALL_SECONDS)
+        except queue_module.Empty:
+            if fetching:
+                continue
+            # 받기는 모두 끝났는데 브라우저가 응답하지 않는다(시간 제한 없는 page.content 등). 무인 실행이 끝나지 않는 것보다
+            # 남은 그리기를 버리는 편이 낫다. 버린 페이지는 상태를 남기지 않아 다음 실행이 다시 맡는다.
+            stats["render.stalled"] += 1
+            log(f"그리기 결과가 {RENDER_STALL_SECONDS}초 동안 없어 남은 그리기를 버린다")
+            break
         if result is None:
             fetching -= 1
             if not fetching and render_thread is not None:
@@ -420,6 +431,10 @@ def _fetch_round(store, fetcher, by_id, chain_hosts, stats, args, log, lap=None)
 
 
 _RENDER_DONE = object()
+
+
+# 받기가 끝난 뒤 그리기 결과를 기다리는 상한. 페이지 하나의 그리기 기한(goto·글 대기·하위 요청)을 넉넉히 넘는다.
+RENDER_STALL_SECONDS = 900
 
 
 def _render_worker(render_q, done, fetcher, stats, log):
@@ -795,9 +810,10 @@ def _render_pages(items, fetcher, stats, emit):
         # 서비스 워커를 거친 요청은 route를 지나지 않는다.
         context = browser.new_context(service_workers="block")
         context.route_web_socket("**/*", lambda ws: ws.close())
-        page = context.new_page()
         # 그리는 동안 페이지가 부르는 하위 요청도 공인 주소·robots.txt를 확인하고, 리다이렉트는 직접 받아 대상 주소를 다시 확인한다.
-        page.route("**/*", _public_only)
+        # page.route는 window.open 팝업의 요청을 거치지 않아 컨텍스트에 건다.
+        context.route("**/*", _public_only)
+        page = context.new_page()
         stats["render.launches"] += 1
         stats["time.render.launch"] += time.monotonic() - launch_started
         try:
@@ -969,7 +985,8 @@ def _persist(store, result, by_id, chain_hosts, fetcher, stats, args, known_imag
         place_claims = 0
         for url, parsed in _own_pages(result, kind):
             t0 = time.monotonic()
-            claims = facts.extract(parsed, t.get("country"), t.get("place_role"), today_year=time.localtime().tm_year)
+            claims = facts.extract(parsed, t.get("country"), t.get("place_role"),
+                                   today_year=time.localtime().tm_year, category=t.get("category"))
             stats["time.persist.extract"] += time.monotonic() - t0
             if claims and url != response.final_url:
                 store.link(place_id, store.page_id(url, host_of(url)), kind, "link", m.score, "CONFIRMED")
@@ -1150,7 +1167,8 @@ def _kakao_local(store, targets, by_id, stats, budget, log, daily_limit):
             status = "OK" if hit else "EMPTY"
         except urllib.error.HTTPError as e:
             hit, status = None, "QUOTA" if e.code == 429 else "BLOCKED" if e.code in (401, 403) else "ERROR"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException,
+                UnknownHost, BlockedHost):
             hit, status = None, "ERROR"
         store.record_provider("kakao_local", status, search.BLOCK_COOLDOWN_HOURS, f"{t.get('country')}:kakao_local", "Asia/Seoul")
         if status in ("OK", "EMPTY"):

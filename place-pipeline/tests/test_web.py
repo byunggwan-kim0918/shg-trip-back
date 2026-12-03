@@ -64,6 +64,20 @@ class TestHours:
         assert claims("<p>営業時間 10時～17時半</p>")["opening_hours"]["days"]["mon"] == [[600, 1050]]
         assert claims("<p>영업시간 오전 11시 ~ 오후 9시 30분</p>", "KR")["opening_hours"]["days"]["sun"] == [[660, 1290]]
 
+    def test_special_opening_is_scoped_and_reversed_morning_hours_are_rejected(self):
+        special = claims("<title>秋の夜間特別拝観</title><p>拝観時間 17:30～21:00</p>"
+                         "<p>入館は閉館の30分前まで</p>")
+        assert special["opening_hours"]["partial"]
+        assert special["last_entry"]["partial"]
+        assert "opening_hours" not in claims("<p>開館時間 08:30～08:00</p>")
+        assert not claims("<title>開門時間</title><p>拝観時間 06:00～18:00</p>")["opening_hours"].get("partial")
+
+    def test_district_does_not_inherit_component_hours(self):
+        page = parse("<p>営業時間 10:00～20:00</p><p>料金: 大人 500円</p>")
+        claims_by_field = {claim.field for claim in facts.extract(page, "JP", category="Place > Historic District")}
+        assert "opening_hours" not in claims_by_field
+        assert hosts.HostKinds().kind("https://www.knt.co.jp/meito/sp/shinsekai/") == "LISTING"
+
     def test_overnight(self):
         assert claims("<p>営業時間 17:00～翌2:00</p>")["opening_hours"]["days"]["fri"] == [[1020, 1560]]
 
@@ -964,3 +978,51 @@ def test_refusing_host_is_asked_again_only_after_retry_after():
     assert 20 < f.next_slot("slow.jp") - time.monotonic() <= fetch.REFUSAL_BACKOFF_SECONDS
     f._back_off("huge.jp", "99999")
     assert f.next_slot("huge.jp") - time.monotonic() <= fetch.MAX_BACKOFF_SECONDS
+
+
+def test_links_with_spaces_or_local_script_paths_are_requested_percent_encoded():
+    from pipeline.web.fetch import request_url
+    assert request_url("https://a.jp/guide/fee list.html ") == "https://a.jp/guide/fee%20list.html"
+    assert request_url("https://a.jp/ご利用案内.html?q=料金") == \
+        "https://a.jp/%E3%81%94%E5%88%A9%E7%94%A8%E6%A1%88%E5%86%85.html?q=%E6%96%99%E9%87%91"
+    assert request_url("https://a.jp/a%20b.html") == "https://a.jp/a%20b.html"
+
+
+def test_source_homepage_value_that_is_not_a_host_is_dropped():
+    from pipeline.web.hosts import canonical
+    assert canonical("영업시간 문의는 전화로 " * 20) is None
+    assert canonical("www.example.jp") == "http://www.example.jp/"
+
+
+def test_image_values_outside_column_ranges_are_dropped():
+    from pipeline.web.store import _int4
+    assert _int4(2**31) is None and _int4(-1) is None and _int4(1200) == 1200 and _int4(None) is None
+
+
+def test_robots_that_could_not_be_read_blocks_instead_of_allowing_everything():
+    from pipeline.web.fetch import BACKING_OFF, Fetcher, Response
+    for response in (Response("r", "r", 200, error="응답이 기한 안에 끝나지 않았다", outcome="FAILED"),
+                     Response("r", "r", 429, error=BACKING_OFF, outcome="HTTP_ERROR"),
+                     Response("r", "r", 429, error="HTTP 429", outcome="HTTP_ERROR")):
+        fetcher = Fetcher()
+        fetcher._get = lambda *a, r=response, **k: r
+        assert not fetcher.allowed("https://x.example/menu")
+        assert fetcher.robots_unavailable("https://x.example/menu")
+    fetcher = Fetcher()
+    fetcher._get = lambda *a, **k: Response("r", "r", 404, error="HTTP 404", outcome="HTTP_ERROR")
+    assert fetcher.allowed("https://x.example/menu")
+
+
+@pytest.mark.parametrize(("role","country","line","field","value"), [
+    ("SIGHT","KR","권장 관람시간: 약 1시간 30분","visit_duration",{"min_minutes":90,"max_minutes":90}),
+    ("SIGHT","JP","見学時間の目安：45〜60分","visit_duration",{"min_minutes":45,"max_minutes":60}),
+    ("SIGHT","TW","建議停留時間：1小時20分鐘","visit_duration",{"min_minutes":80,"max_minutes":80}),
+    ("LODGING","TW","入住時間：15:00–22:00","check_in",{"opens":900,"latest_arrival":1320}),
+    ("LODGING","JP","チェックイン24h","check_in",{"all_day":True}),
+    ("LODGING","KR","소요시간: 30분","visit_duration",None),
+    ("LODGING","JP","チェックイン｜フロント 24時間","check_in",None),
+    ("SIGHT","KR","서울역 출발 소요시간: 30분","visit_duration",None),
+])
+def test_visit_duration_and_check_in_are_role_and_scope_specific(role, country, line, field, value):
+    got = {fact.field:fact.value for fact in facts.extract(parse(f"<p>{line}</p>"), country, role)}
+    assert got.get(field) == value

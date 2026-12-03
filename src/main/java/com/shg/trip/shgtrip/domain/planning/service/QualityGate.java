@@ -1,10 +1,15 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
+import com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.shg.trip.shgtrip.domain.itinerary.dto.BudgetComparison;
+import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest.BudgetPolicy;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Verdict;
@@ -35,7 +40,15 @@ public class QualityGate {
      * @param partySize    여행 인원. 편집한 구간 요금을 생성 때와 같은 인원으로 곱한다. 모르면 null
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize) {
+    public record PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize,
+                              BudgetPolicy budgetPolicy, BudgetComparison.Option budgetOption, SavedConsultation consultation) {
+        public PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize,
+                           BudgetPolicy budgetPolicy, BudgetComparison.Option budgetOption) {
+            this(rules, fixedNotices, partySize, budgetPolicy, budgetOption, null);
+        }
+        public PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize) {
+            this(rules, fixedNotices, partySize, null, null);
+        }
         public PlanContext {
             fixedNotices = fixedNotices == null ? List.of() : List.copyOf(fixedNotices);
         }
@@ -45,16 +58,98 @@ public class QualityGate {
         }
     }
 
+    public SavedConsultation savedConsultation(Itinerary itinerary) {
+        PlanContext context = read(itinerary);
+        return context == null ? null : context.consultation();
+    }
+
+    public BudgetComparison budgetComparison(Itinerary itinerary) {
+        if (itinerary.getTotalBudget() == null) return null;
+        return budgetComparison(itinerary, accessCharges(itinerary, read(itinerary)));
+    }
+
+    public BudgetComparison budgetComparison(Itinerary itinerary, List<AccessFares.Charge> access) {
+        if (itinerary.getTotalBudget() == null) return null;
+        PlanContext ctx = read(itinerary);
+        var costs = budgetCosts(itinerary, access);
+        var option = ctx == null ? null : ctx.budgetOption();
+        var budget = itinerary.getTotalBudget();
+        return new BudgetComparison(ctx == null ? null : ctx.budgetPolicy(), costs, option, costs.assess(budget),
+                option == null ? null : option.projected().assess(budget));
+    }
+
+    private List<AccessFares.Charge> accessCharges(Itinerary itinerary, PlanContext ctx) {
+        return accessCharges(itinerary, ctx, factsReader.find(placeIds(itinerary)));
+    }
+
+    private static List<AccessFares.Charge> accessCharges(Itinerary itinerary, PlanContext ctx,
+                                                          Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        var visits = new java.util.HashMap<Long, VisitFacts>();
+        facts.forEach((id, fact) -> visits.put(id, fact.visit()));
+        return AccessFares.forTrip(SavedItineraryFacts.steps(itinerary), visits, ctx == null ? null : ctx.partySize());
+    }
+
+    private static BudgetComparison.Costs budgetCosts(Itinerary itinerary, List<AccessFares.Charge> access) {
+        return TripBudget.costs(SavedItineraryFacts.steps(itinerary), SavedItineraryFacts.candidates(itinerary),
+                itinerary.getStartDate(), access);
+    }
+
+    public void enforceBudgetAfterEdit(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        String message = budgetViolation(itinerary, ctx, null);
+        if (message != null) throw new BusinessException(ErrorCode.INVALID_INPUT, message);
+    }
+
+    private String budgetViolation(Itinerary itinerary, PlanContext ctx, Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        if (ctx == null || ctx.budgetPolicy() != BudgetPolicy.CAP || itinerary.getTotalBudget() == null) return null;
+        var costs = budgetCosts(itinerary, facts == null ? accessCharges(itinerary, ctx) : accessCharges(itinerary, ctx, facts));
+        var excess = costs.total().subtract(itinerary.getTotalBudget());
+        if (excess.signum() <= 0) return null;
+        var confirmedExcess = costs.confirmed().subtract(itinerary.getTotalBudget());
+        String cause = confirmedExcess.signum() > 0
+                ? "확인된 비용만으로 예산 상한을 " + confirmedExcess.toPlainString() + "원 넘어요."
+                : "추정 비용을 포함한 합계가 예산 상한을 " + excess.toPlainString() + "원 넘어요.";
+        return cause
+                + " (합계 " + costs.total().toPlainString() + "원, 상한 " + itinerary.getTotalBudget().toPlainString() + "원)"
+                + unknownCostsNotice(costs);
+    }
+
+    private static String unknownCostsNotice(BudgetComparison.Costs costs) {
+        return costs.unknown() == 0 ? "" : " 미확인 비용 " + costs.unknown() + "건은 합계에서 빠져 있어요.";
+    }
+
     /** 생성 때 반영한 여행 인원. 기록이 없는 옛 일정이면 null이다. */
     public Integer partySize(Itinerary itinerary) {
         PlanContext ctx = read(itinerary);
         return ctx == null ? null : ctx.partySize();
     }
 
+    public List<com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation> reservations(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        return ctx == null || ctx.rules() == null ? List.of() : ctx.rules().reservations();
+    }
+
+    public String transportPreference(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        return ctx == null || ctx.rules() == null ? null : ctx.rules().transportPref();
+    }
+
+    /** 마지막 날 출발 허브 도착 마감(자정부터 분). 출발 시각이 없거나 기록이 없는 옛 일정이면 null이다. */
+    public Integer departureDeadline(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        return ctx == null || ctx.rules() == null ? null : ctx.rules().lastDayHubDeadline();
+    }
+
+    public List<CriticalConnectionReview> criticalConnections(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        return ctx == null ? List.of() : CriticalConnectionReview.find(itinerary, ctx.rules());
+    }
+
     /** HARD 판정. 저장 트랜잭션이 롤백되고 생성은 쿼터를 쓰지 않은 실패로 끝난다. */
     public static final class Rejected extends BusinessException {
         private final transient Verdict verdict;
         private final transient QualityNotices.Rejection reason;
+        private final transient List<CriticalConnectionReview> review;
 
         Rejected(Verdict verdict) {
             this(verdict, QualityNotices.rejection(verdict, null));
@@ -65,9 +160,14 @@ public class QualityGate {
         }
 
         private Rejected(Verdict verdict, QualityNotices.Rejection reason) {
+            this(verdict, reason, List.of());
+        }
+
+        Rejected(Verdict verdict, QualityNotices.Rejection reason, List<CriticalConnectionReview> review) {
             super(ErrorCode.QUALITY_GATE_FAILED, rejectionMessage(reason, null));
             this.verdict = verdict;
             this.reason = reason;
+            this.review = review;
         }
 
         public Verdict verdict() {
@@ -76,6 +176,10 @@ public class QualityGate {
 
         public QualityNotices.Rejection reason() {
             return reason;
+        }
+
+        public List<CriticalConnectionReview> review() {
+            return review;
         }
     }
 
@@ -94,23 +198,51 @@ public class QualityGate {
     private final ObjectMapper objectMapper;
     private final PlaceFactsReader factsReader;
 
-    /** @return 판정. 판정 자체가 실패하면 null이고, 일정은 생성 때 안내를 그대로 두고 OK로 저장된다 */
+    /** 여행 조건을 확인할 수 있는 일정만 저장한다. */
     public Verdict admit(Itinerary itinerary, PlanContext ctx) {
         Verdict verdict;
         List<String> notices;
+        Map<Long, PlaceFactsReader.PlaceFact> currentFacts;
         try {
-            verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), facts(itinerary));
+            currentFacts = facts(itinerary, ctx.rules());
+            verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), currentFacts);
             notices = mergedNotices(verdict, ctx);
         } catch (RuntimeException e) {
-            // 판정 버그 하나로 이미 비용을 쓴 생성 결과를 버리지 않는다.
-            log.error("저장 관문 판정 실패, 판정 없이 저장", e);
-            itinerary.applyQuality(itinerary.getQualityNotices(), write(ctx));
-            return null;
+            log.error("저장 전 여행 조건 검증 실패", e);
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR,
+                    "여행 조건을 검증하지 못해 일정을 저장하지 않았어요. 잠시 뒤 다시 시도해 주세요.");
         }
         List<String> messages = verdict.violations().stream().map(ItineraryRules.Violation::message).toList();
         if (verdict.hard()) {
             log.warn("저장 관문 v{} 거부: {}", verdict.version(), messages);
             throw new Rejected(verdict, ctx.rules());
+        }
+        var withdrawn = itinerary.getSteps().stream().map(step -> step.getPlace()).filter(Objects::nonNull)
+                .filter(place -> Boolean.FALSE.equals(place.getActive())).findFirst();
+        if (withdrawn.isPresent()) {
+            throw new Rejected(verdict, new QualityNotices.Rejection("'" + withdrawn.get().getName()
+                    + "'은(는) 사용할 수 있는 장소 목록에서 빠져 일정을 저장하지 않았어요.", "다른 장소를 골라 주세요."));
+        }
+        String budgetIssue = budgetViolation(itinerary, ctx, currentFacts);
+        if (budgetIssue != null) {
+            String action = ctx.budgetOption() == null ? "예산이나 원하는 선택 방문을 조정해 주세요."
+                    : ctx.budgetOption().removed().stream().map(BudgetComparison.RemovedVisit::name)
+                    .collect(java.util.stream.Collectors.joining(", ")) + "을(를) 빼는 안의 부분 합계는 "
+                    + ctx.budgetOption().projected().total().toPlainString() + "원이에요."
+                    + unknownCostsNotice(ctx.budgetOption().projected()) + " 방문 또는 상한을 조정해 주세요.";
+            throw new Rejected(verdict, new QualityNotices.Rejection(budgetIssue, action));
+        }
+        var review = CriticalConnectionReview.find(itinerary, ctx.rules());
+        var conflict = review.stream().filter(CriticalConnectionReview::confirmedConflict).findFirst();
+        if (conflict.isPresent()) {
+            throw new Rejected(verdict, new QualityNotices.Rejection(
+                    conflict.get().to() + "까지 해당 시각에 이어지는 교통편이 없어 저장하지 않았어요.",
+                    "숙소나 방문 순서, 이용 가능한 이동수단을 조정해 주세요."));
+        }
+        if (!review.isEmpty()) {
+            throw new Rejected(verdict, new QualityNotices.Rejection(
+                    "출발편이나 예약에 필요한 교통편을 확인하지 못해 일정을 저장하지 않았어요.",
+                    "여행일 운행과 탑승 조건을 확인하거나 숙소·출발 시각·이동수단을 조정해 주세요."), review);
         }
         itinerary.applyQuality(notices, write(ctx));
         log.info("저장 관문 v{}: {}", verdict.version(), messages);
@@ -125,13 +257,41 @@ public class QualityGate {
         PlanContext ctx = read(itinerary);
         if (ctx == null) return;
         try {
-            Verdict verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), facts(itinerary));
+            Verdict verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), facts(itinerary, ctx.rules()));
             List<String> notices = new ArrayList<>(mergedNotices(verdict, ctx));
             unreachableNotices(itinerary).stream().filter(n -> !notices.contains(n)).forEach(notices::add);
-            itinerary.reflectEdit(notices);
+            if (ctx.budgetOption() == null) itinerary.reflectEdit(notices);
+            else itinerary.applyQuality(notices, write(new PlanContext(ctx.rules(), ctx.fixedNotices(), ctx.partySize(),
+                    ctx.budgetPolicy(), null, ctx.consultation())));
         } catch (RuntimeException e) {
             log.error("편집 뒤 판정 실패 itineraryId={}", itinerary.getId(), e);
         }
+    }
+
+    /**
+     * 편집이 새로 만들면 받지 않는 위반. 그날 쉬거나 그 시각에 들어갈 수 없거나 일반 관광객이 들어갈 수 없는 곳이다.
+     * 요구를 지운 편집은 여행자의 선택이라 여기 넣지 않는다.
+     */
+    private static final java.util.Set<ItineraryRules.Rule> EDIT_BLOCKING = java.util.EnumSet.of(
+            ItineraryRules.Rule.CLOSED_DAY, ItineraryRules.Rule.OUTSIDE_HOURS, ItineraryRules.Rule.UNREACHABLE,
+            ItineraryRules.Rule.RESERVATION_MISSED, ItineraryRules.Rule.SCHEDULE_OVERLAP);
+
+    /** 예전 일정도 날짜와 장소 사실만으로 확인할 수 있는 제약은 검사한다. */
+    public List<ItineraryRules.Violation> editBlocking(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        ItineraryRules.Context rules = ctx == null
+                ? new ItineraryRules.Context(null, null, itinerary.getStartDate(), 0, null) : ctx.rules();
+        try {
+            return blocking(SavedItineraryFacts.evaluate(itinerary, rules, facts(itinerary, rules)));
+        } catch (RuntimeException e) {
+            log.warn("편집 전후 판정 실패 itineraryId={}", itinerary.getId(), e);
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR,
+                    "방문 가능 시간을 확인하지 못해 일정을 바꾸지 않았어요. 잠시 뒤 다시 시도해 주세요.");
+        }
+    }
+
+    private static List<ItineraryRules.Violation> blocking(Verdict verdict) {
+        return verdict.violations().stream().filter(v -> EDIT_BLOCKING.contains(v.rule())).toList();
     }
 
     /** 편집한 구간에 고르신 수단으로 그 시각 편이 없으면 숨기지 않고 안내한다. */
@@ -152,8 +312,16 @@ public class QualityGate {
         return out;
     }
 
-    /** @param notices 교체 뒤 편집 재판정이 남길 안내(고정 안내 포함) */
-    public record SwapPreview(List<String> notices) {}
+    /**
+     * @param notices  교체 뒤 편집 재판정이 남길 안내(고정 안내 포함)
+     * @param blocking 교체 뒤 편집이 받지 않는 위반({@link #editBlocking}과 같은 기준)
+     */
+    public record SwapPreview(List<String> notices, List<ItineraryRules.Violation> blocking,
+                              VisitFacts replacementFacts) {
+        public SwapPreview(List<String> notices, List<ItineraryRules.Violation> blocking) {
+            this(notices, blocking, null);
+        }
+    }
 
     /**
      * 교체 뒤 편집 재판정이 남길 안내를 미리 만든다. 일정 엔티티는 바꾸지 않는다.
@@ -168,9 +336,12 @@ public class QualityGate {
         try {
             List<Long> ids = new ArrayList<>(placeIds(itinerary));
             if (replacement != null && replacement.getId() != null) ids.add(replacement.getId());
+            var facts = factsReader.find(ids);
             Verdict verdict = SavedItineraryFacts.evaluateSwap(itinerary, target, replacement, incoming, next,
-                    outgoing, ctx.rules(), factsReader.find(ids));
-            return new SwapPreview(mergedNotices(verdict, ctx));
+                    outgoing, ctx.rules(), facts);
+            var replacementFact = replacement == null ? null : facts.get(replacement.getId());
+            return new SwapPreview(mergedNotices(verdict, ctx), blocking(verdict),
+                    replacementFact == null ? null : replacementFact.visit());
         } catch (RuntimeException e) {
             log.error("교체 미리보기 판정 실패 itineraryId={}", itinerary.getId(), e);
             return null;
@@ -186,8 +357,18 @@ public class QualityGate {
         return out;
     }
 
-    private Map<Long, PlaceFactsReader.PlaceFact> facts(Itinerary itinerary) {
-        return factsReader.find(placeIds(itinerary));
+    public TripConditions conditionsOf(Itinerary itinerary) {
+        PlanContext ctx = read(itinerary);
+        return ctx == null || ctx.rules() == null ? null : ctx.rules().conditions();
+    }
+
+    private Map<Long, PlaceFactsReader.PlaceFact> facts(Itinerary itinerary, ItineraryRules.Context rules) {
+        var facts = factsReader.find(placeIds(itinerary));
+        if (rules == null || rules.conditions() == null) return facts;
+        var result = new java.util.HashMap<>(facts);
+        result.replaceAll((id, f) -> new PlaceFactsReader.PlaceFact(f.value(), f.partOf(), f.reachable(),
+                f.closedDays(), rules.conditions().visitFacts(id, f.visit())));
+        return result;
     }
 
     private static List<Long> placeIds(Itinerary itinerary) {

@@ -51,8 +51,42 @@ public final class LocalNameCheck {
                           Map<Character, String> kana, List<String> localGenericChars) {}
 
     private static final Tables T = load();
+    private static final Map<String, Generic> FACILITY_TERMS = facilityTerms();
+
+    private static Map<String, Generic> facilityTerms() {
+        Map<String, Generic> terms = new HashMap<>(T.korean());
+        Set<String> ambiguous = new HashSet<>();
+        for (Generic type : T.korean().values()) {
+            for (String term : java.util.stream.Stream.concat(type.localChars().stream(), type.englishWords().stream()).toList()) {
+                String key = PlaceNames.exactKey(term);
+                Generic prior = terms.putIfAbsent(key, type);
+                if (prior != null && !prior.equals(type)) ambiguous.add(key);
+            }
+        }
+        ambiguous.forEach(terms::remove);
+        return Map.copyOf(terms);
+    }
 
     private LocalNameCheck() {}
+
+    /** 이름에 고유명 없이 장소 종류만 적혔는지 본다. */
+    public static boolean isGenericWord(String name) {
+        String value = PlaceNames.bareKey(name);
+        return T.korean().containsKey(value) || T.localGenericChars().contains(value);
+    }
+
+    /** 지역 이름만 부분 일치했을 때, 질의가 지정한 시설 종류를 뒷받침하는 이름·분류가 있는지 확인한다. */
+    public static boolean lacksFacilityEvidence(String qualifier, String name, String translated, String category) {
+        Generic type = FACILITY_TERMS.get(qualifier);
+        if (type == null) return false;
+        String nativeName = name == null ? "" : name;
+        String localName = translated == null ? "" : translated;
+        String path = category == null ? "" : category;
+        return !PlaceNames.exactKey(nativeName).contains(qualifier) && !PlaceNames.exactKey(localName).contains(qualifier)
+                && type.categoryKeywords().stream().noneMatch(path::contains)
+                && type.localChars().stream().noneMatch(nativeName::contains)
+                && !englishGeneric(type, latinWords(nativeName));
+    }
 
     /**
      * @param korean      초안의 한국어 이름

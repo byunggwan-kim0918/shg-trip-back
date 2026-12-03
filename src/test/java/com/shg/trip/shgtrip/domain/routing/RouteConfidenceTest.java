@@ -25,6 +25,13 @@ class RouteConfidenceTest {
     }
 
     @Test
+    void aScheduledRideWithAnUnroutedApproachIsEstimatedEndToEnd() {
+        var leg = with(RouteBasis.GTFS_SCHEDULE, true).earliestArrival().orElseThrow().withEndpointGap(750);
+        assertThat(RouteConfidence.of(RouteResult.found("p", List.of(leg)))).isEqualTo(RouteConfidence.ESTIMATED);
+        assertThat(leg.source().basis()).isEqualTo(RouteBasis.GTFS_SCHEDULE);
+    }
+
+    @Test
     void 시간표_근거는_그대로_올린다() {
         assertThat(RouteConfidence.of(with(RouteBasis.GTFS_SCHEDULE, false))).isEqualTo(RouteConfidence.GTFS_SCHEDULE);
         assertThat(RouteConfidence.of(with(RouteBasis.OFFICIAL_SCHEDULE, true))).isEqualTo(RouteConfidence.OFFICIAL_SCHEDULE);

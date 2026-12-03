@@ -45,11 +45,22 @@ class TripChatInterpreterTest {
         Map<String, Object> props = root.get("properties").convert(Map.class);
         Map<String, Object> updates = (Map<String, Object>) props.get("updates");
         Map<String, Object> item = (Map<String, Object>) updates.get("items");
-        Map<String, Object> field = (Map<String, Object>) ((Map<String, Object>) item.get("properties")).get("field");
-
-        assertThat((List<String>) field.get("enum"))
-                .containsExactlyElementsOf(Arrays.stream(DraftField.values()).map(Enum::name).toList());
-        assertThat(item.get("additionalProperties")).isEqualTo(false);
+        var variants = (List<Map<String, Object>>) item.get("anyOf");
+        var fields = new java.util.ArrayList<String>();
+        for (var variant : variants) {
+            var properties = (Map<String, Object>) variant.get("properties");
+            var field = (Map<String, Object>) properties.get("field");
+            var names = (List<String>) field.get("enum");
+            fields.addAll(names);
+            assertThat(variant.get("additionalProperties")).isEqualTo(false);
+            if (names.contains("BOOKED")) {
+                assertThat(names).containsExactly("BOOKED");
+                assertThat((List<String>) variant.get("required")).contains("date", "time", "latestTime", "durationMinutes");
+            } else {
+                assertThat(properties).doesNotContainKeys("date", "time", "latestTime", "durationMinutes");
+            }
+        }
+        assertThat(fields).containsExactlyInAnyOrderElementsOf(Arrays.stream(DraftField.values()).map(Enum::name).toList());
         assertThat((List<String>) root.get("required").convert(List.class))
                 .containsExactly("kind", "check", "updates", "slotOutcome", "followUp", "reply");
     }

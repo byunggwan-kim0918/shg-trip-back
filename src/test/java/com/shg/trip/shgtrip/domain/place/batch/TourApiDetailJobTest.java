@@ -28,4 +28,29 @@ class TourApiDetailJobTest {
         assertThat(TourApiDetailJob.feeOf(parsed)).isEqualTo(3000);
         assertThat(TourApiDetailJob.feeOf(List.of(Map.of("name", "화장실", "text", "있음")))).isNull();
     }
+    @Test
+    @DisplayName("휴무와 마지막 입장을 별개 사실로 저장하고 주말 예외를 고정 시각으로 만들지 않는다")
+    void scheduleFacts() {
+        var job = new TourApiDetailJob(null, mapper, null, null);
+        var facts = new java.util.ArrayList<String[]>();
+        job.addScheduleClaims(facts, "09:00~18:00 / 입장마감 17:30", "매주 월요일", "약 1시간");
+        assertThat(facts).extracting(a -> a[0]).containsExactly("closed_days", "last_entry", "visit_duration");
+        assertThat(facts.get(0)[1]).contains("mon");
+        assertThat(facts.get(1)[1]).contains("1050");
+
+        facts.clear();
+        job.addScheduleClaims(facts, "평일 입장마감 17:30 / 주말 입장마감 18:30", null, null);
+        assertThat(facts).isEmpty();
+    }
+
+    @Test
+    @DisplayName("공급처가 요청보다 작은 페이지를 내려줘도 다음 페이지를 계속 본다")
+    void providerPageSize() throws Exception {
+        JsonNode response = mapper.readTree("""
+                {"response":{"body":{"numOfRows":2,"totalCount":5,"items":{"item":[{},{}]}}}}
+                """);
+        assertThat(TourApiClient.hasNextPage(response, 100, 1)).isTrue();
+        assertThat(TourApiClient.hasNextPage(response, 100, 2)).isTrue();
+        assertThat(TourApiClient.hasNextPage(response, 100, 3)).isFalse();
+    }
 }

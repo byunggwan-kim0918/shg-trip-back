@@ -1385,7 +1385,7 @@ def route_mode(route_type):
     return ROUTE_TYPE_MODES.get(t) or (ROUTE_TYPE_GROUPS.get(t // 100) if t >= 100 else None) or "OTHER"
 
 
-def write_coverage(graph, manifest, cfg, versions):
+def write_coverage(graph, manifest, cfg, versions, target=None):
     """경로 엔진이 날짜·위치마다 시간표가 있는지 가리는 피드별 범위. 피드가 끝난 날에는 그 지역·수단 신뢰도를 낮춘다.
     대표 시각표·형식상 달력은 운행일을 확정하지 않아 넣지 않는다(미검증으로 따로 표시된다)."""
     groups = {}
@@ -1414,9 +1414,8 @@ def write_coverage(graph, manifest, cfg, versions):
                                                      max(g["bbox"][2], box[2]), max(g["bbox"][3], box[3])]
         g["periods"].append([start, end])
     feeds = [dict(g, modes=sorted(g["modes"]), periods=sorted(g["periods"])) for g in groups.values() if g["bbox"]]
-    with open(os.path.join(graph, "feeds-coverage.json"), "w", encoding="utf-8") as f:
-        json.dump({"builtAt": datetime.datetime.now().isoformat(timespec="seconds"), "feeds": feeds}, f,
-                  ensure_ascii=False, indent=1)
+    feed_versions.write_json(target or os.path.join(graph, "feeds-coverage.json"),
+                             {"builtAt": datetime.datetime.now().isoformat(timespec="seconds"), "feeds": feeds})
     return feeds
 
 
@@ -1709,7 +1708,8 @@ SERVING = "serving"
 def serve(name):
     """서버가 읽는 그래프와 같은 피드 범위 파일을 serving/에 둔다. 교체로 graph/가 바뀌어도 서버를 다시 띄우기 전까지
     경로 엔진은 지금 서버 그래프의 범위로 판정한다."""
-    region = config()["regions"][name]
+    cfg = config()
+    region = cfg["regions"][name]
     graph = os.path.join(ROOT, name, "graph")
     serving = os.path.join(ROOT, name, SERVING)
     os.makedirs(serving, exist_ok=True)
@@ -1717,6 +1717,16 @@ def serve(name):
     target = os.path.join(serving, "feeds-coverage.json")
     if os.path.exists(coverage):
         copy_replace(coverage, target)
+    elif os.path.isfile(os.path.join(graph, "feeds-manifest.json")):
+        # 예전 그래프에는 범위 파일이 없다. 실제 적재한 GTFS와 매니페스트로만 복원한다.
+        with open(os.path.join(graph, "feeds-manifest.json")) as f:
+            manifest = json.load(f)
+        lifecycle = {}
+        lifecycle_path = os.path.join(graph, "feeds-lifecycle.json")
+        if os.path.isfile(lifecycle_path):
+            with open(lifecycle_path) as f:
+                lifecycle = json.load(f)
+        write_coverage(graph, manifest, cfg, lifecycle.get("versions", {}), target)
     elif os.path.exists(target):
         os.remove(target)
     metrics = os.path.join(graph, "build-metrics.json")

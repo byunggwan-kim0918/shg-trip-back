@@ -12,14 +12,87 @@
     "java_command_env": "PLACE_BATCH_JAVA_JP"
   },
   "admin": {
-    "geonames": "build/geonames/JP.txt"
+    "geonames": "build/sources/geonames/JP.txt"
   },
   "sources": {
-    "overture": "build/country/raw/overture/japan.parquet",
-    "fsq": "build/country/raw/fsq/japan.parquet",
-    "osm": "build/country/raw/osm/japan-pois-v2.parquet",
-    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet,build/country/raw/wikivoyage/ja-listings.parquet",
-    "atp": "build/country/raw/atp-2026-11-21/*_jp.geojson"
+    "overture": "build/sources/overture/japan.parquet",
+    "fsq": "build/sources/fsq/japan.parquet",
+    "osm": "build/sources/osm/japan.parquet",
+    "wikivoyage": "build/sources/wikivoyage/en-listings.parquet,build/sources/wikivoyage/ja-listings.parquet",
+    "atp": "build/sources/atp-jp/*_jp.geojson",
+    "wikidata": "build/sources/wikidata/japan.parquet"
+  },
+  "releases": {
+    "overture": {
+      "scope": "japan",
+      "where": "bbox.xmin BETWEEN 122.5 AND 146.5 AND bbox.ymin BETWEEN 20.0 AND 46.0 AND addresses[1].country = 'JP'"
+    },
+    "osm": {
+      "pbf_url": "https://download.geofabrik.de/asia/japan/japan-latest.osm.pbf",
+      "min_age": "30d"
+    },
+    "fsq": {
+      "scope": "japan",
+      "where": "country = 'JP'",
+      "min_age": "30d"
+    },
+    "atp": {
+      "suffix": "_jp"
+    },
+    "wikidata": {
+      "scope": "japan",
+      "country": "JP",
+      "bbox": [
+        122.5,
+        20.0,
+        154.0,
+        46.0
+      ],
+      "min_age": "30d"
+    }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": [
+        "recommend",
+        "situational"
+      ],
+      "exponent": 0.5,
+      "quota_roles": [
+        "food",
+        "general"
+      ],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [
+      20.0,
+      46.0
+    ],
+    "name_ko_from_name": false,
+    "geonames": "build/sources/geonames/JP.txt",
+    "duckdb_memory": "8GB",
+    "threads": 2,
+    "db_select": "budget",
+    "db_budget": {
+      "places": 50000,
+      "shares": [
+        55,
+        40,
+        5
+      ],
+      "destinations": "../src/main/resources/destinations.json",
+      "gateway_lodging": {
+        "radius_km": 9,
+        "max_per_gateway": 8,
+        "stations": [
+          {"name": "Nagoya Station", "lat": 35.1708, "lng": 136.8816},
+          {"name": "Shin-Osaka Station", "lat": 34.7336, "lng": 135.5002}
+        ]
+      }
+    },
+    "sync_mode": "report",
+    "max_new_per_run": 200
   },
   "catalog": "build/web/catalog-national/jp.parquet",
   "public_apis": {
@@ -52,13 +125,14 @@
   ],
   "limits": {
     "workers": 12,
-    "places_per_run": 30000,
+    "places_per_run": 2000,
     "site_areas_per_run": 300,
     "hotpepper_cells_per_run": 150
   },
   "java_stages": {
     "sources": {
-      "BATCH_WIKIDATA_ENABLED": "true"
+      "BATCH_WIKIDATA_ENABLED": "true",
+      "BATCH_WIKIDATA_COUNTRIES": "JP"
     },
     "apply": {
       "BATCH_WEB_FACTS_ENABLED": "true",
@@ -73,12 +147,13 @@
   "cadence": {
     "snapshots": "1d",
     "sources": "7d",
-    "crawl": "1d",
+    "crawl": "1h",
     "sites": "1d",
     "apply": "1d",
     "opendata": "30d",
     "hotpepper": "12h",
-    "revalidate": "1d"
+    "revalidate": "1d",
+    "releases": "1d"
   },
   "refresh": {
     "complete": "30d",

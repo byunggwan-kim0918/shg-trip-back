@@ -736,6 +736,22 @@ class PipelineTest(Base):
         self.assertEqual(json.load(open(os.path.join(serving, "graph.json")))["builtAt"], "2026-11-27T10:00:00")
         self.assertIn(graph, execs[0])
 
+    def test_이전_그래프도_실제_적재한_피드의_범위만_복원한다(self):
+        graph = os.path.join(otp_region.ROOT, "r", "graph")
+        os.makedirs(graph)
+        gtfs(os.path.join(graph, "bus.gtfs.zip"), "20261201", "20270228")
+        feed_versions.write_json(os.path.join(graph, "feeds-manifest.json"), {
+            "bus": {"otpFeedId": "bus", "serviceFrom": "20261201", "serviceTo": "20270228",
+                    "loadedTo": "20270131"}})
+        self.cfg["regions"]["r"].update(port=18999, heap="1G")
+        from unittest.mock import patch
+        with patch.object(otp_region.os, "execvp"):
+            otp_region.serve("r")
+        with open(os.path.join(otp_region.ROOT, "r", "serving", "feeds-coverage.json")) as f:
+            feed, = json.load(f)["feeds"]
+        self.assertEqual(feed["periods"], [["20261201", "20270131"]])
+        self.assertEqual(feed["modes"], ["BUS"])
+
     def test_재기동은_그_포트를_다른_프로세스가_쓰면_멈춘다(self):
         self.cfg["regions"]["r"].update(port=18999)
         saved = otp_region.listening_pids, otp_region.regions

@@ -1,0 +1,145 @@
+{
+  "id": "multiday-rail-airport-hokkaido-near-term",
+  "request": {
+    "mode": "AUTO",
+    "destination": "삿포로",
+    "themes": [
+      "culture",
+      "food"
+    ],
+    "categories": [
+      "attraction",
+      "restaurant"
+    ],
+    "pace": "relaxed",
+    "transportPref": "transit",
+    "startDate": "2026-12-18",
+    "endDate": "2026-12-21",
+    "partySize": 2,
+    "companion": "couple",
+    "arrivalTime": "10:10",
+    "departureTime": "15:10",
+    "budget": 540000,
+    "description": "삿포로에서 연박하며 오타루는 열차 당일치기, 신치토세공항으로 왕복. 출발일 공항 연결을 우선합니다.",
+    "layout": {
+      "visitAreas": [
+        "삿포로",
+        "오타루"
+      ],
+      "stays": [
+        {
+          "area": "삿포로",
+          "nights": 3
+        }
+      ],
+      "transports": []
+    }
+  },
+  "expect": {},
+  "plan": {
+    "concept": "삿포로에서 연박하며 오타루는 열차 당일치기, 신치토세공항으로 왕복. 출발일 공항 연결을 우선합니다.",
+    "wants": [],
+    "days": [
+      {
+        "day": 1,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "오도리 공원",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "삿포로 시계탑",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 2,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "오타루 운하",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "오타루 오르골당",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 3,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "삿포로 맥주 박물관",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "모에레누마 공원",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 4,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "삿포로역",
+            "place_named": true
+          }
+        ]
+      }
+    ]
+  },
+  "finished": true,
+  "edits": []
+}

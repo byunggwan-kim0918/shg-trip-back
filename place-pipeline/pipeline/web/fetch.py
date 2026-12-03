@@ -201,6 +201,14 @@ def read_limited(response, max_bytes, deadline, truncate=False):
             return b"".join(chunks), "TOO_LARGE"
 
 
+def request_url(url):
+    """요청 줄에 쓸 수 있는 주소. 페이지가 준 링크의 공백·한글·일본어 경로를 퍼센트 인코딩한다(이미 인코딩된 %xx는 그대로)."""
+    parts = urllib.parse.urlsplit(url.strip())
+    path = urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+    query = urllib.parse.quote(parts.query, safe="=&%/?:@!$'()*+,;-._~")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, ""))
+
+
 class Fetcher:
     """스레드 여럿이 함께 쓴다. 호스트 간격과 robots.txt 캐시를 공유한다."""
 
@@ -230,8 +238,11 @@ class Fetcher:
             response = self._get(origin + "/robots.txt", {}, max_bytes=512 * 1024)
             # RFC 9309: 4xx는 제한 없음, 5xx·닿지 않음은 전부 금지로 본다. 인증 요구(401·403)도 금지로 둔다.
             # 일시 오류의 금지는 하루 캐시하지 않고 다음 요청에서 다시 묻는다.
-            unavailable = response.status >= 500 or (response.status == 0 and bool(response.error))
-            if response.status in (401, 403) or unavailable:
+            # 본문을 다 받지 못한 200(기한 초과·크기 초과·압축 오류)과 보내지 않은 요청(거부 백오프), 429도 규칙을 모르는 것이라 금지로 본다.
+            unavailable = (response.status >= 500 or response.status == 429
+                           or response.outcome not in ("OK", "HTTP_ERROR", "TOO_LARGE") or response.error == BACKING_OFF)
+            # 상한(512KB)을 넘는 robots.txt는 다시 받아도 같아 금지로 하루 캐시한다.
+            if response.status in (401, 403) or unavailable or response.outcome == "TOO_LARGE":
                 parser.disallow_all = True
                 parser.unavailable = unavailable
             elif response.status >= 400:
@@ -306,7 +317,7 @@ class Fetcher:
                 # 리다이렉트·하위 페이지·사진으로 접근 거부 중인 호스트에 닿으면 기다리지 않고 거부로 돌려준다(작업 스레드를 오래 묶지 않는다).
                 return Response(url, current, 429, error=BACKING_OFF, outcome="HTTP_ERROR")
             self._wait_turn(host)
-            request = urllib.request.Request(current, headers={
+            request = urllib.request.Request(request_url(current), headers={
                 "User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.8,*/*;q=0.5",
                 "Accept-Language": "ja,ko;q=0.9,en;q=0.7", "Accept-Encoding": "gzip, deflate", **headers})
             self.stats["requests"] += 1
@@ -325,8 +336,9 @@ class Fetcher:
                     self._back_off(urllib.parse.urlsplit(current).hostname, e.headers.get("Retry-After") if e.headers else None)
                 return Response(url, current, e.code, error=f"HTTP {e.code}", outcome="HTTP_ERROR",
                                 elapsed=time.monotonic() - started)
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
-                return Response(url, current, 0, error=str(e)[:300], outcome="FAILED",
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError, http.client.HTTPException) as e:
+                # http.client 오류(잘린 응답·잘못된 상태줄·주소)를 놓치면 하위 페이지 하나가 확인된 본 페이지 전체를 실패로 만든다.
+                return Response(url, current, 0, error=f"{type(e).__name__}: {e}"[:300], outcome="FAILED",
                                 elapsed=time.monotonic() - started)
             finally:
                 self.latencies.append(time.monotonic() - sent)

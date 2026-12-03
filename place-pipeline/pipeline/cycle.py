@@ -29,26 +29,28 @@ import uuid
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 
-from . import countries, cycle_metrics
+from . import countries, cycle_metrics, llm_budget
 
 # 배치 jar 단계 스위치. 작업마다 모두 끈 뒤 그 작업 설정(java_stages)만 켜서, 다른 단계가 함께 돌지 않게 한다.
 JAVA_STAGE_FLAGS = ("BATCH_FOURSQUARE_ENABLED", "BATCH_GATEWAYS_ENABLED", "BATCH_NAME_KO_OVERRIDES_ENABLED",
                     "BATCH_ROLE_BACKFILL_ENABLED", "BATCH_COMMONS_IMAGES_ENABLED", "BATCH_WEB_FACTS_ENABLED",
                     "BATCH_DESTINATIONS_ENABLED", "BATCH_PLACE_LINKS_ENABLED", "BATCH_ENRICH_ENABLED", "BATCH_WIKIDATA_ENABLED",
                     "BATCH_WIKIDATA_LANDMARKS_ENABLED", "BATCH_TOURAPI_ENABLED", "BATCH_TOURAPI_SYNC_ENABLED",
-                    "BATCH_TOURAPI_DETAIL_ENABLED", "BATCH_TOURAPI_EVENTS_ENABLED", "BATCH_EMBEDDING_ENABLED")
+                    "BATCH_TOURAPI_DETAIL_ENABLED", "BATCH_TOURAPI_EVENTS_ENABLED", "BATCH_TOURAPI_ACCESSIBILITY_ENABLED",
+                    "BATCH_EMBEDDING_ENABLED")
 # 증분 수집 한 묶음의 장소 수. 묶음마다 장소 상태를 저장해 도중에 멈춰도 그만큼만 다시 한다.
 CRAWL_CHUNK = 2000
 # 스케줄러 호출 시각이 조금 흔들려도 주기가 된 작업으로 본다.
 DUE_SLACK = timedelta(hours=1)
 FAILED_RETRY_BASE = timedelta(minutes=30)
 INTERRUPTED = "프로세스가 끝나지 않고 멈췄다"
+INTERRUPTED_LIMIT = 3
+# 배치 jar 한 번의 상한. 보강 Batch API 결과 대기(최대 24시간)보다 길게 두어 정상 실행은 끊지 않고 멈춘 jar만 끊는다.
+JAVA_TIMEOUT_SECONDS = 26 * 3600
+# 나라 잠금 파일. DB advisory lock은 DB가 재시작되면 풀려 같은 나라 주기가 겹칠 수 있어 프로세스 수명의 파일 잠금을 함께 잡는다.
+LOCK_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "locks")
 # 배치 실행 이력(batch_runs)의 단계 이름. 배치 jar 단계와 같은 표에 남긴다.
 STAGE_PREFIX = "cycle:"
-_TOKENS = re.compile(r"토큰 input=(\d+) output=(\d+) 캐시읽음=(\d+) 캐시쓰기=(\d+)")
-# 비용 견적 단가(백만 토큰당 달러). 입력·출력·캐시 읽기는 배치 jar EnrichEstimate와 같고 캐시 쓰기는 입력의 1.25배다.
-# 견적일 뿐이라 실제 청구는 공급처 콘솔이 기준이다.
-TOKEN_PRICES = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}
 
 
 class Skip(Exception):
@@ -71,24 +73,28 @@ def due(conn, country, task, every, force):
         return True
     if status == "FAILED":
         # 실패가 이어지면(공급처 한도·장애) 매 호출마다 다시 돌지 않게 실패 수만큼 늦춘다. 주기보다 길게 미루지는 않는다.
+        # 끝난 시각부터 재야 몇 시간 걸린 실패 작업이 끝나자마자 다시 돌지 않는다.
         streak = failure_streak(conn, country, task)
-        return streak == 0 or now - started >= min(every, FAILED_RETRY_BASE * 2 ** (streak - 1))
+        return streak == 0 or now - (finished or started) >= min(every, FAILED_RETRY_BASE * 2 ** (streak - 1))
     # 시작 시각으로 잰다. 끝난 시각으로 재면 하루 한 번 부를 때 작업 시간만큼 모자라 이틀에 한 번 돈다.
     return now - started >= every - DUE_SLACK
 
 
 def failure_streak(conn, country, task):
-    """이어진 실패 수. 프로세스가 멈춰 닫은 실행(INTERRUPTED)은 하던 일을 못 끝낸 것이라 세지 않아 바로 다시 돈다."""
+    """이어진 실패 수. 프로세스가 멈춰 닫은 실행(INTERRUPTED)은 하던 일을 못 끝낸 것이라 바로 다시 돌지만, INTERRUPTED_LIMIT번
+    이어지면 그 작업이 프로세스를 죽이는 것으로 보고 실패로 센다(뒤 작업이 영영 못 도는 것을 막는다)."""
     rows = conn.execute("""SELECT status, error_message FROM batch_runs WHERE country = %s AND stage = %s
                            AND status IN ('SUCCESS', 'FAILED') ORDER BY started_at DESC LIMIT 8""",
                         (country, STAGE_PREFIX + task)).fetchall()
-    streak = 0
+    failed = interrupted = 0
     for status, error in rows:
         if status != "FAILED":
             break
-        if error != INTERRUPTED:
-            streak += 1
-    return streak
+        if error == INTERRUPTED:
+            interrupted += 1
+        else:
+            failed += 1
+    return failed + (interrupted if interrupted >= INTERRUPTED_LIMIT else 0)
 
 
 def close_interrupted(conn, country):
@@ -113,23 +119,26 @@ def run_country(config, tasks, force=False, log=print, report_dir=None, places=N
     dsn = os.environ.get(config.database.get("dsn_env", ""))
     if not dsn:
         return config.code, {"status": "SKIPPED", "reason": f"{config.database.get('dsn_env')} 환경변수 없음"}
-    conn = psycopg.connect(dsn, autocommit=True)
+    lock = _file_lock(config.code)
+    if lock is None:
+        return config.code, {"status": "SKIPPED", "reason": "같은 나라 주기가 이미 돌고 있다(파일 잠금)"}
+    conn = None
     try:
+        conn = psycopg.connect(dsn, autocommit=True)
+        from .web import hotpepper
+        # 약관상 24시간 안에 지워야 하는 원문은 잠금을 못 잡은 실행·그 작업이 돌지 못한 날(키 없음·앞 작업 지연·실패)에도 지운다.
+        hotpepper.purge(conn, config.raw.get("hotpepper", {}).get("cache_hours", 24))
         if not conn.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (f"place-cycle:{config.code}",)).fetchone()[0]:
             return config.code, {"status": "SKIPPED", "reason": "같은 나라 주기가 이미 돌고 있다"}
         close_interrupted(conn, config.code)
-        from .web import hotpepper
-        # 약관상 24시간 안에 지워야 하는 원문은 그 작업이 돌지 못한 날(키 없음·앞 작업 지연·실패)에도 지운다.
-        hotpepper.purge(conn, config.raw.get("hotpepper", {}).get("cache_hours", 24))
         run_id = str(uuid.uuid4())
         started = time.monotonic()
-        before = cycle_metrics.snapshot(conn, config)
-        results = {}
-        for task in tasks:
-            every = config.every(task)
-            if every is None or not due(conn, config.code, task, every, force):
-                results[task] = "not_due" if every else "not_configured"
-                continue
+        due_tasks = [t for t in tasks if config.every(t) is not None and due(conn, config.code, t, config.every(t), force)]
+        results = {t: ("not_due" if config.every(t) else "not_configured") for t in tasks if t not in due_tasks}
+        if not due_tasks:
+            return config.code, {"status": "NOT_DUE"}
+        before = _metrics(conn, config)
+        for task in due_tasks:
             row_id = _start(conn, run_id, config.code, task)
             log(f"[{config.code}] {task} 시작")
             try:
@@ -143,10 +152,10 @@ def run_country(config, tasks, force=False, log=print, report_dir=None, places=N
                 _end(conn, row_id, "FAILED", error=traceback.format_exc())
                 results[task] = {"failed": f"{type(e).__name__}: {e}"[:300]}
                 log(f"[{config.code}] {task} 실패: {e}")
-        after = cycle_metrics.snapshot(conn, config)
+        after = _metrics(conn, config)
         summary = {"run_id": run_id, "seconds": round(time.monotonic() - started), "tasks": results,
-                   "before": before, "after": after, "delta": cycle_metrics.delta(before, after),
-                   "llm": _llm_cost(results)}
+                   "before": before, "after": after, "delta": cycle_metrics.delta(before, after)
+                   if "error" not in before and "error" not in after else {}, "llm": _llm_cost(results)}
         row_id = _start(conn, run_id, config.code, "summary")
         _end(conn, row_id, "SUCCESS", summary)
         if report_dir:
@@ -155,7 +164,30 @@ def run_country(config, tasks, force=False, log=print, report_dir=None, places=N
                 json.dump(summary, f, ensure_ascii=False, indent=1, default=str)
         return config.code, summary
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        lock.close()
+
+
+def _file_lock(code):
+    """나라별 배타 잠금 파일. 잡으면 열린 파일(닫으면 풀린다), 다른 프로세스가 쥐고 있으면 None. 프로세스가 죽으면 OS가 푼다."""
+    import fcntl
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    handle = open(os.path.join(LOCK_DIR, f"cycle-{code}.lock"), "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def _metrics(conn, config):
+    """실행 전후 확보율. 보고용 집계 실패가 수집 작업을 막지 않게 오류를 값으로 남긴다."""
+    try:
+        return cycle_metrics.snapshot(conn, config)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"[:300]}
 
 
 def _limited(config, places, queries):
@@ -302,6 +334,38 @@ def _revalidate(conn, config, run_id, log, report_dir):
     return dict(stats, fingerprint=fingerprint)
 
 
+def _releases(conn, config, run_id, log, report_dir):
+    if not config.raw.get("releases"):
+        raise Skip("원천 갱신 설정 없음")
+    from . import releases
+    return releases.run(config, log=log)
+
+
+def _catalog(conn, config, run_id, log, report_dir):
+    """원천 판·구축 규칙·설정(catalog.version)이 바뀌었을 때만 카탈로그를 새로 만든다. 실패하면 직전 판이 그대로 current다."""
+    if not config.raw.get("build"):
+        raise Skip("카탈로그 구축 설정 없음")
+    from . import catalog
+    version = catalog.version(config)
+    built = catalog.current(config.code)
+    if built and os.path.basename(built) == version:
+        raise Skip(f"원천 판 그대로({version})")
+    manifest = catalog.build(config, version, log=log)
+    return {"version": version, **manifest["counts"], "seconds": manifest["total_seconds"]}
+
+
+def _sync(conn, config, run_id, log, report_dir):
+    if not config.raw.get("build"):
+        raise Skip("카탈로그 구축 설정 없음")
+    from . import sync
+    # 동기화 규칙이 검증·승인되기 전에는 DB에 쓰지 않고 판정 결과만 남긴다(build.sync_mode: report | apply).
+    apply = config.raw["build"].get("sync_mode", "report") == "apply"
+    report = sync.run(conn, config, log=log, dry_run=not apply)
+    if "skipped" in report:
+        raise Skip(report["skipped"])
+    return report
+
+
 def _hotpepper(conn, config, run_id, log, report_dir):
     if "hotpepper" not in config.raw:
         raise Skip("Hot Pepper 설정 없음")
@@ -329,27 +393,47 @@ def _java(stage):
         env = dict(os.environ)
         env.update({flag: "false" for flag in JAVA_STAGE_FLAGS})
         env.update(config.java_stages.get(stage, {}))
+        ledger = llm_budget.Ledger()
+        pending = conn.execute("SELECT count(*) FROM places WHERE embedding IS NULL AND active").fetchone()[0] \
+            if env.get("BATCH_EMBEDDING_ENABLED") == "true" else 0
+        scope = f"{config.code}:{stage}"
+        budget = llm_budget.plan(env, ledger, pending, run_id=f"{scope}:{run_id}", scope=scope)
+        if budget.get("reserve_failed"):
+            raise RuntimeError(f"유료 단계 예약 중단: {budget}")
+        if budget:
+            log(f"[{config.code}] {stage} 유료 모델 예산 {budget}")
         log_path = os.path.join(report_dir or ".", f"{config.code}-{run_id[:8]}-{stage}.log")
         os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
         with open(log_path, "w", encoding="utf-8") as out:
-            code = subprocess.run(shlex.split(command), env=env, stdout=out, stderr=subprocess.STDOUT).returncode
+            llm_budget.mark_dispatched(ledger, budget)
+            code = subprocess.run(shlex.split(command), env=env, stdout=out, stderr=subprocess.STDOUT,
+                                  timeout=JAVA_TIMEOUT_SECONDS).returncode
         text = open(log_path, encoding="utf-8", errors="replace").read()
-        stats = {"exit": code, "log": log_path, "tokens": _tokens(text),
-                 "failed_stages": re.findall(r"실패 단계 \d+개: \[(.*?)\] ===", text)}
+        failed = [name.strip() for group in re.findall(r"실패 단계 \d+개: \[(.*?)\] ===", text) for name in group.split(",")]
+        capped = code != 0 and llm_budget.request_cap_only(text, failed)
+        incomplete = any(marker in text for marker in ("공급자 사용량 대조 필요", "배치 결과 대기 실패",
+                                                       "배치 결과 다운로드 실패", "배치 결과 다운로드 중 예외"))
+        if "lane" in budget and ((code != 0 and not capped) or incomplete):
+            raise RuntimeError(f"공급자 사용량 대조 필요: {budget['receipt']} (로그 {log_path})")
+        stats = {"exit": code, "log": log_path, "tokens": _tokens(text), "failed_stages": failed, "llm_budget": budget,
+                 "llm_usd": llm_budget.settle(ledger, budget, text)}
+        if code != 0 and llm_budget.request_cap_only(text, failed):
+            # 오늘 예산만큼 보강하고 남은 대상은 다음 실행이 잇는다. 실패로 두면 재시도가 같은 날 예산을 다시 찾는다.
+            stats["enrich_capped"], code = True, 0
         if stage == "apply" and code == 0:
             stats["applied_places"] = conn.execute(
                 "UPDATE place_web_status w SET applied_at = now() FROM places p WHERE p.id = w.place_id AND p.country = %s "
                 "AND w.extracted_at IS NOT NULL AND (w.applied_at IS NULL OR w.applied_at < w.extracted_at)",
                 (config.code,)).rowcount
         if code != 0:
-            raise RuntimeError(f"배치 jar 종료 코드 {code}, 실패 단계 {stats['failed_stages']} (로그 {log_path})")
+            raise RuntimeError(f"배치 jar 종료 코드 {code}, 실패 단계 {failed} (로그 {log_path})")
         return stats
     return runner
 
 
 def _tokens(text):
     total = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-    for m in _TOKENS.finditer(text):
+    for m in llm_budget.TOKEN_LINE.finditer(text):
         for key, value in zip(total, m.groups()):
             total[key] += int(value)
     return total
@@ -360,11 +444,11 @@ def _llm_cost(results):
     for stats in results.values():
         for key, value in (stats.get("tokens", {}) if isinstance(stats, dict) else {}).items():
             tokens[key] += value
-    usd = sum(tokens[k] * TOKEN_PRICES[k] / 1e6 for k in tokens)
+    usd = sum(tokens[k] * llm_budget.TOKEN_PRICES[k] / 1e6 for k in tokens)
     return {"tokens": tokens, "estimated_usd": round(usd, 4), "web_llm_calls": 0}
 
 
-TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
+TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "releases": _releases, "catalog": _catalog, "sync": _sync, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
 
 
 def main():

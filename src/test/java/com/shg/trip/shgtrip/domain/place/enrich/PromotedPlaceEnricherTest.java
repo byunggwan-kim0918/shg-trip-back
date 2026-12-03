@@ -27,6 +27,7 @@ import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -61,8 +62,9 @@ class PromotedPlaceEnricherTest {
         enricher = enricher(true, manualExecutor);
         when(client.withOptions(any())).thenReturn(client);
         when(requests.add(ID)).thenReturn(true);
+        when(requests.dispatch(eq(ID), anyInt())).thenReturn(true);
         when(budget.tryAcquire()).thenReturn(true);
-        when(placeRepository.writeEnrichment(any())).thenReturn(1);
+        when(requests.writeAndBeginEmbedding(any(), anyInt())).thenReturn(1);
         when(embedder.embed(anyList())).thenReturn(new PlaceEmbedder.Result(1, 0, List.of(), false));
     }
 
@@ -115,9 +117,9 @@ class PromotedPlaceEnricherTest {
         assertThat(place.getTags()).contains("상점가");
         assertThat(place.getPlaceRole()).isEqualTo("SHOPPING");
         assertThat(place.getEnrichedAt()).isNotNull();
-        verify(placeRepository).writeEnrichment(place);
+        verify(requests).writeAndBeginEmbedding(place, 1);
         verify(embedder).embed(List.of(place));
-        verify(requests).remove(ID);
+        verify(requests).remove(ID, 1);
         ArgumentCaptor<MessageCreateParams> params = ArgumentCaptor.forClass(MessageCreateParams.class);
         verify(client.messages()).create(params.capture(), any(RequestOptions.class));
         assertThat(params.getValue().model().asString()).isEqualTo("claude-haiku-5-5");
@@ -144,7 +146,7 @@ class PromotedPlaceEnricherTest {
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_NEEDED);
 
-        verify(requests).remove(ID);
+        verify(requests).remove(ID, 1);
         verify(client, never()).messages();
     }
 
@@ -156,9 +158,9 @@ class PromotedPlaceEnricherTest {
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.BUDGET_EXHAUSTED);
 
-        verify(requests).postpone(ID, PromotedPlaceEnricher.BUDGET_RETRY);
+        verify(requests).postpone(ID, 1, PromotedPlaceEnricher.BUDGET_RETRY);
         verify(client, never()).messages();
-        verify(requests, never()).remove(anyLong());
+        verify(requests, never()).remove(anyLong(), anyInt());
     }
 
     @Test
@@ -166,19 +168,19 @@ class PromotedPlaceEnricherTest {
     void callFailureRetriesWithoutCountingPlaceFault() {
         claimed(1, osu());
         when(client.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
-                .thenThrow(new RuntimeException("overloaded"));
+                .thenThrow(mock(com.anthropic.errors.RateLimitException.class));
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.CALL_FAILED);
 
-        verify(requests).release(eq(ID), any());
-        verify(requests, never()).remove(anyLong());
+        verify(requests).release(eq(ID), anyInt(), any());
+        verify(requests, never()).remove(anyLong(), anyInt());
         verify(placeRepository, never()).incrementEnrichAttempts(any());
-        verify(placeRepository, never()).writeEnrichment(any());
+        verify(requests, never()).writeAndBeginEmbedding(any(), anyInt());
     }
 
     @Test
-    @DisplayName("일시 오류는 몇 번 실패해도 요청을 지우지 않고, 맡을 때 정한 백오프 뒤 다시 맡는다")
-    void transientFailuresNeverDropRequest() {
+    @DisplayName("응답 타임아웃은 자동 재시도 대신 공급자 대조 대기로 남긴다")
+    void timeoutIsHeldForReconciliation() {
         claimed(10, osu());
         when(client.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
                 .thenThrow(new RuntimeException("timeout"));
@@ -186,8 +188,8 @@ class PromotedPlaceEnricherTest {
         enricher.process(ID);
 
         verify(requests).claim(ID, PromotedPlaceEnricher.LEASE, PromotedPlaceEnricher.BACKOFF);
-        verify(requests).release(eq(ID), any());
-        verify(requests, never()).remove(anyLong());
+        verify(requests).reconcile(eq(ID), any());
+        verify(requests, never()).remove(anyLong(), anyInt());
     }
 
     @Test
@@ -199,8 +201,8 @@ class PromotedPlaceEnricherTest {
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.UNREADABLE);
 
         verify(placeRepository).incrementEnrichAttempts(List.of(ID));
-        verify(requests).release(eq(ID), any());
-        verify(placeRepository, never()).writeEnrichment(any());
+        verify(requests).release(eq(ID), anyInt(), any());
+        verify(requests, never()).writeAndBeginEmbedding(any(), anyInt());
     }
 
     @Test
@@ -208,22 +210,22 @@ class PromotedPlaceEnricherTest {
     void concurrentWriteIsNotOverwritten() {
         claimed(1, osu());
         haikuReturns(OSU_RESPONSE);
-        when(placeRepository.writeEnrichment(any())).thenReturn(0);
+        when(requests.writeAndBeginEmbedding(any(), anyInt())).thenReturn(0);
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_NEEDED);
 
         verify(embedder, never()).embed(anyList());
-        verify(requests).remove(ID);
+        verify(requests).remove(ID, 1);
     }
 
     @Test
-    @DisplayName("재임베딩에 실패하면 임베딩을 비워 임베딩 배치가 다시 만든다")
+    @DisplayName("임베딩 실패는 오래된 벡터를 비우고 공급자와 대조한다")
     void reembedFailureResetsEmbedding() {
         claimed(1, osu());
         haikuReturns(OSU_RESPONSE);
         when(embedder.embed(anyList())).thenReturn(new PlaceEmbedder.Result(0, 1, List.of(ID), true));
 
-        assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.ENRICHED);
+        assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.RECONCILE);
 
         verify(placeRepository).resetEmbeddings(List.of(ID));
     }
@@ -321,18 +323,17 @@ class PromotedPlaceEnricherTest {
     }
 
     @Test
-    @DisplayName("호출 뒤 저장이 예외로 끝나면 장소 실패로 세어 끝없이 다시 사지 않는다")
-    void exceptionAfterCallBacksOff() {
+    @DisplayName("응답을 받은 뒤 DB 저장 실패는 장소 오류로 세지 않고 대조한다")
+    void databaseFailureAfterReplyIsHeld() {
         claimed(1, osu());
         haikuReturns(OSU_RESPONSE);
-        when(placeRepository.writeEnrichment(any())).thenThrow(new IllegalStateException("db down"));
+        when(requests.writeAndBeginEmbedding(any(), anyInt())).thenThrow(new IllegalStateException("db down"));
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.FAILED);
 
-        // 응답을 산 뒤의 실패는 장소 실패로 세어, 배치 상한에 닿으면 다시 사지 않는다.
-        verify(placeRepository).incrementEnrichAttempts(List.of(ID));
-        verify(requests).release(eq(ID), any());
-        verify(requests, never()).remove(anyLong());
+        verify(placeRepository, never()).incrementEnrichAttempts(any());
+        verify(requests).remember(eq(ID), eq(1), any(), any());
+        verify(requests, never()).remove(anyLong(), anyInt());
     }
 
     @Test
@@ -345,7 +346,7 @@ class PromotedPlaceEnricherTest {
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.REJECTED);
 
         verify(placeRepository).incrementEnrichAttempts(List.of(ID));
-        verify(requests).release(eq(ID), any());
+        verify(requests).release(eq(ID), anyInt(), any());
     }
 
     @Test

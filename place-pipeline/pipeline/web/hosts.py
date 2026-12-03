@@ -82,7 +82,8 @@ def canonical(url):
         port = parts.port
     except ValueError:
         return None
-    if not parts.hostname:
+    # 원천의 잘못된 홈페이지 값("/" 없는 긴 글)은 호스트 이름이 되어 web_pages.host(255자)를 넘고 묶음 저장 전체를 막는다.
+    if not parts.hostname or len(parts.hostname) > 253 or any(c.isspace() for c in parts.hostname):
         return None
     query = "&".join(q for q in parts.query.split("&")
                      if q and not q.lower().startswith(("utm_", "fbclid", "gclid", "msockid", "yclid", "srsltid")))

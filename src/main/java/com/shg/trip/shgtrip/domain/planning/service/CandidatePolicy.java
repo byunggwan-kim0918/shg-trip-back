@@ -49,10 +49,13 @@ public final class CandidatePolicy {
             return Role.NOT_VISITABLE;
         }
         Role enriched = Role.parse(c.placeRole());
-        if (enriched != null) return enriched;
-        Role byAttributes = roleOf(c.attributes());
-        if (byAttributes != null) return byAttributes;
-        return estimateRole(c.name(), c.category(), c.tags());
+        Role role = enriched != null ? enriched : roleOf(c.attributes());
+        if (role == null) role = estimateRole(c.name(), c.category(), c.tags());
+        // 시설 내부 식당의 메뉴로 숙소나 테마파크 전체가 한 끼 식당이 되지는 않는다.
+        if ((role == Role.CAFE || role == Role.MEAL) && c.visit() != null && c.visit().regularMeal() != null) {
+            return c.visit().regularMeal() ? Role.MEAL : Role.CAFE;
+        }
+        return role;
     }
 
     /**

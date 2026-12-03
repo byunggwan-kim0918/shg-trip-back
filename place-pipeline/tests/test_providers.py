@@ -1,6 +1,8 @@
 """NAVER API HUB 지역·이미지 판정, Hot Pepper 칸 조회·매칭, 공용 한도에서 멈추기."""
 import json
 
+import pytest
+
 from pipeline.web import hotpepper, naver, search
 
 
@@ -35,6 +37,8 @@ def test_naver_image_keeps_only_pictures_on_the_place_own_site():
     found = naver.image_candidates(items, {"museum.example.kr": "https://museum.example.kr/"})
     assert [c.url for c in found] == ["https://img.museum.example.kr/main.jpg"] and found[0].width == 1200
     assert found[0].credit == "museum.example.kr" and found[0].page_url == "https://museum.example.kr/"
+    # place_images.match_basis는 VARCHAR(24)라 넘으면 수집 묶음 전체가 실패한다.
+    assert len(found[0].match_basis) <= 24
 
 
 class FakeClient:
@@ -119,8 +123,17 @@ def test_opendata_takes_the_newest_version_of_each_table_and_lists_older_ones():
         {"format": "CSV", "url": "https://x/473502_culture.csv", "last_modified": "2021-01-01T00:00:00"},
         {"format": "PDF", "url": "https://x/a.pdf", "last_modified": "2025-01-01T00:00:00"}]}]}}
     current, older = opendata.catalog_resources("https://c", ["観光施設一覧"], lambda u: page)
-    assert current == ["https://x/473502_tourism.csv", "https://x/473502_culture.csv"]
-    assert older == ["https://x/473502_tourism_20221228.csv"]
+    assert current == ["https://x/473502_culture.csv", "https://x/473502_tourism.csv"]
+    assert older == {"https://x/473502_tourism_20221228.csv": "https://x/473502_tourism.csv"}
+
+
+def test_opendata_file_without_the_standard_columns_is_not_counted_as_read():
+    from pipeline.web import opendata
+    with pytest.raises(ValueError):
+        opendata.read_csv("<html>メンテナンス中</html>".encode())
+    with pytest.raises(ValueError):
+        opendata.read_csv("名前,住所\nA,B\n".encode())
+    assert opendata.read_csv("名称,緯度,経度\n城,35.0,135.0\n".encode())[0]["名称"] == "城"
 
 
 def test_opendata_stops_after_repeated_refusals_and_keeps_the_task_failed(monkeypatch):
@@ -198,3 +211,35 @@ def test_atp_skips_features_without_coordinates():
         _json.dump({"features": [{"geometry": {"type": "Point", "coordinates": None}, "properties": {"brand": "x"}},
                                  {"geometry": {"type": "Point", "coordinates": [127.0, 37.0]}, "properties": {"brand": "y"}}]}, f)
     assert [ft["properties"]["brand"] for _, ft in atp.features(f.name)] == ["y"]
+
+
+def test_dns_failure_of_the_hub_is_one_failed_call_not_a_crashed_chunk(monkeypatch):
+    from pipeline.web.fetch import UnknownHost
+    monkeypatch.setenv("NAVER_HUB_CLIENT_ID", "id")
+    monkeypatch.setenv("NAVER_HUB_CLIENT_SECRET", "secret")
+
+    class Store:
+        conn = None
+
+        def cached_search(self, *a):
+            return None
+
+        def save_search(self, *a):
+            pass
+
+        def provider_usable(self, *a, **k):
+            return True
+
+        def record_provider(self, *a, **k):
+            pass
+
+    class Opener:
+        def open(self, *a, **k):
+            raise UnknownHost("이름 풀이 실패: naverapihub.apigw.ntruss.com")
+
+    class Budget:
+        def take(self, provider):
+            return True
+    call = naver.HubCall(Store(), "naver_local", "KR", 10, Budget(), Opener(), interval=0)
+    items, status = call.get("local", {"query": "q"}, "q")
+    assert items is None and status != "OK"

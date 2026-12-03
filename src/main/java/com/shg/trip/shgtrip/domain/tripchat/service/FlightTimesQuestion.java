@@ -36,10 +36,10 @@ final class FlightTimesQuestion {
                 Objects.toString(draft.value(DraftField.DEPARTURE_NOTE), ""),
                 String.join(" ", TripRequestMapper.userItems(draft, DraftField.NOTES).stream().map(Draft.Item::text).toList()));
         if (BY_SEA.matcher(notes).find()) return null;
-        String title = arrival ? "돌아오는 비행기 출발 시각을 알면 알려줄래요?"
-                : departure ? "도착하는 비행기 시각을 알면 알려줄래요?"
-                : "항공편 도착·출발 시각을 알면 알려줄래요?";
-        return QuestionBank.followUp(Slot.EXTRAS, KEY, "비행기로 가는 여행이네요.", title,
+        String title = arrival ? "마지막 날 출발 시각이 정해졌나요?"
+                : departure ? "첫날 도착 시각이 정해졌나요?"
+                : "여행의 도착·출발 시각이 정해졌나요?";
+        return QuestionBank.followUp(Slot.EXTRAS, KEY, null, title,
                 "시각에 맞춰 첫날과 마지막 날을 짜요. 모르면 건너뛰어도 돼요. 그때는 첫날 오전부터 마지막 날 이른 오후까지로 짜요.",
                 "예: 오전 10시 도착, 오후 6시 출발", List.of("오전 10시 도착, 오후 6시 출발", "아직 몰라"));
     }

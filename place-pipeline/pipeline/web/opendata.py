@@ -26,6 +26,7 @@ MAX_CSV_BYTES = 20 * 1024 * 1024
 # 카탈로그 사이트가 짧은 간격의 연속 내려받기를 IP 단위로 막는다.
 DOWNLOAD_INTERVAL_SECONDS = 3.0
 MAX_REFUSALS = 3
+REQUIRED_COLUMNS = {"名称", "緯度", "経度"}
 _DAYS = "月火水木金土日"
 
 
@@ -76,9 +77,10 @@ def version_group(url):
 
 
 def catalog_resources(catalog, titles, fetch_json):
-    """(받을 CSV 주소, 옛 판 주소). CKAN package_search로 제목이 맞는 세트마다 같은 표의 판 중 가장 최근 것만 받는다.
-    한 세트에 서로 다른 표(구·분류별 파일)가 있으면 표마다 하나씩이다."""
-    current, older = [], []
+    """(받을 CSV 주소, {옛 판 주소: 같은 표의 최신 판 주소}). CKAN package_search로 제목이 맞는 세트마다 같은 표의 판 중 가장 최근
+    것만 받는다. 한 세트에 서로 다른 표(구·분류별 파일)가 있으면 표마다 하나씩이다. 받을 주소는 정렬해 커서 위치가 카탈로그의
+    검색 순서(수정 시각순)에 흔들리지 않게 한다."""
+    current, older = [], {}
     for title in titles:
         start = 0
         while True:
@@ -92,12 +94,12 @@ def catalog_resources(catalog, titles, fetch_json):
                 for versions in groups.values():
                     versions.sort(key=lambda r: r.get("last_modified") or r.get("created") or "", reverse=True)
                     current.append(versions[0]["url"])
-                    older += [r["url"] for r in versions[1:]]
+                    older.update({r["url"]: versions[0]["url"] for r in versions[1:]})
             start += 500
             if start >= result["count"]:
                 break
-    current = list(dict.fromkeys(current))
-    return current, [u for u in dict.fromkeys(older) if u not in current]
+    current = sorted(set(current))
+    return current, {old: new for old, new in older.items() if old not in current}
 
 
 def read_csv(body):
@@ -108,8 +110,12 @@ def read_csv(body):
         except UnicodeDecodeError:
             continue
     else:
-        return []
-    return [{(k or "").strip(): (v or "") for k, v in r.items()} for r in csv.DictReader(io.StringIO(text))]
+        raise ValueError("CSV 글자 코드를 읽지 못했다")
+    rows = [{(k or "").strip(): (v or "") for k, v in r.items()} for r in csv.DictReader(io.StringIO(text))]
+    # 점검 페이지(HTML)·열 이름이 바뀐 파일을 읽은 것으로 치면 그 파일에서 남긴 사실을 모두 거둔다.
+    if not rows or not REQUIRED_COLUMNS <= set(rows[0]):
+        raise ValueError("표준 세트 열(名称·緯度·経度)이 없다")
+    return rows
 
 
 def match(rows, places):
@@ -144,14 +150,15 @@ def run(store, config, fetch=None, log=print):
     fetch = fetch or _fetch
     conf = config.raw.get("opendata", {})
     stats = {"resources": 0, "rows": 0, "matched": 0, "claims": 0, "failed": 0, "refused": 0, "stopped_refused": 0}
-    rows, read_ok, older = [], [], []
+    rows, read_ok, older = [], [], {}
     for catalog in conf.get("catalogs", []):
         try:
             urls, old_versions = catalog_resources(catalog, conf.get("titles", []), lambda u: json.loads(fetch(u)))
-        except Exception:  # noqa: BLE001 - 카탈로그 하나의 오류로 다른 카탈로그를 멈추지 않는다
+        except Exception as e:  # noqa: BLE001 - 카탈로그 하나의 오류로 다른 카탈로그를 멈추지 않는다
             stats["failed"] += 1
+            stats["error"] = f"{catalog}: {type(e).__name__}: {e}"[:200]
             continue
-        older += old_versions
+        older.update(old_versions)
         cursor_name = f"opendata:{config.code}:{catalog}"
         row = store.conn.execute("SELECT value FROM batch_cursors WHERE name = %s", (cursor_name,)).fetchone()
         start = int(row[0]) if row and row[0].isdigit() and int(row[0]) < len(urls) else 0
@@ -195,7 +202,9 @@ def run(store, config, fetch=None, log=print):
             stats["claims"] += len(claims)
             seen.add((place_id, ref))
         stats["matched"] += 1
-    stats["retired"] = retire_missing(store, read_ok, seen) + retire_versions(store, older)
+    # 옛 판 사실은 같은 표의 최신 판을 이번에 실제로 읽었을 때만 거둔다. 새 판을 못 받으면 옛 판 사실이 그 시설의 유일한 값이다.
+    replaced = [old for old, new in older.items() if new in read_ok]
+    stats["retired"] = retire_missing(store, read_ok, seen) + retire_versions(store, replaced)
     log(f"오픈데이터 {stats}")
     if stats["stopped_refused"]:
         # 읽은 파일의 사실은 남기고, 실패로 기록해 다음 주기가 남은 파일을 다시 받게 한다.

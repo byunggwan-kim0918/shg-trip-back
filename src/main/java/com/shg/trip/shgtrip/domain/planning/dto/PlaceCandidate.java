@@ -1,6 +1,9 @@
 package com.shg.trip.shgtrip.domain.planning.dto;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
+import com.shg.trip.shgtrip.domain.planning.service.CandidatePolicy;
+import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -35,8 +38,26 @@ public record PlaceCandidate(
         String intentTime,      // 요청 의도의 시간대(morning/evening), null=의도 없음
         PlaceAttributes attributes, // 보강 속성, null이면 판정 함수가 카테고리·이름으로 추정
         String nameKo,          // 해외 장소의 한국어 이름, null이면 name을 쓴다. 표시용이라 조회 키로 쓰지 않는다
-        Short travelerFame      // 해외 장소의 알려진 정도(0~2, 보강 산출), null=미보강·한국
+        Short travelerFame,     // 해외 장소의 알려진 정도(0~2, 보강 산출), null=미보강·한국
+        VisitFacts visit        // 웹 사실(입장료·마지막 입장·식사 가격). null=읽지 않음, NONE=사실 없음
 ) {
+    public PlaceCandidate(int index, Long placeId, String name, String address,
+                          String category, List<String> tags, String region, String country,
+                          BigDecimal latitude, BigDecimal longitude, String description,
+                          BigDecimal rating, double similarityScore,
+                          Integer priceLevel, String openingHours,
+                          List<String> recommendedTimeSlots, Integer recommendedDurationMinutes,
+                          boolean userSelected, Integer admissionFee, String subRegion,
+                          Integer userRatingCount, Integer wikidataSitelinks, String placeRole, String cuisine,
+                          boolean intentProtected, String intentTime, PlaceAttributes attributes, String nameKo,
+                          Short travelerFame) {
+        this(index, placeId, name, address, category, tags, region, country,
+                latitude, longitude, description, rating, similarityScore,
+                priceLevel, openingHours, recommendedTimeSlots, recommendedDurationMinutes,
+                userSelected, admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
+                intentProtected, intentTime, attributes, nameKo, travelerFame, null);
+    }
+
     public PlaceCandidate(int index, Long placeId, String name, String address,
                           String category, List<String> tags, String region, String country,
                           BigDecimal latitude, BigDecimal longitude, String description,
@@ -193,7 +214,7 @@ public record PlaceCandidate(
                 latitude, longitude, description, rating, similarityScore,
                 priceLevel, openingHours, recommendedTimeSlots, recommendedDurationMinutes, true,
                 admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
-                intentProtected, intentTime, attributes, nameKo, travelerFame);
+                intentProtected, intentTime, attributes, nameKo, travelerFame, visit);
     }
 
     /** 인덱스만 바꾼 사본. 도시 구간으로 나눠 다시 번호를 매겨도 필수 경험 의도가 남아야 한다. */
@@ -202,7 +223,7 @@ public record PlaceCandidate(
                 latitude, longitude, description, rating, similarityScore,
                 priceLevel, openingHours, recommendedTimeSlots, recommendedDurationMinutes,
                 userSelected, admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
-                intentProtected, intentTime, attributes, nameKo, travelerFame);
+                intentProtected, intentTime, attributes, nameKo, travelerFame, visit);
     }
 
     public PlaceCandidate withOpeningHours(String newOpeningHours) {
@@ -210,7 +231,23 @@ public record PlaceCandidate(
                 latitude, longitude, description, rating, similarityScore,
                 priceLevel, newOpeningHours, recommendedTimeSlots, recommendedDurationMinutes,
                 userSelected, admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
-                intentProtected, intentTime, attributes, nameKo, travelerFame);
+                intentProtected, intentTime, attributes, nameKo, travelerFame, visit);
+    }
+
+    public PlaceCandidate withVisit(VisitFacts newVisit) {
+        return new PlaceCandidate(index, placeId, name, address, category, tags, region, country,
+                latitude, longitude, description, rating, similarityScore,
+                priceLevel, openingHours, recommendedTimeSlots, recommendedDurationMinutes,
+                userSelected, admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
+                intentProtected, intentTime, attributes, nameKo, travelerFame, newVisit);
+    }
+
+    public PlaceCandidate withIntentTime(String time) {
+        return new PlaceCandidate(index, placeId, name, address, category, tags, region, country,
+                latitude, longitude, description, rating, similarityScore,
+                priceLevel, openingHours, recommendedTimeSlots, recommendedDurationMinutes,
+                userSelected, admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
+                intentProtected, time, attributes, nameKo, travelerFame, visit);
     }
 
     /** 사용자 필수이거나 요청 의도의 핵심이면 트림·교체·이월에서 빼지 않는다. */
@@ -223,21 +260,22 @@ public record PlaceCandidate(
      * 복사본마다 플래그를 옮겨 적으면 한 곳만 빠져도 낡은 값이 남아 파생 계산으로 둔다.
      */
     public boolean mealEligible() {
+        if (visit != null && visit.regularMeal() != null) {
+            return visit.regularMeal() && CandidatePolicy.roleOf(this) == CandidatePolicy.Role.MEAL
+                    && !PlaceCategoryConstants.isAggregatePoi(name, category);
+        }
         // 보강 역할은 LLM이 이름·설명까지 보고 정한 값이라 우선한다.
         // 집합 POI(음식거리)는 역할과 무관하게 한 끼 식사 자리가 될 수 없다.
         if (placeRole != null && !placeRole.isBlank()) {
             return "MEAL".equalsIgnoreCase(placeRole.trim())
-                    && !com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants
-                    .isAggregatePoi(name, category);
+                    && !PlaceCategoryConstants.isAggregatePoi(name, category);
         }
         // 카테고리가 총칭이면 이름 추정이 베이커리를 식당으로 본다.
         if (attributes != null && attributes.venue() != null) {
             return "MEAL".equals(attributes.venue())
-                    && !com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants
-                    .isAggregatePoi(name, category);
+                    && !PlaceCategoryConstants.isAggregatePoi(name, category);
         }
-        return com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants
-                .isMealPlace(name, category, tags);
+        return PlaceCategoryConstants.isMealPlace(name, category, tags);
     }
 
     /** 화면·스토리에 쓰는 이름. 한국어 이름이 있으면 그것이다. */

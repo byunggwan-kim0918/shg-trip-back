@@ -49,7 +49,8 @@ public class RouteCache {
     public Optional<RouteResult> get(RouteProvider provider, RouteQuery q, String version) {
         try {
             List<String> keys = new java.util.ArrayList<>();
-            for (int back = 0; back <= LOOKBACK_BUCKETS; back++) keys.add(key(provider, q, version, back));
+            int lookback = q.arriveBy() ? 0 : LOOKBACK_BUCKETS;
+            for (int back = 0; back <= lookback; back++) keys.add(key(provider, q, version, back));
             List<String> found = redis.opsForValue().multiGet(keys);
             if (found == null) return Optional.empty();
             for (int back = 0; back < found.size(); back++) {
@@ -100,7 +101,8 @@ public class RouteCache {
         long bucket = q.departAt().toEpochSecond() / bucketSeconds - back;
         return PREFIX + provider.id() + (version == null ? "" : "@" + version) + ":" + q.mode() + ":"
                 + q.origin().lat() + "," + q.origin().lng()
-                + ">" + q.destination().lat() + "," + q.destination().lng() + ":" + bucket;
+                + ">" + q.destination().lat() + "," + q.destination().lng() + ":" + bucket
+                + (q.arriveBy() ? ":arrive:" + q.departAt().toEpochSecond() : "");
     }
 
     /**
@@ -108,6 +110,9 @@ public class RouteCache {
      * 물은 결과는 {@link #provenFor}일 때만 쓴다.
      */
     static Optional<RouteResult> fitTo(RouteResult cached, OffsetDateTime queriedAt, RouteQuery q) {
+        if (q.arriveBy()) {
+            return q.departAt().toInstant().equals(queriedAt.toInstant()) ? Optional.of(cached) : Optional.empty();
+        }
         if (q.mode() != TravelMode.TRANSIT) {
             if (cached.status() != RouteStatus.FOUND) return Optional.of(cached);
             return Optional.of(new RouteResult(RouteStatus.FOUND,

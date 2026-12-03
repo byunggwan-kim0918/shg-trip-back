@@ -12,13 +12,65 @@
     "java_command_env": "PLACE_BATCH_JAVA_KR"
   },
   "admin": {
-    "geonames": "build/geonames/KR.txt"
+    "geonames": "build/sources/geonames/KR.txt"
   },
   "sources": {
-    "osm": "build/country/raw/osm-kr/korea-pois.parquet",
-    "wikivoyage": "build/country/raw/wikivoyage/en-listings.parquet",
-    "overture": "build/country/raw/overture-kr/korea.parquet",
-    "atp": "build/country/raw/atp-2026-11-21/*_kr.geojson"
+    "osm": "build/sources/osm/korea.parquet",
+    "wikivoyage": "build/sources/wikivoyage/en-listings.parquet",
+    "overture": "build/sources/overture/korea.parquet",
+    "atp": "build/sources/atp-kr/*_kr.geojson",
+    "wikidata": "build/sources/wikidata/korea.parquet"
+  },
+  "releases": {
+    "overture": {
+      "scope": "korea",
+      "where": "bbox.xmin BETWEEN 124.5 AND 131.95 AND bbox.ymin BETWEEN 33.0 AND 38.65 AND addresses[1].country = 'KR'"
+    },
+    "osm": {
+      "pbf_url": "https://download.geofabrik.de/asia/south-korea/south-korea-latest.osm.pbf",
+      "min_age": "30d"
+    },
+    "atp": {
+      "suffix": "_kr"
+    },
+    "wikidata": {
+      "scope": "korea",
+      "country": "KR",
+      "bbox": [
+        124.5,
+        33.0,
+        131.95,
+        38.65
+      ],
+      "min_age": "30d"
+    }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": [
+        "recommend",
+        "situational"
+      ],
+      "exponent": 0.5,
+      "quota_roles": [
+        "food",
+        "general"
+      ],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [
+      33.0,
+      38.7
+    ],
+    "name_ko_from_name": true,
+    "geonames": "build/sources/geonames/KR.txt",
+    "db_select": "outcome",
+    "db_outcomes": [
+      "recommend"
+    ],
+    "sync_mode": "report",
+    "max_new_per_run": 200
   },
   "catalog": null,
   "public_apis": {
@@ -63,14 +115,19 @@
   "sites": [],
   "limits": {
     "workers": 12,
-    "places_per_run": 30000
+    "places_per_run": 2000
   },
   "java_stages": {
     "sources": {
+      "BATCH_TOURAPI_MODE": "report",
+      "BATCH_TOURAPI_OPERATION_LIMITS": "areaBasedList2=100000,areaBasedSyncList2=100000,detailIntro2=100000,detailInfo2=100000,detailCommon2=100000,detailImage2=100000,searchKeyword2=100000,searchFestival2=100000",
+      "BATCH_TOURAPI_ENABLED": "true",
+      "BATCH_TOURAPI_AREA_CODES": "1,2,3,4,5,6,39,31-13,32-1,35-2,37-12,38-13,7,8,31,32,33,34,35,36,37,38",
       "BATCH_TOURAPI_SYNC_ENABLED": "true",
       "BATCH_TOURAPI_DETAIL_ENABLED": "true",
       "BATCH_TOURAPI_DETAIL_REGIONS": "ALL",
       "BATCH_TOURAPI_EVENTS_ENABLED": "true",
+      "BATCH_TOURAPI_ACCESSIBILITY_ENABLED": "true",
       "BATCH_WIKIDATA_ENABLED": "true"
     },
     "apply": {
@@ -86,10 +143,13 @@
   "cadence": {
     "snapshots": "1d",
     "sources": "1d",
-    "crawl": "1d",
+    "crawl": "1h",
     "phones": "1d",
     "apply": "1d",
-    "revalidate": "1d"
+    "revalidate": "1d",
+    "releases": "1d",
+    "catalog": "1d",
+    "sync": "1d"
   },
   "refresh": {
     "complete": "30d",

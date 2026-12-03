@@ -8,6 +8,8 @@
                  계절·달 예외가 붙으면 seasonal이라 반영하지 않는다
   last_entry     {"minute": 990} 또는 {"before_close": 30}
   admission_fee  {"amount": 500, "currency": "JPY", "free": bool, "label": "大人"}
+  check_in       {"opens": 900, "latest_arrival": 1380}
+  visit_duration {"min_minutes": 45, "max_minutes": 60}
   reservation    {"required": bool}
   parking        {"available": bool}
   phone          {"number": "075-551-1234"}
@@ -93,6 +95,7 @@ class Currency:
 CURRENCIES = {
     "KRW": Currency(re.compile(r"(\d[\d,]{2,8})\s*원|₩\s*(\d[\d,]{2,8})"), re.compile(r"₩|원"), 200_000, 1000),
     "JPY": Currency(re.compile(r"(?:¥|￥|\{\{JPY\|)\s*(\d[\d,]{1,6})|(\d[\d,]{1,6})\s*円"), re.compile(r"[¥￥円]|\{\{JPY"), 30_000, 100),
+    "TWD": Currency(re.compile(r"(?:NT\$|NTD|新臺幣|新台幣)\s*(\d[\d,]{1,6})|(\d[\d,]{1,6})\s*元"), re.compile(r"NT\$|NTD|元"), 10_000, 30),
 }
 
 
@@ -132,14 +135,30 @@ def page_year(page):
     return max(years) if years else None
 
 
-def extract(page, country=None, role=None, today_year=None):
+def extract(page, country=None, role=None, today_year=None, *, category=None):
     """today_year를 주면 낡은 페이지의 값에 stale을 단다."""
     claims = _extract(page, country, role)
+    category_leaf = (category or "").rsplit(">", 1)[-1].strip().lower()
+    if category_leaf in {"neighborhood", "historic district", "street"}:
+        claims = [claim for claim in claims if claim.field not in ("opening_hours", "closed_days", "last_entry")]
     year = page_year(page)
     if today_year and year and year < today_year - STALE_AFTER_YEARS + 1:
         for c in claims:
             c.value["stale"] = True
     return claims
+
+
+_CHECK_IN = re.compile(r"^\s*(?:check[ -]?in|チェックイン|체크인|入住(?:時間|時段)?)(?=\s|[：:|從自0-9]|$)", re.I)
+_VISIT_DURATION = re.compile(
+    r"^\s*(?:visit duration|suggested (?:visit )?duration|time to allow|(?:目安)?所要時間|見学時間の目安|"
+    r"소요\s*시간|권장\s*관람\s*시간|관람\s*소요\s*시간|建議停留(?:時間)?|參觀所需時間)(?=\s|[：:|]|$)", re.I)
+_HUNIT = r"(?:小時|時間|시간|hours?\b|hrs?\b|h\b)"
+_MUNIT = r"(?:分鐘|分|분|minutes?\b|mins?\b|m\b)"
+_DURATION_ITEM = re.compile(rf"(\d{{1,3}})\s*({_HUNIT}|{_MUNIT})(?:\s*(\d{{1,2}})\s*{_MUNIT})?", re.I)
+_DURATION_RANGE = re.compile(rf"(?:(?:about|approx\.?|約|약)\s*)?(\d{{1,3}})\s*[~〜–-]\s*(\d{{1,3}})\s*({_HUNIT}|{_MUNIT})", re.I)
+_SPECIAL_HOURS_TITLE = re.compile(
+    r"夜間特別拝観|特別(?:開館|開園|公開|営業)|期間限定|야간 특별|특별 (?:개관|개장|운영)|"
+    r"기간 한정|limited.time (?:opening|hours)|special (?:opening|event hours)", re.I)
 
 
 def _extract(page, country=None, role=None):
@@ -150,10 +169,18 @@ def _extract(page, country=None, role=None):
         if claim.field not in seen or claim.field in ("menu",):
             claims.append(claim)
             seen.add(claim.field)
+    if role in ("SIGHT", "ACTIVITY", "SHOPPING", "MARKET") and (duration := _visit_duration(lines)):
+        claims.append(duration)
+    if role == "LODGING" and (check_in := _check_in(lines)):
+        claims.append(check_in)
     description = page.meta.get("og:description") or page.meta.get("description")
     if description and len(description) >= 20 and "description" not in seen:
         claims.append(Claim("description", {"text": normalize(description)[:600], "lang": page.lang[:5]},
                             "meta", "og:description"))
+    if any(_SPECIAL_HOURS_TITLE.search(title) for title in [page.title, *page.headings[:2]]):
+        for claim in claims:
+            if claim.field in ("opening_hours", "closed_days", "last_entry", "check_in"):
+                claim.value.update(seasonal=True, partial=True)
     return claims
 
 
@@ -480,6 +507,53 @@ def _weekly_days(text):
             if d is not None and d not in out:
                 out.append(d)
     return out
+
+
+def _visit_duration(lines):
+    for evidence, value in _labeled(lines, _VISIT_DURATION, window=1):
+        text = value.strip("・ .。")
+        if ranged := _DURATION_RANGE.fullmatch(text):
+            lo, hi = map(int, ranged.groups()[:2])
+            multiplier = 60 if re.fullmatch(_HUNIT, ranged[3], re.I) else 1
+            bounds = (lo * multiplier, hi * multiplier)
+        else:
+            text = re.sub(r"^(?:about|approx\.?|約|약)\s*", "", text, flags=re.I)
+            item = _DURATION_ITEM.fullmatch(text)
+            if not item or (item[3] and not re.fullmatch(_HUNIT, item[2], re.I)):
+                continue
+            minutes = int(item[1]) * (60 if re.fullmatch(_HUNIT, item[2], re.I) else 1) + int(item[3] or 0)
+            bounds = (minutes, minutes)
+        if 1 <= bounds[0] <= bounds[1] <= DAY_MINUTES:
+            return Claim("visit_duration", {"min_minutes": bounds[0], "max_minutes": bounds[1]},
+                         "text_rule", evidence[:MAX_EVIDENCE])
+    return None
+
+
+def _check_in(lines):
+    for evidence, value in _labeled(lines, _CHECK_IN, window=1):
+        if re.fullmatch(r"24\s*(?:h|hours?|時間|小时|小時|시간)", value, re.I):
+            return Claim("check_in", {"all_day": True}, "text_rule", evidence[:MAX_EVIDENCE])
+        if re.search(r"check[ -]?out|front desk|チェックアウト|フロント|체크아웃|프런트|退房|櫃檯", value, re.I):
+            continue
+        ranges = list(hours.RANGE.finditer(value))
+        clocks = list(hours.SINGLE_CLOCK.finditer(value))
+        if not clocks or len(clocks) > 2 or (len(clocks) == 2 and len(ranges) != 1):
+            continue
+        starts = hours.clock_minutes(clocks[0])
+        ends = hours.clock_minutes(clocks[-1])
+        # 24시간 프런트나 마감만 적힌 문구로 체크인 시작 시각을 추정하지 않는다.
+        if starts is None or re.search(r"(?:until\b|no later than|latest|before|まで|受付終了|까지|마감|이전|最晚|截止)", value, re.I) and len(clocks) == 1:
+            continue
+        scoped = bool(re.search(r"\d+\s*(?:月|월)|วัน|except|週末|주말|平日|평일|レイト|晚到|after.hours|contact|連絡|연락", value, re.I))
+        result = {"opens": starts}
+        if ranges and ends is not None and ends > starts:
+            result["latest_arrival"] = ends
+        elif ranges:
+            continue
+        if scoped:
+            result.update(partial=True)
+        return Claim("check_in", result, "text_rule", evidence[:MAX_EVIDENCE])
+    return None
 
 
 def _last_entry(lines):

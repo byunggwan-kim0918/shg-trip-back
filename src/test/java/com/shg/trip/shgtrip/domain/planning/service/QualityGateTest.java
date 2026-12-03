@@ -2,13 +2,17 @@ package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.shg.trip.shgtrip.domain.itinerary.dto.BudgetComparison;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
+import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest.BudgetPolicy;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
+import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 import org.junit.jupiter.api.DisplayName;
@@ -40,6 +44,18 @@ class QualityGateTest {
     private final QualityGate gate = new QualityGate(objectMapper, mock(PlaceFactsReader.class));
 
     @Test
+    void missingMandatoryMealPreventsSavingUntilTheTravelerAcceptsIt() {
+        for (boolean accepted : List.of(false, true)) {
+            var wish = new TripConditions.Want("채소 수프", null, List.of(), "채소 수프", TripConditions.Reach.PLACEABLE, true, accepted);
+            var trip = itinerary(legged(fullDay()), null);
+            var context = conditionsContext(wish);
+            if (accepted) gate.admit(trip, context);
+            else assertThatThrownBy(() -> gate.admit(trip, context)).isInstanceOfSatisfying(QualityGate.Rejected.class,
+                    err -> assertThat(err.reason().cause()).contains("채소 수프"));
+        }
+    }
+
+    @Test
     @DisplayName("기준을 채운 일정은 판정 입력과 고정 안내를 남긴다")
     void admitsGoodItinerary() throws Exception {
         Itinerary itinerary = itinerary(fullDay(), null);
@@ -51,6 +67,49 @@ class QualityGateTest {
         assertThat(stored.rules().dayCount()).isEqualTo(1);
         assertThat(stored.rules().requiredExperiences()).containsExactly(Map.entry(1L, "해운대해수욕장"));
         assertThat(stored.fixedNotices()).containsExactly(LICENSE_NOTICE);
+    }
+
+    @Test
+    void strictBudgetRejectsTheCostedSubtotalAndTargetKeepsTheTrip() {
+        var steps = fullDay();
+        var fee = ItineraryStep.builder().id(1L).dayNumber(1).stepOrder(1).startTime(steps.getFirst().getStartTime())
+                .endTime(steps.getFirst().getEndTime()).place(steps.getFirst().getPlace())
+                .estimatedCost(BigDecimal.valueOf(36_000)).costBasis("CONFIRMED").build();
+        var priced = new ArrayList<>(steps);
+        priced.set(0, fee);
+        Itinerary itinerary = itinerary(priced, null);
+        itinerary.updateInfo(null, null, BigDecimal.valueOf(30_000));
+        var base = context(1);
+
+        assertThatThrownBy(() -> gate.admit(itinerary,
+                new QualityGate.PlanContext(base.rules(), base.fixedNotices(), 2, BudgetPolicy.CAP, null)))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class,
+                        rejection -> assertThat(rejection.reason().cause()).contains("6000원", "36000원", "30000원"));
+
+        gate.admit(itinerary, new QualityGate.PlanContext(base.rules(), base.fixedNotices(), 2, BudgetPolicy.TARGET, null));
+        var budget = gate.budgetComparison(itinerary);
+        assertThat(budget.policy()).isEqualTo(BudgetPolicy.TARGET);
+        assertThat(budget.current().confirmed()).isEqualByComparingTo("36000");
+        assertThat(budget.current().visits()).isEqualByComparingTo("36000");
+        assertThat(budget.assessment()).isEqualTo(BudgetComparison.Assessment.CONFIRMED_OVER);
+    }
+
+    @Test
+    void budgetAssessmentDependsOnPriceEvidence() {
+        var budget = BigDecimal.valueOf(100);
+        assertThat(costs(101, 30, 2).assess(budget)).isEqualTo(BudgetComparison.Assessment.CONFIRMED_OVER);
+        assertThat(costs(80, 30, 2).assess(budget)).isEqualTo(BudgetComparison.Assessment.ESTIMATED_OVER);
+        assertThat(costs(70, 30, 1).assess(budget)).isEqualTo(BudgetComparison.Assessment.UNKNOWN_REMAINS);
+        assertThat(costs(70, 30, 0).assess(budget)).isEqualTo(BudgetComparison.Assessment.ESTIMATED_WITHIN);
+        assertThat(costs(100, 0, 0).assess(budget)).isEqualTo(BudgetComparison.Assessment.CONFIRMED_WITHIN);
+        var freeEstimate = new BudgetComparison.Costs(null, null, null, null,
+                BigDecimal.valueOf(100), BigDecimal.ZERO, 0, true);
+        assertThat(freeEstimate.assess(budget)).isEqualTo(BudgetComparison.Assessment.ESTIMATED_WITHIN);
+    }
+
+    private static BudgetComparison.Costs costs(long confirmed, long estimated, int unknown) {
+        return new BudgetComparison.Costs(null, null, null, null, BigDecimal.valueOf(confirmed),
+                BigDecimal.valueOf(estimated), unknown, estimated > 0);
     }
 
     @Test
@@ -74,6 +133,73 @@ class QualityGateTest {
     }
 
     @Test
+    void 예약을_저장하고_시간을_잃는_편집과_성립하지_않는_일정을_거부한다() {
+        Itinerary itinerary = itinerary(fullDay(), null);
+        ItineraryStep first = itinerary.getSteps().getFirst();
+        LocalTime start = LocalTime.parse(first.getStartTime());
+        var reservation = new VisitReservation(first.getPlace().getId(), first.getPlace().getName(),
+                itinerary.getStartDate(), start, null, 30);
+        var rules = new ItineraryRules.Context("normal", "any", itinerary.getStartDate(), 1, null,
+                Map.of(), null, "KR", List.of(), List.of(reservation));
+        var context = new QualityGate.PlanContext(rules, List.of());
+
+        gate.admit(itinerary, context);
+        assertThat(gate.reservations(itinerary)).containsExactly(reservation);
+        first.retime(start.plusMinutes(1).toString(), first.getEndTime());
+        assertThat(gate.editBlocking(itinerary)).extracting(ItineraryRules.Violation::rule)
+                .contains(ItineraryRules.Rule.RESERVATION_MISSED);
+        assertThatThrownBy(() -> gate.admit(itinerary, context))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class, rejection -> {
+                    assertThat(rejection.userMessage()).contains("예약", "저장하지 않았어요");
+                    assertThat(rejection.verdict().hardViolations()).extracting(ItineraryRules.Violation::rule)
+                            .contains(ItineraryRules.Rule.RESERVATION_MISSED);
+                });
+    }
+
+    @Test
+    void reservedVisitUsesAnUnsavedReviewUntilItsScheduledConnectionIsVerified() {
+        Itinerary itinerary = itinerary(legged(fullDay()), null);
+        ItineraryStep meal = itinerary.getSteps().get(1);
+        var date = itinerary.getStartDate();
+        var reservation = new VisitReservation(meal.getPlace().getId(), meal.getPlace().getName(), date,
+                LocalTime.NOON, null, 30);
+        var rules = new ItineraryRules.Context("normal", "transit", date, 1, null,
+                Map.of(), null, "KR", List.of(), List.of(reservation));
+        var context = new QualityGate.PlanContext(rules, List.of());
+        meal.updateTransportation("BUS", 15, BigDecimal.ONE, null, route("ESTIMATED", "UNVERIFIED_SCHEDULE", "FOUND").toJson());
+
+        assertThatThrownBy(() -> gate.admit(itinerary, context))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class, rejection -> {
+                    assertThat(rejection.verdict().hard()).isFalse();
+                    assertThat(rejection.review()).singleElement().satisfies(review -> {
+                        assertThat(review.evidence()).isEqualTo(CriticalConnectionReview.Evidence.TIMETABLE_UNVERIFIED);
+                        assertThat(review.date()).isEqualTo(date);
+                        assertThat(review.to()).isEqualTo(meal.getPlace().getName());
+                        assertThat(review.latestArrival()).isEqualTo("12:00");
+                    });
+                });
+        assertThat(itinerary.getPlanContext()).isNull();
+
+        meal.updateTransportation("BUS", 15, BigDecimal.ONE, null,
+                route("UNAVAILABLE", null, "NO_CONNECTION").markedUnreachable().toJson());
+        assertThatThrownBy(() -> gate.admit(itinerary, context))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class, rejection -> {
+                    assertThat(rejection.review()).isEmpty();
+                    assertThat(rejection.userMessage()).contains("이어지는 교통편이 없어");
+                });
+
+        meal.updateTransportation("BUS", 15, BigDecimal.ONE, null, route("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND").toJson());
+        gate.admit(itinerary, context);
+        assertThat(gate.criticalConnections(itinerary)).isEmpty();
+    }
+
+    private static TransportRoute route(String confidence, String basis, String status) {
+        return new TransportRoute(confidence, basis, status, "test", null, 1L, 2L,
+                "2026-11-20T10:30:00+09:00", "2026-11-20T10:45:00+09:00", null, null,
+                List.of(), null, null, null, null);
+    }
+
+    @Test
     @DisplayName("덜 좋은 일정은 저장하고 고칠 수 있는 일차 안내를 고정 안내 앞에 둔다")
     void savesSoftViolationWithNotice() {
         Itinerary itinerary = itinerary(withoutLunch(), null);
@@ -82,6 +208,18 @@ class QualityGateTest {
 
         assertThat(itinerary.getQualityNotices()).containsExactly(
                 "1일차에 점심 식사가 없어요.", LICENSE_NOTICE);
+    }
+
+    @Test
+    void anInactivePlaceInTheFinalPlanCannotBeSaved() {
+        Itinerary itinerary = itinerary(fullDay(), null);
+        itinerary.getSteps().getFirst().getPlace().deactivate();
+
+        assertThatThrownBy(() -> gate.admit(itinerary, context(1)))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class, rejection -> {
+                    assertThat(rejection.userMessage()).contains("해운대해수욕장", "저장하지 않았어요");
+                    assertThat(rejection.review()).isEmpty();
+                });
     }
 
     @Test
@@ -136,6 +274,30 @@ class QualityGateTest {
     }
 
     @Test
+    void savedDepartureKeepsVerifiedTimetableEvidence() {
+        Place airport = place(99, "공항", "Travel and Transportation > Transport Hub > Airport", "TRANSIT");
+        ItineraryStep last = step(2, "11:57", "12:27", airport);
+        TransportRoute route = new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND", "otp-kr", null,
+                1L, 99L, "2026-11-20T11:17+09:00", "2026-11-20T11:57+09:00", null, 0, List.of(), null,
+                null, null, null);
+        last.updateTransportation("BUS", 40, BigDecimal.TEN, null, route.toJson());
+        ItineraryStep first = step(1, "10:00", "11:17", place(1, "해변", BEACH, "SIGHT"));
+        Itinerary itinerary = itinerary(List.of(first, last), null);
+        TripConditions conditions = new TripConditions(List.of(), Map.of(), List.of(), false, "transit", null,
+                LocalTime.of(13, 30), "normal");
+        ItineraryRules.Context context = new ItineraryRules.Context("normal", "transit", itinerary.getStartDate(), 1,
+                12 * 60, Map.of(), conditions, "KR", List.of());
+
+        assertThat(SavedItineraryFacts.steps(itinerary).getLast().transportationRoute()).isEqualTo(route);
+        assertThat(SavedDayEdits.lateDeparture(last, 12 * 60, null)).isFalse();
+        assertThat(SavedItineraryFacts.evaluate(itinerary, context, Map.of()).violations())
+                .noneMatch(v -> v.rule() == ItineraryRules.Rule.DEPARTURE_MISSED);
+        Place replacement = place(2, "다른 해변", BEACH, "SIGHT");
+        assertThat(SavedItineraryFacts.evaluateSwap(itinerary, first, replacement, null, last, null, context, Map.of())
+                .violations()).anyMatch(v -> v.rule() == ItineraryRules.Rule.DEPARTURE_MISSED);
+    }
+
+    @Test
     @DisplayName("판정 밖의 거부 문구는 ErrorCode 기본 문구와 같고, 한도에 닿으면 다시 만들라는 말 대신 한도 안내를 쓴다")
     void rejectionMessageMatchesDefault() {
         assertThat(QualityGate.rejectionMessage(null, null)).isEqualTo(ErrorCode.QUALITY_GATE_FAILED.getMessage());
@@ -144,14 +306,14 @@ class QualityGateTest {
     }
 
     @Test
-    @DisplayName("판정이 예외로 실패하면 생성 때 안내를 그대로 두고 저장하며, 편집은 판정 없이 그대로 반영한다")
+    @DisplayName("판정이 예외로 실패하면 새 일정 저장을 거부하고 기존 일정은 유지한다")
     void evaluationFailureKeepsGeneratedNotices() throws Exception {
         QualityGate.PlanContext broken = new QualityGate.PlanContext(null, List.of(LICENSE_NOTICE));
         Itinerary itinerary = itinerary(withoutLunch(), null);
 
-        assertThat(gate.admit(itinerary, broken)).isNull();
+        assertThatThrownBy(() -> gate.admit(itinerary, broken)).hasMessageContaining("검증하지 못해");
         assertThat(itinerary.getQualityNotices()).containsExactly("생성 때 안내");
-        assertThat(itinerary.getPlanContext()).isEqualTo(objectMapper.writeValueAsString(broken));
+        assertThat(itinerary.getPlanContext()).isNull();
 
         Itinerary edited = itinerary(withoutLunch(), objectMapper.writeValueAsString(broken));
         gate.reflectEdit(edited);

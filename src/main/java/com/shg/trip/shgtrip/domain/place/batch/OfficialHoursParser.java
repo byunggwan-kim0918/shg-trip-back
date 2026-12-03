@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
  *       "첫째 주"·"격주"·공휴일·명절은 달력이 없어 무시한다.</li>
  * </ul>
  */
-final class OfficialHoursParser {
+public final class OfficialHoursParser {
 
     private OfficialHoursParser() {}
 
@@ -174,7 +174,7 @@ final class OfficialHoursParser {
      * 성인 1인 입장료(원). "무료"만 있으면 0, 성인 요금이 적혀 있으면 첫 성인 요금, 금액이 하나뿐이면 그 값.
      * 그 밖(여러 금액·권종)은 null.
      */
-    static Integer admissionFee(String raw) {
+    public static Integer admissionFee(String raw) {
         String text = clean(raw);
         if (text == null) return null;
         Matcher adult = ADULT_WON.matcher(text);

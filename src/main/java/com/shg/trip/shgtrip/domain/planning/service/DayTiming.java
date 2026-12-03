@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.AlternativeData;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
@@ -8,13 +9,14 @@ import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 import lombok.extern.slf4j.Slf4j;
 
+import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.util.*;
 
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateGeo.coordsOf;
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateTraits.isHikeOfAtLeast;
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateTraits.isLongHike;
 import static com.shg.trip.shgtrip.domain.planning.service.CandidateTraits.subTypeOf;
-import static com.shg.trip.shgtrip.domain.planning.service.CostEstimator.estimateCost;
 import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTimes.formatMinutes;
 import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTuning.*;
 
@@ -39,16 +41,33 @@ final class DayTiming {
      *
      * <p>{@link #isClosedOnDay}가 요일 단위라면 이쪽은 <b>시각 단위</b>다. 늦게 여는 식당이 점심에 배정되는 것은 요일 판정으로 걸리지 않는다.
      */
-    static boolean isOpenDuring(PlaceCandidate c, java.time.DayOfWeek dow, int startMin, int endMin) {
-        if (c == null || dow == null) return true;
-        return OpeningHoursText.isOpenDuring(c.openingHours(), dow, startMin, endMin);
+    static boolean isOpenDuring(PlaceCandidate c, LocalDate date, int startMin, int endMin) {
+        if (c == null || date == null) return true;
+        return OpeningHoursText.isOpenDuring(openingHoursOn(c, date), date.getDayOfWeek(), startMin, endMin);
     }
 
     /**
      * 하루 확정과 검사가 보는 영업시간. 백화점·쇼핑몰·아울렛은 영업시간이 거의 비어 있어 이 업종의 흔한 시간으로 본다.
      */
     static String openingHoursOf(PlaceCandidate c) {
-        return openingHoursOf(c.name(), c.category(), c.openingHours());
+        return openingHoursOn(c, null);
+    }
+
+    static String openingHoursOn(PlaceCandidate c, LocalDate date) {
+        return openingHoursOn(c.name(), c.category(), c.openingHours(), c.visit(), date);
+    }
+
+    static String openingHoursOn(String name, String category, String stored, VisitFacts facts, LocalDate date) {
+        String hours = OpeningHoursText.onDate(openingHoursOf(name, category,
+                facts == null ? stored : facts.regularHours(stored)), date);
+        var window = facts == null ? null : facts.seasonalHoursOn(date);
+        if (window == null) return hours;
+        if (facts.confirmedClosedDays() && facts.closedDays().contains(date.getDayOfWeek())) {
+            return OpeningHoursText.withClosedDays(null, facts.closedDays());
+        }
+        if (OpeningHoursText.isClosedOnDay(hours, date.getDayOfWeek())) return hours;
+        String close = window.closes() == 24 * 60 ? "24:00" : ScheduleTimes.formatMinutes(window.closes());
+        return date.getDayOfWeek().name() + ": " + ScheduleTimes.formatMinutes(window.opens()) + " ~ " + close;
     }
 
     /** 짓기·검사·대안 미리보기·대화가 같은 영업시간을 봐야 한 곳만 영업 밖으로 판정하지 않는다. */
@@ -65,13 +84,38 @@ final class DayTiming {
             "scenic lookout", "mountain", "trail", "lake", "river", "island", "neighborhood", "harbor", "canal");
 
     /** 영업시간도 휴무 요일도 모르는 곳. 열려 있다고 보고 지었지만 확인한 것이 아니다. */
-    static boolean hoursUnknown(PlaceCandidate c, PlaceFactsReader.PlaceFact fact) {
+    static boolean hoursUnknown(PlaceCandidate c, PlaceFactsReader.PlaceFact fact, LocalDate date) {
         if (c == null) return false;
+        if (fact != null) c = c.withVisit(fact.visit());
+        if (c.visit() != null && c.visit().seasonalHoursOn(date) != null) return false;
+        if (estimatedCorrection(c, fact)) return true;
         if (fact != null && fact.closedDays() != null && !fact.closedDays().isEmpty()) return false;
-        String hours = openingHoursOf(c);
+        String hours = openingHoursOn(c, date);
         if (hours != null && !hours.isBlank()) return false;
-        String lower = c.category() == null ? "" : c.category().toLowerCase(java.util.Locale.ROOT);
-        return !isOpenBeach(c.name(), c.category()) && OPEN_SPACES.stream().noneMatch(lower::contains);
+        return !isOpenSpace(c.name(), c.category());
+    }
+
+    static boolean estimatedCorrection(PlaceCandidate c, PlaceFactsReader.PlaceFact fact) {
+        var facts = fact == null ? c.visit() : fact.visit();
+        return facts != null && facts.weeklyHoursStatus(c.openingHours()) == VisitFacts.Status.ESTIMATED;
+    }
+
+    /**
+     * 그날 지켜야 하는 마지막 입장(자정부터 분). 확인된 값만 쓰고, 그날 영업이 마지막 입장보다 늦게 시작하면
+     * 두 사실이 서로 맞지 않아(행사 시간을 정기 영업으로 읽은 경우 등) 쓰지 않는다.
+     */
+    static Integer lastEntryOn(PlaceCandidate c, String openingHours, DayOfWeek dow) {
+        Integer lastEntry = c == null || c.visit() == null ? null : c.visit().confirmedLastEntry();
+        if (lastEntry == null) return null;
+        List<int[]> ranges = OpeningHoursText.rangesFor(openingHours, dow);
+        if (ranges != null && !ranges.isEmpty() && ranges.stream().allMatch(r -> r[0] >= lastEntry)) return null;
+        return lastEntry;
+    }
+
+    /** 문을 여닫지 않고 입장료가 없는 야외 장소(해변·공원·거리 등). */
+    static boolean isOpenSpace(String name, String category) {
+        String lower = category == null ? "" : category.toLowerCase(java.util.Locale.ROOT);
+        return isOpenBeach(name, category) || OPEN_SPACES.stream().anyMatch(lower::contains);
     }
 
     /** 해수욕장의 공식 이용시간은 입수 개장 시간이라 해변에 드나드는 시간이 아니다. */
@@ -83,6 +127,7 @@ final class DayTiming {
 
     static StepData buildStep(DayState day, PlaceCandidate cand, int startMin, int endMin,
                               TransportLeg leg, List<AlternativeData> alternatives) {
+        CostEstimator.Estimate cost = CostEstimator.estimate(cand);
         return new StepData(
                 0, // stepOrder는 호출부에서 전체 재번호
                 day.dayNumber,
@@ -95,13 +140,14 @@ final class DayTiming {
                 leg != null ? leg.distanceKm() : null,
                 leg != null ? leg.cost() : null,
                 null, // notes(story)는 비동기 Haiku 단계에서 채움
-                estimateCost(cand),
-                leg != null ? leg.route() : null
+                cost.won(),
+                leg != null ? leg.route() : null,
+                cost.basis()
         );
     }
 
     /**
-     * 관광 스텝 체류시간(분). 권장 체류시간이 있으면 30~180(긴 등산은 LONG_HIKE_MAX_MINUTES, 테마파크는
+     * 관광 스텝 체류시간(분). 권장 체류시간이 있으면 30~180(긴 등산은 코스 소요시간, 테마파크는
      * THEME_PARK_MAX_MINUTES)으로 클램프하고,
      * 없으면 {@link PlaceCategoryConstants#heuristicVisitMinutes}를 쓴다. 일괄 90분이면 등산형 오름과 해변 산책이 구분되지 않는다.
      */
@@ -109,7 +155,7 @@ final class DayTiming {
         if (cand == null) return DEFAULT_VISIT_MINUTES;
         Integer recommended = cand.recommendedDurationMinutes();
         if (recommended != null && recommended > 0) {
-            int max = isLongHike(cand) ? LONG_HIKE_MAX_MINUTES
+            int max = isLongHike(cand) ? 24 * 60
                     : CandidateTraits.isThemePark(cand) ? THEME_PARK_MAX_MINUTES : 180;
             return Math.max(30, Math.min(max, recommended));
         }
@@ -119,6 +165,11 @@ final class DayTiming {
     /**
      * 장소의 적합 시간대. 요청 의도 > recommended_time_slots > 카테고리 휴리스틱(야외 관광지=주간, Bar=저녁) 순으로 판정한다.
      */
+    static boolean requiresDaylight(PlaceCandidate c) {
+        String category = Objects.toString(c.category(), "").toLowerCase(java.util.Locale.ROOT);
+        return category.endsWith("beach") || category.endsWith("hiking trail") || category.endsWith("waterfall");
+    }
+
     static TimePreference timePreference(PlaceCandidate c) {
         if (c == null) return TimePreference.FLEXIBLE;
         // "야경" 요청의 전망대는 낮 명소가 아니라 요청 의도가 데이터·지형 판정보다 우선한다.
@@ -160,7 +211,7 @@ final class DayTiming {
 
     private static PlaceData toPlaceData(PlaceCandidate c) {
         // subRegion/description은 저장에 쓰이지 않고 story 생성(Haiku) 컨텍스트로만 전달된다.
-        return new PlaceData(c.name(), c.address(), c.category(), c.region(), c.country(),
+        return new PlaceData(c.name(), c.address(), CostEstimator.categoryForItinerary(c), c.region(), c.country(),
                 c.subRegion(), c.description(), c.placeId(), c.nameKo());
     }
 }

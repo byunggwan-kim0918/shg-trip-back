@@ -45,6 +45,7 @@ public final class ScheduleTuning {
     static final int ARRIVAL_HUB_MINUTES = 60;
     /** 도착 시각을 모를 때 가정하는 하루 시작. */
     static final int DEFAULT_DAY_START_MINUTES = 9 * 60;
+    static final int LOCAL_NOON = 12 * 60;
     /** 하루 쓸 수 있는 시간이 이보다 짧으면 관광을 요구하지 않는다(허브 이동 + 관광 1곳). */
     static final int MIN_SIGHTSEEING_WINDOW_MINUTES = 180;
 
@@ -65,8 +66,6 @@ public final class ScheduleTuning {
      * 못 들어가 빠진다. 하루를 거의 다 쓰는 산행(한라산 성판악 240)만 오전에 묶는다.
      */
     static final int MORNING_ONLY_HIKE_MIN_MINUTES = 240;
-    /** 긴 등산의 체류 상한. 일반 장소(180분)보다 길게 허용하되 하루를 통째로 먹지 않게 자른다. */
-    static final int LONG_HIKE_MAX_MINUTES = 300;
     /** 테마파크의 체류 상한. 일반 장소 상한(180분)으로 자르면 하루를 쓰는 테마파크에서 반나절 전에 나온다. 도쿄 디즈니씨 권장 체류다. */
     static final int THEME_PARK_MAX_MINUTES = 480;
 
@@ -245,9 +244,6 @@ public final class ScheduleTuning {
 
     /** 도시 간 이동 구간의 이동 수단. 이 구간은 하루 이동 예산·구간 상한에 넣지 않고 편집 뒤에도 그날 첫 스텝에 남는다. */
     public static final Set<String> INTERCITY_LEG_MODES = Set.of("TRAIN", "FLIGHT", "DRIVE");
-
-    /** 요금이 사람 수만큼 드는 도시 간 이동. 자동차는 한 대 비용이다. */
-    public static final Set<String> PER_PERSON_FARE_MODES = Set.of("TRAIN", "FLIGHT");
 
     /** 국내 도시 사이 KTX. 서울-부산(직선 325km) 약 2시간 40분·59,800원에 역을 오가는 시간을 더한 기준이다. */
     static final IntercityMode KR_TRAIN = new IntercityMode("TRAIN", 120, 40, 180, "KRW");

@@ -12,7 +12,7 @@ class TestCountries:
         codes = {c.code for c in countries.enabled()}
         assert {"KR", "JP"} <= codes
         kr = countries.load("KR")
-        assert kr.currency == "KRW" and kr.every("crawl") == timedelta(days=1) and kr.every("sites") is None
+        assert kr.currency == "KRW" and kr.every("crawl") == timedelta(hours=1) and kr.every("sites") is None
         assert all(p in search.PROVIDERS for c in countries.enabled() for p in c.search["providers"])
 
     def test_bad_settings_are_rejected(self, tmp_path):
@@ -89,6 +89,20 @@ class TestCycleDue:
         assert not cycle.due(_Conn(just_failed), "KR", "sources", timedelta(days=1), False)
         assert cycle.due(_Conn(interrupted), "KR", "crawl", timedelta(days=1), False)
 
+    def test_failure_backoff_counts_from_when_the_failed_run_ended(self):
+        long_failure = ("FAILED", self.NOW - timedelta(hours=3), self.NOW - timedelta(minutes=5), "배치 jar 종료 코드 1")
+        assert not cycle.due(_Conn(long_failure), "KR", "apply", timedelta(days=1), False)
+
+    def test_three_interrupted_runs_in_a_row_count_as_failures(self):
+        class Rows(_Conn):
+            def fetchall(self):
+                return [("FAILED", cycle.INTERRUPTED)] * 3
+        assert cycle.failure_streak(Rows(None), "KR", "crawl") == 3
+        class Two(_Conn):
+            def fetchall(self):
+                return [("FAILED", cycle.INTERRUPTED)] * 2 + [("SUCCESS", None)]
+        assert cycle.failure_streak(Two(None), "KR", "crawl") == 0
+
     def test_daily_schedule_runs_daily_even_if_the_task_took_hours(self):
         yesterday = ("SUCCESS", self.NOW - timedelta(hours=23, minutes=55), self.NOW - timedelta(hours=22))
         assert cycle.due(_Conn(yesterday), "KR", "crawl", timedelta(days=1), False)
@@ -112,7 +126,7 @@ def test_java_stage_env_turns_off_other_stages(monkeypatch, tmp_path):
     class Done:
         returncode = 0
 
-    def fake_run(cmd, env, stdout, stderr):
+    def fake_run(cmd, env, stdout, stderr, timeout=None):
         seen.update(env)
         return Done()
 
@@ -123,3 +137,23 @@ def test_java_stage_env_turns_off_other_stages(monkeypatch, tmp_path):
     stats = cycle._java("sources")(None, config, "00000000-0000", print, str(tmp_path))
     assert seen["BATCH_WIKIDATA_ENABLED"] == "true" and seen["BATCH_WEB_FACTS_ENABLED"] == "false"
     assert stats["exit"] == 0
+
+
+def test_country_file_lock_admits_one_process(monkeypatch, tmp_path):
+    monkeypatch.setattr(cycle, "LOCK_DIR", str(tmp_path))
+    first = cycle._file_lock("ZZ")
+    assert first is not None and cycle._file_lock("ZZ") is None
+    first.close()
+    again = cycle._file_lock("ZZ")
+    assert again is not None
+    again.close()
+
+
+def test_sync_writes_to_the_db_only_when_the_country_sets_apply(monkeypatch):
+    from types import SimpleNamespace
+    from pipeline import sync
+    calls = []
+    monkeypatch.setattr(sync, "run", lambda conn, config, log, dry_run: calls.append(dry_run) or {})
+    for build in ({}, {"sync_mode": "report"}, {"sync_mode": "apply"}):
+        cycle._sync(None, SimpleNamespace(raw={"build": dict(build, policy={})}), "run", print, None)
+    assert calls == [True, True, False]

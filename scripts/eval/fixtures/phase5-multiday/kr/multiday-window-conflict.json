@@ -1,0 +1,95 @@
+{
+  "id": "multiday-window-conflict",
+  "request": {
+    "mode": "AUTO",
+    "destination": "서울",
+    "themes": [
+      "culture",
+      "food"
+    ],
+    "categories": [
+      "attraction",
+      "restaurant"
+    ],
+    "pace": "relaxed",
+    "transportPref": "transit",
+    "startDate": "2027-05-13",
+    "endDate": "2027-05-14",
+    "partySize": 2,
+    "budget": 330000,
+    "description": "미술관 예약 시작 범위와 박물관 고정 예약이 겹치는 조건입니다.",
+    "reservations": [
+      {
+        "placeId": 307369,
+        "name": "국립현대미술관 서울",
+        "date": "2027-05-14",
+        "earliestStart": "14:00",
+        "latestStart": "14:20",
+        "durationMinutes": 120
+      },
+      {
+        "placeId": 1653209,
+        "name": "국립중앙박물관",
+        "date": "2027-05-14",
+        "earliestStart": "14:30",
+        "latestStart": null,
+        "durationMinutes": 80
+      }
+    ]
+  },
+  "expect": {},
+  "plan": {
+    "concept": "미술관 예약 시작 범위와 박물관 고정 예약이 겹치는 조건입니다.",
+    "wants": [],
+    "days": [
+      {
+        "day": 1,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "경복궁",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "국립현대미술관 서울",
+            "place_named": true
+          }
+        ]
+      },
+      {
+        "day": 2,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "명동성당",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "국립중앙박물관",
+            "place_named": true
+          }
+        ]
+      }
+    ]
+  },
+  "finished": true,
+  "edits": []
+}

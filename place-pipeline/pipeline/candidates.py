@@ -2,6 +2,7 @@
 공급처 원본 스냅샷 → 공통 후보(L1) → 적재 적합성 판정(L3).
 공통 후보 한 행은 공급처의 한 장소이고, 같은 장소 묶기는 identity.py가 한다.
 """
+import functools
 import re
 
 import duckdb
@@ -13,6 +14,7 @@ from .rules import load_name_rules, match_sql
 from .categories import load_overture_map, overture_label
 from .names import exact_key, korean_label, wikidata_korean_label
 
+NAME_KEY_CACHE = 1 << 20
 COMMON_COLUMNS = ("source, source_id, release, name, name_key, names, lat, lon, country, address, locality, "
                   "category_raw, category, refreshed_at, closed, flagged, flagged_review, brand, links, datasets, websites, "
                   "socials, phones, confidence, license")
@@ -23,7 +25,8 @@ def register_functions(con, mapping=None):
     if con.execute("SELECT count(*) FROM duckdb_functions() WHERE function_name = 'name_key'").fetchone()[0]:
         return
     mapping = mapping if mapping is not None else load_overture_map()
-    con.create_function("name_key", exact_key, [VARCHAR], VARCHAR)
+    # 같은 이름(체인 지점·흔한 이름)이 수백만 행에 되풀이돼 키를 한 번만 만든다.
+    con.create_function("name_key", functools.lru_cache(maxsize=NAME_KEY_CACHE)(exact_key), [VARCHAR], VARCHAR)
     con.create_function("korean_label", korean_label, [VARCHAR, VARCHAR], VARCHAR, null_handling="special")
     con.create_function("wikidata_korean_label", wikidata_korean_label, [VARCHAR, VARCHAR], VARCHAR,
                         null_handling="special")
@@ -52,7 +55,7 @@ def overture_sql(raw, release, columns=()):
            bbox.ymin AS lat, bbox.xmin AS lon,
            addresses[1].country AS country, addresses[1].freeform AS address, addresses[1].locality AS locality,
            coalesce(taxonomy."primary", basic_category) AS category_raw,
-           overture_label(taxonomy.hierarchy, taxonomy."primary") AS category,
+           (SELECT m.label FROM overture_label_map m WHERE m.taxonomy_key = {_taxonomy_key("taxonomy")}) AS category,
            CAST(list_max(list_transform(list_filter(sources, s -> list_contains({dated}, s.dataset)),
                                         s -> try_cast(s.update_time AS TIMESTAMP))) AS DATE) AS refreshed_at,
            coalesce(operating_status = 'permanently_closed', false) AS closed,
@@ -100,6 +103,19 @@ def fsq_sql(raw, release, columns=()):
     """
 
 
+def _taxonomy_key(taxonomy):
+    return f"""coalesce(array_to_string({taxonomy}.hierarchy, '>'), '') || '|' || coalesce({taxonomy}."primary", '')"""
+
+
+def overture_label_map(con, raw):
+    """원본에 나오는 분류 조합(계층·대표 분류)마다 라벨을 한 번만 정한 표. 행마다 매핑 함수를 부르면 수백만 번 부른다."""
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE overture_label_map AS
+        SELECT DISTINCT {_taxonomy_key("taxonomy")} AS taxonomy_key,
+               overture_label(taxonomy.hierarchy, taxonomy."primary") AS label
+        FROM (SELECT DISTINCT taxonomy FROM {raw})""")
+
+
 def exclusion_sql():
     """행마다 첫 제외 사유(없으면 NULL). 순서는 policy.EXCLUSION_ORDER와 같다."""
     non_travel = "|".join(re.escape(k) for k in policy.NON_TRAVEL_LABEL_KEYWORDS)
@@ -145,6 +161,7 @@ def build(con, overture_raw=None, overture_release=None, fsq_raw=None, fsq_relea
     """원본 테이블(또는 Parquet 경로)을 받아 공통 후보 테이블을 만든다. 공급처는 하나만 있어도 된다."""
     parts = []
     if overture_raw:
+        overture_label_map(con, overture_raw)
         parts.append(overture_sql(overture_raw, overture_release, _columns(con, overture_raw)))
     if fsq_raw:
         parts.append(fsq_sql(fsq_raw, fsq_release, _columns(con, fsq_raw)))

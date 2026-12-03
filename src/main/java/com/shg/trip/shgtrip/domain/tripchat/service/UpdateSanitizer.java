@@ -43,6 +43,22 @@ public final class UpdateSanitizer {
 
     private UpdateSanitizer() {}
 
+    private static boolean budgetPolicySupported(String value, String raw) {
+        if (raw == null) return false;
+        String evidence = TextNormalizer.key(raw);
+        boolean flexible = evidence.matches(".*(가능하면|가급적|되도록|될수있으면|넘어도가|초과해도가).*");
+        if ("cap".equals(value)) {
+            return !flexible && evidence.matches(".*(상한|한도|최대|이하|이내|넘기지|넘기면안|초과하면안|초과금지).*");
+        }
+        return flexible || evidence.matches(".*(목표|희망|정도|안팎|대략|내외).*");
+    }
+
+    private static Integer reservationDuration(String value) {
+        if (value == null || !value.matches("[0-9]{1,3}")) return null;
+        int minutes = Integer.parseInt(value);
+        return minutes >= 1 && minutes <= 720 ? minutes : null;
+    }
+
     public static List<DraftEvent> toEvents(Interpretation interpretation, Slot currentSlot, String answer,
                                             LongSupplier seq) {
         List<DraftEvent> events = new ArrayList<>();
@@ -60,7 +76,16 @@ public final class UpdateSanitizer {
 
             // 미정·맡김은 항목 상태라 연산 종류와 상관없이 받는다.
             FieldStatus status = parseStatus(u.status());
+            if (field == DraftField.BUDGET_POLICY && (op != EventOp.SET || status != FieldStatus.KNOWN)) continue;
             if (status != FieldStatus.KNOWN) {
+                // 출발편 취소 등 필드 자체가 없어진 경우, 이전 시각·거점도 접힌 상태에서 지운다.
+                if (status == FieldStatus.NONE && raw != null && "user".equals(lower(u.source()))
+                        && (op == EventOp.CLEAR || op == EventOp.SET)
+                        && (field == DraftField.ARRIVAL_TIME || field == DraftField.DEPARTURE_TIME
+                        || field == DraftField.ARRIVAL_HUB || field == DraftField.DEPARTURE_HUB
+                        || field == DraftField.ARRIVAL_NOTE || field == DraftField.DEPARTURE_NOTE)) {
+                    events.add(DraftEvent.clearField(seq.getAsLong(), field));
+                }
                 events.add(DraftEvent.slotOutcome(seq.getAsLong(), field.slot(), status, raw));
                 continue;
             }
@@ -79,10 +104,13 @@ public final class UpdateSanitizer {
             if (field.isList() && perField.merge(field, 1, Integer::sum) > MAX_ITEMS_PER_ANSWER) continue;
 
             FieldSource source = source(u.source(), raw, field);
+            if (field == DraftField.BUDGET_POLICY && (source != FieldSource.USER || !budgetPolicySupported(value, raw))) continue;
             String date = field == DraftField.BOOKED ? isoDate(u.date()) : null;
             String time = field == DraftField.BOOKED ? normalizeTime(u.time()) : null;
+            String latestTime = time == null ? null : normalizeTime(u.latestTime());
+            Integer duration = field == DraftField.BOOKED ? reservationDuration(u.durationMinutes()) : null;
             events.add(new DraftEvent(seq.getAsLong(), field.slot(), field, op, value, FieldStatus.KNOWN, source,
-                    source.fromUser() ? raw : null, date, time));
+                    source.fromUser() ? raw : null, date, time, latestTime, duration));
         }
 
         FieldStatus outcome = switch (lower(interpretation.slotOutcome())) {
@@ -151,13 +179,14 @@ public final class UpdateSanitizer {
             case TRANSPORT -> inSet(v, TRANSPORTS);
             case LODGING_STATE -> inSet(v, LODGING_STATES);
             case BUDGET_SCOPE -> inSet(v, BUDGET_SCOPES);
+            case BUDGET_POLICY -> inSet(v, Set.of("cap", "target"));
             case BUDGET -> {
                 String digits = v.replaceAll("[,\\s원]", "");
                 Long amount = TripRequestMapper.parseLong(digits);
                 yield amount != null && amount > 0 && amount <= TripRequestMapper.MAX_BUDGET ? String.valueOf(amount) : null;
             }
             case ARRIVAL_TIME, DEPARTURE_TIME -> normalizeTime(v);
-            case WALKING, ARRIVAL_NOTE, DEPARTURE_NOTE -> TextNormalizer.cap(v, 60);
+            case WALKING, ARRIVAL_HUB, DEPARTURE_HUB, ARRIVAL_NOTE, DEPARTURE_NOTE -> TextNormalizer.cap(v, 60);
             case MUST_VISIT, BOOKED -> TextNormalizer.cap(v, TripRequestMapper.MAX_DESTINATION);
             case FOOD_LIKES, FOOD_AVOID, AVOID_PLACES, AVOID_ACTIVITIES, NOTES -> TextNormalizer.cap(v, 60);
         };

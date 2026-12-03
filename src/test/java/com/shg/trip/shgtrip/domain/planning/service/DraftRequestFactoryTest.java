@@ -45,6 +45,16 @@ class DraftRequestFactoryTest {
     }
 
     @Test
+    void unmappedStayOrTransportAreaNeedsAChoice() {
+        var input = enriched("KR", "any", "Busan");
+        for (TripLayout layout : List.of(new TripLayout(List.of(), List.of(new TripLayout.Stay("미확인 권역", 1)), List.of()),
+                new TripLayout(List.of(), List.of(), List.of(new TripLayout.AreaTransport("미확인 권역", "walk"))))) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.prepare(withLayout("부산", layout), input))
+                    .hasMessageContaining("미확인 권역");
+        }
+    }
+
+    @Test
     @DisplayName("함께 고른 상위 여행지가 있으면 근교 여행지는 따로 도시로 두지 않는다")
     void nearbyRegionJoinsRequestedParent() {
         assertThat(cities("JP", "Osaka", "Kyoto")).containsExactly("Osaka");
@@ -182,8 +192,8 @@ class DraftRequestFactoryTest {
     }
 
     @Test
-    @DisplayName("고른 숙소가 여럿이면 첫 숙소만 고정하고 나머지는 방문 요구로 만들지 않는다")
-    void onlyFirstSelectedLodgingIsBooked() {
+    @DisplayName("날짜 구분 없이 서로 다른 숙소를 고르면 첫 숙소를 임의 확정하지 않는다")
+    void conflictingSelectedLodgingsNeedAChoice() {
         Place hotelA = lodging(1L, "광안 호텔", 35.153, 129.118);
         Place hotelB = lodging(2L, "해운대 호텔", 35.159, 129.160);
         when(placeRepository.findAllById(any())).thenReturn(List.of(hotelA, hotelB));
@@ -193,11 +203,20 @@ class DraftRequestFactoryTest {
                 base.endDate(), base.description(), List.of(1L, 2L), null, base.companion(), base.partySize(),
                 base.arrivalTime(), base.departureTime(), base.requiredExperiences(), null, base.restrictions());
 
-        DraftRequestFactory.Prepared prepared = factory.prepare(withHotels, enriched("KR", "car", "Busan"));
+        assertThatThrownBy(() -> factory.prepare(withHotels, enriched("KR", "car", "Busan")))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("해운대 호텔").hasMessageContaining("광안 호텔");
+    }
 
-        assertThat(prepared.request().bookedLodging().placeId()).isEqualTo(1L);
-        assertThat(prepared.request().userWants()).isEmpty();
-        assertThat(prepared.notices()).anyMatch(n -> n.contains("'해운대 호텔'") && n.contains("'광안 호텔'"));
+    @Test
+    void missingSelectedIdCannotDisappearAlongsideValidHotel() {
+        when(placeRepository.findAllById(any())).thenReturn(List.of(lodging(1L, "Central", 35.15, 129.12)));
+        var base = request("walk", List.of());
+        var partial = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(),
+                base.categories(), base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                base.description(), List.of(1L, 2L), null, base.companion(), base.partySize(),
+                base.arrivalTime(), base.departureTime(), base.requiredExperiences(), null, base.restrictions());
+        assertThatThrownBy(() -> factory.prepare(partial, enriched("KR", "walk", "Busan")))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("[2]");
     }
 
     @Test
@@ -285,15 +304,15 @@ class DraftRequestFactoryTest {
     }
 
     @Test
-    @DisplayName("목록에 없는 지역은 그대로 두기로 한 요구로 넣어 빠져도 저장을 막지 않고, 행정 단위를 붙인 도시는 찾는다")
-    void unknownVisitAreaIsHintOnly() {
+    @DisplayName("목록에 없는 지역도 동의한 누락으로 처리하지 않고, 행정 단위를 붙인 도시는 찾는다")
+    void unknownVisitAreaRequiresConsent() {
         DraftRequestFactory.Prepared prepared = factory.prepare(withLayout("부산",
                 new TripLayout(List.of("부산", "경주시", "기장 연화리"), List.of(), List.of())),
                 enriched("KR", "any", "Busan"));
 
         assertThat(prepared.request().mustDo()).contains("기장 연화리");
         assertThat(prepared.request().userWants()).filteredOn(w -> w.text().equals("기장 연화리")).singleElement()
-                .extracting(DraftItineraryPlanner.UserWant::accepted).isEqualTo(true);
+                .extracting(DraftItineraryPlanner.UserWant::accepted).isEqualTo(false);
         assertThat(prepared.request().layout().visitAreas()).extracting(Destination::nameKo)
                 .containsExactly("부산", "경주");
         assertThat(prepared.notices()).anyMatch(n -> n.contains("'기장 연화리'"));
@@ -342,16 +361,15 @@ class DraftRequestFactoryTest {
     }
 
     @Test
-    @DisplayName("지역별 이동은 같은 도시를 다른 이름으로 다시 말해도 나중 값을 쓰고, 찾지 못한 지역은 알린다")
-    void areaTransportLaterWinsAndUnknownIsNoticed() {
+    @DisplayName("지역별 이동은 같은 도시를 다른 이름으로 다시 말해도 나중 값을 쓴다")
+    void areaTransportLaterWins() {
         DraftRequestFactory.Prepared prepared = factory.prepare(withLayout("부산",
                 new TripLayout(List.of(), List.of(), List.of(new TripLayout.AreaTransport("부산", "any"),
-                        new TripLayout.AreaTransport("부산시", "car"), new TripLayout.AreaTransport("기장 연화리", "car")))),
+                        new TripLayout.AreaTransport("부산시", "car")))),
                 enriched("KR", "any", "Busan"));
 
         assertThat(prepared.request().layout().modes()).extractingFromEntries(e -> e.getKey().nameKo() + ":" + e.getValue())
                 .containsExactly("부산:car");
-        assertThat(prepared.notices()).anyMatch(n -> n.contains("'기장 연화리'") && n.contains("이동 방법"));
     }
 
     @Test

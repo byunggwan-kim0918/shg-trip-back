@@ -1,0 +1,131 @@
+{
+  "id": "multiday-parents-seoul-bookings",
+  "request": {
+    "mode": "AUTO",
+    "destination": "서울",
+    "themes": [
+      "culture",
+      "food"
+    ],
+    "categories": [
+      "attraction",
+      "restaurant"
+    ],
+    "pace": "relaxed",
+    "transportPref": "transit",
+    "startDate": "2027-05-13",
+    "endDate": "2027-05-15",
+    "partySize": 3,
+    "companion": "parents",
+    "budget": 650000,
+    "description": "부모님과 두 권역을 천천히 여행합니다. 첫날 숙소 체크인, 둘째 날 박물관 방문을 고정합니다.",
+    "reservations": [
+      {
+        "placeId": 1763703,
+        "name": "케이하우스 광화문",
+        "date": "2027-05-13",
+        "earliestStart": "15:30",
+        "latestStart": null,
+        "durationMinutes": 30
+      },
+      {
+        "placeId": 1653209,
+        "name": "국립중앙박물관",
+        "date": "2027-05-14",
+        "earliestStart": "14:20",
+        "latestStart": null,
+        "durationMinutes": 100
+      }
+    ]
+  },
+  "expect": {},
+  "plan": {
+    "concept": "부모님과 두 권역을 천천히 여행합니다. 첫날 숙소 체크인, 둘째 날 박물관 방문을 고정합니다.",
+    "wants": [],
+    "days": [
+      {
+        "day": 1,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "경복궁",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "국립현대미술관 서울",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 2,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "전쟁기념관",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "국립중앙박물관",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 3,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "남산 한옥마을",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "명동성당",
+            "place_named": true
+          }
+        ]
+      }
+    ]
+  },
+  "finished": true,
+  "edits": []
+}

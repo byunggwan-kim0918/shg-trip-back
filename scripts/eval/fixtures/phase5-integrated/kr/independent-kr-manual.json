@@ -1,0 +1,104 @@
+{
+  "id": "independent-kr-manual",
+  "request": {
+    "mode": "AUTO",
+    "destination": "강릉",
+    "themes": [
+      "culture",
+      "nature"
+    ],
+    "categories": [
+      "attraction",
+      "restaurant"
+    ],
+    "pace": "relaxed",
+    "transportPref": "transit",
+    "budget": 350000,
+    "startDate": "2027-03-04",
+    "endDate": "2027-03-05",
+    "companion": "parents",
+    "partySize": 2,
+    "arrivalTime": "09:20",
+    "departureTime": "11:40",
+    "description": "두 사람이 강릉역으로 도착하고 이튿날 강릉역에서 출발합니다. 경포호와 오죽헌은 꼭 방문하고, 대중교통과 짧은 도보로 이동해 주세요."
+  },
+  "expect": {
+    "wanted": [
+      "경포호",
+      "오죽헌"
+    ]
+  },
+  "plan": {
+    "concept": "두 사람이 강릉역으로 도착하고 이튿날 강릉역에서 출발합니다. 경포호와 오죽헌은 꼭 방문하고, 대중교통과 짧은 도보로 이동해 주세요.",
+    "wants": [
+      {
+        "id": "w1",
+        "kind": "place",
+        "text": "경포호",
+        "place": "경포호"
+      },
+      {
+        "id": "w2",
+        "kind": "place",
+        "text": "오죽헌",
+        "place": "오죽헌"
+      }
+    ],
+    "days": [
+      {
+        "day": 1,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "오죽헌",
+            "place_named": true,
+            "want": "w2"
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "한식",
+            "place_named": false,
+            "want": null
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "경포호",
+            "place_named": true,
+            "want": "w1"
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "한식",
+            "place_named": false,
+            "want": null
+          }
+        ],
+        "spares": []
+      },
+      {
+        "day": 2,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "월화거리",
+            "place_named": true,
+            "want": null
+          }
+        ],
+        "spares": []
+      }
+    ]
+  },
+  "usage": {
+    "ms": 0,
+    "out": 0,
+    "in": 0
+  },
+  "finished": true,
+  "edits": []
+}

@@ -90,9 +90,36 @@ class VectorSearchQueryServiceTest {
         near.search(PlaceCategoryConstants.SearchRole.ACCOMMODATION, haneda, 8.0, 5, 1);
         near.searchAround(PlaceCategoryConstants.SearchRole.ACCOMMODATION, haneda, 8.0, 5, 1);
 
-        verify(placeVectorSearchService, org.mockito.Mockito.times(2)).search(requestCaptor.capture());
+        List<String> excursion = List.of("시부야", "방문 권역");
+        near.search(PlaceCategoryConstants.SearchRole.ACCOMMODATION, haneda, 8.0, 5, 1, excursion);
+        near.search(PlaceCategoryConstants.SearchRole.ACCOMMODATION, haneda, 8.0, 5, 2, excursion);
+
+        verify(placeVectorSearchService, org.mockito.Mockito.times(3)).search(requestCaptor.capture());
         assertThat(requestCaptor.getAllValues()).extracting(VectorSearchRequest::regions)
-                .containsExactly(List.of("시부야"), null);
+                .containsExactly(List.of("시부야"), null, excursion);
+    }
+
+    @Test
+    void reusesNearbyQueryWhenCallerChangesOnlyCandidateIndex() {
+        var input = inputWith(List.of("food"), List.of("attraction"));
+        given(embeddingService.embedBatch(anyList())).willReturn(List.of(MOCK_VECTOR));
+        var sight = new VectorSearchResult(101L, "시부야 전망대", "도쿄",
+                "Landmarks and Outdoors > Tourist Attraction", List.of(), "시부야", "JP",
+                BigDecimal.valueOf(35.66), BigDecimal.valueOf(139.70), "공개 전망대",
+                BigDecimal.valueOf(4), null, 10, 0.98);
+        given(placeVectorSearchService.search(any(VectorSearchRequest.class))).willReturn(List.of(sight));
+        var search = service.nearSearch(input);
+        var role = PlaceCategoryConstants.SearchRole.ATTRACTION;
+        var center = new double[]{35.66, 139.70};
+
+        var first = search.search(role, center, 5, 3, 10);
+        var next = search.search(role, center, 5, 3, 30);
+
+        assertThat(first).singleElement().satisfies(candidate -> {
+            assertThat(candidate.index()).isEqualTo(10);
+            assertThat(next).containsExactly(candidate.reindexed(30));
+        });
+        verify(placeVectorSearchService).search(any(VectorSearchRequest.class));
     }
 
     @Nested

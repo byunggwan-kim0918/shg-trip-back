@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.format.TextStyle;
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +22,21 @@ import java.util.regex.Pattern;
  * 값(26:00 = 1560)으로 표현한다.
  */
 final class OpeningHoursText {
+
+    private static final Pattern MONTHLY_CLOSURE =
+            Pattern.compile("\\(매월 ([1-5](?:·[1-5])*)주 휴무\\)");
+
+    /** 같은 요일이라도 월중 몇 번째인지에 따라 달라지는 휴무를 실제 방문 날짜로 해석한다. */
+    static String onDate(String hours, LocalDate date) {
+        if (hours == null || date == null || !hours.contains("매월")) return hours;
+        String segment = segmentFor(hours, date.getDayOfWeek());
+        if (segment == null) return null;
+        Matcher closure = MONTHLY_CLOSURE.matcher(segment);
+        if (!closure.find()) return hours;
+        int occurrence = (date.getDayOfMonth() - 1) / 7 + 1;
+        boolean closed = closure.group(1).contains(Integer.toString(occurrence));
+        return KO_DAYS.get(date.getDayOfWeek().getValue() - 1) + ": " + (closed ? "휴무" : closure.replaceFirst(""));
+    }
 
     private OpeningHoursText() {}
 
@@ -91,13 +107,14 @@ final class OpeningHoursText {
         if (segment == null) return null;
 
         String lower = segment.toLowerCase(Locale.ROOT);
+        if (segment.contains("매월") && segment.contains("휴무")) return null;
         if (segment.contains("휴무") || lower.contains("closed")) return List.of();
         if (segment.contains("24시간") || lower.contains("24 hours")) {
             return List.of(new int[]{0, DAY_MINUTES});
         }
 
         List<int[]> ranges = new ArrayList<>();
-        for (String part : segment.split(",")) {
+        for (String part : segment.split("[,/]")) {
             int[] range = parseRange(part);
             if (range != null) ranges.add(range);
         }

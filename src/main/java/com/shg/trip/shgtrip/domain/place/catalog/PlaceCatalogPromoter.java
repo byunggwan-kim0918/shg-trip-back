@@ -164,14 +164,15 @@ public class PlaceCatalogPromoter {
                 .addValue("sitelinks", c.wikidataSitelinks()).addValue("role", c.placeRole())
                 .addValue("cuisine", c.cuisine()).addValue("description", c.description())
                 .addValue("tags", c.tags() == null || c.tags().isEmpty() ? null : String.join("\u001f", c.tags()))
-                .addValue("embedding", c.embedding());
+                .addValue("embedding", c.embedding())
+                .addValue("wikidataChecked", c.wikidataChecked());
         Long id = named.queryForObject("""
                 INSERT INTO places (name, name_ko, address, latitude, longitude, category, region, country, source,
                                     fsq_place_id, wikidata_id, wikidata_sitelinks, place_role, cuisine, description, tags,
-                                    embedding, active)
+                                    embedding, wikidata_matched_at, active)
                 VALUES (:name, :nameKo, :address, :lat, :lon, :category, :region, :country, :source, :fsq, :qid,
                         :sitelinks, :role, :cuisine, :description, string_to_array(:tags, chr(31)),
-                        CAST(:embedding AS halfvec(768)), true)
+                        CAST(:embedding AS halfvec(768)), CASE WHEN :wikidataChecked THEN now() END, true)
                 RETURNING id
                 """, p, Long.class);
         log.info("카탈로그 장소 적재: {} ({}) → id {}", c.name(), c.region(), id);

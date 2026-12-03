@@ -38,10 +38,12 @@ public class TripChatInterpreter {
 
     /** 판단 메모와 바람별 updates를 함께 쓰는 긴 첫 답도 잘리지 않을 만큼. 평소 출력은 수백 토큰이다. */
     private static final long MAX_TOKENS = 2000;
+    private static final long DETAILED_MAX_TOKENS = 4600;
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
+    private static final Duration DETAILED_TIMEOUT = Duration.ofSeconds(30);
     private static final int MAX_ATTEMPTS = 2;
     private static final long RETRY_BACKOFF_MS = 500;
-    static final Duration LONGEST_CALL = TIMEOUT.multipliedBy(MAX_ATTEMPTS).plusMillis(RETRY_BACKOFF_MS);
+    static final Duration LONGEST_CALL = DETAILED_TIMEOUT.multipliedBy(MAX_ATTEMPTS).plusMillis(RETRY_BACKOFF_MS);
 
     private static final JsonOutputFormat FORMAT = JsonOutputFormat.builder().schema(schema()).build();
 
@@ -80,10 +82,12 @@ public class TripChatInterpreter {
     }
 
     public Result interpret(String context, String answer) {
+        // 긴 첫 답에는 여럿의 날짜·장소·이동·예약 조건이 한꺼번에 들어온다.
+        boolean detailed = answer.codePointCount(0, answer.length()) >= 140;
         MessageCreateParams params = MessageCreateParams.builder()
                 .model(properties.haiku())
                 .thinking(ModelRequestPolicy.HAIKU_THINKING)
-                .maxTokens(MAX_TOKENS)
+                .maxTokens(detailed ? DETAILED_MAX_TOKENS : MAX_TOKENS)
                 .systemOfTextBlockParams(List.of(TextBlockParam.builder()
                         .text(systemPrompt)
                         .cacheControl(CacheControlEphemeral.builder().build())
@@ -91,7 +95,7 @@ public class TripChatInterpreter {
                 .outputConfig(OutputConfig.builder().format(FORMAT).build())
                 .addUserMessage(context + "\n<answer>" + jsonString(TextNormalizer.untag(answer)) + "</answer>")
                 .build();
-        RequestOptions options = RequestOptions.builder().timeout(TIMEOUT).build();
+        RequestOptions options = RequestOptions.builder().timeout(detailed ? DETAILED_TIMEOUT : TIMEOUT).build();
 
         RuntimeException last = null;
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -142,15 +146,20 @@ public class TripChatInterpreter {
      * 구조화 출력이 지원하지 않는 길이·개수 키워드는 쓰지 않고 서버가 다시 검사한다.
      */
     static JsonOutputFormat.Schema schema() {
-        Map<String, Object> update = object(Map.of(
-                "field", enumOf(Arrays.stream(DraftField.values()).map(Enum::name).toList()),
-                "op", enumOf(List.of("set", "add", "remove", "clear")),
-                "value", type("string"),
-                "status", enumOf(List.of("known", "undecided", "any", "delegated", "none")),
-                "source", enumOf(List.of("user", "tentative", "inferred")),
-                "raw", type("string"),
-                "date", type("string"),
-                "time", type("string")));
+        var ordinary = new LinkedHashMap<String, Object>();
+        ordinary.put("field", enumOf(Arrays.stream(DraftField.values()).filter(f -> f != DraftField.BOOKED)
+                .map(Enum::name).toList()));
+        ordinary.put("op", enumOf(List.of("set", "add", "remove", "clear")));
+        ordinary.put("value", type("string"));
+        ordinary.put("status", enumOf(List.of("known", "undecided", "any", "delegated", "none")));
+        ordinary.put("source", enumOf(List.of("user", "tentative", "inferred")));
+        ordinary.put("raw", type("string"));
+        var appointment = new LinkedHashMap<>(ordinary);
+        appointment.put("field", enumOf(List.of(DraftField.BOOKED.name())));
+        for (String field : List.of("date", "time", "latestTime", "durationMinutes")) {
+            appointment.put(field, type("string"));
+        }
+        var update = Map.<String, Object>of("anyOf", List.of(orderedObject(ordinary), orderedObject(appointment)));
         Map<String, Object> followUp = object(Map.of(
                 "needed", type("boolean"),
                 "reason", enumOf(List.of("none", "tentative", "vague", "booking_time_missing", "conflict")),

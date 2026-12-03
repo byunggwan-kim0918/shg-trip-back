@@ -68,6 +68,10 @@ public class ItineraryStep extends BaseTimeEntity {
     @Column(precision = 10, scale = 2)
     private BigDecimal estimatedCost;
 
+    /** {@code CostBasis} 이름. 근거를 기록하기 전 일정은 null이다. */
+    @Column(name = "cost_basis", length = 12)
+    private String costBasis;
+
     @OneToMany(mappedBy = "step", cascade = CascadeType.ALL, orphanRemoval = true)
     @OrderBy("optionOrder ASC")
     @org.hibernate.annotations.BatchSize(size = 30)
@@ -87,10 +91,12 @@ public class ItineraryStep extends BaseTimeEntity {
         Place previousPlace = this.place;
         String previousNotes = this.notes;
         BigDecimal previousCost = this.estimatedCost;
+        String previousBasis = this.costBasis;
 
         this.place = selected.getPlace();
         this.notes = selected.getNotes();
         this.estimatedCost = selected.getEstimatedCost();
+        this.costBasis = selected.getCostBasis();
 
         // remove를 먼저 해 Hibernate DELETE를 예약한다.
         this.alternatives.remove(selected);
@@ -103,11 +109,25 @@ public class ItineraryStep extends BaseTimeEntity {
                     .place(previousPlace)
                     .notes(previousNotes)
                     .estimatedCost(previousCost)
+                    .costBasis(previousBasis)
                     .optionOrder(newOrder)
                     .generatedAt(java.time.OffsetDateTime.now())
                     .build();
             addAlternative(swapped);
         }
+    }
+
+    /** 같은 숙소에 묵는 다른 밤을 고른 숙소로 맞춘다. 그 밤 대안에 같은 숙소가 있으면 그 대안을 고른 것과 같다. */
+    public void stayAt(Place lodging, String newNotes, BigDecimal cost, String basis) {
+        AlternativeOption option = alternatives.stream()
+                .filter(a -> a.getPlace() != null && a.getPlace().getId().equals(lodging.getId()))
+                .findFirst().orElse(null);
+        if (option == null) {
+            option = AlternativeOption.builder().place(lodging).notes(newNotes).estimatedCost(cost).costBasis(basis)
+                    .optionOrder(alternatives.size() + 1).generatedAt(java.time.OffsetDateTime.now()).build();
+            addAlternative(option);
+        }
+        selectAlternative(option);
     }
 
     /** 시간(startTime/endTime)은 건드리지 않는다. */
@@ -123,6 +143,18 @@ public class ItineraryStep extends BaseTimeEntity {
         this.stepOrder = order;
         this.startTime = startTime;
         this.endTime = endTime;
+    }
+
+    /** 편집 뒤 그날을 다시 잰 시각. 순서는 그대로다. */
+    public void retime(String startTime, String endTime) {
+        this.startTime = startTime;
+        this.endTime = endTime;
+    }
+
+    /** 다른 날로 옮긴 스텝. 그날 다시 재기 전까지 시각은 옮기기 전 값이다. */
+    public void moveTo(int dayNumber, int order) {
+        this.dayNumber = dayNumber;
+        this.stepOrder = order;
     }
 
     public void updateTransportationDistance(BigDecimal distance) {

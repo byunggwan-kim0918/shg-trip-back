@@ -41,7 +41,7 @@ import java.util.stream.Stream;
 
 /**
  * LLM 없이 실제 생성 흐름(입장 예약 → 장소 연결·시각 확정 → 저장 → SSE → 횟수 확정 → 화면)을 돌리는 로컬 검증용 프로필.
- * 입력 보강은 요청만으로 만들고, 초안·편집은 {@code llm.replay.drafts} 폴더의 기록(DraftEvalRunner 형식)을 프롬프트로 찾아 돌려준다.
+ * 입력 보강 기록이 있으면 같은 요청에 재생하고,, 초안·편집은 {@code llm.replay.drafts} 폴더의 기록(DraftEvalRunner 형식)을 프롬프트로 찾아 돌려준다.
  * 이야기는 만들지 않고 실패로 둔다. 기록에 없는 프롬프트는 실패로 끝나 실제 LLM을 부르지 않는다.
  */
 @Slf4j
@@ -66,12 +66,18 @@ final class LlmReplay {
 
         private final Map<String, JsonNode> byPrompt = new HashMap<>();
 
+        private final Map<ItineraryGenerateRequest, VectorEnrichedInput> enrichedInputs = new HashMap<>();
+
         RecordedDrafts(@Value("${llm.replay.drafts}") String folder, ObjectMapper objectMapper) throws IOException {
             try (Stream<Path> files = Files.list(Path.of(folder))) {
                 for (Path file : files.filter(f -> f.toString().endsWith(".json")).toList()) {
                     JsonNode record = objectMapper.readTree(file.toFile());
                     if (record.hasNonNull("prompt") && record.hasNonNull("plan")) {
                         byPrompt.put(record.get("prompt").asText(), record);
+                        if (record.hasNonNull("request") && record.hasNonNull("enriched")) {
+                            enrichedInputs.put(objectMapper.treeToValue(record.get("request"), ItineraryGenerateRequest.class),
+                                    objectMapper.treeToValue(record.get("enriched"), VectorEnrichedInput.class));
+                        }
                     }
                 }
             } catch (IOException e) {
@@ -97,15 +103,19 @@ final class LlmReplay {
 
         private final Destinations destinations;
 
+        private final RecordedDrafts recorded;
+
         ReplayEnrich(AnthropicClient anthropicClient, AnthropicProperties anthropicProperties,
-                     ObjectMapper objectMapper, Destinations destinations) {
+                     ObjectMapper objectMapper, Destinations destinations, RecordedDrafts recorded) {
             super(anthropicClient, anthropicProperties, objectMapper, destinations);
             this.destinations = destinations;
+            this.recorded = recorded;
         }
 
         @Override
         public EnrichmentResult enrichInput(ItineraryGenerateRequest input) {
-            VectorEnrichedInput enriched = UnenrichedInput.of(input, destinations);
+            VectorEnrichedInput enriched = recorded.enrichedInputs.get(input);
+            if (enriched == null) enriched = UnenrichedInput.of(input, destinations);
             return EnrichmentResult.success(enriched);
         }
     }

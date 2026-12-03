@@ -66,10 +66,12 @@ public final class DraftFolder {
                     if (existing.source().fromUser() && !e.source().fromUser()) return;
                     items.set(i, new Item(e.value(), e.source(), e.raw(),
                             e.date() != null ? e.date() : existing.date(),
-                            e.time() != null ? e.time() : existing.time(), e.seq()));
+                            e.time() != null ? e.time() : existing.time(), e.seq(),
+                            e.time() != null ? e.latestTime() : existing.latestTime(),
+                            e.durationMinutes() != null ? e.durationMinutes() : existing.durationMinutes()));
                     return;
                 }
-                items.add(new Item(e.value(), e.source(), e.raw(), e.date(), e.time(), e.seq()));
+                items.add(new Item(e.value(), e.source(), e.raw(), e.date(), e.time(), e.seq(), e.latestTime(), e.durationMinutes()));
             }
             case REMOVE -> items.removeIf(i -> TextNormalizer.key(i.text()).equals(key));
             case CLEAR -> items.clear();

@@ -367,15 +367,25 @@ class RouteEngineTest {
         RouteEngine e = engine(true, slow);
         var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         var a = pool.submit(() -> e.route(query(TravelMode.TRANSIT)));
-        entered.await();
-        var b = pool.submit(() -> e.route(query(TravelMode.TRANSIT)));
-        Thread.sleep(100);
-        release.countDown();
+        try {
+            assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var shortEdit = pool.submit(() -> e.route(query(TravelMode.TRANSIT),
+                    CallAllowance.unlimited().until(Instant.now().plusMillis(80))));
+            RouteResult expired = shortEdit.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(expired.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+            assertThat(expired.attempts().getFirst().reason()).contains("shared query");
+            assertThat(a.isDone()).isFalse();
 
-        assertThat(a.get().status()).isEqualTo(RouteStatus.FOUND);
-        assertThat(b.get().status()).isEqualTo(RouteStatus.FOUND);
-        assertThat(slow.calls.get()).isEqualTo(1);
-        pool.shutdown();
+            var b = pool.submit(() -> e.route(query(TravelMode.TRANSIT)));
+            Thread.sleep(100);
+            release.countDown();
+            assertThat(a.get().status()).isEqualTo(RouteStatus.FOUND);
+            assertThat(b.get().status()).isEqualTo(RouteStatus.FOUND);
+            assertThat(slow.calls.get()).isEqualTo(1);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
     }
 
     private static RouteEngine engineWith(List<ScheduleVerifier> verifiers, RouteCache cache, ProviderCallBudget budget,

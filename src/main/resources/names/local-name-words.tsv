@@ -8,6 +8,7 @@ generic	beach	해변	비치,하마	浜,ビーチ,海岸	Beach,Bay,Coast,Waterfro
 generic	falls	폭포	타키,다키	滝	Waterfall,River	falls,waterfall,taki
 generic	park	공원,정원	엔,코엔	公園,園,庭	Park,Garden,Plaza,Nature,Field	park,garden,gardens,koen,en
 generic	museum	박물관,미술관,자료관,기념관	칸,관	館,博物,美術,資料,記念	Museum,Gallery,Art,Historic,Exhibit	museum,gallery,hall,kan
+generic	ropeway	로프웨이,케이블카		ロープウェイ,索道,纜車,缆车	Aerial Tram,Cable Car,Gondola	ropeway,cableway,gondola,teleferico,téléphérique
 generic	aquarium	수족관		水族館	Aquarium	aquarium
 generic	market	시장	이치바	市場,市,マーケット,マルシェ	Market,Retail,Food,Shopping	market,ichiba
 generic	street	거리,상점가,골목	도리,가이,스지,코지,고지,요코초	通,街,商店,筋,小路,横丁	Street,Shopping,Plaza,Neighborhood,Retail,Arcade	street,dori,arcade,road

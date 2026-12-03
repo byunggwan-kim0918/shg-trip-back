@@ -1,0 +1,111 @@
+{
+  "id": "independent-jp-manual",
+  "request": {
+    "mode": "AUTO",
+    "destination": "후쿠오카",
+    "themes": [
+      "culture",
+      "nature"
+    ],
+    "categories": [
+      "attraction",
+      "restaurant"
+    ],
+    "pace": "relaxed",
+    "transportPref": "transit",
+    "budget": 580000,
+    "startDate": "2027-05-12",
+    "endDate": "2027-05-13",
+    "companion": "family",
+    "partySize": 3,
+    "arrivalTime": "09:30",
+    "departureTime": "15:40",
+    "description": "가족 3명이 후쿠오카 공항으로 들어와 다음 날 같은 공항에서 출국합니다. 대중교통만 이용하고 오호리 공원과 구시다 신사에 꼭 가 주세요. 점심은 앉아서 충분히 먹고 싶어요."
+  },
+  "expect": {
+    "wanted": [
+      "오호리 공원",
+      "구시다 신사"
+    ]
+  },
+  "plan": {
+    "concept": "가족 3명이 후쿠오카 공항으로 들어와 다음 날 같은 공항에서 출국합니다. 대중교통만 이용하고 오호리 공원과 구시다 신사에 꼭 가 주세요. 점심은 앉아서 충분히 먹고 싶어요.",
+    "wants": [
+      {
+        "id": "w1",
+        "kind": "place",
+        "text": "오호리 공원",
+        "place": "오호리 공원"
+      },
+      {
+        "id": "w2",
+        "kind": "place",
+        "text": "구시다 신사",
+        "place": "구시다 신사"
+      }
+    ],
+    "days": [
+      {
+        "day": 1,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "오호리 공원",
+            "place_named": true,
+            "want": "w1"
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "일식",
+            "place_named": false,
+            "want": null
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "구시다 신사",
+            "place_named": true,
+            "want": "w2"
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "일식",
+            "place_named": false,
+            "want": null
+          }
+        ],
+        "spares": []
+      },
+      {
+        "day": 2,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "하카타 마치야 후루사토관",
+            "place_named": true,
+            "want": null
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "일식",
+            "place_named": false,
+            "want": null
+          }
+        ],
+        "spares": []
+      }
+    ]
+  },
+  "usage": {
+    "ms": 0,
+    "out": 0,
+    "in": 0
+  },
+  "finished": true,
+  "edits": []
+}

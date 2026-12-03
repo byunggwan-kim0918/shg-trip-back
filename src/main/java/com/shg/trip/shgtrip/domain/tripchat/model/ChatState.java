@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.tripchat.model;
 
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Getter;
@@ -20,7 +21,7 @@ import java.util.Set;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class ChatState {
 
-    public static final int SCHEMA_VERSION = 2;
+    public static final int SCHEMA_VERSION = 3;
 
     private int schemaVersion = SCHEMA_VERSION;
     private long seq;
@@ -29,6 +30,7 @@ public class ChatState {
     private OpenQuestion openQuestion;
     private PendingTurn pending;
     private Set<String> askedKeys = new LinkedHashSet<>();
+    private Set<String> acceptedFeasibilityKeys = new LinkedHashSet<>();
     private int haikuCalls;
     /** "LODGING|이름" 같은 키로 이름에 맞춘 DB 장소. 여행지·정해둔 것이 바뀔 때 다시 맞춘다. */
     private Map<String, PlaceMatch> matches = new LinkedHashMap<>();
@@ -38,11 +40,16 @@ public class ChatState {
     /** 수정을 취소하면 돌아갈 질문 */
     private OpenQuestion resume;
     private Long confirmedVersion;
+    private SavedTripRevision savedTrip;
 
     /** 읽은 이전 버전 상태를 지금 버전으로 옮긴다. 옮길 수 없는 버전이면 false다. */
     public boolean migrate() {
         if (schemaVersion == 1) {
             events = prioritiesAsList(events);
+            schemaVersion = 2;
+        }
+        if (schemaVersion == 2) {
+            // 이전 상태에는 누락에 대한 명시적 동의를 기록하지 않았다.
             schemaVersion = SCHEMA_VERSION;
         }
         return schemaVersion == SCHEMA_VERSION;

@@ -117,7 +117,8 @@ public final class PlaceNames {
     /** 이름 끝의 같은 뜻 낱말. 장소 데이터와 여행자가 같은 곳을 다른 낱말로 부른다("행궁동 벽화골목"·"행궁동 벽화마을"). */
     private static final List<List<String>> SAME_SUFFIXES = List.of(
             List.of("벽화골목", "벽화마을", "벽화거리"),
-            List.of("전망타워", "전망대"));
+            List.of("전망타워", "전망대"),
+            List.of("허브원", "허브 가든", "허브정원"));
 
     /** 다음 순서로 바꾼 가지 수 상한. 일본어 표기 변형은 낱말 수에 따라 가지가 늘어 조회 수를 묶어 둔다. */
     private static final int MAX_SPELLING_VARIANTS = 12;

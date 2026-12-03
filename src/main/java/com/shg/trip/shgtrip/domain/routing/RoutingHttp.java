@@ -59,7 +59,7 @@ public class RoutingHttp {
     }
 
     /** 남은 기한으로 줄인 제한시간. 기한이 지났으면 부르지 않는다. */
-    static Duration clamp(Duration timeout) {
+    public static Duration clamp(Duration timeout) {
         java.time.Instant until = CALL_DEADLINE.get();
         if (until == null) return timeout;
         Duration left = Duration.between(java.time.Instant.now(), until);

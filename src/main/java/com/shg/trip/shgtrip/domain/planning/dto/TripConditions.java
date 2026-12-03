@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.dto;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 
@@ -43,7 +44,18 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
      * @param radiusKm 이 거리 안의 활동을 그 지역에 간 것으로 본다
      * @param rangeKm  이 거리 안의 숙소와 구간 출발지를 그 도시 것으로 본다. 도시 둘레 숙소를 넣으려고 radiusKm보다 넓다
      */
-    public record Area(String name, double lat, double lng, double radiusKm, double rangeKm) {
+    public record Area(String name, double lat, double lng, double radiusKm, double rangeKm, String region, String parent) {
+        public Area(String name, double lat, double lng, double radiusKm, double rangeKm) {
+            this(name, lat, lng, radiusKm, rangeKm, null, null);
+        }
+
+        /** 반경이 겹쳐도 같은 상위 권역의 다른 명시적 방문 도시에 속한 숙소는 선택한 숙박 도시 밖이다. */
+        public boolean coversNight(PlaceCandidate place, java.util.Collection<Area> tripAreas) {
+            if (!coversPlace(place)) return false;
+            if (region == null || place.region() == null || region.equals(place.region())) return true;
+            return tripAreas.stream().noneMatch(other -> place.region().equals(other.region())
+                    && java.util.Objects.equals(parent, other.parent()));
+        }
 
         /** 좌표를 모르면 아주 먼 곳으로 본다. */
         public double kmTo(double[] at) {
@@ -117,6 +129,13 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
         NO_SLOT
     }
 
+    public VisitFacts visitFacts(Long placeId, VisitFacts facts) {
+        if (placeId == null || facts == null || facts.seasonalHours().isEmpty()) return facts;
+        var experiences = wants.stream().filter(w -> w.placeIds().contains(placeId))
+                .map(Want::text).filter(java.util.Objects::nonNull).toList();
+        return facts.forExperiences(experiences);
+    }
+
     /**
      * @param text     요청에 쓴 말("성산일출봉 일출", "고등어회")
      * @param timing   sunrise·evening. 시각이 없는 요청이면 null
@@ -127,14 +146,22 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
      * @param accepted 넣지 못한다는 것을 대화에서 듣고도 그대로 진행하기로 했는지
      * @param localNames 채우는 장소의 현지어 표기. 장소 원래 이름과 정확히 같을 때만 채운 것으로 본다
      * @param foodAliases food와 같은 음식의 다른 표기. 식당 이름·메뉴에 이 중 하나가 있어도 채운 것으로 본다
+     * @param placeIds 연결기가 이 요구로 찾은 장소. 이름이 다르게 적힌 대표 행(긴린코 → Lake Kinrin)도 이 id로 채운다
      */
     public record Want(String text, String timing, List<String> satisfy, String food, Reach reach,
-                       boolean required, boolean accepted, List<String> localNames, List<String> foodAliases) {
+                       boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
+                       Set<Long> placeIds) {
 
         public Want {
             reach = reach == null ? Reach.PLACEABLE : reach;
             localNames = localNames == null ? List.of() : List.copyOf(localNames);
             foodAliases = foodAliases == null ? List.of() : List.copyOf(foodAliases);
+            placeIds = placeIds == null ? Set.of() : Set.copyOf(placeIds);
+        }
+
+        public Want(String text, String timing, List<String> satisfy, String food, Reach reach,
+                    boolean required, boolean accepted, List<String> localNames, List<String> foodAliases) {
+            this(text, timing, satisfy, food, reach, required, accepted, localNames, foodAliases, Set.of());
         }
 
         public Want(String text, String timing, List<String> satisfy, String food, Reach reach,

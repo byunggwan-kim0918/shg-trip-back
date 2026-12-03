@@ -24,6 +24,26 @@ _ROLES_BY_KIND = {"cafe": ("CAFE", "MEAL"), "restaurant": ("MEAL", "CAFE", "BAR"
                   "ice_cream": ("CAFE", "MEAL"), "bar": ("BAR", "MEAL"), "pub": ("BAR", "MEAL"), "hotel": ("LODGING",),
                   "convenience": ("SHOPPING",), "supermarket": ("SHOPPING", "MARKET"), "department_store": ("SHOPPING",)}
 
+# 여행 일정에 들어가는 체인 업종(OSM 주 태그). tourism은 값과 상관없이 넣는다. 원천 갱신(releases.atp)이 이 업종이 절반 넘는 거미만 받는다.
+TRAVEL_KINDS = {"amenity": {"restaurant", "cafe", "fast_food", "ice_cream", "bar", "pub", "food_court", "biergarten", "cinema",
+                            "theatre"},
+                "shop": {"bakery", "confectionery", "chocolate", "coffee", "tea", "department_store", "mall", "variety_store",
+                         "convenience", "supermarket", "wholesale", "gift", "deli", "pastry"},
+                "leisure": {"amusement_arcade", "water_park", "bowling_alley", "escape_game", "miniature_golf"}}
+TRAVEL_SHARE = 0.5
+
+
+def travel_share(path):
+    """GeoJSON 파일에서 여행 업종 지점의 비율."""
+    with open(path, encoding="utf-8") as f:
+        feats = json.load(f).get("features", [])
+    hits = sum(1 for ft in feats if _travel(ft.get("properties") or {}))
+    return hits / len(feats) if feats else 0.0
+
+
+def _travel(props):
+    return bool(props.get("tourism")) or any(props.get(k) in values for k, values in TRAVEL_KINDS.items())
+
 
 def features(pattern):
     for path in sorted(glob.glob(pattern)):

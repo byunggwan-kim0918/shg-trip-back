@@ -1,0 +1,105 @@
+{
+  "id": "multiday-children-osaka-park",
+  "request": {
+    "mode": "AUTO",
+    "destination": "오사카",
+    "themes": [
+      "culture",
+      "food"
+    ],
+    "categories": [
+      "attraction",
+      "restaurant"
+    ],
+    "pace": "relaxed",
+    "transportPref": "transit",
+    "startDate": "2027-05-21",
+    "endDate": "2027-05-23",
+    "partySize": 3,
+    "companion": "family",
+    "budget": 900000,
+    "description": "아이와 이틀 연박하고 테마파크 안에서 무리하지 않고 종일 보낼 계획입니다.",
+    "reservations": [
+      {
+        "placeId": 44602,
+        "name": "유니버설 스튜디오 재팬",
+        "date": "2027-05-22",
+        "earliestStart": "10:30",
+        "latestStart": "11:00",
+        "durationMinutes": 420
+      }
+    ]
+  },
+  "expect": {},
+  "plan": {
+    "concept": "아이와 이틀 연박하고 테마파크 안에서 무리하지 않고 종일 보낼 계획입니다.",
+    "wants": [],
+    "days": [
+      {
+        "day": 1,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "오사카 성",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          },
+          {
+            "slot": "afternoon",
+            "kind": "sight",
+            "name": "오사카 역사박물관",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 2,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "유니버설 스튜디오 재팬",
+            "place_named": true
+          },
+          {
+            "slot": "dinner",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      },
+      {
+        "day": 3,
+        "items": [
+          {
+            "slot": "morning",
+            "kind": "sight",
+            "name": "덴노지 공원",
+            "place_named": true
+          },
+          {
+            "slot": "lunch",
+            "kind": "meal",
+            "name": "현지 식사",
+            "place_named": false
+          }
+        ]
+      }
+    ]
+  },
+  "finished": true,
+  "edits": []
+}

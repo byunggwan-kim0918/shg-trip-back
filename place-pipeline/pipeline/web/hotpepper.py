@@ -24,6 +24,7 @@ from collections import Counter
 from ..names import bare_key, exact_key
 from .budget import CallBudget
 from .fetch import BlockedHost, UnknownHost, pinned_opener
+from .store import jsonb
 
 API = "https://webservice.recruit.co.jp/hotpepper/gourmet/v1/"
 PROVIDER = "hotpepper"
@@ -281,7 +282,7 @@ def _save(conn, shop, place_id=None, basis=None, meters=None):
             match_basis = coalesce(EXCLUDED.match_basis, provider_records.match_basis),
             match_meters = coalesce(EXCLUDED.match_meters, provider_records.match_meters)""",
                  (PROVIDER, shop["id"], place_id or _place_of(conn, shop["id"]), basis, meters,
-                  json.dumps(kept(shop), ensure_ascii=False)))
+                  jsonb(kept(shop))))
 
 
 def _place_of(conn, record_id):
