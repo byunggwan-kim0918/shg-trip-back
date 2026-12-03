@@ -8,6 +8,7 @@ import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.place.vector.PlaceVectorSearchService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -25,6 +26,7 @@ public class PlaceEmbedder {
     private final PlaceRepository placeRepository;
     private final EmbeddingService embeddingService;
     private final PlaceVectorSearchService placeVectorSearchService;
+    private final TransactionOperations transactions;
 
     /**
      * @param failedIds 임베딩을 저장하지 못한 장소 ID. 기존 임베딩은 그대로 남는다
@@ -74,10 +76,12 @@ public class PlaceEmbedder {
         }
 
         try {
-            placeVectorSearchService.storeBatch(embeddingMap);
-            placeRepository.stampEmbeddingTextFingerprints(
-                    validPlaces.stream().map(p -> String.valueOf(p.getId())).collect(Collectors.joining(",")),
-                    texts.stream().map(PlaceFingerprints::embeddingText).collect(Collectors.joining(",")));
+            transactions.executeWithoutResult(status -> {
+                placeVectorSearchService.storeBatch(embeddingMap);
+                placeRepository.stampEmbeddingTextFingerprints(
+                        validPlaces.stream().map(p -> String.valueOf(p.getId())).collect(Collectors.joining(",")),
+                        texts.stream().map(PlaceFingerprints::embeddingText).collect(Collectors.joining(",")));
+            });
         } catch (Exception e) {
             log.error("임베딩 일괄 저장 실패: {}", e.getMessage(), e);
             return new Result(0, places.size(), allIds(places), true);

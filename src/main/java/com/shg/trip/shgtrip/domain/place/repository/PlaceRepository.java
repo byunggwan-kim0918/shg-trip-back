@@ -432,11 +432,14 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
             """)
     List<Place> findTopAccommodationsByRegions(@Param("regions") List<String> regions, Pageable pageable);
 
-    @Query("SELECT p FROM Place p WHERE p.embedding IS NULL AND p.active = true"
+    String NO_PENDING_PROVIDER = " AND NOT EXISTS (SELECT d.placeId FROM PlaceEnrichDispatch d"
+            + " WHERE d.placeId = p.id AND d.providerStage IS NOT NULL)";
+
+    @Query("SELECT p FROM Place p WHERE p.embedding IS NULL AND p.active = true" + NO_PENDING_PROVIDER
             + " AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE')")
     Page<Place> findByEmbeddingIsNullAndActiveTrue(Pageable pageable);
 
-    @Query("SELECT p FROM Place p WHERE p.embedding IS NULL AND p.active = true AND p.region IN :regions"
+    @Query("SELECT p FROM Place p WHERE p.embedding IS NULL AND p.active = true AND p.region IN :regions" + NO_PENDING_PROVIDER
             + " AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE')")
     Page<Place> findByEmbeddingIsNullAndActiveTrueAndRegionIn(@Param("regions") List<String> regions,
                                                              Pageable pageable);
@@ -599,7 +602,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
      * @param categoryPrefix 카테고리 접두어(예: "Dining and Drinking"). 빈 문자열이면 전체다
      */
     /** v1 보강 대상 조건. 대상 조회와 견적이 같은 조건을 쓰도록 여기 한 곳에 둔다. */
-    String ENRICH_TARGETS = " p.enrichedAt IS NULL AND p.active = true"
+    String ENRICH_TARGETS = " p.enrichedAt IS NULL AND p.active = true" + NO_PENDING_PROVIDER
             + " AND p.wikidataMatchedAt IS NOT NULL"
             + " AND p.enrichAttempts < " + MAX_ENRICH_ATTEMPTS
             + " AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE')"

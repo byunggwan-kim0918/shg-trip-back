@@ -143,9 +143,9 @@ class OpenAIEmbeddingServiceTest {
     class RetryTests {
 
         @Test
-        @DisplayName("5xx 에러 시 3회 재시도 후 실패한다")
+        @DisplayName("5xx는 처리 여부가 불명확해 한 번만 보낸다")
         @SuppressWarnings("unchecked")
-        void retry_serverError_exhaustsRetries() throws Exception {
+        void serverErrorRequiresReconciliation() throws Exception {
             HttpResponse<String> mockResponse = mock(HttpResponse.class);
             given(mockResponse.statusCode()).willReturn(500);
             given(mockResponse.body()).willReturn("Internal Server Error");
@@ -154,31 +154,31 @@ class OpenAIEmbeddingServiceTest {
 
             assertThatThrownBy(() -> service.embed("테스트"))
                     .isInstanceOf(OpenAIApiException.class)
-                    .hasMessageContaining("3회 재시도 후에도 실패");
+                    .hasMessageContaining("공급자 사용량 대조 필요");
 
-            verify(mockHttpClient, times(3)).send(any(), any());
+            verify(mockHttpClient, times(1)).send(any(), any());
         }
 
         @Test
-        @DisplayName("IOException 발생 시 3회 재시도 후 실패한다")
+        @DisplayName("I/O 오류는 사용량 대조를 요청하고 재전송하지 않는다")
         @SuppressWarnings("unchecked")
-        void retry_ioException_exhaustsRetries() throws Exception {
+        void lostResponseRequiresReconciliation() throws Exception {
             given(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                     .willThrow(new IOException("Connection refused"));
 
             assertThatThrownBy(() -> service.embed("테스트"))
                     .isInstanceOf(OpenAIApiException.class)
-                    .hasMessageContaining("3회 재시도 후에도 실패");
+                    .hasMessageContaining("공급자 사용량 대조 필요");
 
-            verify(mockHttpClient, times(3)).send(any(), any());
+            verify(mockHttpClient, times(1)).send(any(), any());
         }
 
         @Test
-        @DisplayName("5xx 후 성공하면 결과를 반환한다")
+        @DisplayName("429 거절 후 성공하면 결과를 반환한다")
         @SuppressWarnings("unchecked")
         void retry_eventualSuccess() throws Exception {
             HttpResponse<String> errorResponse = mock(HttpResponse.class);
-            given(errorResponse.statusCode()).willReturn(503);
+            given(errorResponse.statusCode()).willReturn(429);
 
             String successBody = """
                 {"data": [{"embedding": [1.0, 2.0], "index": 0}]}

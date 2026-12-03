@@ -135,6 +135,25 @@ class BatchEnrichSchedulerHttpTest {
         verify(always429, times(3)).send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
     }
 
+    @Test
+    void lostSubmissionResponseIsNotPostedAgain() throws Exception {
+        when(http.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenThrow(new java.net.http.HttpTimeoutException("fixture"));
+        assertThat(scheduler.submitBatch(List.of(Map.of("custom_id", "place_1")))).isNull();
+        verify(http).send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    }
+
+    @Test
+    void signedResultRedirectDoesNotReceiveProviderKey() throws Exception {
+        respond(response(302, "", Map.of("location", List.of("https://storage.example/results"))),
+                response(200, "result", Map.of()));
+        assertThat(client(http).download("https://api.anthropic.com/v1/messages/batches/test/results")).isEqualTo("result");
+        var sent = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
+        verify(http, times(2)).send(sent.capture(), any(HttpResponse.BodyHandler.class));
+        assertThat(sent.getAllValues().getFirst().headers().firstValue("x-api-key")).isPresent();
+        assertThat(sent.getAllValues().getLast().headers().firstValue("x-api-key")).isEmpty();
+    }
+
     private Place place(long id) {
         return Place.builder().id(id).name("장소" + id).address("주소")
                 .latitude(BigDecimal.ONE).longitude(BigDecimal.ONE).category("Landmarks and Outdoors > Park")

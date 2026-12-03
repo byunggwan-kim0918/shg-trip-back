@@ -396,16 +396,25 @@ def _java(stage):
         ledger = llm_budget.Ledger()
         pending = conn.execute("SELECT count(*) FROM places WHERE embedding IS NULL AND active").fetchone()[0] \
             if env.get("BATCH_EMBEDDING_ENABLED") == "true" else 0
-        budget = llm_budget.plan(env, ledger, pending)
+        scope = f"{config.code}:{stage}"
+        budget = llm_budget.plan(env, ledger, pending, run_id=f"{scope}:{run_id}", scope=scope)
+        if budget.get("reserve_failed"):
+            raise RuntimeError(f"유료 단계 예약 중단: {budget}")
         if budget:
             log(f"[{config.code}] {stage} 유료 모델 예산 {budget}")
         log_path = os.path.join(report_dir or ".", f"{config.code}-{run_id[:8]}-{stage}.log")
         os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
         with open(log_path, "w", encoding="utf-8") as out:
+            llm_budget.mark_dispatched(ledger, budget)
             code = subprocess.run(shlex.split(command), env=env, stdout=out, stderr=subprocess.STDOUT,
                                   timeout=JAVA_TIMEOUT_SECONDS).returncode
         text = open(log_path, encoding="utf-8", errors="replace").read()
         failed = [name.strip() for group in re.findall(r"실패 단계 \d+개: \[(.*?)\] ===", text) for name in group.split(",")]
+        capped = code != 0 and llm_budget.request_cap_only(text, failed)
+        incomplete = any(marker in text for marker in ("공급자 사용량 대조 필요", "배치 결과 대기 실패",
+                                                       "배치 결과 다운로드 실패", "배치 결과 다운로드 중 예외"))
+        if "lane" in budget and ((code != 0 and not capped) or incomplete):
+            raise RuntimeError(f"공급자 사용량 대조 필요: {budget['receipt']} (로그 {log_path})")
         stats = {"exit": code, "log": log_path, "tokens": _tokens(text), "failed_stages": failed, "llm_budget": budget,
                  "llm_usd": llm_budget.settle(ledger, budget, text)}
         if code != 0 and llm_budget.request_cap_only(text, failed):

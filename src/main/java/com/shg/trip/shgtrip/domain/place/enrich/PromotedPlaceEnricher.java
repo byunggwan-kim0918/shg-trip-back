@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.place.enrich;
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.core.RequestOptions;
 import com.anthropic.errors.BadRequestException;
+import com.anthropic.errors.RateLimitException;
 import com.anthropic.errors.UnprocessableEntityException;
 import com.anthropic.models.messages.CacheControlEphemeral;
 import com.anthropic.models.messages.ContentBlock;
@@ -11,11 +12,13 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ThinkingConfigDisabled;
 import com.anthropic.models.messages.Usage;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.batch.EnrichPrompt;
 import com.shg.trip.shgtrip.domain.place.batch.PlaceEmbedder;
 import com.shg.trip.shgtrip.domain.place.batch.PlaceEnrichment;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.integrity.PlaceFingerprints;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -49,7 +52,7 @@ import java.util.stream.Collectors;
 @Component
 public class PromotedPlaceEnricher {
 
-    /** 재시도 없는 호출 한 번(30초)과 재임베딩을 넉넉히 덮는다. 이 시각이 지나면 다른 작업자가 같은 요청을 다시 맡는다. */
+    /** 재시도 없는 호출 한 번(30초)과 재임베딩을 넉넉히 덮는다. 발송 표시 전 중단된 차례는 시한이 지나면 다시 맡는다. */
     static final Duration LEASE = Duration.ofMinutes(2);
     static final Duration CALL_TIMEOUT = Duration.ofSeconds(30);
     /**
@@ -62,7 +65,7 @@ public class PromotedPlaceEnricher {
     static final Duration BUDGET_RETRY = Duration.ofMinutes(10);
     private static final int SWEEP_LIMIT = 20;
 
-    public enum Outcome { ENRICHED, NOT_CLAIMED, NOT_NEEDED, BUDGET_EXHAUSTED, CALL_FAILED, REJECTED, UNREADABLE, FAILED }
+    public enum Outcome { ENRICHED, NOT_CLAIMED, NOT_NEEDED, BUDGET_EXHAUSTED, CALL_FAILED, RECONCILE, REJECTED, UNREADABLE, FAILED }
 
     private final PlaceEnrichRequests requests;
     private final PlaceEnrichBudget budget;
@@ -194,7 +197,7 @@ public class PromotedPlaceEnricher {
             return enrich(placeId, attempt);
         } catch (RuntimeException e) {
             log.error("승격 장소 보강 오류 - placeId={}, 시도 {}", placeId, attempt, e);
-            requests.release(placeId, e.getClass().getSimpleName() + ": " + e.getMessage());
+            // 요청 전 실패는 임대 만료 뒤 다시 맡고, 발송된 요청은 공급자 단계가 재호출을 막는다.
             return Outcome.FAILED;
         }
     }
@@ -202,15 +205,30 @@ public class PromotedPlaceEnricher {
     private Outcome enrich(long placeId, int attempt) {
         Place place = placeRepository.findById(placeId).orElse(null);
         if (!needsEnrichment(place)) {
-            requests.remove(placeId);
+            requests.remove(placeId, attempt);
             return Outcome.NOT_NEEDED;
         }
+        long started = System.nanoTime();
+        String fingerprint = PlaceFingerprints.enrichInput(
+                place.getName(), place.getCategory(), place.getRegion(), place.getCountry());
+        var saved = requests.savedAnswer(placeId);
+        if (saved.isPresent()) {
+            if (!fingerprint.equals(saved.get().fingerprint())) {
+                requests.release(placeId, attempt, "보강 입력 변경");
+                return Outcome.NOT_NEEDED;
+            }
+            try {
+                return save(place, placeId, attempt, objectMapper.readValue(saved.get().json(), Answer.class), started);
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("저장된 보강 응답 해석 실패", e);
+            }
+        }
         if (!budget.tryAcquire()) {
-            requests.postpone(placeId, BUDGET_RETRY);
+            requests.postpone(placeId, attempt, BUDGET_RETRY);
             return Outcome.BUDGET_EXHAUSTED;
         }
 
-        long started = System.nanoTime();
+        if (!requests.dispatch(placeId, attempt)) return Outcome.NOT_CLAIMED;
         Answer answer;
         try {
             answer = ask(PlaceEnrichment.prompt(place));
@@ -218,44 +236,44 @@ public class PromotedPlaceEnricher {
             // 배치가 invalid_request_error를 장소 탓으로 세듯 같은 요청은 다시 보내도 거절돼, 상한에 닿으면 요청을 지운다.
             log.warn("승격 장소 보강 요청 거절 - placeId={}, 시도 {}: {}", placeId, attempt, e.getMessage());
             placeRepository.incrementEnrichAttempts(List.of(placeId));
-            requests.release(placeId, e.getClass().getSimpleName() + ": " + e.getMessage());
+            requests.release(placeId, attempt, e.getClass().getSimpleName());
             return Outcome.REJECTED;
-        } catch (RuntimeException e) {
-            log.warn("승격 장소 보강 호출 실패 - placeId={}, 시도 {}: {}", placeId, attempt, e.toString());
-            if (attempt == BACKOFF.size()) {
-                log.warn("승격 장소 보강 일시 오류 {}회 - placeId={}는 {}마다 다시 맡음", attempt, placeId,
-                        BACKOFF.get(BACKOFF.size() - 1));
-            }
-            requests.release(placeId, e.getClass().getSimpleName() + ": " + e.getMessage());
+        } catch (RateLimitException e) {
+            requests.release(placeId, attempt, "HTTP 429");
             return Outcome.CALL_FAILED;
+        } catch (RuntimeException e) {
+            requests.reconcile(placeId, "공급자 응답 대조 필요");
+            return Outcome.RECONCILE;
         }
         try {
-            return save(place, placeId, answer, started);
-        } catch (RuntimeException e) {
-            // 응답을 받은 뒤의 실패를 일시 오류로 두면 같은 장소를 6시간마다 다시 사서 호출 상한을 잠근다.
-            log.error("승격 장소 보강 반영 실패 - placeId={}, 시도 {}", placeId, attempt, e);
-            placeRepository.incrementEnrichAttempts(List.of(placeId));
-            requests.release(placeId, e.getClass().getSimpleName() + ": " + e.getMessage());
-            return Outcome.FAILED;
+            requests.remember(placeId, attempt, objectMapper.writeValueAsString(answer), fingerprint);
+        } catch (JsonProcessingException | RuntimeException e) {
+            requests.reconcile(placeId, "수신한 보강 결과 기록 실패");
+            return Outcome.RECONCILE;
         }
+        return save(place, placeId, attempt, answer, started);
     }
 
-    private Outcome save(Place place, long placeId, Answer answer, long started) {
+    private Outcome save(Place place, long placeId, int attempt, Answer answer, long started) {
         if (answer.text() == null || !PlaceEnrichment.apply(objectMapper, place, answer.text())) {
             // 배치와 같이 장소 탓인 실패만 enrich_attempts에 센다. 상한에 닿으면 다음 차례에 요청을 지운다.
             placeRepository.incrementEnrichAttempts(List.of(placeId));
-            requests.release(placeId, "응답을 읽지 못함");
+            requests.release(placeId, attempt, "응답을 읽지 못함");
             return Outcome.UNREADABLE;
         }
-        if (placeRepository.writeEnrichment(place) == 0) {
+        if (requests.writeAndBeginEmbedding(place, attempt) == 0) {
             log.info("승격 장소 보강 중 다른 경로가 먼저 보강했거나 원문이 바뀜 - placeId={}", placeId);
-            requests.remove(placeId);
+            requests.remove(placeId, attempt);
             return Outcome.NOT_NEEDED;
         }
         // 카탈로그 임베딩은 보강 전 텍스트로 만든 것이라 한국어 이름·소개가 검색에 반영되지 않는다.
         List<Long> notEmbedded = embedder.embed(List.of(place)).failedIds();
-        if (!notEmbedded.isEmpty()) placeRepository.resetEmbeddings(notEmbedded);
-        requests.remove(placeId);
+        if (!notEmbedded.isEmpty()) {
+            placeRepository.resetEmbeddings(notEmbedded);
+            requests.reconcile(placeId, "임베딩 응답·저장 대조 필요");
+            return Outcome.RECONCILE;
+        }
+        requests.remove(placeId, attempt);
         log.info("승격 장소 보강 완료 - placeId={}, name={}, nameKo={}, {}ms, 토큰 input={} output={} 캐시읽음={} 캐시쓰기={}",
                 placeId, place.getName(), place.getNameKo(), (System.nanoTime() - started) / 1_000_000,
                 answer.inputTokens(), answer.outputTokens(), answer.cacheReadTokens(), answer.cacheWriteTokens());
