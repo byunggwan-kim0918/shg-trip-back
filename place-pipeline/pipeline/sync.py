@@ -58,10 +58,21 @@ def run(conn, config, log=print, dry_run=True, max_new=None):
 
 
 def _run(conn, con, config, version_dir, dry_run, max_new, started, log):
-    con.execute(f"CREATE TABLE pool AS SELECT * FROM read_parquet('{version_dir}/pool.parquet')")
-    con.execute(f"CREATE TABLE cat AS SELECT * FROM read_parquet('{catalog.catalog_file(version_dir, config.code)}')")
-    con.execute(f"CREATE TABLE changes AS SELECT * FROM read_parquet('{version_dir}/changes.parquet')")
+    report = _evaluate(conn, con, config, version_dir, dry_run, max_new, log)
+    report["seconds"] = round(time.monotonic() - started, 1)
     stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
+    kind = "report" if dry_run else "sync"
+    _write_holds(con, os.path.join(version_dir, f"holds-{kind}-{stamp}.parquet"))
+    with open(os.path.join(version_dir, f"{kind}-{stamp}.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1, default=str)
+    _prune(version_dir)
+    return report
+
+
+def _evaluate(conn, con, config, version_dir, dry_run, max_new, log):
+    con.execute("CREATE TABLE pool AS SELECT * FROM read_parquet(?)", [os.path.join(version_dir, "pool.parquet")])
+    con.execute("CREATE TABLE cat AS SELECT * FROM read_parquet(?)", [catalog.catalog_file(version_dir, config.code)])
+    con.execute("CREATE TABLE changes AS SELECT * FROM read_parquet(?)", [os.path.join(version_dir, "changes.parquet")])
     report = {"version": os.path.basename(version_dir), "dry_run": dry_run}
     report["linked"] = _link(conn, con, config.code, dry_run)
     report["judged"] = _classify(con)
@@ -75,13 +86,11 @@ def _run(conn, con, config, version_dir, dry_run, max_new, started, log):
         "catalog": con.execute("SELECT count(*) FROM cat").fetchone()[0],
         "catalog_linked": con.execute("SELECT count(*) FROM judged WHERE status = 'linked'").fetchone()[0],
     }
-    report["seconds"] = round(time.monotonic() - started, 1)
-    kind = "report" if dry_run else "sync"
-    con.execute(f"COPY holds TO '{version_dir}/holds-{kind}-{stamp}.parquet' (FORMAT parquet)")
-    with open(os.path.join(version_dir, f"{kind}-{stamp}.json"), "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=1, default=str)
-    _prune(version_dir)
     return report
+
+
+def _write_holds(con, path, compression="snappy"):
+    con.sql("SELECT * FROM holds ORDER BY source_ref").write_parquet(str(path), compression=compression)
 
 
 def _prune(version_dir):
@@ -120,9 +129,10 @@ _DB_COLUMNS = {"id": "BIGINT", "name": "VARCHAR", "name_ko": "VARCHAR", "latitud
                "fsq": "VARCHAR", "source": "VARCHAR", "region": "VARCHAR", "active": "BOOLEAN", "merged": "BOOLEAN",
                "category": "VARCHAR", "address": "VARCHAR", "phone": "VARCHAR", "wikidata_id": "VARCHAR",
                "wikidata_checked": "BOOLEAN"}
+DB_SNAPSHOT_FILES = ("places.csv", "refs.csv", "closed.csv")
 
 
-def _load_db(conn, con, code, tmp):
+def _load_db(conn, con, code, tmp, *, snapshot=False):
     """DB 장소·원천 연결을 DuckDB로 옮긴다(COPY로 한 번에). 장소가 없는 나라도 열 형식이 같게 형식을 정해 읽는다."""
     from psycopg import sql
     places, refs = os.path.join(tmp, "places.csv"), os.path.join(tmp, "refs.csv")
@@ -131,16 +141,27 @@ def _load_db(conn, con, code, tmp):
                      coalesce(source, '') AS source, coalesce(region, '') AS region, active, merged_into_id IS NOT NULL AS merged,
                      coalesce(category, '') AS category, coalesce(address, '') AS address, coalesce(phone, '') AS phone,
                      coalesce(wikidata_id, '') AS wikidata_id, wikidata_matched_at IS NOT NULL AS wikidata_checked
-              FROM places WHERE country = {}) TO STDOUT (FORMAT csv, HEADER)""").format(sql.Literal(code)), places)
+              FROM places WHERE country = {} {}) TO STDOUT (FORMAT csv, HEADER)"""
+        ).format(sql.Literal(code), sql.SQL("ORDER BY id" if snapshot else "")), places)
     _copy_out(conn, sql.SQL("""
         COPY (SELECT r.source || ':' || r.source_record_id AS ref, r.place_id FROM place_source_refs r
-              JOIN places p ON p.id = r.place_id AND p.country = {}) TO STDOUT (FORMAT csv, HEADER)""").format(sql.Literal(code)),
-              refs)
+              JOIN places p ON p.id = r.place_id AND p.country = {} {}) TO STDOUT (FORMAT csv, HEADER)"""
+        ).format(sql.Literal(code), sql.SQL('ORDER BY r.source COLLATE "C", r.source_record_id COLLATE "C"'
+                                            if snapshot else "")), refs)
     # PostgreSQL CSV는 따옴표를 두 번 써서 감싼다. 형식을 정해 읽으면 DuckDB가 escape를 추측하지 않아 따로 준다.
     csv = "header=true, delim=',', quote='\"', escape='\"'"
-    con.execute(f"CREATE TABLE db AS SELECT * FROM read_csv('{places}', {csv}, columns={_DB_COLUMNS!r})")
-    con.execute(f"CREATE TABLE refs AS SELECT * FROM read_csv('{refs}', {csv}, "
-                "columns={'ref': 'VARCHAR', 'place_id': 'BIGINT'})")
+    con.execute(f"CREATE TABLE db AS SELECT * FROM read_csv(?, {csv}, columns={_DB_COLUMNS!r})", [places])
+    con.execute(f"CREATE TABLE refs AS SELECT * FROM read_csv(?, {csv}, "
+                "columns={'ref': 'VARCHAR', 'place_id': 'BIGINT'})", [refs])
+    if snapshot:
+        closed = os.path.join(tmp, DB_SNAPSHOT_FILES[2])
+        _copy_out(conn, sql.SQL("""
+            COPY (SELECT DISTINCT c.place_id FROM place_fact_claims c JOIN places p ON p.id = c.place_id
+                  WHERE p.country = {} AND c.field = 'listing_status' AND c.superseded_at IS NULL
+                    AND c.value ->> 'status' = 'closed' ORDER BY c.place_id) TO STDOUT (FORMAT csv, HEADER)
+            """).format(sql.Literal(code)), closed)
+        con.execute(f"CREATE TABLE closed_facts AS SELECT * FROM read_csv(?, {csv}, columns={{'place_id': 'BIGINT'}})",
+                    [closed])
 
 
 def _copy_out(conn, statement, path):
@@ -166,7 +187,7 @@ def _link(conn, con, code, dry_run):
     _judge(con, code)
     con.execute("""
         CREATE TEMP TABLE same_pairs AS
-        SELECT place_id AS id, source_ref, 'same:' || any_value(rule) AS rule FROM cross_pairs
+        SELECT place_id AS id, source_ref, 'same:' || min(rule) AS rule FROM cross_pairs
         WHERE relation = 'SAME' AND source_ref NOT IN (SELECT ref FROM refs)
           AND source_ref NOT IN (SELECT source_ref FROM fsq_owners)
         GROUP BY place_id, source_ref
@@ -208,6 +229,8 @@ def _judge(con, code):
                p.lat, p.lon, p.country, p.phones, p.address_key, p.own_host, p.wd_qid, p.wd_meters, p.role, p.large_feature,
                p.container, p.info_rank
         FROM pool p LEFT JOIN cat c ON c.source_ref = p.source_ref WHERE p.in_pool
+          -- 대조할 DB 행이 없으면 원천끼리의 쌍은 cross_pairs에 남을 수 없다.
+          AND EXISTS (SELECT 1 FROM db WHERE NOT merged)
         UNION ALL
         SELECT {DB_RID_OFFSET} + d.id, 'db', d.id::VARCHAR, 'db', d.category, d.name, name_key(d.name),
                list_filter([struct_pack(value := d.name, lang := 'und', kind := 'primary'),
@@ -247,7 +270,7 @@ def _classify(con):
              taken AS (SELECT DISTINCT m.source_ref FROM members m JOIN fsq_owners f ON f.source_ref = m.member
                        LEFT JOIN linked l ON l.source_ref = m.source_ref
                        WHERE NOT list_contains(coalesce(l.place_ids, []), f.id) OR f.merged),
-             rel AS (SELECT source_ref, list(DISTINCT relation || ':' || rule) AS rules,
+             rel AS (SELECT source_ref, list_sort(list(DISTINCT relation || ':' || rule)) AS rules,
                             count(DISTINCT place_id) FILTER (WHERE relation = 'SAME') AS same_places,
                             bool_or(relation IN ('REVIEW', 'PART_OF')) AS unsure
                      FROM cross_pairs GROUP BY 1)
@@ -264,12 +287,13 @@ def _classify(con):
     con.execute("""
         CREATE OR REPLACE TEMP TABLE holds AS
         SELECT j.source_ref, c.name, c.category, c.latitude, c.longitude, c.outcome, j.rules,
-               (SELECT list(struct_pack(place_id := x.place_id, relation := x.relation, rule := x.rule, meters := x.meters))
+               (SELECT list(struct_pack(place_id := x.place_id, relation := x.relation, rule := x.rule, meters := x.meters)
+                            ORDER BY x.place_id, x.relation, x.rule, x.meters)
                 FROM cross_pairs x WHERE x.source_ref = j.source_ref) AS against
         FROM judged j JOIN cat c USING (source_ref) WHERE j.status = 'hold'""")
     out = dict(con.execute("SELECT status, count(*) FROM judged GROUP BY 1").fetchall())
     out["hold_rules"] = dict(con.execute("""SELECT r, count(*) FROM (SELECT unnest(rules) AS r FROM judged WHERE status = 'hold')
-                                            GROUP BY 1 ORDER BY 2 DESC LIMIT 12""").fetchall())
+                                            GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 12""").fetchall())
     return out
 
 
@@ -339,7 +363,7 @@ def select_new(con, config):
              around AS (SELECT p.source_ref, floor(p.latitude / {cell})::BIGINT + di AS ci,
                                floor(p.longitude / {cell})::BIGINT + dj AS cj, p.latitude, p.longitude
                         FROM picked p, (SELECT unnest([-1, 0, 1]) AS di), (SELECT unnest([-1, 0, 1]) AS dj)),
-             nearest AS (SELECT a.source_ref, arg_min(c.region, pow(c.latitude - a.latitude, 2) + pow(c.longitude - a.longitude, 2))
+             nearest AS (SELECT a.source_ref, arg_min(c.region, (pow(c.latitude - a.latitude, 2) + pow(c.longitude - a.longitude, 2), c.region))
                                 AS db_region
                          FROM around a JOIN cells c USING (ci, cj)
                          WHERE abs(c.latitude - a.latitude) < {cell} AND abs(c.longitude - a.longitude) < {cell * 1.3}
@@ -412,11 +436,14 @@ def _missing(conn, con):
         CREATE TEMP TABLE gone AS
         SELECT r.place_id, r.ref FROM refs r WHERE r.ref NOT IN (SELECT source_ref FROM pool)
           AND split_part(r.ref, ':', 1) IN (SELECT DISTINCT source FROM pool)""")
-    places = [r[0] for r in con.execute("""SELECT DISTINCT place_id FROM gone g
+    con.execute("""CREATE TEMP TABLE missing_places AS SELECT DISTINCT place_id FROM gone g
                                            WHERE NOT EXISTS (SELECT 1 FROM refs o WHERE o.place_id = g.place_id
-                                                             AND o.ref IN (SELECT source_ref FROM pool))""").fetchall()]
+                                                             AND o.ref IN (SELECT source_ref FROM pool))""")
+    places = [r[0] for r in con.execute("SELECT place_id FROM missing_places").fetchall()]
     closed = 0
-    if places:
+    if conn is None:
+        closed = con.execute("SELECT count(*) FROM closed_facts JOIN missing_places USING (place_id)").fetchone()[0]
+    elif places:
         closed = conn.execute("""SELECT count(DISTINCT place_id) FROM place_fact_claims WHERE place_id = ANY(%s)
                                  AND field = 'listing_status' AND superseded_at IS NULL AND value ->> 'status' = 'closed'""",
                               (places,)).fetchone()[0]

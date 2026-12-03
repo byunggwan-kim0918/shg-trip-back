@@ -1,0 +1,492 @@
+{
+  "date": "2026-12-03",
+  "scope": "isolated local, S3 simulated, no AWS execution",
+  "cutover": false,
+  "average": 48567.2,
+  "countries": {
+    "CN": {
+      "country": "CN",
+      "scope": "postgres_snapshot",
+      "selected": 50000,
+      "target": 50000,
+      "archived": 51285,
+      "duplicate_excess": 0,
+      "rows": 51285,
+      "absent_searchable": 1284,
+      "enriched": 0,
+      "embedded": 0,
+      "orphans": {
+        "itinerary_steps": 0,
+        "alternative_options": 0,
+        "itineraries": 0
+      },
+      "bytes": 6412439,
+      "read_s": 0.08717012498527765,
+      "db_s": 0.1403697089990601,
+      "elapsed": 3.746346124971751,
+      "policy": "6008a30edc2ea53330132d1fc04c17163f1e29d61fc7588034297fdc5a7b1a8e",
+      "catalog": "586d2d4b742e73abf0798885ab9bdda3bb4df35fa4a0399de916ff7d62c2345e",
+      "selection": "6140e088a1533ff836a01bdac28ea822c8daae3b1318e035dae1ac8f49bc2268",
+      "source": null,
+      "cutover": false,
+      "deviation_from_50000": 0,
+      "places_table_bytes": 187375616,
+      "indexes_bytes": 226230272,
+      "database_bytes": 422583319,
+      "flyway_max": 64,
+      "flyway_count": 64,
+      "failed": 0
+    },
+    "JP": {
+      "country": "JP",
+      "scope": "national_sources",
+      "selected": 49296,
+      "target": 50000,
+      "archived": 50443,
+      "duplicate_excess": 0,
+      "rows": 1155179,
+      "absent_searchable": 0,
+      "enriched": 49234,
+      "embedded": 49284,
+      "orphans": {
+        "itinerary_steps": 0,
+        "alternative_options": 0,
+        "itineraries": 0
+      },
+      "bytes": 100923680,
+      "read_s": 0.34649666701443493,
+      "db_s": 0.3324920419836417,
+      "elapsed": 3.8732780829886906,
+      "policy": "6008a30edc2ea53330132d1fc04c17163f1e29d61fc7588034297fdc5a7b1a8e",
+      "catalog": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+      "selection": "9911cda98eae75dc4d3ad390379e1a9f28f06566f7f4449c195a8fef2389e32e",
+      "source": "74161e789c9a3f6bdffd581e724fcb13c4a06abf8875fe11457cf121cd11e069",
+      "cutover": false,
+      "deviation_from_50000": -704,
+      "places_table_bytes": 125878272,
+      "indexes_bytes": 117039104,
+      "database_bytes": 550239255,
+      "flyway_max": 91,
+      "flyway_count": 89,
+      "failed": 0
+    },
+    "KR": {
+      "country": "KR",
+      "scope": "national_sources",
+      "selected": 100000,
+      "target": 100000,
+      "archived": 213679,
+      "duplicate_excess": 0,
+      "rows": 338328,
+      "absent_searchable": 77512,
+      "enriched": 99981,
+      "embedded": 99999,
+      "orphans": {
+        "itinerary_steps": 1837,
+        "alternative_options": 4117,
+        "itineraries": 99
+      },
+      "bytes": 312166708,
+      "read_s": 0.21626404201379046,
+      "db_s": 2.8327962920302525,
+      "elapsed": 20.343839166045655,
+      "policy": "6008a30edc2ea53330132d1fc04c17163f1e29d61fc7588034297fdc5a7b1a8e",
+      "catalog": "bb243af66e59fb27859c8bd5594dd7c5118f156a4028ce8e14914c38a12279bc",
+      "selection": "5de014d00da4a0384f7c1eb4e4348dd9115b0a2b26008fe3d5b17e45e9a3d7b8",
+      "source": "6ae43e5186989a277fd52db85096d8168a93881f6424493881682a997e71a9d7",
+      "cutover": false,
+      "deviation_from_50000": 50000,
+      "places_table_bytes": 838017024,
+      "indexes_bytes": 127754240,
+      "database_bytes": 1449982999,
+      "flyway_max": 79,
+      "flyway_count": 77,
+      "failed": 0
+    },
+    "TW": {
+      "country": "TW",
+      "scope": "regional_sample",
+      "selected": 24483,
+      "target": 30000,
+      "archived": 24889,
+      "duplicate_excess": 0,
+      "rows": 34123,
+      "absent_searchable": 406,
+      "enriched": 0,
+      "embedded": 0,
+      "orphans": {
+        "itinerary_steps": 0,
+        "alternative_options": 0,
+        "itineraries": 0
+      },
+      "bytes": 3743968,
+      "read_s": 0.05254241597140208,
+      "db_s": 0.23799158399924636,
+      "elapsed": 2.0617169580073096,
+      "policy": "6008a30edc2ea53330132d1fc04c17163f1e29d61fc7588034297fdc5a7b1a8e",
+      "catalog": "2c2374f0fa1d4d6962758a83038896f00d6214b5435b87c734c13db3dd1631f4",
+      "selection": "be7f0a2084646455c43bd38b42a64214ae4e813d0f1a2d078e1ac1e339a28801",
+      "source": "dab96f9304bf0bccbc48b4a99b847590bcc6463a64012b9f7eea89b73a6300df",
+      "cutover": false,
+      "deviation_from_50000": -25517,
+      "places_table_bytes": 187375616,
+      "indexes_bytes": 226230272,
+      "database_bytes": 422583319,
+      "flyway_max": 64,
+      "flyway_count": 64,
+      "failed": 0
+    },
+    "VN": {
+      "country": "VN",
+      "scope": "postgres_snapshot",
+      "selected": 19057,
+      "target": 25000,
+      "archived": 19591,
+      "duplicate_excess": 0,
+      "rows": 19591,
+      "absent_searchable": 534,
+      "enriched": 0,
+      "embedded": 0,
+      "orphans": {
+        "itinerary_steps": 0,
+        "alternative_options": 0,
+        "itineraries": 0
+      },
+      "bytes": 2262604,
+      "read_s": 0.04462612501811236,
+      "db_s": 0.16265770798781887,
+      "elapsed": 1.6260987090063281,
+      "policy": "6008a30edc2ea53330132d1fc04c17163f1e29d61fc7588034297fdc5a7b1a8e",
+      "catalog": "668ab9b61ecea06ab5ceac8d498d9d5387ad1347d6ebef020481e19ddde86121",
+      "selection": "930d7c184d953aec4e558e782683cfe70649d300218a13d0b527a6ab2dda729f",
+      "source": null,
+      "cutover": false,
+      "deviation_from_50000": -30943,
+      "places_table_bytes": 187375616,
+      "indexes_bytes": 226230272,
+      "database_bytes": 422583319,
+      "flyway_max": 64,
+      "flyway_count": 64,
+      "failed": 0
+    }
+  },
+  "report": {
+    "KR": {
+      "country": "KR",
+      "run_id": "aa64ec5d72ed23069a1e0d6e98c7b5c09a1c79a071f513b763c781e8fbc9932a",
+      "manifest_sha256": "d8e170b2ec5b2ab02db58837d38d26ba073bbf9cc5677e82f173653e315d11d1",
+      "report": {
+        "changed": {
+          "db_updated": 0,
+          "fields": {
+            "address": 0,
+            "category": 0,
+            "location": 0,
+            "name": 0
+          },
+          "recorded_only": 1602,
+          "source_changes": {
+            "changed": 1637,
+            "dropped": 19239,
+            "new": 212042
+          },
+          "wikidata_checks_ready": 0
+        },
+        "counts": {
+          "catalog": 338328,
+          "catalog_linked": 134602,
+          "db_places": 140259,
+          "db_places_with_ref": 134520
+        },
+        "dry_run": true,
+        "judged": {
+          "distinct": 193901,
+          "hold": 9825,
+          "hold_rules": {
+            "DISTINCT:role_conflict": 66,
+            "HOLD:source_id_taken": 139,
+            "PART_OF:inside_container": 857,
+            "REVIEW:name_apart": 713,
+            "REVIEW:name_contains": 5489,
+            "REVIEW:shared_contact": 832,
+            "REVIEW:wikidata_role_conflict": 1404,
+            "SAME:contact_name": 35,
+            "SAME:name_corroborated": 58,
+            "SAME:name_large_feature": 4,
+            "SAME:name_near": 661,
+            "SAME:wikidata": 204
+          },
+          "linked": 134602
+        },
+        "linked": {
+          "same:name_corroborated": 4,
+          "same:name_near": 28912,
+          "same:wikidata": 8,
+          "source_id": 102627
+        },
+        "missing": {
+          "closure_candidates": 0,
+          "no_other_source": 0,
+          "source_gone": 1
+        },
+        "new": {
+          "budget_selection_missing": false,
+          "catalog_only": 188640,
+          "famous_held": 55,
+          "inserted": 0,
+          "new_candidates": 5206,
+          "no_region": 1,
+          "remaining": 5205
+        },
+        "version": "kr-full-v3"
+      },
+      "runs": [
+        {
+          "snapshot_s": 0.71726108295843,
+          "csv_bytes": 28801214,
+          "compare_publish_s": 110.39589945902117,
+          "country": "KR",
+          "elapsed": 111.90240454202285,
+          "cpu": 110.588088,
+          "exit": 0,
+          "catalog_rows_per_compare_s": 3065,
+          "peak_rss_bytes": 1574912000
+        },
+        {
+          "snapshot_s": 2.4840057919500396,
+          "csv_bytes": 28801214,
+          "compare_publish_s": 169.32037991599645,
+          "country": "KR",
+          "elapsed": 173.30499987502117,
+          "cpu": 152.435203,
+          "exit": 0,
+          "catalog_rows_per_compare_s": 1998,
+          "peak_rss_bytes": 1427963904
+        }
+      ],
+      "scope": "full",
+      "db_writes": 0,
+      "db_connections_per_run": 1,
+      "copy_queries_per_run": 3,
+      "provider_calls": 0
+    },
+    "JP": {
+      "country": "JP",
+      "run_id": "9ee32102e4baac3fc2bb8038212abbfcada241e26b9f1d8b907227055083118a",
+      "manifest_sha256": "0d153e12d405c6a002313b26fff2883ed086c74b56ea75f673a345926bbaf45d",
+      "report": {
+        "changed": {
+          "db_updated": 202,
+          "fields": {
+            "address": 91,
+            "category": 65,
+            "location": 87,
+            "name": 164
+          },
+          "recorded_only": 0,
+          "source_changes": {
+            "new": 1154099
+          },
+          "wikidata_checks_ready": 26
+        },
+        "counts": {
+          "catalog": 1154099,
+          "catalog_linked": 49126,
+          "db_places": 51253,
+          "db_places_with_ref": 51221
+        },
+        "dry_run": true,
+        "judged": {
+          "distinct": 1097563,
+          "hold": 7410,
+          "hold_rules": {
+            "DISTINCT:role_conflict": 23,
+            "HOLD:conflicting_refs": 373,
+            "HOLD:source_id_taken": 1,
+            "PART_OF:inside_container": 2905,
+            "PART_OF:part_marker": 297,
+            "REVIEW:name_apart": 48,
+            "REVIEW:name_contains": 1810,
+            "REVIEW:shared_contact": 1931,
+            "REVIEW:wikidata_role_conflict": 71,
+            "SAME:wikidata": 388
+          },
+          "linked": 49126
+        },
+        "linked": {
+          "same:contact_name": 11,
+          "same:name_near": 8,
+          "same:name_same_sight": 1,
+          "same:wikidata": 378,
+          "source_id": 33
+        },
+        "missing": {
+          "closure_candidates": 0,
+          "no_other_source": 0,
+          "source_gone": 0
+        },
+        "new": {
+          "budget_selection_missing": true,
+          "catalog_only": 1097563,
+          "famous_held": 0,
+          "inserted": 0,
+          "new_candidates": 0,
+          "no_region": 0,
+          "remaining": 0
+        },
+        "version": "2084e9d1733b6121"
+      },
+      "runs": [
+        {
+          "snapshot_s": 0.3070110420230776,
+          "csv_bytes": 12092402,
+          "compare_publish_s": 324.41540875000646,
+          "country": "JP",
+          "elapsed": 326.7757167920354,
+          "cpu": 319.229797,
+          "exit": 0,
+          "catalog_rows_per_compare_s": 3557,
+          "peak_rss_bytes": 2663809024
+        },
+        {
+          "snapshot_s": 0.5923053330043331,
+          "csv_bytes": 12092402,
+          "compare_publish_s": 367.0830240409705,
+          "country": "JP",
+          "elapsed": 369.62609083298594,
+          "cpu": 342.816214,
+          "exit": 0,
+          "catalog_rows_per_compare_s": 3144,
+          "peak_rss_bytes": 2141339648
+        }
+      ],
+      "scope": "national_source_before_rebuild",
+      "db_writes": 0,
+      "db_connections_per_run": 1,
+      "copy_queries_per_run": 3,
+      "provider_calls": 0
+    }
+  },
+  "costs_usd": [
+    {
+      "country": "CN",
+      "checks": 0,
+      "changed": 0,
+      "storage": 0.00032062195,
+      "compute": 0.0,
+      "workflow": 0.0,
+      "requests": 0.0,
+      "logs": 0.0,
+      "alarms": 0,
+      "subtotal": 0.00032062195
+    },
+    {
+      "country": "JP",
+      "checks": 30,
+      "changed": 1,
+      "local_seconds": 369.62609083298594,
+      "storage": 0.03973828,
+      "compute": 0.005951098535987882,
+      "workflow": 0.0030800000000000003,
+      "requests": 0.00016825,
+      "logs": 0.0007746533333333333,
+      "alarms": 0.1,
+      "subtotal": 0.14971228186932123
+    },
+    {
+      "country": "JP",
+      "checks": 30,
+      "changed": 4,
+      "local_seconds": 369.62609083298594,
+      "storage": 0.03973828,
+      "compute": 0.023804394143951527,
+      "workflow": 0.0032300000000000002,
+      "requests": 0.000268,
+      "logs": 0.0030986133333333332,
+      "alarms": 0.1,
+      "subtotal": 0.17013928747728488
+    },
+    {
+      "country": "JP",
+      "checks": 30,
+      "changed": 30,
+      "local_seconds": 369.62609083298594,
+      "storage": 0.03973828,
+      "compute": 0.17853295607963646,
+      "workflow": 0.00453,
+      "requests": 0.0011325,
+      "logs": 0.0232396,
+      "alarms": 0.1,
+      "subtotal": 0.34717333607963646
+    },
+    {
+      "country": "KR",
+      "checks": 30,
+      "changed": 1,
+      "local_seconds": 173.30499987502117,
+      "storage": 0.0361728154,
+      "compute": 0.0030275502898055237,
+      "workflow": 0.0030800000000000003,
+      "requests": 0.00016825,
+      "logs": 0.0007746533333333333,
+      "alarms": 0.1,
+      "subtotal": 0.14322326902313887
+    },
+    {
+      "country": "KR",
+      "checks": 30,
+      "changed": 4,
+      "local_seconds": 173.30499987502117,
+      "storage": 0.0361728154,
+      "compute": 0.012110201159222095,
+      "workflow": 0.0032300000000000002,
+      "requests": 0.000268,
+      "logs": 0.0030986133333333332,
+      "alarms": 0.1,
+      "subtotal": 0.15487962989255544
+    },
+    {
+      "country": "KR",
+      "checks": 30,
+      "changed": 30,
+      "local_seconds": 173.30499987502117,
+      "storage": 0.0361728154,
+      "compute": 0.0908265086941657,
+      "workflow": 0.00453,
+      "requests": 0.0011325,
+      "logs": 0.0232396,
+      "alarms": 0.1,
+      "subtotal": 0.2559014240941657
+    },
+    {
+      "country": "TW",
+      "checks": 0,
+      "changed": 0,
+      "storage": 0.0001871984,
+      "compute": 0.0,
+      "workflow": 0.0,
+      "requests": 0.0,
+      "logs": 0.0,
+      "alarms": 0,
+      "subtotal": 0.0001871984
+    },
+    {
+      "country": "VN",
+      "checks": 0,
+      "changed": 0,
+      "storage": 0.00011313020000000001,
+      "compute": 0.0,
+      "workflow": 0.0,
+      "requests": 0.0,
+      "logs": 0.0,
+      "alarms": 0,
+      "subtotal": 0.00011313020000000001
+    }
+  ],
+  "tests": {
+    "python": 75,
+    "consumer_unit": 10,
+    "consumer_integration": 14,
+    "terraform_mock": 3
+  }
+}

@@ -44,10 +44,10 @@ def row(ref, name, lat, lon, outcome="recommend", category=FOOD, role="food", me
                 fsq_ids=list(fsq_ids), phones=list(phones), name_ko=name_ko)
 
 
-def version(tmp_path, monkeypatch, cat_rows, pool_rows=None, changes=()):
+def version(tmp_path, monkeypatch, cat_rows, pool_rows=None, changes=(), code=CODE):
     """cat_rows는 카탈로그에 담긴 행, pool_rows는 담기지 않은 원천 행(없으면 카탈로그 행만)."""
     monkeypatch.setattr(catalog, "ROOT", str(tmp_path))
-    out = tmp_path / CODE / "v1"
+    out = tmp_path / code / "v1"
     out.mkdir(parents=True)
     con = duckdb.connect()
     con.execute("""CREATE TABLE cat (name VARCHAR, name_key VARCHAR, name_ko VARCHAR, address VARCHAR, latitude DOUBLE,
@@ -60,7 +60,7 @@ def version(tmp_path, monkeypatch, cat_rows, pool_rows=None, changes=()):
                      r.get("qid"), r.get("sitelinks"), r["ref"], r["members"], r["role"], r["outcome"], r.get("db_selected"),
                      r.get("wikidata_checked")])
     (out / "catalog").mkdir()
-    con.execute(f"COPY cat TO '{catalog.catalog_file(str(out), CODE)}' (FORMAT parquet)")
+    con.execute(f"COPY cat TO '{catalog.catalog_file(str(out), code)}' (FORMAT parquet)")
     con.execute("""CREATE TABLE pool (source_ref VARCHAR, source VARCHAR, source_id VARCHAR, name_key VARCHAR, lat DOUBLE,
                    lon DOUBLE, fsq_ids VARCHAR[], in_pool BOOLEAN, pool_basis VARCHAR, pool_category VARCHAR,
                    name VARCHAR, names STRUCT(value VARCHAR, lang VARCHAR, kind VARCHAR)[], country VARCHAR, phones VARCHAR[],
@@ -72,13 +72,15 @@ def version(tmp_path, monkeypatch, cat_rows, pool_rows=None, changes=()):
                        [struct_pack(value := ?, lang := 'und', kind := 'primary')], ?, ?, NULL, NULL, NULL, NULL, ?, false,
                        false, 0)""",
                     [r["ref"], source, source_id, exact_key(r["name"]), r["lat"], r["lon"], r["fsq_ids"], r["category"],
-                     r["name"], r["name"], CODE, r["phones"], r["role"]])
+                     r["name"], r["name"], code, r["phones"], r["role"]])
     con.execute(f"COPY pool TO '{out}/pool.parquet' (FORMAT parquet)")
     con.execute("CREATE TABLE ch (source_ref VARCHAR, change VARCHAR, fields VARCHAR[])")
     for ref, change, fields in changes:
         con.execute("INSERT INTO ch VALUES (?, ?, ?)", [ref, change, fields])
     con.execute(f"COPY ch TO '{out}/changes.parquet' (FORMAT parquet)")
-    os.symlink("v1", tmp_path / CODE / "current")
+    os.symlink("v1", tmp_path / code / "current")
+    con.close()
+    return out
 
 
 def refs_of(conn, place_id):
@@ -226,6 +228,94 @@ def test_report_mode_is_the_default_and_writes_nothing(conn, tmp_path, monkeypat
     assert report["dry_run"] is True and report["new"]["new_candidates"] == 1 and report["linked"] == {"source_id": 1}
     assert conn.execute("SELECT count(*) FROM places WHERE country = %s", (CODE,)).fetchone()[0] == before
     assert refs_of(conn, by_id) == set()
+
+
+@pytest.mark.parametrize("code,lat,lon", [("KR", 37.5, 127), ("JP", 35.7, 139.7), ("TW", 25.03, 121.56)])
+def test_pinned_report_repeats_against_a_real_read_only_snapshot(conn, tmp_path, monkeypatch, code, lat, lon):
+    import json
+    import socket
+
+    from pipeline import countries, cycle, sync_report as report
+
+    reader_dsn = os.environ.get("PLACE_REPORT_TEST_DSN")
+    if not reader_dsn:
+        pytest.skip("PLACE_REPORT_TEST_DSN 없음")
+    config = countries.load(code)
+    assert config.raw["build"]["sync_mode"] == "report"
+    ids = []
+    for name, lat_delta in [("기존 장소", 0), ("겹친 시설", .010), ("겹친 시설", .0101)]:
+        pid = place(conn, name, lat + lat_delta, lon)
+        conn.execute("UPDATE places SET country=%s WHERE id=%s", (code, pid))
+        ids.append(pid)
+    conn.execute("INSERT INTO place_source_refs (source,source_record_id,place_id) VALUES ('overture',%s,%s)",
+                 (code + "-gone", ids[0]))
+    conn.execute("""INSERT INTO place_fact_claims (place_id,field,value,source_kind,source_ref,method)
+                    VALUES (%s,'listing_status','{"status":"closed"}','OFFICIAL','fixture','dataset')""", (ids[0],))
+    conn.commit()
+    try:
+        version_dir = version(tmp_path / "input", monkeypatch, [
+            row("overture:held", "겹친 시설", lat + .01005, lon),
+            row("overture:new", "새 시설", lat + .020, lon),
+        ], code=code)
+        (version_dir / "manifest.json").write_text(json.dumps({"country": code, "version": "v1"}), encoding="utf-8")
+        manifest = tmp_path / "input.json"
+        before = {f.relative_to(version_dir): f.read_bytes() for f in version_dir.rglob("*") if f.is_file()}
+        monkeypatch.setenv(report.DSN_ENV, reader_dsn)
+        monkeypatch.setattr(cycle, "LOCK_DIR", str(tmp_path / "locks"))
+
+        def no_provider_socket(*args, **kwargs):
+            pytest.fail("report attempted to open a Python network socket")
+
+        monkeypatch.setattr(socket.socket, "connect", no_provider_socket)
+        original = sync._load_db
+        snapshots = []
+
+        def assert_read_only(db, *args, **kwargs):
+            snapshots.append(db.execute("SHOW transaction_isolation").fetchone()[0])
+            assert db.execute("SHOW transaction_read_only").fetchone()[0] == "on"
+            assert not db.execute("SELECT has_table_privilege('places', 'INSERT, UPDATE, DELETE')").fetchone()[0]
+            return original(db, *args, **kwargs)
+
+        monkeypatch.setattr(sync, "_load_db", assert_read_only)
+        report.pin(config, version_dir, manifest)
+        out = tmp_path / "out"
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"place-cycle:{code}",))
+        with pytest.raises(report.Busy):
+            report.run(config, version_dir, manifest, out)
+        conn.rollback()
+        assert not out.exists()
+        if code == "KR":
+            def write_failure(*args):
+                raise OSError("fixture storage failure")
+
+            with monkeypatch.context() as fail:
+                fail.setattr(sync, "_write_holds", write_failure)
+                with pytest.raises(OSError, match="fixture storage failure"):
+                    report.run(config, version_dir, manifest, out)
+            assert not out.exists()
+        result = report.run(config, version_dir, manifest, out)
+        assert result == report.run(config, version_dir, manifest, out)
+        from pipeline import report_bundle as bundle
+        archive = tmp_path / "catalog.tar"
+        digest = bundle.pack(config, version_dir, manifest, archive)
+        assert bundle.main(["run", "--country", code, "--bundle", str(archive), "--sha256", digest,
+                            "--out", str(out)]) == 0
+        assert snapshots == ["repeatable read"] * (4 if code == "KR" else 3)
+        data = json.loads((result / "report.json").read_bytes())
+        assert data["judged"]["hold"] == 1 and data["new"]["inserted"] == 0
+        assert data["missing"]["closure_candidates"] == 1
+        assert len(list((tmp_path / "out").iterdir())) == 1
+        assert before == {f.relative_to(version_dir): f.read_bytes() for f in version_dir.rglob("*") if f.is_file()}
+        assert conn.execute("SELECT count(*) FROM places WHERE country=%s", (code,)).fetchone()[0] == len(ids)
+        assert refs_of(conn, ids[0]) == {"overture:" + code + "-gone"}
+        assert conn.execute("SELECT count(*) FROM place_enrich_requests").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM batch_runs").fetchone()[0] == 0
+    finally:
+        conn.rollback()
+        conn.execute("DELETE FROM place_fact_claims WHERE place_id=ANY(%s)", (ids,))
+        conn.execute("DELETE FROM place_source_refs WHERE place_id=ANY(%s)", (ids,))
+        conn.execute("DELETE FROM places WHERE id=ANY(%s)", (ids,))
+        conn.commit()
 
 
 def test_country_without_places_reports_rows_without_a_region_instead_of_failing(conn, tmp_path, monkeypatch):

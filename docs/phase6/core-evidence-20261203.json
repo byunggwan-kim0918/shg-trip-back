@@ -1,0 +1,18 @@
+{
+  "country": "KR",
+  "run_id": "5fcff4b09836910bddcb7aa11f7f9acc53bd99b03ed06341a092303c4a7c6bcb",
+  "catalog_version": "34f05729acc2eaf4",
+  "bundle_sha256": "a45f186f46ff51614e762ce30eabcb0feef3bdad640b7ab691bdb7ceb2ad2d31",
+  "policy_sha256": "7294e21b9c836e17249c583c25321327748a424fd03157ab28500dc26a3667d1",
+  "scope": "read_only_plan_and_catalog_integrity",
+  "contract": "PASS",
+  "cutover_authorized": false,
+  "update_candidates": 16,
+  "planned_active": 100000,
+  "valid_outside_core": 113679,
+  "evaluation_orphans": {
+    "itinerary_steps": 1837,
+    "alternative_options": 4117,
+    "itineraries": 99
+  }
+}
