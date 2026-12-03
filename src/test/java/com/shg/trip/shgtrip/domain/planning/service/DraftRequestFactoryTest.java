@@ -3,6 +3,8 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
@@ -36,7 +38,8 @@ class DraftRequestFactoryTest {
     private final DestinationCatalog catalog = mock(DestinationCatalog.class);
     private final TownResolver towns = mock(TownResolver.class);
     private final DraftRequestFactory factory = new DraftRequestFactory(Destinations.fromClasspath(), placeRepository,
-            mock(PlaceRegionValidator.class), mock(TripHubs.class), catalog, towns);
+            mock(PlaceRegionValidator.class), mock(TripHubs.class), catalog, towns,
+            mock(PlaceCatalog.class), mock(PlaceCatalogPromoter.class));
 
     @BeforeEach
     void enoughPlaces() {

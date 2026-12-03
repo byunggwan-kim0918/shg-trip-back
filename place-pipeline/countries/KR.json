@@ -149,7 +149,8 @@
     "revalidate": "1d",
     "releases": "1d",
     "catalog": "1d",
-    "sync": "1d"
+    "sync": "1d",
+    "core_review": "7d"
   },
   "refresh": {
     "complete": "30d",

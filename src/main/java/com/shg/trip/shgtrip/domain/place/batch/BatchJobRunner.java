@@ -90,9 +90,12 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
     @Value("${batch.wikidata.landmarks.enabled:false}")
     private boolean wikidataLandmarksEnabled;
 
-    /** 임베딩만 채우는 재실행에서는 끈다. 52,000행 upsert에 20분 이상 걸리고 얻는 게 없다. */
-    @Value("${batch.foursquare.enabled:true}")
+    /** 레거시 직접 적재는 기존 운영 스케줄에서 사용하지 않는다. */
+    @Value("${batch.foursquare.enabled:false}")
     private boolean foursquareEnabled;
+
+    @Value("${batch.legacy-place-writes-enabled:false}")
+    private boolean legacyPlaceWritesEnabled;
 
     /** Wikidata 매칭 앞에 돌아야 새 관문도 같은 실행에서 보강 대상이 된다. 외부 호출이 없다. */
     @Value("${batch.gateways.enabled:true}")
@@ -129,6 +132,13 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
     @Override
     public void run(String... args) {
         log.info("=== 배치 파이프라인 시작 (enrich.enabled={}, run={}) ===", enrichEnabled, runId);
+        if (!legacyPlaceWritesEnabled && ((!tourApiReportOnly && foursquareEnabled)
+                || ((tourApiReportOnly || tourApiStagesEnabled()) && "apply".equals(tourApiMode)))) {
+            failedStages.add("레거시 장소 쓰기 비활성");
+            log.error("레거시 Foursquare 적재와 TourAPI apply는 별도 승인 설정이 필요합니다");
+            finish();
+            return;
+        }
         try {
             if (!batchRunLock.tryAcquire()) {
                 failedStages.add("배치 잠금");

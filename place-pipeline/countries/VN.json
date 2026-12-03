@@ -1,0 +1,31 @@
+{
+  "country": "VN",
+  "enabled": false,
+  "collection_only": true,
+  "languages": ["vi"],
+  "local_script": "latin",
+  "timezone": "Asia/Ho_Chi_Minh",
+  "currency": "VND",
+  "database": {"dsn_env": "PLACE_DSN_VN"},
+  "sources": {"overture": "build/sources/overture/vn-national.parquet"},
+  "releases": {
+    "overture": {
+      "scope": "VN:national-bounds:declared-country",
+      "where": "bbox.xmin BETWEEN 101.8 AND 116 AND bbox.ymin BETWEEN 7.5 AND 24 AND list_contains(list_transform(addresses,a->upper(a.country)), 'VN')"
+    }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": ["recommend", "situational"],
+      "exponent": 0.5,
+      "quota_roles": ["food", "general"],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [7.5, 24],
+    "geonames": "build/sources/geonames/VN.txt",
+    "sync_mode": "report",
+    "max_new_per_run": 0
+  },
+  "english_name": "Vietnam"
+}

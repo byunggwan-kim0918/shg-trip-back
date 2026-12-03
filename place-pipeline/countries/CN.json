@@ -1,0 +1,31 @@
+{
+  "country": "CN",
+  "enabled": false,
+  "collection_only": true,
+  "languages": ["zh-Hans", "zh-Hant"],
+  "local_script": "han",
+  "timezone": "Asia/Shanghai",
+  "currency": "CNY",
+  "database": {"dsn_env": "PLACE_DSN_CN"},
+  "sources": {"overture": "build/sources/overture/cn-national.parquet"},
+  "releases": {
+    "overture": {
+      "scope": "CN:national-bounds:declared-country",
+      "where": "bbox.xmin BETWEEN 73 AND 136 AND bbox.ymin BETWEEN 17 AND 54 AND list_contains(list_transform(addresses,a->upper(a.country)), 'CN')"
+    }
+  },
+  "build": {
+    "policy": {
+      "name": "S+FQ50r",
+      "tiers": ["recommend", "situational"],
+      "exponent": 0.5,
+      "quota_roles": ["food", "general"],
+      "quota_basis": "recommend"
+    },
+    "lat_range": [17, 54],
+    "geonames": "build/sources/geonames/CN.txt",
+    "sync_mode": "report",
+    "max_new_per_run": 0
+  },
+  "english_name": "China"
+}

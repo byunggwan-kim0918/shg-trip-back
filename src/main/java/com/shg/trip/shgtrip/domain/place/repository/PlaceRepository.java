@@ -654,9 +654,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
      *
      * @return 바뀐 행 수(그사이 보강됐거나 입력이 바뀌었으면 0)
      */
-    @Modifying
-    @Transactional
-    @Query(value = """
+    String WRITE_ENRICHMENT_COLUMNS = """
             UPDATE places SET
                 tags = string_to_array(CAST(:tags AS text), chr(31)),
                 description = CAST(:description AS text),
@@ -680,7 +678,11 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                AND name = :name AND category = :category
                AND region IS NOT DISTINCT FROM CAST(:region AS varchar)
                AND country IS NOT DISTINCT FROM CAST(:country AS varchar)
-            """, nativeQuery = true)
+            """;
+
+    @Modifying
+    @Transactional
+    @Query(value = WRITE_ENRICHMENT_COLUMNS, nativeQuery = true)
     int writeEnrichmentColumns(@Param("id") long id, @Param("tags") String tags,
                                @Param("description") String description, @Param("slots") String slots,
                                @Param("duration") Integer duration, @Param("fee") Integer fee,
@@ -717,7 +719,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
             """, nativeQuery = true)
     int stampEmbeddingTextFingerprints(@Param("ids") String ids, @Param("fingerprints") String fingerprints);
 
-    private static String joinArray(List<String> values) {
+    static String joinArray(List<String> values) {
         return values == null ? null : String.join(ARRAY_SEPARATOR, values);
     }
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import subprocess
@@ -366,6 +367,13 @@ def _sync(conn, config, run_id, log, report_dir):
     return report
 
 
+def _core_review(conn, config, run_id, log, report_dir):
+    from . import core_rebuild
+
+    out = Path(report_dir or "build/cycles") / f"{config.code}-{run_id[:8]}-core"
+    return core_rebuild.review(conn, config.code, out)
+
+
 def _hotpepper(conn, config, run_id, log, report_dir):
     if "hotpepper" not in config.raw:
         raise Skip("Hot Pepper 설정 없음")
@@ -448,7 +456,7 @@ def _llm_cost(results):
     return {"tokens": tokens, "estimated_usd": round(usd, 4), "web_llm_calls": 0}
 
 
-TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "releases": _releases, "catalog": _catalog, "sync": _sync, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply")}
+TASK_RUNNERS = {"sources": _java("sources"), "opendata": _opendata, "releases": _releases, "catalog": _catalog, "sync": _sync, "snapshots": _snapshots, "revalidate": _revalidate, "hotpepper": _hotpepper, "crawl": _crawl, "phones": _phones, "sites": _sites, "apply": _java("apply"), "core_review": _core_review}
 
 
 def main():

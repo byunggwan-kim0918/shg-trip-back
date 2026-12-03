@@ -13,14 +13,14 @@
   },
   "admin": {},
   "sources": {
-    "overture": "build/sources/overture/taiwan-taipei.parquet",
+    "overture": "build/sources/overture/tw-national.parquet",
     "osm": "build/sources/osm/taiwan.parquet",
     "atp": "build/sources/atp-tw/*_tw.geojson"
   },
   "releases": {
     "overture": {
-      "scope": "taiwan-taipei",
-      "where": "bbox.xmin BETWEEN 121.50 AND 121.58 AND bbox.ymin BETWEEN 25.02 AND 25.07 AND addresses[1].country = 'TW'"
+      "scope": "TW:national-bounds:declared-country",
+      "where": "bbox.xmin BETWEEN 117 AND 125.1 AND bbox.ymin BETWEEN 21.5 AND 26.6 AND list_contains(list_transform(addresses,a->upper(a.country)), 'TW')"
     },
     "osm": {
       "pbf_url": "https://download.geofabrik.de/asia/taiwan-latest.osm.pbf",
@@ -38,7 +38,8 @@
       "quota_roles": ["food", "general"],
       "quota_basis": "recommend"
     },
-    "lat_range": [21.8, 25.4],
+    "lat_range": [21.5, 26.6],
+    "geonames": "build/sources/geonames/TW.txt",
     "name_ko_from_name": false,
     "db_outcomes": ["recommend"],
     "sync_mode": "report",

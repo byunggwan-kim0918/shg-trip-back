@@ -46,8 +46,17 @@ def build(con, candidates="candidates", fsq_raw=None, table="evidence", wikidata
     if wikidata_raw and None in (wikidata_areas, wikidata_brands, wikidata_businesses, wikidata_kinds):
         raise ValueError("Wikidata를 이으려면 wikidata_areas·wikidata_brands·wikidata_businesses·wikidata_kinds 표가 있어야 한다")
     lists = (wikidata_areas, wikidata_brands, wikidata_businesses, wikidata_kinds)
-    identity.build_links(con, candidates, "source_links")
-    identity.fsq_only(con, candidates, "source_links", "fsq_only")
+    if con.execute(f"SELECT 1 FROM {candidates} WHERE source = 'fsq' LIMIT 1").fetchone():
+        identity.build_links(con, candidates, "source_links")
+        identity.fsq_only(con, candidates, "source_links", "fsq_only")
+    else:
+        # Overture 단독 원천에서는 빈 FSQ 쪽 조인을 만들 필요가 없다.
+        con.execute("""CREATE OR REPLACE TEMP TABLE source_links AS
+            SELECT NULL::VARCHAR AS a_source, NULL::VARCHAR AS a_id, NULL::VARCHAR AS b_source,
+                   NULL::VARCHAR AS b_id, NULL::VARCHAR AS basis, NULL::VARCHAR AS decision,
+                   NULL::DOUBLE AS meters WHERE false""")
+        con.execute("""CREATE OR REPLACE TEMP TABLE fsq_only AS
+            SELECT NULL::VARCHAR AS source_id, NULL::VARCHAR AS status WHERE false""")
     _pool(con, candidates)
     if wikidata_raw:
         _promote_notable_held(con, candidates, wikidata_raw, lists)
