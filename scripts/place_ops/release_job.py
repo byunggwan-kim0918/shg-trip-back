@@ -61,7 +61,12 @@ def apply_action(client, store, conn):
         worker.require(
             pins["country"] == code and pins["files"][f"catalog/{code.lower()}.parquet"]["sha256"] == sha
         )
-        worker.require(signed["inputs"]["core_policy"]["planned_active"] == spec["selected"])
+        approved_plan = signed["inputs"]["core_policy"]
+        worker.require(approved_plan["planned_active"] == spec["selected"])
+        for report_field, release_field in (("selection_sha256", "selection"), ("policy_sha256", "policy"),
+                                            ("result_catalog_sha256", "catalog"),
+                                            ("selection_logic_sha256", "selection_logic_sha256")):
+            worker.require(approved_plan.get(report_field) == spec[release_field])
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "catalog.parquet"
             obj = client.get_object(

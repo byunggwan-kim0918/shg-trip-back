@@ -179,3 +179,19 @@ def test_partitioned_comparison_preserves_cross_partition_pairs(con):
     assert original
     dedup.judge(con, split_at=split_at)
     assert con.execute("SELECT * FROM dedup_pairs ORDER BY a_rid, b_rid").fetchall() == original
+
+
+def test_spelling_key_stream_preserves_raw_values_and_empty_result(con):
+    from pipeline.names import exact_key
+
+    con.execute("CREATE TEMP TABLE dd_spellings (value VARCHAR)")
+    values = ['Ａ，"南"\n駅', 'Ａ，"南"\n駅', "11,22", "・"]
+    con.executemany("INSERT INTO dd_spellings VALUES (?)", [(v,) for v in values])
+    dedup._stream_spelling_keys(con)
+    assert dict(con.execute("SELECT value, k FROM dd_spelling_keys").fetchall()) == {
+        v: exact_key(v) for v in values if len(exact_key(v)) >= 2
+    }
+    con.execute("DROP TABLE dd_spelling_keys")
+    con.execute("DELETE FROM dd_spellings")
+    dedup._stream_spelling_keys(con)
+    assert con.execute("SELECT count(*) FROM dd_spelling_keys").fetchone() == (0,)

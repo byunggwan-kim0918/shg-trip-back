@@ -14,7 +14,8 @@ variable "releases" {
       can(regex("^136497099467[.]dkr[.]ecr[.]ap-northeast-2[.]amazonaws[.]com/shgtrip-batch@sha256:[0-9a-f]{64}$", r.image)) &&
       try(jsondecode(r.spec_json).country == code &&
         can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).catalog)) &&
-      can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).report_run)), false) && length(setsubtract(["apply", "publish", "confirm", "enrich", "embed"], keys(r.roles))) == 0 &&
+        can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).report_run)) &&
+      can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).selection_logic_sha256)), false) && length(setsubtract(["apply", "publish", "confirm", "enrich", "embed"], keys(r.roles))) == 0 &&
       length(setsubtract(keys(r.roles), ["apply", "publish", "confirm", "enrich", "embed", "reconcile"])) == 0 &&
       alltrue([for step, definition in r.roles :
         definition.timeout >= 60 && definition.timeout <= 43200 && floor(definition.timeout) == definition.timeout &&

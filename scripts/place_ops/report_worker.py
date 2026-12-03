@@ -143,6 +143,7 @@ def binding(policy, catalog, spec):
     require(checks.get("matches_isolated_rebuild") is True)
     for field in ("result_catalog_sha256", "selection_sha256", "policy_sha256"):
         require(re.fullmatch(SHA, plan.get(field, "")) and plan[field] == spec["rebuild"][field])
+    require(plan.get("selection_logic_sha256") == spec["rebuild"].get("selection_logic_sha256"))
     require(
         plan["result_catalog_sha256"]
         == catalog["files"]["catalog/" + spec["country"].lower() + ".parquet"]["sha256"]

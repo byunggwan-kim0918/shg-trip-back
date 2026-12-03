@@ -72,3 +72,18 @@ def test_tamper(tmp_path,file):
     (tmp_path/file).write_bytes(b"{}")
     with pytest.raises(sync_report.InvalidReport):
         report_policy.verify(tmp_path,argv[-1],"JP",argv[6],tmp_path/"pin.json")
+
+
+def test_binds_selection_logic_to_new_policy(tmp_path):
+    plan = {field: str(n) * 64 for n, field in enumerate(
+        ("selection_logic_sha256", "selection_sha256", "policy_sha256", "result_catalog_sha256"), 1
+    )}
+    argv = prepare(tmp_path, plan=plan)
+    verified = report_policy.verify(tmp_path, argv[-1], "JP", argv[6], tmp_path / "pin.json")
+    assert {key: verified[key] for key in plan} == plan
+
+
+def test_rejects_incomplete_selection_logic_contract(tmp_path):
+    argv = prepare(tmp_path, plan={"selection_logic_sha256": "a" * 64})
+    with pytest.raises(sync_report.InvalidReport, match="해시 형식"):
+        report_policy.verify(tmp_path, argv[-1], "JP", argv[6], tmp_path / "pin.json")

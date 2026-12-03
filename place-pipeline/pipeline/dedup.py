@@ -14,9 +14,12 @@ place_clusters의 한 run_id 행을 지우면 그 병합은 되돌아간다.
 import csv
 import math
 import os
+from pathlib import Path
+import tempfile
 import uuid
 
 from . import identity
+from .names import exact_key
 from .rules import literal as _literal
 from .rules import load_name_rules, match_sql
 
@@ -99,6 +102,24 @@ def _rows(con, evidence, candidates, roles):
     """)
 
 
+def _stream_spelling_keys(con):
+    """DuckDB가 이름별 Python UDF를 호출하는 대신 유일한 표기를 묶음으로 정규화한다."""
+    spill = Path(con.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+    directory = spill.parent if spill.is_absolute() else None
+    with tempfile.TemporaryDirectory(prefix="place-name-keys-", dir=directory) as work:
+        path = Path(work) / "keys.csv"
+        rows = con.execute("SELECT DISTINCT value FROM dd_spellings")
+        with path.open("w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out, quoting=csv.QUOTE_ALL)
+            while batch := rows.fetchmany(16384):
+                writer.writerows((value, key) for (value,) in batch if len(key := exact_key(value)) >= 2)
+        con.execute("""
+            CREATE TEMP TABLE dd_spelling_keys AS
+            SELECT * FROM read_csv(?, header=false, auto_detect=false, delim=',',
+                                   quote='"', escape='"', columns={'value':'VARCHAR', 'k':'VARCHAR'})
+        """, [str(path)])
+
+
 def _pairs(con, rules, *, split_at=None):
     """같은 키(이름·전화·Wikidata·도메인)를 가진 행끼리, 이름 포함은 이웃 칸끼리만 잇는다. 근처 전체 쌍은 만들지 않는다."""
     h = identity._HAVERSINE_M
@@ -108,26 +129,80 @@ def _pairs(con, rules, *, split_at=None):
     def between(left, right):
         return f" AND {left}.rid < {int(split_at)} AND {right}.rid >= {int(split_at)}" if split_at is not None else ""
 
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE dd_keys AS
-        SELECT DISTINCT rid, name_key(n.value) AS k,
-               floor(lat / {_NAME_CELL})::BIGINT AS cy, floor(lon / {_NAME_CELL})::BIGINT AS cx
-        FROM dd_rows, unnest(names) AS u(n)
-        WHERE length(name_key(n.value)) >= 2
-    """)
+    # 대조 모드에서 이름 쌍이 나올 수 있는 DB 칸과 그 이웃만 이름 키를 계산한다.
+    # 전화·Wikidata 짝은 거리 규칙이 달라 이 칸 필터를 공유하지 않는다.
+    name_cells = f"SELECT rid, names, floor(lat / {_NAME_CELL})::BIGINT AS cy, " \
+                 f"floor(lon / {_NAME_CELL})::BIGINT AS cx FROM dd_rows"
+    if split_at is not None:
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE dd_name_scope AS
+            WITH locations AS ({name_cells}),
+                 neighbors AS (
+                     SELECT DISTINCT cy + dy AS cy, cx + dx AS cx
+                     FROM locations, range(-1, 2) y(dy), range(-1, 2) x(dx) WHERE rid >= {int(split_at)}
+                 )
+            SELECT l.* FROM locations l SEMI JOIN neighbors n USING (cy, cx) WHERE rid < {int(split_at)}
+            UNION ALL SELECT * FROM locations WHERE rid >= {int(split_at)}
+        """)
+        name_cells = "SELECT * FROM dd_name_scope"
+    if split_at is None:
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE dd_keys AS
+            WITH names AS (
+                SELECT rid, unnest(names) AS alias, cy, cx FROM ({name_cells})
+            ), keys AS MATERIALIZED (
+                SELECT rid, name_key(alias.value) AS k, cy, cx FROM names
+            )
+            SELECT DISTINCT rid, k, cy, cx FROM keys WHERE length(k) >= 2
+        """)
+    else:
+        # 원천의 같은 표기를 한 번만 정규화하고 DB에 같은 이름 키가 있는 행만 다음 조인에 넘긴다.
+        con.execute("""
+            CREATE TEMP TABLE dd_spellings AS
+            SELECT rid, alias.value AS value, cy, cx
+            FROM (SELECT rid, unnest(names) AS alias, cy, cx FROM dd_name_scope)
+            WHERE alias.value IS NOT NULL
+        """)
+        con.execute("DROP TABLE dd_name_scope")
+        _stream_spelling_keys(con)
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE dd_keys AS
+            WITH db_keys AS (
+                SELECT DISTINCT k FROM dd_spellings JOIN dd_spelling_keys USING (value)
+                WHERE rid >= {int(split_at)} AND length(k) >= 2
+            )
+            SELECT DISTINCT rid, k, cy, cx
+            FROM dd_spellings JOIN dd_spelling_keys USING (value) SEMI JOIN db_keys USING (k)
+        """)
+        con.execute("DROP TABLE dd_spellings")
+        con.execute("DROP TABLE dd_spelling_keys")
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE dd_phone_rows AS
-        WITH p AS (SELECT DISTINCT rid, phone FROM dd_rows, unnest(phones) AS u(phone))
+        WITH p AS (SELECT DISTINCT rid, unnest(phones) AS phone FROM dd_rows)
         SELECT p.* FROM p JOIN (SELECT phone FROM p GROUP BY 1 HAVING count(*) <= {SHARED_PHONE_MAX_ROWS}) USING (phone)
     """)
+    offsets = "range(-1, 2) y(dy), range(-1, 2) x(dx)"
+    name_left = f"(SELECT * REPLACE (cy + dy AS cy, cx + dx AS cx) FROM dd_keys, {offsets})"
+    name_right = "dd_keys"
+    name_match = "x.rid <> y.rid"
+    contains_loc = f"SELECT rid, name_key, floor(lat / {_CONTAINS_CELL})::BIGINT AS cy, " \
+                   f"floor(lon / {_CONTAINS_CELL})::BIGINT AS cx FROM dd_rows WHERE length(name_key) >= 2"
+    contains_left = f"(SELECT * REPLACE (cy + dy AS cy, cx + dx AS cx) FROM ({contains_loc}), {offsets})"
+    contains_right = f"({contains_loc})"
+    if split_at is not None:
+        # 이웃 칸은 좌우 대칭이다. 수백만 원천 칸 대신 작은 DB 쪽만 9배로 펼친다.
+        name_left = f"(SELECT * FROM dd_keys WHERE rid < {int(split_at)})"
+        name_right = f"(SELECT * REPLACE (cy + dy AS cy, cx + dx AS cx) FROM dd_keys, {offsets} WHERE rid >= {int(split_at)})"
+        name_match = "x.rid < y.rid"
+        contains_left = f"({contains_loc} AND rid < {int(split_at)})"
+        contains_right = f"(SELECT * REPLACE (cy + dy AS cy, cx + dx AS cx) FROM ({contains_loc} AND rid >= {int(split_at)}), {offsets})"
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE dd_links AS
         SELECT least(x.rid, y.rid) AS a_rid, greatest(x.rid, y.rid) AS b_rid, 'name' AS kind
-        FROM (SELECT * REPLACE (cy + dy AS cy, cx + dx AS cx)
-              FROM dd_keys, (SELECT unnest([-1, 0, 1]) AS dy), (SELECT unnest([-1, 0, 1]) AS dx)) x
-        JOIN dd_keys y ON x.k = y.k AND x.cy = y.cy AND x.cx = y.cx AND x.rid <> y.rid {between("x", "y")}
+        FROM {name_left} x JOIN {name_right} y
+          ON x.k = y.k AND x.cy = y.cy AND x.cx = y.cx AND {name_match}
         UNION ALL
-        SELECT least(x.rid, y.rid), greatest(x.rid, y.rid), 'phone'
+        SELECT x.rid, y.rid, 'phone'
         FROM dd_phone_rows x JOIN dd_phone_rows y ON x.phone = y.phone AND x.rid < y.rid {between("x", "y")}
         UNION ALL
         SELECT a.rid, b.rid, 'qid' FROM dd_rows a JOIN dd_rows b ON a.wd_qid = b.wd_qid AND a.rid < b.rid {between("a", "b")}
@@ -135,14 +210,7 @@ def _pairs(con, rules, *, split_at=None):
         SELECT a.rid, b.rid, 'host' FROM dd_rows a JOIN dd_rows b ON a.own_host = b.own_host AND a.rid < b.rid {between("a", "b")}
         UNION ALL
         SELECT a.rid, b.rid, 'contains'
-        FROM (SELECT rid, name_key, floor(lat / {_CONTAINS_CELL})::BIGINT + dy AS cy,
-                     floor(lon / {_CONTAINS_CELL})::BIGINT + dx AS cx
-              FROM dd_rows, (SELECT unnest([-1, 0, 1]) AS dy), (SELECT unnest([-1, 0, 1]) AS dx)
-              WHERE length(name_key) >= 2) a
-        JOIN (SELECT rid, name_key, floor(lat / {_CONTAINS_CELL})::BIGINT AS cy,
-                     floor(lon / {_CONTAINS_CELL})::BIGINT AS cx
-              FROM dd_rows WHERE length(name_key) >= 2) b
-          ON a.cy = b.cy AND a.cx = b.cx AND a.rid < b.rid {between("a", "b")}
+        FROM {contains_left} a JOIN {contains_right} b ON a.cy = b.cy AND a.cx = b.cx AND a.rid < b.rid
         WHERE a.name_key <> b.name_key AND (contains(a.name_key, b.name_key) OR contains(b.name_key, a.name_key))
     """)
     con.execute(f"""

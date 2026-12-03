@@ -96,22 +96,107 @@
     "bundle_sha256": "de25e5464c120be101a270e1ba7952d1c5dc41f276bd49efb59c3350ddce5f32",
     "policy_manifest_sha256": "3e36ff2d88969a7e4300b1fb79bd738387773768e6f54f12b141bef4055cf326",
     "production": false,
-    "full_read_only_report": {
-      "before": {
-        "elapsed_seconds": 932,
-        "status": "STOPPED_WITHOUT_RESULT"
-      },
-      "after": {
-        "elapsed_seconds": 931,
-        "status": "STOPPED_WITHOUT_RESULT"
-      }
-    },
-    "full_report_completion_verified": false,
-    "optimization": "only cross-origin comparisons in report matching, synthetic equality verified",
+    "full_report_completion_verified": true,
+    "optimization": "required Parquet columns, set-based DB comparisons with geographically bounded alias candidates, batched existing name normalization",
     "local_benchmark": {
       "duckdb_threads": 1,
       "nice": 15,
-      "target_cutoff_seconds": 900
+      "threshold_note": "historical cutoff only; AWS not measured",
+      "catalog_samples": [
+        {
+          "snapshot_seconds": 0.5834,
+          "wall": 25.0773,
+          "cpu": 24.8039,
+          "rss": 328663040,
+          "pool_rows": 79915,
+          "catalog_rows": 11426,
+          "db_rows": 51253,
+          "report_sha256": "43a16da0b4e82a2ee946b2d649d1a02dc6b84592a64031127ca59bff40e63b21",
+          "holds_sha256": "273df3494848b3ff93fdf6d65540351273e0f3226d5b33015e5903a4a6032720"
+        },
+        {
+          "snapshot_seconds": 0.5485,
+          "wall": 26.5541,
+          "cpu": 26.1742,
+          "rss": 558841856,
+          "pool_rows": 401532,
+          "catalog_rows": 57803,
+          "db_rows": 51253,
+          "report_sha256": "c8b9eca96ef5be5984ab22326b0ffe486bf16f1362672d240c3329b6680e054a",
+          "holds_sha256": "cc87283ed929c15c38d57c9347245415a03d650b7cffe6519f7cc45b60e1aa3c"
+        },
+        {
+          "snapshot_seconds": 0.7644,
+          "wall": 30.0898,
+          "cpu": 29.4983,
+          "rss": 1235369984,
+          "pool_rows": 1608622,
+          "catalog_rows": 230939,
+          "db_rows": 51253,
+          "report_sha256": "0e172bd9ecec445b75c9e604ce4f54023d82ea5bf8a416c07da89b0f13e0dc53",
+          "holds_sha256": "b40f9d3cdaf001b6315acec8ae7e3f04e74a55fbbbb1bfe231002be5a27482f6"
+        }
+      ],
+      "pre_optimization_same_sample": {
+        "snapshot_seconds": 0.545,
+        "wall": 86.2923,
+        "cpu": 82.4616,
+        "rss": 300744704,
+        "pool_rows": 79915,
+        "catalog_rows": 11426,
+        "db_rows": 51253,
+        "report_sha256": "43a16da0b4e82a2ee946b2d649d1a02dc6b84592a64031127ca59bff40e63b21",
+        "holds_sha256": "273df3494848b3ff93fdf6d65540351273e0f3226d5b33015e5903a4a6032720"
+      },
+      "pre_post_sample_artifacts_identical": true
+    },
+    "full_read_only_report": {
+      "before": {
+        "before": {
+          "elapsed_seconds": 932,
+          "status": "STOPPED_WITHOUT_RESULT"
+        },
+        "first_optimization": {
+          "elapsed_seconds": 931,
+          "status": "STOPPED_WITHOUT_RESULT"
+        }
+      },
+      "after": [
+        {
+          "elapsed_seconds": 77.9405,
+          "cpu_seconds": 73.8576,
+          "rss_bytes": 1839415296,
+          "spill_peak_sampled_bytes": 2790162432,
+          "db_snapshot_seconds": 0.4889,
+          "db_copy_bytes": 12092402,
+          "exit": 0
+        },
+        {
+          "elapsed_seconds": 76.4584,
+          "cpu_seconds": 73.0818,
+          "rss_bytes": 2102771712,
+          "spill_peak_sampled_bytes": 2827845632,
+          "db_snapshot_seconds": 0.4467,
+          "db_copy_bytes": 12092402,
+          "exit": 0
+        }
+      ],
+      "candidate_pool_rows": 8044518,
+      "counts": {
+        "catalog": 1155179,
+        "catalog_linked": 50574,
+        "db_places": 51253,
+        "db_places_with_ref": 51249
+      },
+      "run_id": "ab156e46bde43f5240d31bf2c59180b501ae7b078d7231e6084103f0a533eaa3",
+      "artifacts": {
+        "report.json": "f7bb2cba474e2c7bd3671c9b020e142d9fd690605e3c7b667baeef317e6e2c7c",
+        "manifest.json": "c852038ce8ba7b0079b978d48d41b36858295855939151e4d27ca7b224eecdf1",
+        "holds.parquet": "8d0e7aee2eb1d2a6cc3778726647d9fb48b0536521db90e0d84756d97d797bb1"
+      },
+      "byte_identical": true,
+      "db_writes": 0,
+      "external_calls": 0
     }
   },
   "isolated_db_apply": {
@@ -304,5 +389,59 @@
     "valkey_cluster_mode": false
   },
   "japan_cost_report_runtime_assumption_seconds": 900,
-  "japan_cost_report_runtime_assumption_note": "planning scenario, successful duration unknown"
+  "japan_cost_report_runtime_assumption_note": "prior planning scenario; kept for comparison with local measured update",
+  "japan_measured_cost_update": {
+    "conservative_elapsed_seconds": 77.94,
+    "billable_input_bytes": 1121728800,
+    "monthly_report_kr_jp": 0.32411268,
+    "monthly_without_paid_ai_range": [
+      2.75822015,
+      8.29586901
+    ],
+    "monthly_with_paid_ai_full_cap_range": [
+      8.75822015,
+      14.29586901
+    ]
+  },
+  "latest_japan_producer_integration": {
+    "producer_revision": "5161bb3",
+    "selection_logic_sha256": "4d0cec349e6b66466a1fb51696e28959022a5708c0a42e783443fb1c96926b57",
+    "selection_sha256": "a25b952292a099d79fa773cdacce23f025e37077970e29c4192a274f946b1858",
+    "policy_manifest_sha256": "b0ba2d0b46da9fbe469ad532212c87e632b220d180e1d165394131d3d5c84954",
+    "bundle_sha256": "f2143563390482e50db401411eba1ed6fae0eb2ce1d88cfe76796b146a93cff3",
+    "bundle_bytes": 1020794880,
+    "published_catalog_bytes": 100918258,
+    "catalog": 1155179,
+    "active_selection": 49296,
+    "isolated_apply_updated": 1147,
+    "isolated_apply_removed": 0,
+    "existing_refs_unchanged": true,
+    "id_allocator_needs_alignment": false,
+    "readonly_report_run_id": "09a4298278162ead0e42fa271bde0d42e4e167deee8db41f9f3810c0f50b08e3",
+    "report_artifacts": {
+      "report.json": "c22f3eda20f38f7a6c372a27aef7b28661e81a259f877fd61affce63c5714807",
+      "manifest.json": "2e08f78c06de0f9402f03a31ae3688b46d764042107cb306dd799579d367562c",
+      "holds.parquet": "70a0d2e114f9d050af2bfb1571bb783411c2cc8a8fa8a533002eb0a71eb0699a"
+    },
+    "counts": {
+      "catalog": 1155179,
+      "catalog_linked": 50574,
+      "db_places": 51253,
+      "db_places_with_ref": 51249
+    },
+    "policy_status": "PASS",
+    "db_writes": 0,
+    "provider_calls": 0,
+    "incorrect_selection_logic_rejected": true,
+    "report_log_elapsed_seconds_approx": 68.2,
+    "aws_verification": false
+  },
+  "post_commit_validation": {
+    "python_targeted_passed": 67,
+    "terraform_validate": true,
+    "terraform_mock_passed": 3,
+    "terraform_mock_failed": 0,
+    "live_aws_run": false,
+    "verified_before_followup_commit": true
+  }
 }

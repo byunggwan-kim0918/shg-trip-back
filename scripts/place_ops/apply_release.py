@@ -74,6 +74,7 @@ def apply_release(conn, spec, version):
     version_key(code, sha)
     require(version not in (None, "", "null"))
     require(core.file_hash(core.TARGETS) == spec["policy"])
+    require(core.file_hash(Path(core.__file__)) == spec.get("selection_logic_sha256"))
     params = {"country": code, "target": core.target_for(code), "trusted": list(core.TRUSTED)}
     with tempfile.TemporaryDirectory() as scratch, conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")

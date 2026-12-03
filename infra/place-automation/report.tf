@@ -6,10 +6,11 @@ variable "phase6_runtime" {
     generation    = number
     timeout       = number
     rebuild = object({
-      selected              = number
-      selection_sha256      = string
-      result_catalog_sha256 = string
-      policy_sha256         = string
+      selected               = number
+      selection_sha256       = string
+      selection_logic_sha256 = optional(string)
+      result_catalog_sha256  = string
+      policy_sha256          = string
     })
   }))
   default = {}
@@ -20,6 +21,7 @@ variable "phase6_runtime" {
       can(regex("^arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-${lower(code)}-[A-Za-z0-9]{6}$", r.reader_secret)) &&
       r.generation >= 1 && floor(r.generation) == r.generation && r.timeout >= 60 && r.timeout <= 3600 && floor(r.timeout) == r.timeout &&
       r.rebuild.selected > 0 && floor(r.rebuild.selected) == r.rebuild.selected &&
+      (r.rebuild.selection_logic_sha256 == null || can(regex("^[0-9a-f]{64}$", r.rebuild.selection_logic_sha256))) &&
       alltrue([for hash in [r.rebuild.selection_sha256, r.rebuild.result_catalog_sha256, r.rebuild.policy_sha256] : can(regex("^[0-9a-f]{64}$", hash))])
     ])
     error_message = "국가별 전용 읽기 계정, 이미지 다이제스트, 실행 제한 및 검증된 재적재 결과가 필요합니다."

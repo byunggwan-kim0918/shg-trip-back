@@ -69,10 +69,30 @@ def _run(conn, con, config, version_dir, dry_run, max_new, started, log):
     return report
 
 
+def _load_report_parquet(con, table, path, required, optional=()):
+    # 대조에 쓰이지 않는 보강·벡터 등 넓은 열은 읽지도 않고 메모리나 임시 디스크에도 적재하지 않는다.
+    available = {r[0] for r in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [path]).fetchall()}
+    fields = ", ".join((*required, *(name for name in optional if name in available)))
+    con.execute(f"CREATE TABLE {table} AS SELECT {fields} FROM read_parquet(?)", [path])
+
+
 def _evaluate(conn, con, config, version_dir, dry_run, max_new, log):
-    con.execute("CREATE TABLE pool AS SELECT * FROM read_parquet(?)", [os.path.join(version_dir, "pool.parquet")])
-    con.execute("CREATE TABLE cat AS SELECT * FROM read_parquet(?)", [catalog.catalog_file(version_dir, config.code)])
-    con.execute("CREATE TABLE changes AS SELECT * FROM read_parquet(?)", [os.path.join(version_dir, "changes.parquet")])
+    files = (os.path.join(version_dir, "pool.parquet"), catalog.catalog_file(version_dir, config.code),
+             os.path.join(version_dir, "changes.parquet"))
+    if dry_run:
+        _load_report_parquet(con, "pool", files[0], (
+            "source_ref", "source", "source_id", "in_pool", "pool_category", "name", "name_key",
+            "names", "lat", "lon", "country", "phones", "address_key", "own_host", "wd_qid",
+            "role", "large_feature", "container", "fsq_ids",
+        ))
+        _load_report_parquet(con, "cat", files[1], (
+            "source_ref", "member_refs", "name", "name_ko", "address", "category", "latitude", "longitude",
+            "outcome", "wikidata_id", "wikidata_sitelinks",
+        ), ("db_selected", "wikidata_checked"))
+        _load_report_parquet(con, "changes", files[2], ("source_ref", "change"))
+    else:
+        for table, path in zip(("pool", "cat", "changes"), files):
+            con.execute(f"CREATE TABLE {table} AS SELECT * FROM read_parquet(?)", [path])
     report = {"version": os.path.basename(version_dir), "dry_run": dry_run}
     report["linked"] = _link(conn, con, config.code, dry_run)
     report["judged"] = _classify(con)
@@ -219,28 +239,29 @@ def _judge(con, code):
     large, container = dedup.feature_flags("d.category")
     from .selection import _roles_table
     _roles_table(con)
+    has_db = con.execute("SELECT EXISTS (SELECT 1 FROM db WHERE NOT merged)").fetchone()[0]
+    # 원천과 DB를 나누는 번호로만 사용한다. 판정·연결·보류 산출물에 원천 번호 순서는 전달되지 않는다.
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE dd_rows AS
-        SELECT row_number() OVER (ORDER BY p.source_ref) AS rid, p.source, p.source_id, p.pool_basis, p.pool_category, p.name,
+        SELECT row_number() OVER () AS rid, p.source, p.source_id, p.pool_category, p.name,
                p.name_key,
                list_concat(p.names, CASE WHEN c.name_ko IS NOT NULL AND c.name_ko <> p.name
                                          THEN [struct_pack(value := c.name_ko, lang := 'ko', kind := 'wikidata')] ELSE [] END)
                    AS names,
-               p.lat, p.lon, p.country, p.phones, p.address_key, p.own_host, p.wd_qid, p.wd_meters, p.role, p.large_feature,
-               p.container, p.info_rank
+               p.lat, p.lon, p.country, p.phones, p.address_key, p.own_host, p.wd_qid, p.role, p.large_feature, p.container
         FROM pool p LEFT JOIN cat c ON c.source_ref = p.source_ref WHERE p.in_pool
-          -- 대조할 DB 행이 없으면 원천끼리의 쌍은 cross_pairs에 남을 수 없다.
-          AND EXISTS (SELECT 1 FROM db WHERE NOT merged)
+          AND {str(has_db).lower()}
         UNION ALL
-        SELECT {DB_RID_OFFSET} + d.id, 'db', d.id::VARCHAR, 'db', d.category, d.name, name_key(d.name),
+        SELECT {DB_RID_OFFSET} + d.id, 'db', d.id::VARCHAR, d.category, d.name, name_key(d.name),
                list_filter([struct_pack(value := d.name, lang := 'und', kind := 'primary'),
                             struct_pack(value := nullif(d.name_ko, ''), lang := 'ko', kind := 'common')], n -> n.value IS NOT NULL),
                d.latitude, d.longitude, '{code}', {_phones("d.phone")},
                CASE WHEN length(name_key(d.address)) >= {dedup.ADDRESS_MIN_LENGTH} THEN name_key(d.address) END,
-               NULL, nullif(d.wikidata_id, ''), NULL, m.role, {large}, {container}, 0
+               NULL, nullif(d.wikidata_id, ''), m.role, {large}, {container}
         FROM db d
-        LEFT JOIN (SELECT d2.id, arg_max(m.role, length(m.label_prefix)) AS role FROM db d2
-                   JOIN role_map m ON starts_with(d2.category, m.label_prefix) GROUP BY 1) m ON m.id = d.id
+        LEFT JOIN (SELECT d2.category, arg_max(m.role, length(m.label_prefix)) AS role
+                   FROM (SELECT DISTINCT category FROM db WHERE NOT merged) d2
+                   JOIN role_map m ON starts_with(d2.category, m.label_prefix) GROUP BY 1) m ON m.category = d.category
         WHERE NOT d.merged""")
     dedup.judge(con, split_at=DB_RID_OFFSET)
     con.execute(f"""

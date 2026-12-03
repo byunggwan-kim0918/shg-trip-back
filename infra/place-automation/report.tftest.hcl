@@ -40,14 +40,14 @@ run "country" {
       reader_secret = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-kr-123456"
       generation    = 1
       timeout       = 900
-      rebuild       = { selected = 100000, selection_sha256 = sha256("selection"), result_catalog_sha256 = sha256("catalog"), policy_sha256 = sha256("rules") }
+      rebuild       = { selected = 100000, selection_sha256 = sha256("selection"), result_catalog_sha256 = sha256("catalog"), policy_sha256 = sha256("rules"), selection_logic_sha256 = sha256("logic") }
     } }
     source_jobs = { KR = { image = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("image")}",
       reader = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-kr-123456",
     spec_json = jsonencode({ country = "KR", timeout = 900, legacy_drained = true }), schedule = "rate(1 day)", timeout = 900 } }
     releases = { KR = {
       image     = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("release")}"
-      spec_json = jsonencode({ country = "KR", catalog = sha256("catalog"), report_run = sha256("report"), generation = 1 })
+      spec_json = jsonencode({ country = "KR", catalog = sha256("catalog"), report_run = sha256("report"), selection_logic_sha256 = sha256("logic"), generation = 1 })
       roles = { for stage in ["apply", "publish", "confirm", "enrich", "embed", "reconcile"] : stage => {
         timeout = 900, secrets = { PLACE_RELEASE_DSN = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/place/kr/${stage}/dsn-123456" }
       } }
@@ -57,6 +57,14 @@ run "country" {
     condition     = aws_scheduler_schedule.phase6_report["KR"].state == "DISABLED" && length(aws_iam_role.report) == 4 && length(aws_sfn_state_machine.report) == 1 && aws_ecs_task_definition.report["KR"].runtime_platform[0].cpu_architecture == "ARM64"
     error_message = "권한 분리 및 비활성 상태 필요"
   }
+  assert {
+    condition = anytrue([
+      for setting in jsondecode(aws_ecs_task_definition.report["KR"].container_definitions)[0].environment :
+      try(setting.name == "REPORT_TARGET" && jsondecode(setting.value).rebuild.selection_logic_sha256 == sha256("logic"), false)
+    ])
+    error_message = "읽기 전용 작업 정의가 승인된 선별 코드의 SHA-256을 받아야 합니다."
+  }
+
   assert {
     condition = (aws_scheduler_schedule.source["KR"].state == "DISABLED" && length(aws_ecs_task_definition.release) == 6 &&
       !contains(keys(jsondecode(aws_sfn_state_machine.release["KR"].definition).States), "reconcile") &&

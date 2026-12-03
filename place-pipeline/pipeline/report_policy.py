@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from .sync_report import InvalidReport
 
@@ -48,5 +49,13 @@ def verify(root, digest, country, bundle_sha, pin):
         if type(validation.get(key)) is not int or validation[key] != 0:
             raise InvalidReport("읽기 전용 검증 기록 필요")
     # 행과 자유 서술은 로그·보고서에 복사하지 않는다. 국가별 평균 목표는 상한이 아니다.
-    return {**identity, "manifest_sha256": digest, "bundle_sha256": bundle_sha,
-            "files": files, "planned_active": count, "status": "PASS"}
+    evidence = {**identity, "manifest_sha256": digest, "bundle_sha256": bundle_sha,
+                "files": files, "planned_active": count, "status": "PASS"}
+    # 구형 계약은 기존 읽기 전용 보고에 사용한다. 적용 가능한 새 판은 선별 코드까지 묶는다.
+    if plan.get("selection_logic_sha256") is not None:
+        for key in ("selection_logic_sha256", "selection_sha256", "policy_sha256", "result_catalog_sha256"):
+            value = plan.get(key)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise InvalidReport("선별 코드 또는 산출물 해시 형식 오류")
+            evidence[key] = value
+    return evidence
