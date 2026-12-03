@@ -28,6 +28,26 @@ class VisitFactsParserTest {
     }
 
     @Test
+    void accessTicketNeedsIndependentPublishedEvidence() {
+        var access = claim("transport_access", """
+                {"ropeway_place_id":42,"round_trip":{"adult":1800,"currency":"JPY"},"visit_date_verified":false}
+                """, "OFFICIAL");
+        var venue = claim("venue_membership", """
+                {"parent_place_id":16,"relation":"inside"}
+                """, "TOURISM");
+        var facts = VisitFactsParser.parse(List.of(access, venue));
+        assertThat(facts.forMeal(20000).accessTicket()).isEqualTo(
+                new VisitFacts.AccessTicket(42, 16L, "GONDOLA", java.math.BigDecimal.valueOf(1800), "JPY"));
+        var partial = claim("transport_access", """
+                {"transport_place_id":7,"mode":"ferry","round_trip":{"child":150,"currency":"KRW"}}
+                """, "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(partial)).accessTicket().adult()).isNull();
+        assertThat(VisitFactsParser.parse(List.of(claim("transport_access", access.value().toString(), "LISTING")))
+                .accessTicket()).isNull();
+        assertThat(VisitFactsParser.parse(List.of(access, partial)).accessTicket().adult()).isNull();
+    }
+
+    @Test
     void onlyTheRequestedServiceAndItemSetTheEstimatedMealPrice() {
         var lunch = claim("menu", """
                 {"service_period":"lunch","currency":"KRW","items":[{"name":"Linguine","price":21000}],"aliases":["링귀네"]}
