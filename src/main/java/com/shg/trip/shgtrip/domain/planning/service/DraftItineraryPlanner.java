@@ -891,7 +891,8 @@ public class DraftItineraryPlanner {
         }
         routes.notes().forEach(n -> notes.add("이동: " + n));
         if (input.budget() != null && !registry.pricedMeals.isEmpty()
-                && TripBudget.costs(PartyCosts.scale(steps, input.partySize()), registry.list(), input.startDate())
+                && TripBudget.costs(PartyCosts.scale(steps, input.partySize()), registry.list(), input.startDate(),
+                        AccessFares.forCandidates(steps, registry.list(), input.partySize()))
                 .total().compareTo(input.budget()) > 0) {
             Set<Long> inPlan = steps.stream().filter(s -> s.place() != null).map(s -> s.place().placeId())
                     .collect(Collectors.toSet());

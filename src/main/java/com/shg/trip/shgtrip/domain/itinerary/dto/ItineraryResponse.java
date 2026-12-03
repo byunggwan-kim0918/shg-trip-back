@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.itinerary.dto;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.planning.service.AccessFares;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -51,12 +52,13 @@ public record ItineraryResponse(
     public static ItineraryResponse from(Itinerary itinerary, Place cover, List<Long> enrichingPlaceIds,
                                          java.util.Map<Long, com.shg.trip.shgtrip.domain.place.dto.VisitFacts> facts,
                                          List<VisitReservation> reservations) {
-        return from(itinerary, cover, enrichingPlaceIds, facts, reservations, null);
+        return from(itinerary, cover, enrichingPlaceIds, facts, reservations, null, List.of());
     }
 
     public static ItineraryResponse from(Itinerary itinerary, Place cover, List<Long> enrichingPlaceIds,
                                          java.util.Map<Long, com.shg.trip.shgtrip.domain.place.dto.VisitFacts> facts,
-                                         List<VisitReservation> reservations, BudgetComparison budgetComparison) {
+                                         List<VisitReservation> reservations, BudgetComparison budgetComparison,
+                                         List<AccessFares.Charge> access) {
         List<VisitReservation> bookings = reservations == null ? List.of() : reservations;
         var breaks = com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals.forTrip(
                 com.shg.trip.shgtrip.domain.planning.service.SavedItineraryFacts.steps(itinerary),
@@ -92,7 +94,7 @@ public record ItineraryResponse(
                 steps,
                 enrichingPlaceIds,
                 itinerary.getStoryStatus() != null ? itinerary.getStoryStatus().name() : null,
-                CostSummary.of(steps, itinerary.getTotalBudget()),
+                CostSummary.of(steps, itinerary.getTotalBudget(), access),
                 budgetComparison
         );
     }
@@ -114,7 +116,7 @@ public record ItineraryResponse(
                               BigDecimal total, boolean complete, Integer travellers, BigDecimal perPerson,
                               List<Day> days, java.util.Map<String, Integer> fareBasis, Boolean overBudget,
                               List<String> excludes, boolean transportConfirmed, int unknownPlaceCosts,
-                              boolean placeConfirmed) {
+                              boolean placeConfirmed, List<AccessFares.Charge> accessFares) {
 
         public record Day(int dayNumber, BigDecimal placeCost, BigDecimal transportCost, int unknownTransportLegs,
                           int unknownPlaceCosts) {}
@@ -123,6 +125,10 @@ public record ItineraryResponse(
         private static final java.util.Set<String> UNCONFIRMED_BASES = java.util.Set.of("ESTIMATED", "UNKNOWN", "NONE");
 
         static CostSummary of(List<ItineraryStepResponse> steps, BigDecimal budget) {
+            return of(steps, budget, List.of());
+        }
+
+        static CostSummary of(List<ItineraryStepResponse> steps, BigDecimal budget, List<AccessFares.Charge> access) {
             java.util.Map<Integer, BigDecimal[]> byDay = new java.util.TreeMap<>();
             java.util.Map<Integer, Integer> unknownByDay = new java.util.TreeMap<>();
             java.util.Map<Integer, Integer> unknownPlaceByDay = new java.util.TreeMap<>();
@@ -155,6 +161,17 @@ public record ItineraryResponse(
                 if (s.transportationCost() != null) sums[1] = sums[1].add(s.transportationCost());
                 else unknownByDay.merge(day, 1, Integer::sum);
             }
+            for (var charge : access) {
+                var fare = charge.fare();
+                if (travellers == null) travellers = fare.travellers();
+                basis.merge(fare.basis(), 1, Integer::sum);
+                if (fare.totalWon() == null) {
+                    unknownByDay.merge(charge.dayNumber(), 1, Integer::sum);
+                } else {
+                    var sums = byDay.get(charge.dayNumber());
+                    sums[1] = sums[1].add(fare.totalWon());
+                }
+            }
             BigDecimal places = BigDecimal.ZERO;
             BigDecimal transport = BigDecimal.ZERO;
             List<Day> days = new java.util.ArrayList<>();
@@ -174,7 +191,7 @@ public record ItineraryResponse(
                     : complete ? Boolean.FALSE : null;
             boolean confirmed = complete && basis.keySet().stream().noneMatch(UNCONFIRMED_BASES::contains);
             return new CostSummary(places, transport, unknown, total, complete, travellers, perPerson, days, basis,
-                    over, List.copyOf(excludes), confirmed, unknownPlaces, placeConfirmed);
+                    over, List.copyOf(excludes), confirmed, unknownPlaces, placeConfirmed, List.copyOf(access));
         }
     }
 

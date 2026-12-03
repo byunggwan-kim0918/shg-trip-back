@@ -87,7 +87,7 @@ public class PlaceFactsReader {
                     from place_fact_claims c join places p on p.id = c.place_id
                     where c.place_id in (:ids) and c.superseded_at is null
                       and c.field in ('admission_fee', 'last_entry', 'closed_days', 'price_range', 'menu', 'meal_service', 'reservation',
-                                    'opening_hours', 'description', 'closure_period', 'seasonal_hours')
+                                    'opening_hours', 'description', 'closure_period', 'seasonal_hours', 'transport_access', 'venue_membership')
                       and c.source_kind <> 'MODEL' and c.source_ref not like '%hotpepper.jp%'
                       and (c.field <> 'description' or exists (
                         select 1 from unnest(array[p.name, p.name_ko]) n(name)

@@ -15,7 +15,8 @@ public final class TripBudget {
 
     private TripBudget() {}
 
-    public static BudgetComparison.Costs costs(List<StepData> steps, List<PlaceCandidate> candidates, LocalDate start) {
+    public static BudgetComparison.Costs costs(List<StepData> steps, List<PlaceCandidate> candidates, LocalDate start,
+                                               List<AccessFares.Charge> access) {
         var places = new CandidateLookup(candidates);
         BigDecimal stays = BigDecimal.ZERO;
         BigDecimal meals = BigDecimal.ZERO;
@@ -57,6 +58,16 @@ public final class TripBudget {
                     estimated = estimated.add(amount);
                     containsEstimates = true;
                 }
+            }
+        }
+        for (var charge : access) {
+            var amount = charge.fare().totalWon();
+            if (amount == null) {
+                unknown++;
+            } else {
+                transport = transport.add(amount);
+                estimated = estimated.add(amount);
+                containsEstimates = true;
             }
         }
         return new BudgetComparison.Costs(stays, meals, visits, transport, confirmed, estimated, unknown, containsEstimates);

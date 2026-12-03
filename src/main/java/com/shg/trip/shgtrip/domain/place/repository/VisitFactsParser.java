@@ -143,14 +143,41 @@ final class VisitFactsParser {
                 // 연도나 종료일이 없는 공지는 반복 휴무로 해석하지 않는다.
             }
         }
-        if (admission == null && lastEntry == null && closed == null && !irregular && meal == null
+        var access = accessTicket(claims, sources);
+        if (access == null && admission == null && lastEntry == null && closed == null && !irregular && meal == null
                 && reservation == null && regularMeal == null && dishes.isEmpty() && periods.isEmpty() && hours == null
                 && seasonalHours.isEmpty() && disputedHours.isEmpty()) {
             return VisitFacts.NONE;
         }
         return new VisitFacts(admission, lastEntry, lastEntryStatus, closed, closedStatus, irregular, meal,
-                reservation, sources, dishes, periods, hours, seasonalHours, regularMeal, disputedHours, serviceDishes(claims, sources));
+                reservation, sources, dishes, periods, hours, seasonalHours, regularMeal, disputedHours, serviceDishes(claims, sources), access);
     }
+
+    private static VisitFacts.AccessTicket accessTicket(List<Claim> claims, List<VisitFacts.Source> sources) {
+        Claim access = best(claims, "transport_access", c -> c.status() == Status.CONFIRMED
+                && c.value().path("round_trip").isObject());
+        if (access == null) return null;
+        JsonNode value = access.value();
+        boolean ropeway = value.has("ropeway_place_id");
+        long serviceId = value.path(ropeway ? "ropeway_place_id" : "transport_place_id").asLong();
+        String mode = ropeway ? "GONDOLA" : value.path("mode").asText("").toUpperCase(java.util.Locale.ROOT);
+        if (serviceId <= 0 || mode.isBlank()) return null;
+        Claim membership = best(claims, "venue_membership", c -> c.status() == Status.CONFIRMED
+                && "inside".equals(c.value().path("relation").asText()));
+        long venue = membership == null ? 0 : membership.value().path("parent_place_id").asLong();
+        JsonNode ticket = value.path("round_trip");
+        String currency = ticket.path("currency").asText("");
+        JsonNode adult = ticket.path("adult");
+        boolean conflict = claims.stream().anyMatch(c -> "transport_access".equals(c.field())
+                && c.status() == Status.CONFIRMED && c.rank() == access.rank()
+                && !c.value().path("round_trip").equals(ticket));
+        boolean priced = !conflict && adult.isNumber() && adult.decimalValue().signum() >= 0
+                && currency.matches("[A-Z]{3}");
+        sources.add(source(access));
+        return new VisitFacts.AccessTicket(serviceId, venue > 0 ? venue : null, mode,
+                priced ? adult.decimalValue() : null, priced ? currency : null);
+    }
+
 
     /** 계절표만 저장된 시각과 일치하고 공식 일반 관람표는 다르면, 해당 주간 시각을 연중 확정할 수 없다. */
     private static Set<String> disputedWeeklyHours(List<Claim> claims) {

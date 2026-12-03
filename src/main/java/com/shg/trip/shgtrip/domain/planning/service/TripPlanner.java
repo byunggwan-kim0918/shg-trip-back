@@ -123,7 +123,7 @@ public class TripPlanner {
         var input = built.skeleton().request().input();
         if (input.budget() == null || intentOf(built).hard() > 0) return built;
         List<StepData> priced = PartyCosts.scale(built.result().steps(), input.partySize());
-        BigDecimal total = knownCost(priced);
+        BigDecimal total = costs(built, priced).total();
         BigDecimal excess = total.subtract(input.budget());
         if (excess.signum() <= 0) return built;
 
@@ -149,7 +149,7 @@ public class TripPlanner {
         var input = request.input();
         if (input.budget() == null || intentOf(built).hard() > 0) return null;
         List<StepData> priced = PartyCosts.scale(built.result().steps(), input.partySize());
-        if (knownCost(priced).compareTo(input.budget()) <= 0) return null;
+        if (costs(built, priced).total().compareTo(input.budget()) <= 0) return null;
         List<OptionalVisit> optional = optionalVisits(built, priced);
         BudgetComparison.Option best = null;
         for (int count = 1; count <= optional.size(); count++) {
@@ -166,7 +166,7 @@ public class TripPlanner {
                     planner.rebuildWindow(built.result(), changed, Map.of(), false), built.facts());
             List<StepData> steps = PartyCosts.scale(alternative.result().steps(), input.partySize());
             if (!betterBudget(built, priced, alternative, steps) || !preservesOtherVisits(built, alternative, removed)) continue;
-            var costs = TripBudget.costs(steps, alternative.result().candidates(), input.startDate());
+            var costs = costs(alternative, steps);
             if (best == null || costs.total().compareTo(best.projected().total()) < 0) {
                 best = new BudgetComparison.Option(removed.stream()
                         .map(v -> new BudgetComparison.RemovedVisit(v.placeId(), v.day(), v.name())).toList(), costs);
@@ -192,12 +192,14 @@ public class TripPlanner {
     }
 
     private static boolean betterBudget(Built before, List<StepData> priced, Built after, List<StepData> revisedPrices) {
+        var previous = costs(before, priced);
+        var proposed = costs(after, revisedPrices);
         return intentOf(after).hard() == 0 && intentOf(after).wantsMet() >= intentOf(before).wantsMet()
-                && missingMeals(after) <= missingMeals(before) && unknownCosts(revisedPrices) <= unknownCosts(priced)
+                && missingMeals(after) <= missingMeals(before) && proposed.unknown() <= previous.unknown()
                 && protectedPlaces(after).containsAll(protectedPlaces(before))
                 && before.violations().stream().filter(TripPlanner::mealOrTravelProblem).toList()
                         .containsAll(after.violations().stream().filter(TripPlanner::mealOrTravelProblem).toList())
-                && knownCost(revisedPrices).compareTo(knownCost(priced)) < 0;
+                && proposed.total().compareTo(previous.total()) < 0;
     }
 
     private static List<Long> protectedPlaces(Built built) {
@@ -262,19 +264,11 @@ public class TripPlanner {
         return optional.stream().sorted(Comparator.comparing(OptionalVisit::cost).reversed()).limit(2).toList();
     }
 
-    private static BigDecimal knownCost(List<StepData> priced) {
-        BigDecimal total = BigDecimal.ZERO;
-        for (StepData step : priced) {
-            if (step.estimatedCost() != null) total = total.add(step.estimatedCost());
-            if (step.transportationCost() != null) total = total.add(step.transportationCost());
-        }
-        return total;
-    }
-
-    private static long unknownCosts(List<StepData> priced) {
-        return priced.stream().mapToLong(step ->
-                (step.costBasis() == CostBasis.UNKNOWN ? 1 : 0)
-                + (step.transportationMode() != null && step.transportationCost() == null ? 1 : 0)).sum();
+    private static BudgetComparison.Costs costs(Built built, List<StepData> priced) {
+        var input = built.skeleton().request().input();
+        var candidates = built.result().candidates();
+        return TripBudget.costs(priced, candidates, input.startDate(),
+                AccessFares.forCandidates(priced, candidates, input.partySize()));
     }
 
     private static long missingMeals(Built built) {

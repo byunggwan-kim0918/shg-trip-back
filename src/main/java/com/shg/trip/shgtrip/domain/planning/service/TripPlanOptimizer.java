@@ -438,6 +438,10 @@ final class TripPlanOptimizer {
             }
             if (route != null && route.unreachable()) unreachable++;
         }
+        for (var charge : AccessFares.forCandidates(steps, plan.result().candidates(), req.input().partySize())) {
+            if (charge.fare().totalWon() == null) unknown++;
+            else known = known.add(charge.fare().totalWon());
+        }
         BigDecimal budget = req.input().budget();
         return new Quality(plan.violations().stream().filter(v -> v.severity() == ItineraryRules.Severity.HARD)
                         .collect(Collectors.toSet()), missedMeals(plan), minutes,

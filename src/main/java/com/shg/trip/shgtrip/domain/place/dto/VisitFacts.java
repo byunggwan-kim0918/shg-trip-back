@@ -38,7 +38,8 @@ public record VisitFacts(
         List<SeasonalHours> seasonalHours,
         Boolean regularMeal,
         Set<String> disputedWeeklyHours,
-        List<ServiceDish> serviceDishes
+        List<ServiceDish> serviceDishes,
+        AccessTicket accessTicket
 ) {
 
     /** 확인값은 공식·관광기관·공개 데이터 출처의 낡지 않은 값이다. 그 밖의 출처나 낡은 값은 추정값이다. */
@@ -89,7 +90,7 @@ public record VisitFacts(
         }).toList();
         return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
                 irregularClosure, mealWon, reservationRequired, sources, dishes, closures, hoursCorrection,
-                windows, regularMeal, disputedWeeklyHours, serviceDishes);
+                windows, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket);
     }
 
     public HoursWindow seasonalHoursOn(LocalDate date) {
@@ -162,7 +163,7 @@ public record VisitFacts(
     public VisitFacts forMeal(int won) {
         return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
                 irregularClosure, won, reservationRequired, sources, dishes, closures, hoursCorrection,
-                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes);
+                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket);
     }
 
     public VisitFacts {
@@ -173,6 +174,20 @@ public record VisitFacts(
         closedDays = closedDays == null ? null : Set.copyOf(closedDays);
         sources = sources == null ? List.of() : List.copyOf(sources);
         dishes = dishes == null ? List.of() : List.copyOf(dishes);
+    }
+
+    /** 시설 접근에 쓰는 별도 왕복권. 게시 가격으로 여행일 운행이나 구매를 확정하지 않는다. */
+    public record AccessTicket(long serviceId, Long venueId, String mode, java.math.BigDecimal adult,
+                               String currency) {}
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources, List<String> dishes, List<Closure> closures, HoursCorrection hoursCorrection,
+                      List<SeasonalHours> seasonalHours, Boolean regularMeal, Set<String> disputedWeeklyHours,
+                      List<ServiceDish> serviceDishes) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, dishes, closures, hoursCorrection, seasonalHours, regularMeal,
+                disputedWeeklyHours, serviceDishes, null);
     }
 
     public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,

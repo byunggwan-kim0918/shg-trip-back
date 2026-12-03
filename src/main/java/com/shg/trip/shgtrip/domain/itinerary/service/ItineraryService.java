@@ -12,6 +12,7 @@ import com.shg.trip.shgtrip.domain.place.enrich.PromotedPlaceEnricher;
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
+import com.shg.trip.shgtrip.domain.planning.service.AccessFares;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules;
 import com.shg.trip.shgtrip.domain.planning.service.OpeningCheck;
@@ -133,8 +134,10 @@ public class ItineraryService {
                 .filter(p -> p != null && coverId.equals(p.getId()))
                 .findFirst()
                 .orElseGet(() -> placeRepository.findById(coverId).orElse(null));
-        return ItineraryResponse.from(itinerary, cover, enrichingPlaceIds, visitFacts(itinerary),
-                qualityGate.reservations(itinerary), qualityGate.budgetComparison(itinerary));
+        var facts = visitFacts(itinerary);
+        var access = AccessFares.forTrip(SavedItineraryFacts.steps(itinerary), facts, qualityGate.partySize(itinerary));
+        return ItineraryResponse.from(itinerary, cover, enrichingPlaceIds, facts,
+                qualityGate.reservations(itinerary), qualityGate.budgetComparison(itinerary, access), access);
     }
 
     @Transactional

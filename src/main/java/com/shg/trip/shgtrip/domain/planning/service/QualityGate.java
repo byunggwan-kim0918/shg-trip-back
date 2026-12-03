@@ -65,28 +65,44 @@ public class QualityGate {
 
     public BudgetComparison budgetComparison(Itinerary itinerary) {
         if (itinerary.getTotalBudget() == null) return null;
+        return budgetComparison(itinerary, accessCharges(itinerary, read(itinerary)));
+    }
+
+    public BudgetComparison budgetComparison(Itinerary itinerary, List<AccessFares.Charge> access) {
+        if (itinerary.getTotalBudget() == null) return null;
         PlanContext ctx = read(itinerary);
-        var costs = budgetCosts(itinerary);
+        var costs = budgetCosts(itinerary, access);
         var option = ctx == null ? null : ctx.budgetOption();
         var budget = itinerary.getTotalBudget();
         return new BudgetComparison(ctx == null ? null : ctx.budgetPolicy(), costs, option, costs.assess(budget),
                 option == null ? null : option.projected().assess(budget));
     }
 
-    private static BudgetComparison.Costs budgetCosts(Itinerary itinerary) {
+    private List<AccessFares.Charge> accessCharges(Itinerary itinerary, PlanContext ctx) {
+        return accessCharges(itinerary, ctx, factsReader.find(placeIds(itinerary)));
+    }
+
+    private static List<AccessFares.Charge> accessCharges(Itinerary itinerary, PlanContext ctx,
+                                                          Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        var visits = new java.util.HashMap<Long, VisitFacts>();
+        facts.forEach((id, fact) -> visits.put(id, fact.visit()));
+        return AccessFares.forTrip(SavedItineraryFacts.steps(itinerary), visits, ctx == null ? null : ctx.partySize());
+    }
+
+    private static BudgetComparison.Costs budgetCosts(Itinerary itinerary, List<AccessFares.Charge> access) {
         return TripBudget.costs(SavedItineraryFacts.steps(itinerary), SavedItineraryFacts.candidates(itinerary),
-                itinerary.getStartDate());
+                itinerary.getStartDate(), access);
     }
 
     public void enforceBudgetAfterEdit(Itinerary itinerary) {
         PlanContext ctx = read(itinerary);
-        String message = budgetViolation(itinerary, ctx);
+        String message = budgetViolation(itinerary, ctx, null);
         if (message != null) throw new BusinessException(ErrorCode.INVALID_INPUT, message);
     }
 
-    private static String budgetViolation(Itinerary itinerary, PlanContext ctx) {
+    private String budgetViolation(Itinerary itinerary, PlanContext ctx, Map<Long, PlaceFactsReader.PlaceFact> facts) {
         if (ctx == null || ctx.budgetPolicy() != BudgetPolicy.CAP || itinerary.getTotalBudget() == null) return null;
-        var costs = budgetCosts(itinerary);
+        var costs = budgetCosts(itinerary, facts == null ? accessCharges(itinerary, ctx) : accessCharges(itinerary, ctx, facts));
         var excess = costs.total().subtract(itinerary.getTotalBudget());
         if (excess.signum() <= 0) return null;
         var confirmedExcess = costs.confirmed().subtract(itinerary.getTotalBudget());
@@ -186,8 +202,10 @@ public class QualityGate {
     public Verdict admit(Itinerary itinerary, PlanContext ctx) {
         Verdict verdict;
         List<String> notices;
+        Map<Long, PlaceFactsReader.PlaceFact> currentFacts;
         try {
-            verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), facts(itinerary, ctx.rules()));
+            currentFacts = facts(itinerary, ctx.rules());
+            verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), currentFacts);
             notices = mergedNotices(verdict, ctx);
         } catch (RuntimeException e) {
             log.error("저장 전 여행 조건 검증 실패", e);
@@ -205,7 +223,7 @@ public class QualityGate {
             throw new Rejected(verdict, new QualityNotices.Rejection("'" + withdrawn.get().getName()
                     + "'은(는) 사용할 수 있는 장소 목록에서 빠져 일정을 저장하지 않았어요.", "다른 장소를 골라 주세요."));
         }
-        String budgetIssue = budgetViolation(itinerary, ctx);
+        String budgetIssue = budgetViolation(itinerary, ctx, currentFacts);
         if (budgetIssue != null) {
             String action = ctx.budgetOption() == null ? "예산이나 원하는 선택 방문을 조정해 주세요."
                     : ctx.budgetOption().removed().stream().map(BudgetComparison.RemovedVisit::name)

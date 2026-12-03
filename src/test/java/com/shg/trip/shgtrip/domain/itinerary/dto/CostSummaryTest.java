@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.itinerary.dto;
 
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals;
+import com.shg.trip.shgtrip.domain.planning.service.AccessFares;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -22,6 +23,18 @@ class CostSummaryTest {
         return new ItineraryStepResponse(1L, 1, day, "10:00", "11:00", null, mode, mode == null ? null : 20,
                 BigDecimal.ONE, cost == null ? null : new BigDecimal(cost), null, null, null,
                 placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route, costBasis, false, null, List.of());
+    }
+
+    @Test
+    void accessChargeCountsOnceInDailyAndOverallBudgetWithoutConfirmingTravel() {
+        var ticket = TransportRoute.Fare.of(BigDecimal.valueOf(1800), "JPY", "PERSON", "ESTIMATED",
+                "transport_access", null, null, List.of()).forParty(2, 1);
+        var costs = ItineraryResponse.CostSummary.of(List.of(step(2, "TRAM", "2000", "30000", null)),
+                BigDecimal.valueOf(60000), List.of(new AccessFares.Charge(2, 1, "GONDOLA", ticket)));
+        assertThat(costs.days().getFirst().transportCost()).isEqualByComparingTo("32240");
+        assertThat(costs.total()).isEqualByComparingTo("62240");
+        assertThat(costs.overBudget()).isTrue();
+        assertThat(costs.transportConfirmed()).isFalse();
     }
 
     @Test
