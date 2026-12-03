@@ -612,7 +612,7 @@ class RouteEngineTest {
     }
 
     @Test
-    void 조회하는_동안_그래프_판이_바뀌면_캐시에_넣지_않고_판을_남기지_않는다() {
+    void 조회하는_동안_그래프_판이_바뀌면_경로를_확정하거나_캐시에_넣지_않는다() {
         java.util.concurrent.atomic.AtomicReference<String> version = new java.util.concurrent.atomic.AtomicReference<>("v1");
         Fake p = new Fake("a", 1, found("a")) {
             @Override
@@ -629,9 +629,34 @@ class RouteEngineTest {
 
         RouteResult r = engine(true, p).route(query(TravelMode.TRANSIT));
 
-        assertThat(r.status()).isEqualTo(RouteStatus.FOUND);
+        assertThat(r.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(r.itineraries()).isEmpty();
         assertThat(r.attempts().getFirst().dataVersion()).isNull();
         verify(cache, never()).put(any(), any(), any(), any());
+    }
+
+    @Test
+    void 캐시를_읽다가_판이_바뀌면_다음_공급자의_경로를_쓴다() {
+        var version = new java.util.concurrent.atomic.AtomicReference<>("v1");
+        Fake first = new Fake("a", 1, found("a")) {
+            @Override
+            public String dataVersion() {
+                return version.get();
+            }
+        };
+        Fake second = new Fake("b", 2, found("b"));
+        when(cache.get(org.mockito.ArgumentMatchers.eq(first), any(), org.mockito.ArgumentMatchers.eq("v1")))
+                .thenAnswer(inv -> {
+                    version.set("v2");
+                    return Optional.of(found("a"));
+                });
+
+        RouteResult result = engine(true, first, second).route(query(TravelMode.TRANSIT));
+
+        assertThat(result.providerId()).isEqualTo("b");
+        assertThat(result.attempts()).extracting(ProviderAttempt::status)
+                .containsExactly(RouteStatus.UNAVAILABLE, RouteStatus.FOUND);
+        assertThat(first.calls.get()).isZero();
     }
 
     @Test

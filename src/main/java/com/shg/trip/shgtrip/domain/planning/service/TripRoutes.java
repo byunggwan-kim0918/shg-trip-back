@@ -140,6 +140,13 @@ public class TripRoutes {
         return engine.enabled();
     }
 
+    /** 기존 저장본에 판 정보가 없으면 호환하고, 현재 공급자 판이 확인된 경우에만 대조한다. */
+    public boolean isRouteVersionOutdated(TransportRoute route) {
+        if (route.provider() == null || route.dataVersion() == null) return false;
+        String active = engine.dataVersion(route.provider());
+        return active != null && !active.equals(route.dataVersion());
+    }
+
     public static TransportRoute reuseWalkingRoute(TransportRoute route, LocalDate date, String time, String country) {
         Integer minute = ScheduleTimes.toMinutesOrNull(time);
         return route == null || minute == null ? null
@@ -241,6 +248,7 @@ public class TripRoutes {
         private final Integer partySize;
         private final java.util.concurrent.atomic.AtomicInteger daysRouted = new java.util.concurrent.atomic.AtomicInteger();
         private final Map<String, CompletableFuture<TransportLeg>> memo = new ConcurrentHashMap<>();
+        private final Map<DeadlineQuery, DayBuilder.DeadlineLeg> deadlineMemo = new ConcurrentHashMap<>();
         /** 구간마다 처음 본 거리 추정. 앞 라운드 답으로 지은 구간도 이 수단으로 다시 묻는다. */
         private final Map<String, TransportLeg> estimates = new ConcurrentHashMap<>();
         private final Stats stats = new Stats();
@@ -364,6 +372,8 @@ public class TripRoutes {
 
         private record DepartureProbe(DayBuilder.DeadlineLeg arrival, TransportLeg forward) {}
 
+        private record DeadlineQuery(RouteQuery query, Long fromId, Long toId) {}
+
         private void primeDeparture(DayBuilder.Frame f, PlaceCandidate from,
                                     Map<String, CompletableFuture<TransportLeg>> pending,
                                     Map<String, CompletableFuture<DepartureProbe>> arrivals) {
@@ -413,7 +423,14 @@ public class TripRoutes {
             if (f.hubDeadline() <= 0) return null;
             ZonedDateTime limit = TripCalendar.atLocalMinute(f.date(), f.hubDeadline(), zone);
             if (limit == null) return null;
-            RouteResult result = call(new RouteQuery(point(from), point(to), limit, TravelMode.TRANSIT, true), issued);
+            RouteQuery query = new RouteQuery(point(from), point(to), limit, TravelMode.TRANSIT, true);
+            var key = new DeadlineQuery(query, from.placeId(), to.placeId());
+            var memoized = deadlineMemo.get(key);
+            if (memoized != null && canReuseDeadline(memoized.leg().route())) {
+                stats.memoHits.incrementAndGet();
+                return memoized;
+            }
+            RouteResult result = call(query, issued);
             RouteItinerary best = result.itineraries().stream().filter(RouteItinerary::usesTransit)
                     .filter(it -> it.endpointGapMeters() == 0 && !it.arrival().toInstant().isAfter(limit.toInstant()))
                     .filter(it -> it.source().validity() != null && it.source().validity().requestedDateCovered()
@@ -424,8 +441,16 @@ public class TripRoutes {
             if (!departure.toLocalDate().equals(f.date())) return null;
             RouteResult selected = new RouteResult(result.status(), List.of(best), result.providerId(), result.reason(), result.attempts());
             TransportLeg leg = found(selected, estimate, TravelMode.TRANSIT, from.placeId(), to.placeId(), departure);
-            return leg.route().estimated() ? null
-                    : new DayBuilder.DeadlineLeg(departure.getHour() * 60 + departure.getMinute(), leg);
+            if (leg.route().estimated()) return null;
+            var deadlineLeg = new DayBuilder.DeadlineLeg(departure.getHour() * 60 + departure.getMinute(), leg);
+            if (canReuseDeadline(leg.route())) deadlineMemo.put(key, deadlineLeg);
+            return deadlineLeg;
+        }
+
+        private boolean canReuseDeadline(TransportRoute route) {
+            return route.validUntil() != null && !"REALTIME".equals(route.basis())
+                    && Instant.parse(route.validUntil()).isAfter(owner.clock.instant())
+                    && !owner.isRouteVersionOutdated(route);
         }
 
         /**
@@ -749,7 +774,7 @@ public class TripRoutes {
             if (departAt == null) return CompletableFuture.completedFuture(null);
             CompletableFuture<TransportLeg> known = memo.get(memoKey);
             if (known != null && known.isDone() && !known.isCompletedExceptionally()
-                    && unanswered(known.getNow(null))) {
+                    && discardMemo(known.getNow(null))) {
                 memo.remove(memoKey, known);
                 known = null;
             }
@@ -765,9 +790,9 @@ public class TripRoutes {
             Batch issued = batch;
             CompletableFuture<TransportLeg> asked = memo.computeIfAbsent(memoKey, k -> CompletableFuture.supplyAsync(
                     () -> ask(a, b, fromId, toId, departAt, mode, base, where, need, issued), owner.executor));
-            // 상한·공급자 장애로 받지 못한 답은 기억하지 않아 다음 묶음(뒷날 몫·편집 뒤 다시 짓기)에서 다시 묻는다.
+            // 다음 묶음에서 조회 상한과 공급자 교체 이전의 응답을 다시 확인한다.
             asked.thenAccept(l -> {
-                if (unanswered(l)) memo.remove(memoKey, asked);
+                if (discardMemo(l)) memo.remove(memoKey, asked);
             });
             return mode == TravelMode.TRANSIT ? asked : asked.thenApply(l -> restamped(l, departAt, true));
         }
@@ -797,6 +822,10 @@ public class TripRoutes {
 
         private static boolean unanswered(TransportLeg l) {
             return l != null && l.route() != null && RouteStatus.UNAVAILABLE.name().equals(l.route().status());
+        }
+
+        private boolean discardMemo(TransportLeg leg) {
+            return unanswered(leg) || leg != null && leg.route() != null && owner.isRouteVersionOutdated(leg.route());
         }
 
         private TransportLeg ask(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,

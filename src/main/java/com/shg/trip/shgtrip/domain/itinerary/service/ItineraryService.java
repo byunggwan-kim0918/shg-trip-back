@@ -1165,7 +1165,7 @@ public class ItineraryService {
                         && ScheduledLeg.of(step).equals(scheduledLegs.get(step.getId()))
                         && (recovering ? "FOUND".equals(leg.route().status()) && !leg.unreachable()
                                 : step.getTransportationRoute() == null);
-                if (!same) continue;
+                if (!same || tripRoutes.isRouteVersionOutdated(leg.route())) continue;
                 if (leg.unreachable()) unreachable.put(step.getId(), p);
                 TransportLeg priced = priced(leg);
                 step.updateTransportation(priced.mode(), priced.durationMin(), priced.distanceKm(), priced.cost(),

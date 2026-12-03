@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.routing.ProviderCallBudget;
 import com.shg.trip.shgtrip.domain.routing.RouteCache;
@@ -22,6 +23,7 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,7 +49,8 @@ class DemandRouteIntegrationTest {
     }
 
     private RoutingProperties.ProviderSettings settings(boolean rail) {
-        int port = rail ? Integer.parseInt(System.getenv().getOrDefault("PHASE6_OTP_PORT", "18087")) : 8002;
+        int port = rail ? Integer.parseInt(System.getenv().getOrDefault("PHASE6_OTP_PORT", "18087"))
+                : Integer.parseInt(System.getenv().getOrDefault("PHASE6_VALHALLA_PORT", "8002"));
         return new RoutingProperties.ProviderSettings(rail ? "otp" : "valhalla", true, 1,
                 "http://127.0.0.1:" + port, null, rail ? Set.of(TravelMode.TRANSIT) : Set.of(TravelMode.CAR, TravelMode.WALK),
                 List.of(new RoutingProperties.Area(30, 120, 45, 145)), null, Duration.ofSeconds(10), 0, 0,
@@ -102,6 +105,45 @@ class DemandRouteIntegrationTest {
         for (String mode : List.of("CAR", "WALK")) {
             assertThat(edit(mode)).isNotBlank().isEqualTo(System.getenv("PHASE6_TILES"));
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "PHASE6_REGION", matches = "kr")
+    void 서울_이틀_일정과_둘째_날_편집에_도로망을_적용한다() {
+        var palace = place(3, "경복궁", 37.5796, 126.9770);
+        var museum = place(1653209, "국립중앙박물관", 37.5241, 126.9804);
+        LocalDate first = LocalDate.of(2027, 5, 13);
+        var reservation = new VisitReservation(museum.placeId(), museum.name(), first.plusDays(1),
+                LocalTime.of(14, 20), null, 100);
+        var session = routes.session(country, BigDecimal.valueOf(650000), 3, 1);
+        long started = System.nanoTime();
+        for (var destination : List.of(palace, museum)) {
+            boolean reserved = destination.equals(museum);
+            LocalDate date = reserved ? reservation.date() : first;
+            var frame = new DayBuilder.Frame(reserved ? 2 : 1, date, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30,
+                    5 * 60 + 15, hotel, null, hotel, false, false, null, true, "car", List.of(), List.of(),
+                    Integer.MAX_VALUE, 1.0, null, country, 0);
+            var stops = List.of(new DayBuilder.Stop(destination, "sight", reserved ? "afternoon" : "morning",
+                    List.of(), true, null, null, reserved ? reservation : null));
+            var built = session.route(frame, DayBuilder.build(frame, stops), stops).built();
+            var step = built.steps().stream().filter(s -> s.place().name().equals(destination.name())).findFirst().orElseThrow();
+            assertThat(built.steps().getLast().place().name()).isEqualTo(hotel.name());
+            assertThat(step.transportationRoute().status()).isEqualTo("FOUND");
+            assertThat(step.transportationRoute().dataVersion()).isEqualTo(System.getenv("PHASE6_TILES"));
+            if (reserved) {
+                assertThat(reservation.permits(LocalTime.parse(step.startTime()), LocalTime.parse(step.endTime()))).isTrue();
+            }
+        }
+        System.out.printf("twoDayMs=%d%n", (System.nanoTime() - started) / 1000000);
+
+        started = System.nanoTime();
+        var estimate = new GeoUtils.TransportLeg("CAR", 20, BigDecimal.ONE, null);
+        var edited = routes.editSession(country).between(reservation.date(), "13:00", hotel, museum, estimate, "CAR");
+        System.out.printf("secondDayEditMs=%d status=%s%n", (System.nanoTime() - started) / 1000000, edited.route().status());
+        assertThat(edited.route().status()).isEqualTo("FOUND");
+        assertThat(edited.route().dataVersion()).isEqualTo(System.getenv("PHASE6_TILES"));
+        assertThat(edited.route().departAt()).startsWith(reservation.date() + "T13:00");
+        assertThat(LocalTime.of(13, 0).plusMinutes(edited.durationMin())).isBefore(reservation.earliestStart());
     }
 
     private String edit(String mode) {

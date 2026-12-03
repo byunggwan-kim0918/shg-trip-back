@@ -48,9 +48,11 @@ def otp_request(port, case, timeout):
 
 
 def motis_request(port, case, timeout):
+    def endpoint(point):
+        return point.get('stopId') or f"{point['lat']},{point['lng']}"
+
     params = {
-        'fromPlace': f"{case['from']['lat']},{case['from']['lng']}",
-        'toPlace': f"{case['to']['lat']},{case['to']['lng']}",
+        'fromPlace': endpoint(case['from']), 'toPlace': endpoint(case['to']),
         'time': case['departAt'], 'arriveBy': str(case.get('arriveBy', False)).lower(),
         'timetableView': 'true', 'searchWindow': case['windowMinutes'] * 60,
         'numItineraries': 3, 'maxItineraries': 3, 'useRoutedTransfers': 'true',
