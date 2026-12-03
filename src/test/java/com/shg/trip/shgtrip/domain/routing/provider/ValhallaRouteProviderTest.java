@@ -46,6 +46,18 @@ class ValhallaRouteProviderTest {
             settings("valhalla", Set.of(TravelMode.CAR, TravelMode.TAXI, TravelMode.WALK), 1, null, 0, "Asia/Seoul"),
             http, mapper, Clock.fixed(Instant.parse("2026-11-25T00:00:00Z"), ZoneOffset.UTC), fares);
 
+    @Test
+    void 검증한_도로망_판만_경로_근거로_쓴다() {
+        assertThat(provider.dataVersion()).isNull();
+        String digest = "a".repeat(64);
+        var pinned = new ValhallaRouteProvider("valhalla", provider.settings(), http, mapper,
+                Clock.systemUTC(), fares, digest);
+        assertThat(pinned.dataVersion()).isEqualTo(digest);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ValhallaRouteProvider("valhalla",
+                provider.settings(), http, mapper, Clock.systemUTC(), fares, "latest"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private RouteQuery query(TravelMode mode) {
         return new RouteQuery(new GeoPoint(37.5547, 126.9707), new GeoPoint(33.5276, 126.5430),
                 ZonedDateTime.of(2026, 11, 26, 9, 0, 0, 0, ZoneId.of("Asia/Seoul")), mode);

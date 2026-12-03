@@ -29,15 +29,20 @@ public class RouteProviderRegistry {
     private final AdminAreas areas;
     private final TransitFareTable transitFares;
 
-    @Autowired
     public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock) {
+        this(properties, http, mapper, clock, "");
+    }
+
+    @Autowired
+    public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock,
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-tiles-sha256:}") String tilesDigest) {
         TaxiFareTable taxiFares = taxiFares(properties);
         this.areas = adminAreas(properties, mapper);
         this.transitFares = transitFares(areas);
         this.providers = properties.providers().entrySet().stream()
                 .filter(e -> e.getValue().enabled())
                 .filter(e -> e.getValue().commercialUse() || properties.allowNonCommercial())
-                .map(e -> create(e.getKey(), e.getValue(), http, mapper, clock, taxiFares, areas, properties.otpCoverageDir()))
+                .map(e -> create(e.getKey(), e.getValue(), http, mapper, clock, taxiFares, areas, properties.otpCoverageDir(), tilesDigest))
                 .sorted(Comparator.comparingInt((RouteProvider p) -> p.settings().priority()).thenComparing(RouteProvider::id))
                 .toList();
     }
@@ -100,7 +105,7 @@ public class RouteProviderRegistry {
 
     private static RouteProvider create(String id, RoutingProperties.ProviderSettings s, RoutingHttp http,
                                         ObjectMapper mapper, Clock clock, TaxiFareTable taxiFares,
-                                        AdminAreas areas, String coverageDir) {
+                                        AdminAreas areas, String coverageDir, String tilesDigest) {
         RoutingHttp.requireSafeBaseUrl(id, s.baseUrl());
         if ((s.coverage().isEmpty() && s.coverageAreas().isEmpty()) || s.modes().isEmpty()) {
             throw new IllegalStateException(id + ": coverage 또는 coverage-areas와 modes를 적어야 한다");
@@ -118,7 +123,7 @@ public class RouteProviderRegistry {
                 "otp", () -> new OtpRouteProvider(id, s, http, mapper, clock, coverageDir),
                 "tfl", () -> new TflRouteProvider(id, s, http, mapper, clock),
                 "kakao-car", () -> new KakaoCarRouteProvider(id, s, http, mapper, clock),
-                "valhalla", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares),
+                "valhalla", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares, tilesDigest),
                 "ors", () -> new OrsRouteProvider(id, s, http, mapper, clock));
         var factory = factories.get(s.type());
         if (factory == null) throw new IllegalStateException(id + ": 모르는 공급자 종류 " + s.type());

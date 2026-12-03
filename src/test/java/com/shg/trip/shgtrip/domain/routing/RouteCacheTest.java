@@ -240,6 +240,30 @@ class RouteCacheTest {
     }
 
     @Test
+    void 실시간_경로나_만료된_경로는_저장하지_않는다() {
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        RouteCache cache = new RouteCache(redis, new ObjectMapper().findAndRegisterModules());
+        RouteProvider provider = new RouteEngineTest.Fake("otp", 1, null, Set.of(TravelMode.TRANSIT));
+        RouteItinerary train = itinerary(LegMode.RAIL, 12);
+        cache.put(provider, nine, RouteResult.found("otp", List.of(withSource(train, RouteBasis.REALTIME, Instant.MAX))));
+        cache.put(provider, nine, RouteResult.found("otp", List.of(withSource(train, RouteBasis.GTFS_SCHEDULE, Instant.EPOCH))));
+
+        verifyNoInteractions(redis);
+    }
+
+    @Test
+    void 대표_시간표와_도보_후보로는_다른_출발_시각을_확정하지_않는다() {
+        RouteQuery later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(5), nine.mode());
+        RouteItinerary train = itinerary(LegMode.RAIL, 12);
+        var representative = RouteResult.found("otp", List.of(withSource(train, RouteBasis.UNVERIFIED_SCHEDULE, Instant.MAX)));
+        var walk = RouteResult.found("otp", List.of(itinerary(LegMode.WALK, 12)));
+
+        assertThat(RouteCache.fitTo(representative, nine.departAt().toOffsetDateTime(), nine)).contains(representative);
+        assertThat(RouteCache.fitTo(representative, nine.departAt().toOffsetDateTime(), later)).isEmpty();
+        assertThat(RouteCache.fitTo(walk, nine.departAt().toOffsetDateTime(), later)).isEmpty();
+    }
+
+    @Test
     void 같은_시간_칸의_출발은_같은_키를_쓴다() {
         RouteProvider p = new RouteEngineTest.Fake("otp", 1, null, Set.of(TravelMode.TRANSIT));
         RouteQuery later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(14), nine.mode());
@@ -259,6 +283,15 @@ class RouteCacheTest {
         assertThat(RouteCache.key(fake, nine)).as("판을 모르는 공급자는 예전 키 그대로").doesNotContain("@");
     }
 
+    @Test
+    void 같은_절대_시각이어도_현지_운행일이_달라질_수_있으면_캐시를_공유하지_않는다() {
+        RouteProvider provider = new RouteEngineTest.Fake("otp", 1, null, Set.of(TravelMode.TRANSIT));
+        RouteQuery otherZone = new RouteQuery(nine.origin(), nine.destination(),
+                nine.departAt().withZoneSameInstant(java.time.ZoneId.of("Pacific/Honolulu")), nine.mode());
+
+        assertThat(RouteCache.key(provider, otherZone)).isNotEqualTo(RouteCache.key(provider, nine));
+    }
+
     private static RouteProvider versioned(RouteProvider p, String version) {
         return new RouteProvider() {
             public String id() { return p.id(); }
@@ -273,6 +306,12 @@ class RouteCacheTest {
         RouteLeg leg = new RouteLeg(mode, null, null, nine.origin(), nine.destination(), dep, dep.plusMinutes(30), 1800,
                 null, null, null, false);
         return new RouteItinerary(dep, dep.plusMinutes(30), 1800, 0, List.of(leg), List.of(),
-                new RouteSource("p", RouteBasis.GTFS_SCHEDULE, true, "t", Instant.EPOCH, Instant.EPOCH));
+                new RouteSource("p", RouteBasis.GTFS_SCHEDULE, true, "t", Instant.EPOCH, Instant.MAX));
+    }
+
+    private static RouteItinerary withSource(RouteItinerary itinerary, RouteBasis basis, Instant expiry) {
+        return new RouteItinerary(itinerary.departure(), itinerary.arrival(), itinerary.durationSeconds(),
+                itinerary.transfers(), itinerary.legs(), itinerary.fares(),
+                new RouteSource("p", basis, true, "t", Instant.EPOCH, expiry));
     }
 }

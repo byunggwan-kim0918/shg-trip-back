@@ -3,6 +3,8 @@
 # 출발지와 도착지가 모두 영역 안인 공급자를 priority 순으로 묻고, 앞 공급자가 데이터 밖이면 다음 공급자에 묻는다.
 # 지역 OTP는 scripts/routing/regions.json과 포트를 맞춘다. 도보·자전거·자동차·택시는 Valhalla가 맡는다.
 routing:
+  # 같은 배포에서 검증한 도로 타일 묶음의 해시를 캐시와 저장 경로의 판으로 쓴다.
+  valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:}
   enabled: true
   # 상업 이용이 안 되는 무료 플랜(commercial-use: false)은 평가·비교 실행에서만 켠다.
   allow-non-commercial: ${ROUTING_ALLOW_NON_COMMERCIAL:false}

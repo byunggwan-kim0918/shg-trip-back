@@ -151,13 +151,13 @@ public class RouteEngine {
         return cache.get(p, q, p.dataVersion()).orElseGet(() -> call(p, q, c));
     }
 
-    /** 같은 공급자·같은 캐시 칸 요청이 동시에 오면 한 번만 부르고 결과를 나눈다. */
+    /** 같은 공급자와 현지 시각의 동시 요청을 합친다. */
     private RouteResult call(RouteProvider p, RouteQuery q, Call c) {
         if (clock.instant().isAfter(c.deadline())) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
         }
         if (!health.allows(p.id())) return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "circuit open");
-        String key = RouteCache.key(p, q) + "@" + q.departAt().toEpochSecond();
+        String key = RouteCache.key(p, q) + "@" + q.departAt();
         CompletableFuture<RouteResult> mine = new CompletableFuture<>();
         CompletableFuture<RouteResult> running = inFlight.putIfAbsent(key, mine);
         if (running != null) {

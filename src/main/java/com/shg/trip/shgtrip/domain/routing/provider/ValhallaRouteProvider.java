@@ -46,11 +46,26 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
     private static final Set<Integer> NO_PATH_ERRORS = Set.of(170, 442);
 
     private final TaxiFareTable taxiFares;
+    private final String tilesDigest;
 
     public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
                                  Clock clock, TaxiFareTable taxiFares) {
+        this(id, settings, http, mapper, clock, taxiFares, "");
+    }
+
+    public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
+                                 Clock clock, TaxiFareTable taxiFares, String tilesDigest) {
         super(id, settings, http, mapper, clock);
+        if (!tilesDigest.isBlank() && !tilesDigest.matches("[a-f0-9]{64}")) {
+            throw new IllegalArgumentException("Valhalla 타일 SHA-256 형식 오류");
+        }
+        this.tilesDigest = tilesDigest.isBlank() ? null : tilesDigest;
         this.taxiFares = taxiFares;
+    }
+
+    @Override
+    public String dataVersion() {
+        return tilesDigest;
     }
 
     @Override
