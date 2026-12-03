@@ -25,6 +25,15 @@ class CostEstimatorTest {
     }
 
     @Test
+    void usesMealMenuPricesAtACafeThatServesLunch() {
+        var menu = new VisitFacts(null, null, null, null, null, false, 21500, null, List.of(),
+                List.of(), List.of(), null, List.of(), true, null);
+        var cafe = place("Garden Cafe", "Dining and Drinking > Cafe", null, menu);
+        assertThat(CostEstimator.estimate(cafe)).isEqualTo(
+                new CostEstimator.Estimate(BigDecimal.valueOf(21500), CostBasis.ESTIMATED));
+    }
+
+    @Test
     @DisplayName("확인된 입장료는 확정, 참고 출처 입장료는 추정이다")
     void admissionFromFacts() {
         CostEstimator.Estimate confirmed = CostEstimator.estimate(

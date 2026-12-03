@@ -7,6 +7,8 @@ import java.util.List;
 
 public final class GeoUtils {
 
+    private static final double EARTH_RADIUS_KM = 6371.0;
+
     private GeoUtils() {}
 
     /**
@@ -22,15 +24,69 @@ public final class GeoUtils {
         return (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2.0;
     }
 
+    /** 가장 큰 경도 간격에서 원을 펼쳐 날짜변경선 양쪽의 군집도 같은 동네로 본다. */
+    public static double medianLongitude(List<Double> values) {
+        var sorted = values.stream().sorted().toList();
+        int n = sorted.size();
+        double gap = 360 + sorted.getFirst() - sorted.getLast();
+        int first = 0;
+        for (int i = 1; i < n; i++) {
+            double nextGap = sorted.get(i) - sorted.get(i - 1);
+            if (nextGap > gap) {
+                gap = nextGap;
+                first = i;
+            }
+        }
+        int lower = first + (n - 1) / 2;
+        int upper = first + n / 2;
+        double left = sorted.get(lower % n) + (lower >= n ? 360 : 0);
+        double right = sorted.get(upper % n) + (upper >= n ? 360 : 0);
+        double middle = (left + right) / 2;
+        return middle > 180 ? middle - 360 : middle;
+    }
+
+    /** 대척점만 있어 중심을 정할 수 없으면 첫 방문지를 검색 기준으로 삼는다. */
+    public static double[] sphericalCenter(List<double[]> points) {
+        if (points.isEmpty()) return null;
+        if (points.size() == 1) return points.getFirst().clone();
+        double x = 0, y = 0, z = 0;
+        for (double[] point : points) {
+            double lat = Math.toRadians(point[0]), lng = Math.toRadians(point[1]);
+            x += Math.cos(lat) * Math.cos(lng);
+            y += Math.cos(lat) * Math.sin(lng);
+            z += Math.sin(lat);
+        }
+        double horizontal = Math.hypot(x, y);
+        if (Math.hypot(horizontal, z) < 1e-10) return points.getFirst().clone();
+        return new double[]{Math.toDegrees(Math.atan2(z, horizontal)), Math.toDegrees(Math.atan2(y, x))};
+    }
+
+    /** 서쪽 경도가 동쪽보다 크면 날짜변경선을 가로지른다. */
+    public record RadiusBounds(double south, double north, double west, double east, double maxHaversine) {}
+
+    public static RadiusBounds radiusBounds(double latitude, double longitude, double radiusKm) {
+        double angle = Math.min(Math.PI, radiusKm / EARTH_RADIUS_KM);
+        double latDelta = Math.toDegrees(angle);
+        double south = Math.max(-90, latitude - latDelta);
+        double north = Math.min(90, latitude + latDelta);
+        double maxHaversine = Math.pow(Math.sin(angle / 2), 2);
+        if (south <= -90 || north >= 90) return new RadiusBounds(south, north, -180, 180, maxHaversine);
+        double lngDelta = Math.toDegrees(Math.asin(Math.min(1, Math.sin(angle) / Math.cos(Math.toRadians(latitude)))));
+        double west = longitude - lngDelta;
+        double east = longitude + lngDelta;
+        return new RadiusBounds(south, north, west < -180 ? west + 360 : west,
+                east > 180 ? east - 360 : east, maxHaversine);
+    }
+
     /** 두 좌표 간 거리(km). */
     public static double haversine(double lat1, double lon1, double lat2, double lon2) {
-        double R = 6371.0;
         double dLat = Math.toRadians(lat2 - lat1);
         double dLon = Math.toRadians(lon2 - lon1);
         double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
                 + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
                 * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        a = Math.clamp(a, 0.0, 1.0);
+        return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
     public static double haversine(double[] a, double[] b) {

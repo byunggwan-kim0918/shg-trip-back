@@ -15,6 +15,11 @@ public interface RouteProvider {
      */
     RouteResult route(RouteQuery query);
 
+    /** 실제 출발지부터 목적지까지 도착 마감으로 역방향 탐색할 수 있는지. */
+    default boolean supportsArriveBy() {
+        return false;
+    }
+
     /** 응답을 낸 데이터의 판(그래프 빌드 시각 등). 판이 바뀌면 캐시를 새로 채운다. 모르면 null이다. */
     default String dataVersion() {
         return null;

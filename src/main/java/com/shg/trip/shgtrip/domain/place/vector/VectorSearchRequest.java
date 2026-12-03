@@ -18,6 +18,7 @@ import java.util.List;
  * @param popularitySeed           인기도(Wikidata sitelinks) 상위 갈래를 함께 가져올지. 관광 슬롯 전용이다.
  *                                 숙소·식당·카페 슬롯에 켜면 공항·역·대학 같은 유명 장소가 대분류 배제를
  *                                 빠져나와 인기도 가점으로 실제 호텔·식당을 밀어낸다.
+ * @param placeRole                이 역할(places.place_role)인 장소만 찾는다. null이면 역할로 거르지 않는다.
  */
 public record VectorSearchRequest(
     float[] queryVector,
@@ -30,11 +31,20 @@ public record VectorSearchRequest(
     List<String> excludedCategoryPatterns,
     double[] center,
     double radiusKm,
-    boolean popularitySeed
+    boolean popularitySeed,
+    String placeRole
 ) {
 
     public VectorSearchRequest {
         excludedCategoryPatterns = excludedCategoryPatterns == null ? List.of() : excludedCategoryPatterns;
+    }
+
+    public VectorSearchRequest(float[] queryVector, String destination, List<String> regions,
+                               List<String> categories, List<String> tags, String budgetRange, int limit,
+                               List<String> excludedCategoryPatterns, double[] center, double radiusKm,
+                               boolean popularitySeed) {
+        this(queryVector, destination, regions, categories, tags, budgetRange, limit, excludedCategoryPatterns,
+                center, radiusKm, popularitySeed, null);
     }
 
     /** 대분류 배제 없이 생성하는 기존 호환 생성자. */

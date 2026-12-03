@@ -1,6 +1,8 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.itinerary.dto.BudgetComparison;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
+import com.shg.trip.shgtrip.domain.planning.dto.CostBasis;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftEdit;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
@@ -11,10 +13,13 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 여행 한 건을 짓는다. Sonnet이 여행 전체의 흐름과 사용자 요구를 초안으로 쓰고, 코드가 실제 장소·끼니·동선을 맞추고,
@@ -31,6 +36,7 @@ public class TripPlanner {
     private final TripSkeletonPlanner skeletonPlanner;
     private final DraftItineraryPlanner planner;
     private final PlaceFactsReader factsReader;
+    private final TripSearchLimits searchLimits;
 
     /**
      * @param context    판정 입력. 저장 관문과 편집 재판정이 같은 입력으로 다시 판정한다
@@ -70,7 +76,7 @@ public class TripPlanner {
     public Planned finish(DraftItineraryPlanner.Request base, String prompt, DraftCallGenerator.Drafted drafted) {
         TripSkeletonPlanner.Skeleton skeleton = skeletonPlanner.build(base.withDraft(drafted.plan()));
         DraftItineraryPlanner.Result first = planner.plan(skeleton.request());
-        Built built = assemble(skeleton, first);
+        Built built = optimize(skeleton, first);
         List<String> problems = editProblems(built);
         if (problems.isEmpty()) {
             return new Planned(drafted.plan(), problems, List.of(), built, drafted.inputTokens(),
@@ -78,14 +84,14 @@ public class TripPlanner {
         }
         DraftCallGenerator.Edited edited;
         try {
-            edited = draftCallGenerator.edits(prompt, DraftItineraryPlanner.timeline(first), problems);
+            edited = draftCallGenerator.edits(prompt, DraftItineraryPlanner.timeline(built.result()), problems);
         } catch (RuntimeException e) {
             log.warn("일정 편집 실패, 초안 일정을 쓴다: {}", e.getMessage());
             return new Planned(drafted.plan(), problems, List.of(), built, drafted.inputTokens(),
                     drafted.outputTokens());
         }
         Built finalBuilt = edited.edits().isEmpty() ? built
-                : better(built, assemble(skeleton, planner.applyEdits(skeleton.request(), first, edited.edits())));
+                : better(built, assemble(skeleton, planner.applyEdits(skeleton.request(), built.result(), edited.edits())));
         return new Planned(drafted.plan(), problems, edited.edits(), finalBuilt,
                 drafted.inputTokens() + edited.inputTokens(), drafted.outputTokens() + edited.outputTokens());
     }
@@ -97,9 +103,183 @@ public class TripPlanner {
     public Built build(DraftItineraryPlanner.Request base, DraftPlan draft, List<DraftEdit> edits) {
         TripSkeletonPlanner.Skeleton skeleton = skeletonPlanner.build(base.withDraft(draft));
         DraftItineraryPlanner.Result first = planner.plan(skeleton.request());
-        Built built = assemble(skeleton, first);
+        Built built = optimize(skeleton, first);
         if (edits == null || edits.isEmpty() || editProblems(built).isEmpty()) return built;
-        return better(built, assemble(skeleton, planner.applyEdits(skeleton.request(), first, edits)));
+        return better(built, assemble(skeleton, planner.applyEdits(skeleton.request(), built.result(), edits)));
+    }
+
+    private Built optimize(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result first) {
+        Built baseline = assemble(skeleton, first);
+        Built optimized = TripPlanOptimizer.improve(baseline, planner, searchLimits,
+                result -> assemble(skeleton, result, baseline.facts()));
+        return fitBudget(optimized);
+    }
+
+    private record OptionalVisit(int day, long placeId, String name, BigDecimal cost) {}
+    private record PricedSwap(DraftItineraryPlanner.BudgetSwap change, BigDecimal saving) {}
+
+    /** 같은 종류의 식사나 미예약 숙소 대안을 견준다. 유료 방문 제외는 여행자가 결정한다. */
+    private Built fitBudget(Built built) {
+        var input = built.skeleton().request().input();
+        if (input.budget() == null || intentOf(built).hard() > 0) return built;
+        List<StepData> priced = PartyCosts.scale(built.result().steps(), input.partySize());
+        BigDecimal total = knownCost(priced);
+        BigDecimal excess = total.subtract(input.budget());
+        if (excess.signum() <= 0) return built;
+
+        PricedSwap swap = budgetSwap(built, priced);
+        if (swap != null) {
+            Built swapped = assemble(built.skeleton(), planner.applyBudgetSwap(built.skeleton().request(), built.result(),
+                    swap.change()));
+            List<StepData> afterSwap = PartyCosts.scale(swapped.result().steps(), input.partySize());
+            if (betterBudget(built, priced, swapped, afterSwap)) {
+                var change = swap.change();
+                String swapNote = "예산을 줄이기 위해 " + change.from().displayName() + "에서 "
+                        + change.to().displayName() + "으로 바꿨어요.";
+                return withBudgetNote(swapped, swapNote);
+            }
+        }
+
+        return built;
+    }
+
+    /** 선택 방문 조정안을 보여 주기 위해 바뀐 날을 다시 계산한다. 저장할 원안은 그대로 돌려준다. */
+    public BudgetComparison.Option budgetOption(Built built) {
+        var request = built.skeleton().request();
+        var input = request.input();
+        if (input.budget() == null || intentOf(built).hard() > 0) return null;
+        List<StepData> priced = PartyCosts.scale(built.result().steps(), input.partySize());
+        if (knownCost(priced).compareTo(input.budget()) <= 0) return null;
+        List<OptionalVisit> optional = optionalVisits(built, priced);
+        BudgetComparison.Option best = null;
+        for (int count = 1; count <= optional.size(); count++) {
+            List<OptionalVisit> removed = optional.subList(0, count);
+            Map<Integer, List<DayBuilder.Stop>> changed = new java.util.LinkedHashMap<>();
+            for (OptionalVisit visit : removed) {
+                int index = visit.day() - 1;
+                changed.computeIfAbsent(index, day -> built.result().placed().get(day).stream()
+                        .map(DraftItineraryPlanner.Placed::stop)
+                        .filter(s -> removed.stream().noneMatch(r -> r.day() - 1 == day
+                                && Objects.equals(r.placeId(), s.place().placeId()))).toList());
+            }
+            Built alternative = assemble(built.skeleton(),
+                    planner.rebuildWindow(built.result(), changed, Map.of(), false), built.facts());
+            List<StepData> steps = PartyCosts.scale(alternative.result().steps(), input.partySize());
+            if (!betterBudget(built, priced, alternative, steps) || !preservesOtherVisits(built, alternative, removed)) continue;
+            var costs = TripBudget.costs(steps, alternative.result().candidates(), input.startDate());
+            if (best == null || costs.total().compareTo(best.projected().total()) < 0) {
+                best = new BudgetComparison.Option(removed.stream()
+                        .map(v -> new BudgetComparison.RemovedVisit(v.placeId(), v.day(), v.name())).toList(), costs);
+            }
+            if (costs.total().compareTo(input.budget()) <= 0) break;
+        }
+        return best;
+    }
+
+    private static boolean preservesOtherVisits(Built before, Built after, List<OptionalVisit> removed) {
+        Set<Long> omitted = removed.stream().map(OptionalVisit::placeId).collect(java.util.stream.Collectors.toSet());
+        var kept = after.result().placed().stream().flatMap(List::stream)
+                .map(s -> s.stop().place().placeId()).collect(java.util.stream.Collectors.toSet());
+        return before.result().placed().stream().flatMap(List::stream)
+                .map(s -> s.stop().place().placeId()).allMatch(id -> omitted.contains(id) || kept.contains(id));
+    }
+
+    private static Built withBudgetNote(Built revised, String note) {
+        List<String> notes = new ArrayList<>(revised.tripNotes());
+        notes.add(note);
+        return new Built(revised.skeleton(), revised.result(), revised.context(), revised.facts(), revised.violations(),
+                revised.dayNotes(), List.copyOf(notes));
+    }
+
+    private static boolean betterBudget(Built before, List<StepData> priced, Built after, List<StepData> revisedPrices) {
+        return intentOf(after).hard() == 0 && intentOf(after).wantsMet() >= intentOf(before).wantsMet()
+                && missingMeals(after) <= missingMeals(before) && unknownCosts(revisedPrices) <= unknownCosts(priced)
+                && protectedPlaces(after).containsAll(protectedPlaces(before))
+                && before.violations().stream().filter(TripPlanner::mealOrTravelProblem).toList()
+                        .containsAll(after.violations().stream().filter(TripPlanner::mealOrTravelProblem).toList())
+                && knownCost(revisedPrices).compareTo(knownCost(priced)) < 0;
+    }
+
+    private static List<Long> protectedPlaces(Built built) {
+        return built.result().placed().stream().flatMap(List::stream).map(DraftItineraryPlanner.Placed::stop)
+                .filter(stop -> stop.protect() || stop.place().userSelected()).map(stop -> stop.place().placeId()).toList();
+    }
+
+    private static boolean mealOrTravelProblem(ItineraryRules.Violation violation) {
+        return switch (violation.rule()) {
+            case LUNCH_MISSING, DINNER_MISSING, LEG_OVER_CAP, UNREACHABLE -> true;
+            default -> false;
+        };
+    }
+
+    private static PricedSwap budgetSwap(Built built, List<StepData> steps) {
+        CandidateLookup lookup = new CandidateLookup(built.result().candidates());
+        PricedSwap best = null;
+        for (StepData step : steps) {
+            PlaceCandidate current = lookup.byPlaceId(step);
+            if (current == null || current.userSelected() || step.estimatedCost() == null || step.alternatives() == null) continue;
+            boolean lodging = CandidatePolicy.roleOf(current) == CandidatePolicy.Role.LODGING;
+            var stop = built.result().placed().get(step.dayNumber() - 1).stream().map(DraftItineraryPlanner.Placed::stop)
+                    .filter(s -> Objects.equals(s.place().placeId(), current.placeId())).findFirst().orElse(null);
+            if (!lodging && (stop == null || !stop.meal() || stop.protect())) continue;
+            if (lodging && built.context().reservations().stream()
+                    .anyMatch(r -> current.placeId().equals(r.placeId()))) continue;
+            if (built.skeleton().conditions().wants().stream().anyMatch(w -> WantMatcher.matches(w, current))) continue;
+            String cuisine = lodging ? null : CandidatePolicy.cuisineOf(current);
+            if (!lodging && cuisine == null) continue;
+            for (var alternative : step.alternatives()) {
+                PlaceCandidate place = lookup.byId(alternative.placeId());
+                if (place == null || alternative.estimatedCost() == null
+                        || !Objects.equals(current.region(), place.region())
+                        || !lodging && (!place.mealEligible() || !cuisine.equals(CandidatePolicy.cuisineOf(place)))) continue;
+                BigDecimal saving = step.estimatedCost().subtract(alternative.estimatedCost());
+                if (lodging) {
+                    long nights = steps.stream().filter(s -> s.place() != null
+                            && current.placeId().equals(s.place().placeId())).count();
+                    saving = saving.multiply(BigDecimal.valueOf(nights));
+                }
+                if (saving.signum() > 0 && (best == null || saving.compareTo(best.saving()) > 0)) {
+                    best = new PricedSwap(new DraftItineraryPlanner.BudgetSwap(step.dayNumber(), current, place, lodging), saving);
+                }
+            }
+        }
+        return best;
+    }
+
+    private static List<OptionalVisit> optionalVisits(Built built, List<StepData> priced) {
+        List<OptionalVisit> optional = new ArrayList<>();
+        for (StepData step : priced) {
+            if (step.place() == null || step.estimatedCost() == null || step.estimatedCost().signum() <= 0) continue;
+            boolean removable = built.result().placed().get(step.dayNumber() - 1).stream().map(DraftItineraryPlanner.Placed::stop)
+                    .anyMatch(s -> Objects.equals(s.place().placeId(), step.place().placeId()) && !s.protect() && !s.meal()
+                            && !s.place().userSelected()
+                            && built.skeleton().conditions().wants().stream().noneMatch(w -> WantMatcher.matches(w, s.place())));
+            if (removable && step.place().placeId() != null) {
+                optional.add(new OptionalVisit(step.dayNumber(), step.place().placeId(),
+                        step.place().displayName(), step.estimatedCost()));
+            }
+        }
+        return optional.stream().sorted(Comparator.comparing(OptionalVisit::cost).reversed()).limit(2).toList();
+    }
+
+    private static BigDecimal knownCost(List<StepData> priced) {
+        BigDecimal total = BigDecimal.ZERO;
+        for (StepData step : priced) {
+            if (step.estimatedCost() != null) total = total.add(step.estimatedCost());
+            if (step.transportationCost() != null) total = total.add(step.transportationCost());
+        }
+        return total;
+    }
+
+    private static long unknownCosts(List<StepData> priced) {
+        return priced.stream().mapToLong(step ->
+                (step.costBasis() == CostBasis.UNKNOWN ? 1 : 0)
+                + (step.transportationMode() != null && step.transportationCost() == null ? 1 : 0)).sum();
+    }
+
+    private static long missingMeals(Built built) {
+        return built.violations().stream().filter(v -> v.rule() == ItineraryRules.Rule.LUNCH_MISSING
+                || v.rule() == ItineraryRules.Rule.DINNER_MISSING).count();
     }
 
     /**
@@ -107,9 +287,14 @@ public class TripPlanner {
      * 편집한 일정을 쓴다.
      */
     static Built better(Built first, Built edited) {
+        var originalReservations = first.violations().stream()
+                .filter(v -> v.rule() == ItineraryRules.Rule.RESERVATION_MISSED).toList();
+        if (edited.violations().stream().anyMatch(v -> v.rule() == ItineraryRules.Rule.RESERVATION_MISSED
+                && !originalReservations.contains(v))) return first;
         Intent before = intentOf(first);
         Intent after = intentOf(edited);
-        boolean better = after.hard() < before.hard() && after.wantsMet() >= before.wantsMet();
+        boolean better = after.hard() < before.hard() && after.wantsMet() >= before.wantsMet()
+                && preservesExperiences(first, edited);
         log.info("편집안 비교: 지킬 수 없음 {} → {}, 채운 요구 {}/{} → {}/{}, 첫 일정 장소 유지 {}, {}", before.hard(),
                 after.hard(), before.wantsMet(), before.wants(), after.wantsMet(), after.wants(),
                 String.format("%.2f", keptShare(first, edited)), better ? "편집안" : "첫 일정");
@@ -130,7 +315,20 @@ public class TripPlanner {
     static final java.util.Set<ItineraryRules.Rule> UNMET_WANT_RULES = java.util.EnumSet.of(
             ItineraryRules.Rule.WANT_MISSING, ItineraryRules.Rule.WANT_FOOD_MISSING, ItineraryRules.Rule.WANT_NOT_FOUND,
             ItineraryRules.Rule.WANT_NO_SLOT, ItineraryRules.Rule.WANT_ACCEPTED_UNMET,
-            ItineraryRules.Rule.REQUIRED_NOT_FOUND, ItineraryRules.Rule.REQUIRED_NO_SLOT);
+            ItineraryRules.Rule.REQUIRED_NOT_FOUND, ItineraryRules.Rule.REQUIRED_NO_SLOT, ItineraryRules.Rule.REQUIRED_FOOD_MISSING);
+
+    /** 두 후보는 같은 요청 목록을 평가한다. 한 요청의 충족으로 다른 요청의 누락을 상쇄하지 않는다. */
+    static boolean preservesExperiences(Built first, Built edited) {
+        Set<String> previouslyUnmet = first.violations().stream().filter(TripPlanner::unmetExperience)
+                .map(v -> v.evidence().getFirst()).collect(java.util.stream.Collectors.toSet());
+        return edited.violations().stream().filter(TripPlanner::unmetExperience)
+                .allMatch(v -> previouslyUnmet.contains(v.evidence().getFirst()));
+    }
+
+    private static boolean unmetExperience(ItineraryRules.Violation violation) {
+        return !violation.evidence().isEmpty()
+                && (UNMET_WANT_RULES.contains(violation.rule()) || violation.rule() == ItineraryRules.Rule.WANT_TIME);
+    }
 
     public static Intent intentOf(Built built) {
         int wants = built.context() == null || built.context().conditions() == null ? 0
@@ -152,8 +350,13 @@ public class TripPlanner {
     }
 
     private Built assemble(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result result) {
-        ItineraryRules.Context context = ruleContext(skeleton, result);
         Map<Long, PlaceFactsReader.PlaceFact> facts = factsReader.find(placeIds(result.candidates()));
+        return assemble(skeleton, result, facts);
+    }
+
+    private Built assemble(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result result,
+                           Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        ItineraryRules.Context context = ruleContext(skeleton, result);
         List<ItineraryRules.Violation> violations = RULES.evaluate(result.steps(), result.candidates(), context,
                 facts).violations();
         return new Built(skeleton, result, context, facts, violations, DraftItineraryPlanner.travelerNotes(result),
@@ -173,13 +376,18 @@ public class TripPlanner {
                     .filter(c -> id.equals(c.placeId())).findFirst().orElse(null);
             if (hub != null && CandidatePolicy.roleOf(hub) == CandidatePolicy.Role.TRANSIT) {
                 deadline = TripHubs.departureDeadline(request.departure(), hub, false, request.country());
+                if ("car".equals(request.input().transportPref()) && TripHubs.isAirport(hub)
+                        && !result.frames().isEmpty() && result.frames().getLast().endIsHub()) {
+                    deadline = Math.min(deadline, result.frames().getLast().hubDeadline());
+                }
             }
         }
         List<ItineraryRules.City> cities = request.cities().stream()
                 .map(c -> new ItineraryRules.City(c.nameKo(), c.lat(), c.lng())).toList();
         return new ItineraryRules.Context(request.input().pace(), request.input().transportPref(),
                 request.input().startDate(), result.frames().size(), deadline, Map.of(), skeleton.conditions(),
-                request.country(), cities);
+                request.country(), cities,
+                request.reservations().stream().map(DraftItineraryPlanner.Reservation::spec).toList());
     }
 
     private static List<Long> placeIds(List<PlaceCandidate> candidates) {
@@ -208,6 +416,8 @@ public class TripPlanner {
     private static List<String> tripNotes(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result result,
                                           List<ItineraryRules.Violation> violations) {
         List<String> out = new ArrayList<>(skeleton.conflicts());
+        result.notes().stream().filter(n -> n.startsWith(DraftItineraryPlanner.ARRIVAL_STAY_NOTICE)
+                || n.startsWith(DraftItineraryPlanner.INSIDE_MEAL_NOTICE) || n.startsWith(AirportCarReturn.NOTICE_PREFIX)).forEach(out::add);
         out.addAll(unreachableLegs(result.steps()));
         out.addAll(lateLodging(result));
         for (ItineraryRules.Violation v : violations) {
@@ -225,7 +435,7 @@ public class TripPlanner {
                     out.add("그대로 두기로 하신 '" + v.evidence().get(0) + "'은(는) 일정에 넣지 못했어요.");
                     continue;
                 }
-                case WANT_MISSING, WANT_FOOD_MISSING -> {
+                case WANT_MISSING, WANT_FOOD_MISSING, REQUIRED_FOOD_MISSING -> {
                 }
                 default -> {
                     continue;

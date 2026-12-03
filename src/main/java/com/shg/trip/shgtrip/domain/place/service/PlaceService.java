@@ -1,6 +1,5 @@
 package com.shg.trip.shgtrip.domain.place.service;
 
-import com.shg.trip.shgtrip.domain.place.dto.PlaceFactsResponse;
 import com.shg.trip.shgtrip.domain.place.dto.PlaceResponse;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
@@ -8,6 +7,7 @@ import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.util.GeoUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
@@ -42,8 +42,8 @@ public class PlaceService {
                 .map(row -> new PlaceResponse.Image((String) row[0], (String) row[1], (String) row[2], (String) row[3]))
                 .toList();
         PlaceFactsReader.PlaceFact fact = placeFactsReader.find(List.of(placeId)).get(placeId);
-        return PlaceResponse.from(place).withImages(images)
-                .withFacts(fact == null ? null : PlaceFactsResponse.of(fact.visit()));
+        PlaceResponse response = PlaceResponse.from(place).withImages(images);
+        return fact == null ? response : response.withVisitFacts(fact.visit());
     }
 
     public Page<PlaceResponse> searchPlaces(String keyword, Pageable pageable) {
@@ -68,6 +68,16 @@ public class PlaceService {
     /** 사용자가 친 %, _가 와일드카드로 해석되면 모든 장소가 이름 일치 순위로 올라온다. */
     public static String escapeLike(String value) {
         return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    /** 키워드로 찾되 기준 좌표 반경 안의 장소만 돌려준다. */
+    public List<PlaceResponse> searchKeywordNear(String keyword, double lat, double lng, double radiusKm, int limit) {
+        String lowered = keyword.strip().toLowerCase(Locale.ROOT);
+        GeoUtils.RadiusBounds bounds = GeoUtils.radiusBounds(lat, lng, radiusKm);
+        return placeRepository.searchByKeywordWithin(escapeLike(lowered), lowered, PlaceNames.exactKey(keyword),
+                        lat, lng, bounds.south(), bounds.north(), bounds.west(), bounds.east(), bounds.maxHaversine(),
+                        PageRequest.of(0, limit))
+                .stream().map(PlaceResponse::from).toList();
     }
 
     public Page<PlaceResponse> searchNearby(double lat, double lng, double radiusKm, Pageable pageable) {

@@ -22,6 +22,7 @@ public record PlaceFactsResponse(
         boolean irregularClosure,
         Integer mealWon,
         Boolean reservationRequired,
+        Boolean regularMeal,
         List<Source> sources
 ) {
 
@@ -31,9 +32,9 @@ public record PlaceFactsResponse(
     public record Source(String field, String kind, String url, OffsetDateTime observedAt, String status) {
     }
 
-    /** 사실이 하나도 없으면 null이라 응답에서 빠진다. */
+    /** 화면에 보일 사실이 하나도 없으면 null이라 응답에서 빠진다. 메뉴 글은 요청 음식 판정에만 쓰고 보이지 않는다. */
     public static PlaceFactsResponse of(VisitFacts f) {
-        if (f == null || f == VisitFacts.NONE) return null;
+        if (f == null || f.sources().isEmpty()) return null;
         return new PlaceFactsResponse(
                 f.admission() == null ? null
                         : new Admission(f.admission().won(), f.admission().free(), f.admission().status().name()),
@@ -45,6 +46,7 @@ public record PlaceFactsResponse(
                 f.irregularClosure(),
                 f.mealWon(),
                 f.reservationRequired(),
+                f.regularMeal(),
                 f.sources().stream().map(s -> new Source(s.field(), s.kind(), webUrl(s.ref()), s.observedAt(),
                         s.status().name())).toList());
     }

@@ -64,6 +64,31 @@ class MergedPlaceExclusionTest {
         return saved;
     }
 
+    @Test
+    void insideDiningNeedsAnActiveMembershipAndAccessToTheVenue() {
+        Place venue = save("과학관", "Museum", "fixture", 0);
+        Place publicRoom = save("외부인 이용 식당", "Restaurant", "fixture", 0);
+        Place ticketed = save("전시관 안 식당", "Restaurant", "fixture", 0);
+        Place neighboring = save("인접 식당", "Restaurant", "fixture", 0);
+        jdbcTemplate.update("update places set place_role='MEAL' where id in (?, ?, ?)",
+                publicRoom.getId(), ticketed.getId(), neighboring.getId());
+        for (Place dining : List.of(publicRoom, ticketed, neighboring)) {
+            jdbcTemplate.update("""
+                    insert into place_fact_claims (place_id,field,value,source_kind,source_ref,method)
+                    values (?, 'venue_membership', jsonb_build_object('relation',cast(? as text),
+                            'parent_place_id',cast(? as bigint),'requires_park_admission',cast(? as boolean)),
+                            'OFFICIAL','fixture','dataset')
+                    """, dining.getId(), dining == neighboring ? "outside" : "inside", venue.getId(), dining == ticketed);
+        }
+        assertThat(placeRepository.findDiningInside(venue.getId(), false)).extracting(Place::getId)
+                .containsExactly(publicRoom.getId());
+        assertThat(placeRepository.findDiningInside(venue.getId(), true)).extracting(Place::getId)
+                .containsExactlyInAnyOrder(publicRoom.getId(), ticketed.getId());
+        jdbcTemplate.update("update place_fact_claims set superseded_at=now() where place_id=?",
+                publicRoom.getId());
+        assertThat(placeRepository.findDiningInside(venue.getId(), false)).isEmpty();
+    }
+
     private void merge(Place row, Place into) {
         jdbcTemplate.update("UPDATE places SET merged_into_id = ?, merge_relation = 'SAME' WHERE id = ?",
                 into.getId(), row.getId());
@@ -84,6 +109,23 @@ class MergedPlaceExclusionTest {
         assertThat(popular).extracting(VectorSearchResult::placeId).containsExactly(tower.getId());
         assertThat(similar).extracting(VectorSearchResult::placeId).contains(tower.getId())
                 .doesNotContain(diamond.getId());
+    }
+
+    @Test
+    @DisplayName("같은 곳 행은 합쳐진 행·같은 위키데이터 항목을 따라 대표 id로 모이고 딸린 일부는 넣지 않는다")
+    void samePlaceIdsFollowMergeAndWikidata() {
+        String sight = "Landmarks and Outdoors > Lake";
+        Place lake = save("긴린호", sight, "foursquare", 0);
+        Place alias = save("긴린코", sight, "tourapi", 0.0001);
+        Place twin = save("Lake Kinrin", sight, "overture", 0.0002);
+        Place part = save("긴린호 전망대", sight, "foursquare", 0.0003);
+        merge(alias, lake);
+        jdbcTemplate.update("UPDATE places SET wikidata_id = ? WHERE id = ?", lake.getWikidataId(), twin.getId());
+        jdbcTemplate.update("UPDATE places SET merged_into_id = ?, merge_relation = 'PART' WHERE id = ?",
+                lake.getId(), part.getId());
+
+        assertThat(placeRepository.findSamePlaceIds(alias.getId()))
+                .containsExactlyInAnyOrder(lake.getId(), twin.getId());
     }
 
     @Test

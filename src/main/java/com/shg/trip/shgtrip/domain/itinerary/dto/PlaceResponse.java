@@ -40,16 +40,19 @@ public record PlaceResponse(
 
     public static PlaceResponse from(Place place, VisitFacts facts) {
         if (place == null) return null;
+        String openingHours = facts == null ? place.getOpeningHours() : facts.regularHours(place.getOpeningHours());
+        VisitFacts.Status status = facts == null ? null : facts.weeklyHoursStatus(place.getOpeningHours());
+        boolean confirmed = status != null ? status == VisitFacts.Status.CONFIRMED
+                : WebFacts.CONFIRMED_HOURS_SOURCES.contains(String.valueOf(place.getOpeningHoursSource()));
         return new PlaceResponse(
                 place.getId(), place.getName(), place.getAddress(),
                 place.getLatitude(), place.getLongitude(),
                 place.getCategory(), place.getRegion(), place.getCountry(),
                 place.getRating(), place.getPriceLevel(),
-                place.getOpeningHours(), place.getImageUrl(),
+                openingHours, place.getImageUrl(),
                 place.getDescription(), place.getNameKo(),
                 place.getImageCredit(), place.getImageLicense(), place.getImageSourceUrl(),
-                WebFacts.CONFIRMED_HOURS_SOURCES.contains(String.valueOf(place.getOpeningHoursSource()))
-                        && place.getOpeningHours() != null,
+                confirmed && openingHours != null,
                 place.getWebsiteUrl(), place.getPhone(),
                 PlaceFactsResponse.of(facts)
         );

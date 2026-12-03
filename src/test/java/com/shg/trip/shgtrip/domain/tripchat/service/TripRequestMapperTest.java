@@ -37,6 +37,62 @@ class TripRequestMapperTest {
             .clockProvider(() -> Clock.fixed(Instant.parse("2026-11-10T01:00:00Z"), ZoneId.of("Asia/Seoul")))
             .buildValidatorFactory().getValidator();
 
+    @Test
+    void explicitVisitReplyUsesTheSelectedNameAndLocalAppointment() {
+        var fix = new TimedVisitFix("호수 산책", "마지막 날 호수 산책");
+        var answer = fix.structuredAnswer("호수 | 2027-03-18 | 16:00 | 60");
+        assertThat(answer.safeUpdates()).last().satisfies(u -> {
+            assertThat(u.field()).isEqualTo("BOOKED");
+            assertThat(u.value()).isEqualTo("호수");
+            assertThat(u.date()).isEqualTo("2027-03-18");
+            assertThat(u.time()).isEqualTo("16:00");
+            assertThat(u.durationMinutes()).isEqualTo("60");
+        });
+        assertThat(TimedVisitFix.needsClearerAnswer(answer, "")).isFalse();
+        assertThat(fix.structuredAnswer("호수 | 2027-02-30 | 16:00 | 60")).isNull();
+    }
+
+    @Test
+    void 명시한_방문_시각이_취향에만_남으면_확인한다() {
+        String place = "시립미술관";
+        String timed = "마지막 날은 16시 시립미술관 관람으로 마칠게요";
+        Events e = Events.busanTrip().user(DraftField.MUST_VISIT, place)
+                .user(DraftField.PRIORITIES, "마지막 날 시립미술관 관람", timed);
+        assertThat(map(e).blockers()).extracting(TripRequestMapper.Blocker::key).contains("visit_time");
+
+        Events note = Events.busanTrip().user(DraftField.MUST_VISIT, place)
+                .user(DraftField.NOTES, "마지막 날 16시 시립미술관 관람", timed);
+        assertThat(map(note).blockers()).extracting(TripRequestMapper.Blocker::key).contains("visit_time");
+
+        Events flexible = Events.busanTrip().user(DraftField.MUST_VISIT, place)
+                .user(DraftField.PRIORITIES, place + " 관람", "첫날은 16시쯤 시립미술관에서 자유롭게 볼게요");
+        assertThat(map(flexible).blockers()).extracting(TripRequestMapper.Blocker::key).doesNotContain("visit_time");
+    }
+
+    @Test
+    void clientGenerationJsonCannotSupplyPrivateConsultationOrAnOwnedRevision() throws Exception {
+        var json = com.fasterxml.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
+        var request = json.readValue("""
+                {"revision":{"itineraryId":7,"version":3,"visits":[],"excluded":{}},
+                 "consultation":{"conditions":[],"asked":[],"matches":{},"accepted":[]}}
+                """, ItineraryGenerateRequest.class);
+        assertThat(request.revision()).isNull();
+        assertThat(request.consultation()).isNull();
+    }
+
+    @Test
+    void savedConditionsMapToTheSameRequestAfterARoundTripWithoutChatHistory() throws Exception {
+        var draft = Events.busanTrip().draft();
+        var state = new com.shg.trip.shgtrip.domain.tripchat.model.ChatState();
+        var seed = com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation.from(draft, state);
+        var json = com.fasterxml.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
+        var restored = json.readValue(json.writeValueAsBytes(seed), seed.getClass()).resume();
+        assertThat(restored.getTurns()).isEmpty();
+        assertThat(TripRequestMapper.map(DraftFolder.fold(restored.getEvents()), restored.getMatches(), TODAY,
+                restored.getAcceptedFeasibilityKeys()).request()).isEqualTo(
+                TripRequestMapper.map(draft, Map.of(), TODAY, Set.of()).request());
+    }
+
     private static TripRequestMapper.Result map(Events e) {
         return TripRequestMapper.map(e.draft(), Map.of(), TODAY, Set.of());
     }
@@ -62,6 +118,32 @@ class TripRequestMapperTest {
         assertThat(r.days()).isEqualTo(6);
         assertThat(VALIDATOR.validate(req)).isEmpty();
         assertThat(r.notes().get(Slot.MOOD)).containsExactly("느긋한 일정 · 바다/해변·힐링 위주로 찾아요 (제안)");
+    }
+
+    @Test
+    void 대화의_예약_시작_범위와_체류시간이_구조화_조건으로_전달된다() {
+        String name = "시립미술관";
+        var events = Events.busanTrip();
+        var event = new com.shg.trip.shgtrip.domain.tripchat.model.Interpretation.Update("BOOKED", "add",
+                name, "known", "user", "11월 22일 14시부터 15시 사이 시작, 75분 걸려", "2026-11-22",
+                "14:00", "15:00", "75");
+        var normalized = new com.shg.trip.shgtrip.domain.tripchat.model.Interpretation(
+                List.of(event), null, null, null, null);
+        var all = new java.util.ArrayList<>(events.list());
+        var seq = new java.util.concurrent.atomic.AtomicLong(all.size());
+        all.addAll(UpdateSanitizer.toEvents(normalized, Slot.ANCHORS, event.raw(), seq::incrementAndGet));
+        var result = TripRequestMapper.map(DraftFolder.fold(all),
+                Map.of(PlaceMatcher.key(DraftField.BOOKED, name), new PlaceMatch(8L, name, "ATTRACTION")),
+                TODAY, Set.of());
+
+        assertThat(result.ready()).isTrue();
+        assertThat(result.request().reservations()).singleElement().satisfies(booking -> {
+            assertThat(booking.placeId()).isEqualTo(8L);
+            assertThat(booking.earliestStart()).isEqualTo(java.time.LocalTime.of(14, 0));
+            assertThat(booking.latestStart()).isEqualTo(java.time.LocalTime.of(15, 0));
+            assertThat(booking.durationMinutes()).isEqualTo(75);
+        });
+        assertThat(VALIDATOR.validate(result.request())).isEmpty();
     }
 
     /** 홋카이도 4박: 삿포로 2박 → 후라노 1박 → 삿포로 1박, 삿포로·오타루는 대중교통, 후라노·비에이는 렌터카. */
@@ -162,13 +244,13 @@ class TripRequestMapperTest {
     }
 
     @Test
-    @DisplayName("대중교통만 다닌다는 조건은 walk·any로 바꾸지 않고 transit으로 보내며 노선·시간표 미반영을 알린다")
+    @DisplayName("대중교통만 다닌다는 조건은 walk·any로 바꾸지 않고 transit으로 보내며 조회 결과에 따른 추정 구분을 알린다")
     void transitIsKeptAsConstraint() {
         TripRequestMapper.Result r = map(Events.busanTrip().user(DraftField.TRANSPORT, "transit", "대중교통"));
 
         assertThat(r.request().transportPref()).isEqualTo("transit");
         assertThat(r.request().description()).contains("이동: 대중교통(차 없음)");
-        assertThat(r.notes().get(Slot.TRANSPORT)).singleElement().asString().contains("시간표는 반영되지 않아요");
+        assertThat(r.notes().get(Slot.TRANSPORT)).singleElement().asString().contains("확인하지 못한 구간은 추정");
     }
 
     @Test
@@ -416,6 +498,18 @@ class TripRequestMapperTest {
     }
 
     @Test
+    void budgetScopeCorrectionKeepsTheCapAndAmount() {
+        Events trip = Events.busanTrip().user(DraftField.BUDGET, "500000")
+                .user(DraftField.BUDGET_POLICY, "cap").user(DraftField.BUDGET_SCOPE, "excluding_lodging");
+        assertThat(map(trip).blockers()).extracting(TripRequestMapper.Blocker::key).containsExactly("budget_cap_scope");
+        assertThat(TripRequestMapper.fieldsToReplace("budget_cap_scope")).containsExactly(DraftField.BUDGET_SCOPE);
+
+        var corrected = map(trip.user(DraftField.BUDGET_SCOPE, "total")).request();
+        assertThat(corrected.budget()).isEqualByComparingTo("500000");
+        assertThat(corrected.budgetPolicy()).isEqualTo(ItineraryGenerateRequest.BudgetPolicy.CAP);
+    }
+
+    @Test
     @DisplayName("날짜가 없거나 생성할 수 없는 날짜면 보완을 요청한다")
     void dateBlockers() {
         assertThat(map(Events.busanTrip().clearSlot(Slot.DATES)).blockers())
@@ -517,8 +611,8 @@ class TripRequestMapperTest {
     }
 
     @Test
-    @DisplayName("고정 장소가 10곳을 넘으면 나머지는 참고로만 둔다고 알린다")
-    void placesOverLimitAreDisclosed() {
+    @DisplayName("고정 장소를 처리 한도에 맞춰 낮추지 않고 사용자에게 우선순위를 확인한다")
+    void placesOverLimitNeedAnExplicitChoice() {
         Events e = Events.busanTrip().clearSlot(Slot.ANCHORS);
         Map<String, PlaceMatch> matches = new java.util.HashMap<>();
         for (int i = 1; i <= 11; i++) {
@@ -528,9 +622,17 @@ class TripRequestMapperTest {
 
         TripRequestMapper.Result r = TripRequestMapper.map(e.draft(), matches, TODAY, Set.of());
 
-        assertThat(r.request().selectedPlaceIds()).hasSize(10);
-        assertThat(r.notes().get(Slot.ANCHORS)).contains("장소11 · " + GeneratorSupport.PLACES_FULL);
-        assertThat(r.request().description()).contains("가고 싶은 곳: 장소11");
+        assertThat(r.request()).isNull();
+        assertThat(r.blockers()).extracting(TripRequestMapper.Blocker::key).containsExactly("required_visits_limit");
+    }
+
+    @Test
+    void keepsRequiredEveningWhenTheExtractorOnlyRecordedAPriority() {
+        Events trip = Events.busanTrip()
+                .user(DraftField.PRIORITIES, "광안리 야경 보기", "광안리 야경은 필수고")
+                .user(DraftField.PRIORITIES, "해운대 일출 보기", "해운대 일출은 필수가 아니야");
+        assertThat(map(trip).request().requiredExperiences()).containsExactly(
+                new ItineraryGenerateRequest.RequiredExperience("광안리 야경", "광안리", "evening"));
     }
 
     @Test

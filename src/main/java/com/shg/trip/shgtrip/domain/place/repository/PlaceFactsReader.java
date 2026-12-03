@@ -20,7 +20,7 @@ import java.util.Set;
 
 /**
  * 장소마다 일정 짜기·검사가 보는 사실 한 벌. {@code place_facts}(보강 배치의 방문 가치·상위 장소·휴무 요일)와
- * {@code place_fact_claims}(웹·관광기관에서 모은 입장료·마지막 입장·휴무·식사 가격)를 함께 읽는다. 둘 다 없는 장소는 결과에 없다.
+ * {@code place_fact_claims}(웹·관광기관에서 모은 입장료·마지막 입장·휴무·식사 가격·메뉴)를 함께 읽는다. 둘 다 없는 장소는 결과에 없다.
  */
 @Slf4j
 @Component
@@ -83,12 +83,17 @@ public class PlaceFactsReader {
         Map<Long, List<VisitFactsParser.Claim>> byPlace = new HashMap<>();
         try {
             named.query("""
-                    select place_id, field, value::text, source_kind, source_ref, observed_at
-                    from place_fact_claims
-                    where place_id in (:ids) and superseded_at is null
-                      and field in ('admission_fee', 'last_entry', 'closed_days', 'price_range', 'menu', 'reservation',
-                                    'opening_hours')
-                      and source_kind <> 'MODEL' and source_ref not like '%hotpepper.jp%'
+                    select c.place_id, c.field, c.value::text, c.source_kind, c.source_ref, c.observed_at
+                    from place_fact_claims c join places p on p.id = c.place_id
+                    where c.place_id in (:ids) and c.superseded_at is null
+                      and c.field in ('admission_fee', 'last_entry', 'closed_days', 'price_range', 'menu', 'meal_service', 'reservation',
+                                    'opening_hours', 'description', 'closure_period', 'seasonal_hours')
+                      and c.source_kind <> 'MODEL' and c.source_ref not like '%hotpepper.jp%'
+                      and (c.field <> 'description' or exists (
+                        select 1 from unnest(array[p.name, p.name_ko]) n(name)
+                        where length(place_name_key(n.name)) >= 2
+                          and strpos(place_name_key(c.value ->> 'text'), place_name_key(n.name)) > 0
+                      ))
                     union all
                     select id, 'admission_fee',
                            json_build_object('free', coalesce(admission_fee, admission_fee_local) = 0,

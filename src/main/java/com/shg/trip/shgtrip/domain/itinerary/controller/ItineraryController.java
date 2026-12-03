@@ -95,6 +95,25 @@ public class ItineraryController {
                 itineraryService.reorderSteps(id, principal.id(), request.dayNumber(), request.orderedStepIds()));
     }
 
+    @PostMapping("/{id}/steps")
+    public ApiResponse<ItineraryResponse> addStep(
+            @PathVariable Long id,
+            @Valid @RequestBody StepAddRequest request,
+            @AuthenticationPrincipal UserPrincipal principal) {
+        verifyPrincipal(principal);
+        return ApiResponse.success(itineraryService.addStep(id, principal.id(), request.dayNumber(), request.placeId()));
+    }
+
+    @PatchMapping("/{id}/steps/{stepId}/move")
+    public ApiResponse<ItineraryResponse> moveStep(
+            @PathVariable Long id,
+            @PathVariable Long stepId,
+            @Valid @RequestBody StepMoveRequest request,
+            @AuthenticationPrincipal UserPrincipal principal) {
+        verifyPrincipal(principal);
+        return ApiResponse.success(itineraryService.moveStep(id, principal.id(), stepId, request.toDay()));
+    }
+
     @DeleteMapping("/{id}/steps/{stepId}")
     public ApiResponse<ItineraryResponse> deleteStep(
             @PathVariable Long id,

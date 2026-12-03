@@ -1,0 +1,18 @@
+{
+  "source": "https://timetables.jreast.co.jp/2612/train/020/021902.html",
+  "checked": "2026-12-01",
+  "feedSha256": "0657bd2ddc7e7b426b281b45a483cf80af3b185b1c35472d82185dbd17db080f",
+  "tripId": "4282560",
+  "serviceId": "4282560",
+  "dates": [
+    "20261230",
+    "20261231",
+    "20270101",
+    "20270102",
+    "20270103",
+    "20270104"
+  ],
+  "stopId": "416",
+  "oldTime": "10:01:00",
+  "newTime": "09:55:00"
+}

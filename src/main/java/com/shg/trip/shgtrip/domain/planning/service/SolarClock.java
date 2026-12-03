@@ -1,6 +1,8 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 
 /**
  * 일출·일몰 시각(현지 시각, 자정부터 분). NOAA 근사식이라 국내에서 실제와 2~3분 안쪽으로 맞는다.
@@ -13,17 +15,27 @@ final class SolarClock {
     private SolarClock() {
     }
 
-    /** @param country 시간대를 정할 나라 코드. 모르면 한국 시간이다 */
-    static int sunset(LocalDate date, double lat, double lon, String country) {
-        return (int) Math.round(solarNoon(date, lon, country) + 4 * hourAngle(date, lat));
+    static Integer sunset(LocalDate date, double lat, double lon, String country) {
+        return eventMinute(date, lat, lon, TripCalendar.zoneOf(country), false);
     }
 
-    static int sunrise(LocalDate date, double lat, double lon, String country) {
-        return (int) Math.round(solarNoon(date, lon, country) - 4 * hourAngle(date, lat));
+    static Integer sunrise(LocalDate date, double lat, double lon, String country) {
+        return eventMinute(date, lat, lon, TripCalendar.zoneOf(country), true);
     }
 
-    private static double solarNoon(LocalDate date, double lon, String country) {
-        return 720 - 4 * lon - equationOfTime(gamma(date)) + TripCalendar.utcOffsetMinutes(country);
+    /** 시간대가 없거나 해가 뜨고 지는 사건이 없으면 벽시각을 만들지 않는다. */
+    static Integer eventMinute(LocalDate date, double lat, double lon, ZoneId zone, boolean sunrise) {
+        if (date == null || zone == null || !Double.isFinite(lat) || !Double.isFinite(lon)
+                || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+        double hourAngle = hourAngle(date, lat);
+        if (!Double.isFinite(hourAngle)) return null;
+        long minute = Math.round(720 - 4 * lon - equationOfTime(gamma(date)) + (sunrise ? -4 : 4) * hourAngle);
+        var at = date.atStartOfDay(ZoneOffset.UTC).plusMinutes(minute);
+        for (int dayOffset : new int[]{0, -1, 1}) {
+            var local = at.plusDays(dayOffset).withZoneSameInstant(zone);
+            if (date.equals(local.toLocalDate())) return local.getHour() * 60 + local.getMinute();
+        }
+        return null;
     }
 
     private static double gamma(LocalDate date) {
@@ -42,6 +54,6 @@ final class SolarClock {
         double latRad = Math.toRadians(lat);
         double cos = Math.cos(Math.toRadians(SUN_ALTITUDE)) / (Math.cos(latRad) * Math.cos(decl))
                 - Math.tan(latRad) * Math.tan(decl);
-        return Math.toDegrees(Math.acos(Math.max(-1, Math.min(1, cos))));
+        return Math.toDegrees(Math.acos(cos));
     }
 }

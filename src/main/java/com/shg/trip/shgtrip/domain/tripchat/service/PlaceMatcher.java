@@ -9,6 +9,7 @@ import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.service.PlaceService;
 import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
 import com.shg.trip.shgtrip.domain.planning.service.PlaceIdentity;
+import com.shg.trip.shgtrip.domain.planning.service.WantMatcher;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft.Item;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
@@ -96,7 +97,8 @@ public class PlaceMatcher {
         Map<Long, PlaceFactsReader.PlaceFact> facts = factsReader.find(out.values().stream()
                 .map(PlaceMatch::placeId).filter(java.util.Objects::nonNull).distinct().toList());
         out.replaceAll((k, m) -> new PlaceMatch(m.placeId(), m.name(), m.major(), m.openingHours(),
-                facts.containsKey(m.placeId()) ? facts.get(m.placeId()).closedDays() : null));
+                facts.containsKey(m.placeId()) ? facts.get(m.placeId()).closedDays() : null,
+                facts.containsKey(m.placeId()) ? facts.get(m.placeId()).visit().closures() : List.of()));
         return out;
     }
 
@@ -142,18 +144,35 @@ public class PlaceMatcher {
     java.util.Optional<PlaceMatch> find(String name, String destination, boolean avoiding) {
         PlaceMatch nonSight = null;
         Map<String, List<PlaceResponse>> searched = new java.util.HashMap<>();
+        String place = WantMatcher.withoutTimeWords(name);
+        List<String> names = place.isBlank() || place.equals(name.strip()) ? PlaceNames.variants(name)
+                : java.util.stream.Stream.concat(PlaceNames.variants(place).stream(),
+                PlaceNames.variants(name).stream()).distinct().toList();
         // 같은 이름을 먼저 본다. 이름을 담기만 한 딸린 시설("경포해변 중앙광장")이 별칭 이름의 본래 장소를 가린다.
-        for (boolean exactOnly : new boolean[]{true, false}) {
-            for (String variant : PlaceNames.variants(name)) {
-                java.util.Optional<PlaceMatch> found = findExactly(variant, destination, avoiding || exactOnly,
-                        searched);
-                if (found.isEmpty()) continue;
-                // "송정해변"이라고 하면 같은 이름 카페보다 별칭 이름의 해수욕장 행이 맞다.
-                if ("ATTRACTION".equals(found.get().major())) return found;
-                if (nonSight == null) nonSight = found.get();
+        for (String variant : names) {
+            var found = findExactly(variant, destination, true, searched);
+            if (found.isEmpty()) continue;
+            if ("ATTRACTION".equals(found.get().major())) return found;
+            if (nonSight == null) nonSight = found.get();
+        }
+        if (nonSight != null || avoiding) return Optional.ofNullable(nonSight);
+        var city = cityOf(destination);
+        if (city.isPresent()) {
+            String cityName = city.get().nameKo();
+            if (place.startsWith(cityName + " ")) {
+                var municipal = findExactly(cityName + "시" + place.substring(cityName.length()), destination, true, searched);
+                if (municipal.isPresent()) return municipal;
+            }
+            for (String alias : PlaceNames.spellingVariants(place, "JP".equalsIgnoreCase(city.get().country()))) {
+                var hit = findExactly(alias, destination, true, searched);
+                if (hit.isPresent()) return hit;
             }
         }
-        return java.util.Optional.ofNullable(nonSight);
+        for (String variant : names) {
+            var found = findExactly(variant, destination, false, searched);
+            if (found.isPresent()) return found;
+        }
+        return Optional.empty();
     }
 
     /** 이름이 짧거나 총칭어("카페")면 찾지 않는다. 찾지 않은 이름을 데이터에 없다고 말하면 안 된다. */
@@ -208,10 +227,13 @@ public class PlaceMatcher {
     }
 
     /** "용지봉 (634m)"·"강릉 경포대"도 "용지봉"·"경포대"와 같은 이름이다. */
-    private static boolean isExact(String placeName, String region, String query) {
+    private boolean isExact(String placeName, String region, String query) {
         if (placeName == null || placeName.isBlank()) return false;
         return TextNormalizer.key(placeName).equals(query)
-                || TextNormalizer.key(PlaceIdentity.bareName(placeName, region)).equals(query);
+                || TextNormalizer.key(PlaceIdentity.bareName(placeName, region)).equals(query)
+                || region != null && destinations.find(region).map(Destination::nameKo)
+                .filter(city -> placeName.startsWith(city + " "))
+                .map(city -> TextNormalizer.key(placeName.substring(city.length())).equals(query)).orElse(false);
     }
 
     /** "광안리"→"광안리해수욕장", "블루라인파크"→"해운대블루라인파크"는 같은 곳으로 본다. 두 글자 이름은 완전 일치만. */
@@ -254,6 +276,15 @@ public class PlaceMatcher {
     }
 
     /** 여행지의 첫 도시. 해 뜨고 지는 시각을 이 도시로 본다. 모르는 이름이면 비어 있다. */
+    /** 그 도시가 들고 나는 첫 관문 공항 좌표. 목록에 관문이 없으면(국내 도시) null이다. */
+    public double[] gatewayOf(Destination city) {
+        if (city == null) return null;
+        return destinations.find(destinations.gatewayRegion(city.name()))
+                .flatMap(d -> d.gateways().stream().findFirst())
+                .map(g -> new double[]{g.lat(), g.lng()})
+                .orElse(null);
+    }
+
     public java.util.Optional<Destination> cityOf(String destination) {
         if (destination == null || destination.isBlank()) return java.util.Optional.empty();
         return java.util.stream.Stream.concat(java.util.stream.Stream.of(destination), destinationParts(destination))

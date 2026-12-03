@@ -41,15 +41,26 @@ public final class PartyCosts {
                 route = route.withFare(route.fare().forParty(partySize, seatsPerVehicle(s.transportationMode())));
                 fare = route.fare().totalWon();
             } else {
-                fare = s.transportationMode() != null && s.transportationCost() != null
-                        && ScheduleTuning.PER_PERSON_FARE_MODES.contains(s.transportationMode())
-                        ? s.transportationCost().multiply(factor) : s.transportationCost();
+                fare = estimatedTotal(s.transportationMode(), s.transportationCost(), partySize);
             }
             scaled.add(new StepData(s.stepOrder(), s.dayNumber(), s.startTime(), s.endTime(), s.place(), alts,
                     s.transportationMode(), s.transportationDuration(), s.transportationDistance(),
                     fare, s.notes(), cost, route, s.costBasis()));
         }
         return scaled;
+    }
+
+    public static BigDecimal estimatedTotal(String mode, BigDecimal unitWon, Integer partySize) {
+        if (mode == null || unitWon == null || partySize == null || partySize <= 1) return unitWon;
+        return TransportRoute.Fare.of(unitWon, "KRW", fareUnit(mode), "ESTIMATED", null, null, null, List.of())
+                .forParty(partySize, seatsPerVehicle(mode)).totalWon();
+    }
+
+    static String fareUnit(String mode) {
+        return switch (mode) {
+            case "TAXI", "CAR", "DRIVE" -> TransportRoute.Fare.VEHICLE;
+            default -> TransportRoute.Fare.PERSON;
+        };
     }
 
     /** 차 한 대에 타는 여행자 수. 택시는 중형 정원, 렌터카·자가용은 승용 정원이다. */

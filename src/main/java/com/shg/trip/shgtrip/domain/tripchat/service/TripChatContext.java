@@ -39,6 +39,10 @@ final class TripChatContext {
         sb.append("<question>").append(question.slot()).append(' ').append(kindLabel(question)).append(" \"")
                 .append(TextNormalizer.untag(question.title())).append("\"</question>\n");
 
+        if (state.getSavedTrip() != null) {
+            sb.append("<saved_itinerary>\n").append(TextNormalizer.untag(state.getSavedTrip().summary()))
+                    .append("\n</saved_itinerary>\n");
+        }
         sb.append("<conditions>\n");
         boolean any = false;
         for (Map.Entry<?, Draft.Fact> e : draft.values().entrySet()) {
@@ -49,7 +53,7 @@ final class TripChatContext {
         for (Map.Entry<?, List<Item>> e : draft.lists().entrySet()) {
             for (Item i : e.getValue()) {
                 String booking = i.date() == null && i.time() == null ? null
-                        : ((i.date() == null ? "" : i.date()) + " " + (i.time() == null ? "" : i.time())).strip() + " 예약";
+                        : ((i.date() == null ? "" : i.date()) + " " + (i.time() == null ? "" : i.timeLabel())).strip() + " 예약";
                 line(sb, e.getKey(), i.text(), booking, i.source().name(), i.raw(), turns);
                 any = true;
             }

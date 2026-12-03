@@ -20,7 +20,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 좌표 두 개 사이 실제 경로를 공급자 우선순위대로 묻는다.
@@ -156,7 +160,20 @@ public class RouteEngine {
         String key = RouteCache.key(p, q) + "@" + q.departAt().toEpochSecond();
         CompletableFuture<RouteResult> mine = new CompletableFuture<>();
         CompletableFuture<RouteResult> running = inFlight.putIfAbsent(key, mine);
-        if (running != null) return running.join();
+        if (running != null) {
+            // 생성과 편집이 같은 편을 물어도 각 요청의 남은 시간은 다르다.
+            long left = Duration.between(clock.instant(), c.deadline()).toMillis();
+            try {
+                return running.get(Math.max(0, left), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded waiting for shared query");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+            } catch (ExecutionException e) {
+                throw new CompletionException(e.getCause());
+            }
+        }
         try {
             RouteResult r = callInSlot(p, q, c);
             mine.complete(r);

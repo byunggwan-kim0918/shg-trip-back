@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
+import com.shg.trip.shgtrip.domain.place.destination.Destinations;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
@@ -19,6 +20,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -50,13 +52,18 @@ public class TripSkeletonPlanner {
     /** 출발일에 쓸 시간이 이보다 짧으면 전날 밤을 출발 허브 가까이에 둔다. */
     private static final int SHORT_LAST_DAY = 240;
     private static final double DEPARTURE_LODGING_KM = 8;
+    /** 떠나는 날 도시에 묵어 요구 장소 한 곳을 보고 갈 수 있는 최소 시간(관광 한 곳과 그 사이 이동). */
+    private static final int MIN_WANT_VISIT_MINUTES = 90;
     /** 숙소 권역 이름으로 찾은 곳이 도시 중심에서 이보다 멀면 다른 곳의 같은 이름이다. */
     private static final double CITY_KM = 30;
+    private static final Pattern ALLOCATION_DAYS = Pattern.compile("(\\d{1,4})(?:\\s*-\\s*(\\d{1,4}))?");
     private static final Pattern CITY_DAYS = Pattern.compile("^\\s*(\\d+)\\s*일");
     private static final Pattern LOW_WALKING = Pattern.compile("걷기\\s*(힘들|어려|불편)|다리가\\s*불편|휠체어|거동");
 
     private final DraftPlaceResolver resolver;
     private final TripHubs hubs;
+    private final Destinations destinations;
+    private final com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader factsReader;
 
     /**
      * @param request   요구를 모두 날짜에 둔 초안과 숙소 범위·저녁 도시 이동을 담은 요청
@@ -67,7 +74,8 @@ public class TripSkeletonPlanner {
                            TripConditions conditions) {
     }
 
-    public Skeleton build(DraftItineraryPlanner.Request base) {
+    public Skeleton build(DraftItineraryPlanner.Request requested) {
+        DraftItineraryPlanner.Request base = withNamedDayTrips(requested);
         VectorEnrichedInput input = base.input();
         int dayCount = (int) (input.endDate().toEpochDay() - input.startDate().toEpochDay()) + 1;
         List<String> conflicts = new ArrayList<>();
@@ -77,7 +85,8 @@ public class TripSkeletonPlanner {
         Map<String, DraftItineraryPlanner.UserWant> userById = new HashMap<>();
         DraftPlan withUser = withUserWants(base.draft(), base.userWants(), pinned, userById, notes);
         Map<String, double[]> spots = wantSpots(withUser, pinned, base);
-        DraftPlan withWants = withAllWants(withUser, dayCount, base.cityNames(), notes, spots, dayAreas(base));
+        DraftPlan withWants = withAllWants(withUser, dayCount, base.cityNames(), notes, spots, dayAreas(base),
+                input.regionAllocation());
         DraftPlan draft = withTimedWantsOnFeasibleDays(withWants, base, dayCount, notes, conflicts, infeasible,
                 base.layout().nights().isEmpty() ? Map.of() : spots);
 
@@ -93,8 +102,36 @@ public class TripSkeletonPlanner {
         draft = withPlannedStays(draft, base.layout().nights(), dayCount);
         Set<Integer> transfers = eveningTransfers(base, draft, dayCount, conflicts);
         departureNeed(base, draft, dayCount, needs);
-        return new Skeleton(base.with(draft, pinned, needs, transfers), conflicts, notes,
-                conditions(base, wants.values(), base.cityNames(), pinned, userById, infeasible));
+        var conditions = conditions(base, wants.values(), base.cityNames(), pinned, userById, infeasible, conflicts);
+        return new Skeleton(base.with(draft, pinned, needs, transfers, conditions), conflicts, notes, conditions);
+    }
+
+    /**
+     * 초안이 장소·요구로 이름을 적은 근교 여행지(다카야마의 시라카와고)를 검색 지역에 더한다. 보강이 도시만 고르면 근교
+     * 장소를 찾지 못해 요청이 빠진다. 근교인지는 여행지 목록의 상위 여행지로 판정하고, 묵는 도시는 바꾸지 않는다.
+     */
+    DraftItineraryPlanner.Request withNamedDayTrips(DraftItineraryPlanner.Request base) {
+        if (base.draft() == null) return base;
+        Set<String> roots = new HashSet<>();
+        base.cities().forEach(c -> roots.add(destinations.rootOf(c.name())));
+        List<String> names = new ArrayList<>();
+        for (DraftPlan.Want w : nz(base.draft().wants())) names.add(w.place());
+        for (DraftPlan.Day day : nz(base.draft().days())) {
+            for (DraftPlan.Item item : nz(day.items())) {
+                if (!item.placeNamed()) continue;
+                names.add(item.name());
+                names.add(item.area());
+            }
+        }
+        Set<String> regions = new LinkedHashSet<>(nz(base.input().regions()));
+        int before = regions.size();
+        for (String name : names) {
+            if (name == null || name.isBlank()) continue;
+            destinations.resolveArea(name, base.country())
+                    .filter(d -> roots.contains(destinations.rootOf(d.name())))
+                    .ifPresent(d -> regions.add(d.name()));
+        }
+        return regions.size() == before ? base : base.withInput(base.input().withRegions(List.copyOf(regions)));
     }
 
     /**
@@ -113,7 +150,7 @@ public class TripSkeletonPlanner {
         wants.forEach(w -> ids.add(w.id()));
         int next = 0;
         for (DraftItineraryPlanner.UserWant u : userWants) {
-            int at = sameWant(wants, u);
+            int at = sameWant(wants, u, pinned, userById);
             if (at >= 0) {
                 DraftPlan.Want w = wants.get(at);
                 if (u.time() != null && !sameTime(u.time(), w.time())) {
@@ -139,25 +176,40 @@ public class TripSkeletonPlanner {
     }
 
     /** 초안 요구 가운데 같은 것을 말하는 요구. 음식 요구는 장소 요청과 맞추지 않는다. */
-    private static int sameWant(List<DraftPlan.Want> wants, DraftItineraryPlanner.UserWant u) {
+    private static int sameWant(List<DraftPlan.Want> wants, DraftItineraryPlanner.UserWant u,
+                                Map<String, PlaceCandidate> pinned, Map<String, DraftItineraryPlanner.UserWant> userById) {
         List<String> asked = new ArrayList<>();
         for (String s : List.of(Objects.toString(u.text(), ""), Objects.toString(u.place(), ""),
                 u.pinned() == null ? "" : Objects.toString(u.pinned().name(), ""))) {
             String k = PlaceNames.exactKey(s);
             if (k.length() >= 2) asked.add(k);
         }
+        int partialMatch = -1;
+        int foodMatch = -1;
         for (int i = 0; i < wants.size(); i++) {
             DraftPlan.Want w = wants.get(i);
-            if ("food".equals(w.kind()) || "city".equals(w.kind())) continue;
+            if ("city".equals(w.kind())) continue;
+            PlaceCandidate existing = pinned.get(w.id());
+            if (existing != null && u.pinned() != null && !Objects.equals(existing.placeId(), u.pinned().placeId())) continue;
+            var claimed = userById.get(w.id());
+            if (claimed != null && (claimed.accepted() != u.accepted() ||
+                    claimed.time() != null && u.time() != null && !sameTime(claimed.time(), u.time()))) continue;
+            if ("food".equals(w.kind())) {
+                if (u.pinned() == null && u.time() == null && (asked.contains(PlaceNames.exactKey(w.food()))
+                        || asked.contains(PlaceNames.exactKey(w.text())))) foodMatch = i;
+                continue;
+            }
             List<String> named = new ArrayList<>(nz(w.satisfy()));
             named.add(w.text());
             named.add(w.place());
             for (String s : named) {
                 String k = PlaceNames.exactKey(s);
-                if (k.length() >= 2 && asked.stream().anyMatch(a -> a.contains(k) || k.contains(a))) return i;
+                if (asked.contains(k)) return i;
+                if (claimed == null && !u.accepted() && partialMatch < 0 && k.length() >= 2
+                        && asked.stream().anyMatch(a -> a.contains(k) || k.contains(a))) partialMatch = i;
             }
         }
-        return -1;
+        return foodMatch >= 0 ? foodMatch : partialMatch;
     }
 
     /**
@@ -183,7 +235,7 @@ public class TripSkeletonPlanner {
 
     /** 초안이 어느 날에도 두지 않은 요구를 그 도시의 첫 온전한 날에 넣는다. 빠뜨린 요구는 일정에서 조용히 사라진다. */
     static DraftPlan withAllWants(DraftPlan draft, int dayCount, List<String> cityNames, List<String> notes) {
-        return withAllWants(draft, dayCount, cityNames, notes, Map.of(), List.of());
+        return withAllWants(draft, dayCount, cityNames, notes, Map.of(), List.of(), Map.of());
     }
 
     /**
@@ -191,7 +243,8 @@ public class TripSkeletonPlanner {
      * @param dayAreas 날 권역 이름으로 알아볼 도시·말한 지역
      */
     static DraftPlan withAllWants(DraftPlan draft, int dayCount, List<String> cityNames, List<String> notes,
-                                  Map<String, double[]> spots, List<Destination> dayAreas) {
+                                  Map<String, double[]> spots, List<Destination> dayAreas,
+                                  Map<String, List<String>> allocation) {
         Set<String> placed = new HashSet<>();
         for (DraftPlan.Day day : nz(draft.days())) {
             for (DraftPlan.Item item : nz(day.items())) if (item.want() != null) placed.add(item.want());
@@ -199,7 +252,7 @@ public class TripSkeletonPlanner {
         List<DraftPlan.Day> days = new ArrayList<>(nz(draft.days()));
         for (DraftPlan.Want w : nz(draft.wants())) {
             if (w.id() == null || "city".equals(w.kind()) || placed.contains(w.id())) continue;
-            Integer near = namesCity(w, cityNames) ? null : nearestDay(spots.get(w.id()), days, dayCount, dayAreas);
+            Integer near = namesCity(w, cityNames) ? null : nearestDay(spots.get(w.id()), days, dayCount, dayAreas, allocation);
             int at = near != null ? near : dayFor(w, days, dayCount, cityNames);
             DraftPlan.Day day = days.stream().filter(x -> x.day() == at).findFirst().orElse(null);
             if (day == null) continue;
@@ -304,7 +357,8 @@ public class TripSkeletonPlanner {
      * 장소와 가장 가까운 권역의 온전한 날. 요구 문장에 도시 이름이 없으면(팜 도미타) 이름으로는 날을 고를 수 없어 다른
      * 도시의 날에 들어가 하루에 먼 곳을 오간다. 권역을 알아볼 수 없는 날은 고르지 않는다.
      */
-    private static Integer nearestDay(double[] spot, List<DraftPlan.Day> days, int dayCount, List<Destination> areas) {
+    private static Integer nearestDay(double[] spot, List<DraftPlan.Day> days, int dayCount, List<Destination> areas,
+                                      Map<String, List<String>> allocation) {
         if (spot == null || areas.isEmpty()) return null;
         Integer best = null;
         double bestKm = Double.MAX_VALUE;
@@ -315,9 +369,11 @@ public class TripSkeletonPlanner {
             List<String> named = new ArrayList<>();
             named.add(day.area());
             nz(day.items()).forEach(i -> named.add(i.area()));
-            for (String text : named) {
-                Destination area = areaNamed(areas, text);
-                if (area == null) continue;
+            List<Destination> anchors = named.stream().map(text -> areaNamed(areas, text))
+                    .filter(Objects::nonNull).distinct().toList();
+            // 동네만 적힌 날에는 상담에서 그 날짜에 배분한 도시를 본다. 저녁에 옮길 숙소는 낮 방문의 근거가 아니다.
+            if (anchors.isEmpty()) anchors = allocatedAreas(day.day(), allocation, areas);
+            for (Destination area : anchors) {
                 double km = GeoUtils.haversine(spot, new double[]{area.lat(), area.lng()});
                 if (km < bestKm) {
                     best = day.day();
@@ -326,6 +382,25 @@ public class TripSkeletonPlanner {
             }
         }
         return best;
+    }
+
+    private static List<Destination> allocatedAreas(int day, Map<String, List<String>> allocation,
+                                                    List<Destination> areas) {
+        if (allocation == null || allocation.isEmpty()) return List.of();
+        List<Destination> result = new ArrayList<>();
+        for (var entry : allocation.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) continue;
+            var range = ALLOCATION_DAYS.matcher(entry.getKey().trim());
+            if (!range.matches()) continue;
+            int from = Integer.parseInt(range.group(1));
+            int to = range.group(2) == null ? from : Integer.parseInt(range.group(2));
+            if (from < 1 || day < from || day > to) continue;
+            for (Destination area : areas) {
+                if (entry.getValue().stream().anyMatch(name -> name != null && (area.name().equalsIgnoreCase(name)
+                        || name.equals(area.nameKo()) || area.aliases().contains(name)))) result.add(area);
+            }
+        }
+        return result;
     }
 
     /** 날 권역 이름에 든 도시·지역 가운데 가장 긴 이름. "비에이 청의 호수"는 비에이다. */
@@ -397,7 +472,8 @@ public class TripSkeletonPlanner {
     /** 묵기로 한 도시 안 숙소에서 그 도시의 이동 방법으로 일출 전에 그곳에 닿는지. */
     static boolean reachesBeforeSunrise(DraftItineraryPlanner.Request base, double[] spot, Destination stay,
                                         LocalDate date) {
-        int sunrise = SolarClock.sunrise(date, spot[0], spot[1], base.country());
+        Integer sunrise = SolarClock.sunrise(date, spot[0], spot[1], base.country());
+        if (sunrise == null) return true;
         String mode = base.layout().modeAt(new double[]{stay.lat(), stay.lng()}, base.input().transportPref());
         return TripFeasibility.withinReach(spot, DraftItineraryPlanner.areaOf(stay), sunriseReachKm(mode, sunrise));
     }
@@ -421,7 +497,8 @@ public class TripSkeletonPlanner {
         String transport = Objects.toString(base.input().transportPref(), "any");
         if ("sunrise".equals(time)) {
             LocalDate date = base.input().startDate().plusDays(d - 1);
-            int sunrise = SolarClock.sunrise(date, at[0], at[1], base.country());
+            Integer sunrise = SolarClock.sunrise(date, at[0], at[1], base.country());
+            if (sunrise == null) return;
             if (d == 1) {
                 int arrival = base.arrival() == null ? Integer.MAX_VALUE
                         : base.arrival().getHour() * 60 + base.arrival().getMinute();
@@ -524,8 +601,36 @@ public class TripSkeletonPlanner {
             hubName = hub == null ? null : DraftPlaceResolver.shownName(hub);
         }
         if (at == null) return;
-        needs.put(dayCount - 1, new DraftItineraryPlanner.LodgingNeed(at, DEPARTURE_LODGING_KM, false,
+        int fromCity = minutesToHub(city, at, base);
+        boolean cityReachesHub = left + DAY_START - fromCity >= DAY_START - ScheduleTuning.EARLY_DEPARTURE_LEAD_MINUTES;
+        // 하룻밤 여행을 여행지 밖 공항 숙소로 보내면 여행지에 한 번도 묵지 못한다.
+        boolean onlyNightLeavesCity = dayCount == 2 && com.shg.trip.shgtrip.global.util.GeoUtils.haversine(at,
+                new double[]{city.lat(), city.lng()}) > CITY_KM;
+        // 같은 도시의 같은 숙박 권역을 연박하고 평소 출발 시각으로도 공항 목표를 지키면 짐을 옮길 필요가 없다.
+        DraftPlan.Day lastNight = dayOf(draft, dayCount - 1);
+        DraftPlan.Day previousNight = dayCount > 2 ? dayOf(draft, dayCount - 2) : null;
+        boolean consecutiveStay = cities.size() == 1 && lastNight != null && previousNight != null
+                && lastNight.lodgingArea() != null && !lastNight.lodgingArea().isBlank()
+                && lastNight.lodgingArea().strip().equalsIgnoreCase(Objects.toString(previousNight.lodgingArea(), "").strip());
+        if (cityReachesHub && (onlyNightLeavesCity || consecutiveStay && left >= fromCity
+                || wantsOn(last) && left - fromCity >= MIN_WANT_VISIT_MINUTES)) {
+            return;
+        }
+        needs.put(dayCount - 1, new DraftItineraryPlanner.LodgingNeed(at, DEPARTURE_LODGING_KM, !cityReachesHub,
                 "출발일 시간이 짧아 " + hubName + " 가까이"));
+    }
+
+    /**
+     * 마지막 날 초안에 사용자 요구가 있으면 도시에 묵어야 떠나기 전 그곳에 들를 수 있다. 공항 가까이 묵으면 요구가 통째로 빠진다.
+     */
+    private static boolean wantsOn(DraftPlan.Day day) {
+        return day != null && nz(day.items()).stream().anyMatch(i -> i.want() != null);
+    }
+
+    private static int minutesToHub(Destination city, double[] hub, DraftItineraryPlanner.Request base) {
+        TransportLeg leg = DayBuilder.legOf(new double[]{city.lat(), city.lng()}, hub, true,
+                base.input().transportPref(), false);
+        return leg == null ? Integer.MAX_VALUE / 2 : leg.durationMin();
     }
 
     private boolean lodgesIn(String lodgingArea, Destination city, DraftItineraryPlanner.Request base) {
@@ -539,10 +644,15 @@ public class TripSkeletonPlanner {
     /** 운영의 최종 검사가 쓰는 조건. 사용자가 직접 요구한 것만 담는다. */
     private TripConditions conditions(DraftItineraryPlanner.Request base, java.util.Collection<DraftPlan.Want> wants,
                                       List<String> cityNames, Map<String, PlaceCandidate> pinned,
-                                      Map<String, DraftItineraryPlanner.UserWant> userById, Set<String> infeasible) {
+                                      Map<String, DraftItineraryPlanner.UserWant> userById, Set<String> infeasible,
+                                      List<String> conflicts) {
         List<TripConditions.Want> out = new ArrayList<>();
         Map<String, Integer> cityDays = new LinkedHashMap<>();
+        var layout = layoutConditions(base.layout());
+        Set<String> explicitlyRequired = ExplicitWishScope.requiredIds(base.explicitWishLists(), wants);
         boolean overseas = resolver.overseas(base.input().regions());
+        boolean shortStay = shortStay(base, (int) wants.stream()
+                .filter(w -> !"city".equals(w.kind()) && !"food".equals(w.kind())).count());
         for (DraftPlan.Want w : wants) {
             if ("city".equals(w.kind())) {
                 cityDays.putAll(cityDaysOf(w.text(), cityNames));
@@ -551,15 +661,42 @@ public class TripSkeletonPlanner {
             List<String> satisfy = new ArrayList<>(nz(w.satisfy()));
             if (w.place() != null) satisfy.add(w.place());
             String food = "food".equals(w.kind()) ? (w.food() != null ? w.food() : w.text()) : null;
+            Set<Long> placeIds = new HashSet<>();
+            boolean regionalMeal = "activity".equals(w.kind()) && satisfy.isEmpty() && nz(w.localNames()).isEmpty()
+                    && WantMatcher.areaMeal(w.text(), layout) != null;
+            if (food == null && !regionalMeal) {
+                PlaceCandidate pin = pinned.get(w.id());
+                if (pin != null && pin.placeId() != null) {
+                    placeIds.add(pin.placeId());
+                } else {
+                    Place found = placeInData(w.text(), satisfy, w.localNames(), base);
+                    if (found != null) {
+                        Long rep = found.samePlaceRepresentativeId();
+                        placeIds.add(rep != null ? rep : found.getId());
+                        placeIds.addAll(resolver.sameIdentity(found));
+                    }
+                }
+            }
             TripConditions.Reach reach = infeasible.contains(w.id()) ? TripConditions.Reach.NO_SLOT
-                    : food == null && !pinned.containsKey(w.id()) && !inData(w.text(), satisfy, w.localNames(), base)
-                    ? TripConditions.Reach.NOT_FOUND : TripConditions.Reach.PLACEABLE;
+                    : !regionalMeal && food == null && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
+                    : shortStay ? TripConditions.Reach.NO_SLOT
+                    : TripConditions.Reach.PLACEABLE;
             DraftItineraryPlanner.UserWant user = userById.get(w.id());
-            out.add(new TripConditions.Want(w.text(), timing(w.time()), satisfy, food, reach, user != null,
+            String visitTime = food == null && user != null && "morning".equals(user.time()) ? "morning" : timing(w.time());
+            out.add(new TripConditions.Want(w.text(), visitTime, satisfy, food, reach, user != null || explicitlyRequired.contains(w.id()),
                     user != null && user.accepted(), overseas ? w.localNames() : List.of(),
-                    food == null ? List.of() : w.foodAliases()));
+                    food == null ? List.of() : w.foodAliases(), placeIds));
         }
         VectorEnrichedInput input = base.input();
+        var facts = factsReader.find(out.stream().flatMap(w -> w.placeIds().stream()).distinct().toList());
+        out.replaceAll(w -> {
+            if (w.placeIds().stream().map(facts::get).filter(Objects::nonNull).noneMatch(f ->
+                    TripFeasibility.closedEveryDay("", null, f.closedDays(), input.startDate(), input.endDate(),
+                            f.visit().closures()))) return w;
+            conflicts.add("'" + w.text() + "'은(는) 여행 기간 내내 휴무예요. 방문하려면 여행 날짜를 바꿔 주세요.");
+            return new TripConditions.Want(w.text(), w.timing(), w.satisfy(), w.food(), TripConditions.Reach.NO_SLOT,
+                    w.required(), w.accepted(), w.localNames(), w.foodAliases(), w.placeIds());
+        });
         boolean low = input.companionType() == VectorEnrichedInput.CompanionType.SENIOR
                 || LOW_WALKING.matcher(Objects.toString(input.description(), "")).find();
         List<PlaceRestriction> avoid = input.restrictions() == null ? List.of() : input.restrictions();
@@ -571,7 +708,7 @@ public class TripSkeletonPlanner {
             chosen.add(base.bookedLodging().placeId());
         }
         return new TripConditions(out, cityDays, avoid, low, transportOf(input), base.arrival(), base.departure(),
-                input.pace(), chosen, layoutConditions(base.layout()));
+                input.pace(), chosen, layout);
     }
 
     static TripConditions.Layout layoutConditions(DraftItineraryPlanner.Layout layout) {
@@ -612,19 +749,50 @@ public class TripSkeletonPlanner {
      * 요청한 말이나 이를 채울 장소 이름으로 찾은 곳이 그 요구를 채우면 짓는 쪽이 넣을 수 있는 요구다. 이름이 비슷한 다른
      * 곳만 찾았으면 데이터에 없는 것이다.
      */
-    private boolean inData(String text, List<String> satisfy, List<String> localNames,
-                           DraftItineraryPlanner.Request base) {
+    /**
+     * 공항을 오가는 시간을 빼면 여행지에서 지낼 시간이 없는 한 도시 여행인지. 대화가 되묻는 것과 같은 판정이라, 대화를 거치지 않은
+     * 요청도 넣지 못한 요구를 시간이 없어서라고 알린다.
+     */
+    private boolean shortStay(DraftItineraryPlanner.Request base, int wishes) {
+        if (base.cities().size() != 1 || base.arrival() == null && base.departure() == null) return false;
+        Destination city = base.cities().get(0);
+        PlaceCandidate hub = TripHubs.isAirport(base.departureHub()) ? base.departureHub()
+                : TripHubs.isAirport(base.arrivalHub()) ? base.arrivalHub() : null;
+        double[] gateway = hub != null ? CandidateGeo.coordsOf(hub) : null;
+        if (gateway == null && !TripCalendar.isKorea(city.country())) {
+            Place main = hubs.mainHub(city, base.input().regions());
+            gateway = main == null ? null : DraftPlaceResolver.coords(main);
+        }
+        if (gateway == null) return false;
+        int stay = TripFeasibility.stayMinutes(new double[]{city.lat(), city.lng()}, gateway, base.input().startDate(),
+                base.input().endDate(), base.arrival(), base.departure(), base.country(), base.input().transportPref());
+        return TripFeasibility.tooShortStay(stay, wishes);
+    }
+
+    /**
+     * 요구 이름이 가리키는 장소. 연결기가 별칭·합쳐진 행으로 찾은 곳은 이름이 달라도 그곳이다. 비슷한 이름으로만 찾은 곳은
+     * 이름이 요구와 맞거나 볼거리일 때만 받는다. 이름 일부가 같은 식당·술집은 그 장소가 아니다.
+     */
+    private Place placeInData(String text, List<String> satisfy, List<String> localNames,
+                              DraftItineraryPlanner.Request base) {
         TripConditions.Want want = new TripConditions.Want(text, null, satisfy, null, TripConditions.Reach.PLACEABLE,
                 false, false, localNames, List.of());
         List<String> names = new ArrayList<>(satisfy);
+        names.add(WantMatcher.withoutTimeWords(text));
         names.add(text);
-        for (String n : names) {
+        for (String n : names.stream().distinct().toList()) {
             if (n == null || n.isBlank()) continue;
-            Place p = resolver.resolveNamed(n, localNames, "sight", base.input().regions(), base.cityNames(), null)
-                    .place();
-            if (p != null && WantMatcher.matches(want, SavedItineraryFacts.candidateOf(p))) return true;
+            DraftPlaceResolver.Resolution r = resolver.resolveNamed(n, localNames, "sight", base.input().regions(),
+                    base.cityNames(), null);
+            Place p = r.place();
+            if (p == null) continue;
+            PlaceCandidate c = SavedItineraryFacts.candidateOf(p);
+            if (WantMatcher.matches(want, c) || r.match() != PlaceNames.Match.FUZZY
+                    || CandidatePolicy.roleOf(c).isVisit()) {
+                return p;
+            }
         }
-        return false;
+        return null;
     }
 
     private double[] placeCenter(String name, DraftItineraryPlanner.Request base) {

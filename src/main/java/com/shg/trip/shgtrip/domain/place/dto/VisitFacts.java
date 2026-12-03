@@ -1,6 +1,9 @@
 package com.shg.trip.shgtrip.domain.place.dto;
 
+import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
+
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Set;
@@ -17,6 +20,7 @@ import java.util.Set;
  * @param mealWon            한 사람 한 끼 추정(원). 메뉴 가격·가격대에서 만든 추정값이다
  * @param reservationRequired 예약이 필요하다고 적혀 있다. null이면 모른다
  * @param sources            값을 고른 출처(필드·수준·주소·관측 시각)
+ * @param dishes             식당이 내는 음식을 적은 글(메뉴 이름·공식 소개). 요청 음식 판정에만 쓴다
  */
 public record VisitFacts(
         Fee admission,
@@ -27,7 +31,14 @@ public record VisitFacts(
         boolean irregularClosure,
         Integer mealWon,
         Boolean reservationRequired,
-        List<Source> sources
+        List<Source> sources,
+        List<String> dishes,
+        List<Closure> closures,
+        HoursCorrection hoursCorrection,
+        List<SeasonalHours> seasonalHours,
+        Boolean regularMeal,
+        Set<String> disputedWeeklyHours,
+        List<ServiceDish> serviceDishes
 ) {
 
     /** 확인값은 공식·관광기관·공개 데이터 출처의 낡지 않은 값이다. 그 밖의 출처나 낡은 값은 추정값이다. */
@@ -43,9 +54,155 @@ public record VisitFacts(
     public record Source(String field, String kind, String ref, OffsetDateTime observedAt, Status status) {
     }
 
+    public record Closure(LocalDate from, LocalDate through) {
+        public boolean includes(LocalDate date) {
+            return date != null && !date.isBefore(from) && !date.isAfter(through);
+        }
+    }
+
+    public record HoursCorrection(Set<String> temporary, String regular, Status status) {
+        public HoursCorrection {
+            temporary = Set.copyOf(temporary);
+        }
+    }
+
+    public record HoursWindow(int opens, int closes) {}
+
+    /** 대표 방문 구역에 적용되는 반복 월별 현지 시각이다. 개별 시설의 시간은 합치지 않는다. */
+    public record SeasonalHours(Set<Integer> months, HoursWindow window, String scope, Set<String> terms,
+                                boolean selected) {
+        public SeasonalHours {
+            months = Set.copyOf(months);
+            terms = terms == null ? Set.of() : Set.copyOf(terms);
+        }
+        public SeasonalHours(Set<Integer> months, HoursWindow window) {
+            this(months, window, "", Set.of(), true);
+        }
+    }
+
+    public VisitFacts forExperiences(List<String> experiences) {
+        if (experiences.isEmpty() || seasonalHours.stream().noneMatch(h -> !h.terms().isEmpty())) return this;
+        var windows = seasonalHours.stream().map(h -> {
+            boolean chosen = experiences.stream().anyMatch(text -> h.terms().stream().anyMatch(term ->
+                    PlaceNames.mentions(text, term)));
+            return chosen ? new SeasonalHours(h.months(), h.window(), h.scope(), h.terms(), true) : h;
+        }).toList();
+        return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
+                irregularClosure, mealWon, reservationRequired, sources, dishes, closures, hoursCorrection,
+                windows, regularMeal, disputedWeeklyHours, serviceDishes);
+    }
+
+    public HoursWindow seasonalHoursOn(LocalDate date) {
+        if (date == null || seasonalHours.isEmpty()) return null;
+        var byScope = new java.util.HashMap<String, HoursWindow>();
+        int opens = 0, closes = 24 * 60;
+        for (var hours : seasonalHours) {
+            if (!hours.selected() || !hours.months().contains(date.getMonthValue())) continue;
+            var existing = byScope.putIfAbsent(hours.scope(), hours.window());
+            if (existing != null && !existing.equals(hours.window())) return null;
+            opens = Math.max(opens, hours.window().opens());
+            closes = Math.min(closes, hours.window().closes());
+        }
+        return !byScope.isEmpty() && opens < closes ? new HoursWindow(opens, closes) : null;
+    }
+
+    public String regularHours(String stored) {
+        return replacesHours(stored) ? hoursCorrection.regular() : stored;
+    }
+
+    public boolean replacesHours(String stored) {
+        return stored != null && hoursCorrection != null && hoursCorrection.temporary().contains(stored);
+    }
+
+    /** 저장된 주간 표의 근거가 보정되거나 계절표와 충돌할 때의 확인 수준. 그 외에는 기존 원천을 따른다. */
+    public Status weeklyHoursStatus(String stored) {
+        if (replacesHours(stored)) return hoursCorrection.status();
+        return stored != null && disputedWeeklyHours.contains(stored) ? Status.ESTIMATED : null;
+    }
+
+    public boolean unresolvedSeasonalHours(String stored, LocalDate date) {
+        return stored != null && disputedWeeklyHours.contains(stored) && !replacesHours(stored)
+                && seasonalHoursOn(date) == null;
+    }
+
+    public boolean closedOn(LocalDate date) {
+        return closures.stream().anyMatch(p -> p.includes(date));
+    }
+
+    /** 게시 메뉴의 한 끼·한 품목 가격이다. 해당 음식을 고른 방문에서만 원화 추정에 쓴다. */
+    public record ServiceDish(String period, Set<String> names, Integer won) {
+        public ServiceDish {
+            names = Set.copyOf(names);
+        }
+
+        boolean matches(String dish, List<String> aliases) {
+            return names.contains(PlaceNames.exactKey(dish))
+                    || aliases.stream().map(PlaceNames::exactKey).anyMatch(names::contains);
+        }
+    }
+
+    public boolean allowsDishAt(String period, String dish, List<String> aliases) {
+        boolean scoped = false;
+        for (ServiceDish item : serviceDishes) {
+            if (!item.matches(dish, aliases)) continue;
+            if (item.period().equals(period)) return true;
+            scoped = true;
+        }
+        return !scoped;
+    }
+
+    public Integer dishPrice(String period, String dish, List<String> aliases) {
+        if (serviceDishes.isEmpty()) return null;
+        var prices = serviceDishes.stream().filter(item -> item.period().equals(period))
+                .filter(item -> item.matches(dish, aliases))
+                .map(ServiceDish::won).distinct().limit(2).toList();
+        return prices.size() == 1 ? prices.getFirst() : null;
+    }
+
+    public VisitFacts forMeal(int won) {
+        return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
+                irregularClosure, won, reservationRequired, sources, dishes, closures, hoursCorrection,
+                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes);
+    }
+
     public VisitFacts {
+        serviceDishes = serviceDishes == null ? List.of() : List.copyOf(serviceDishes);
+        disputedWeeklyHours = disputedWeeklyHours == null ? Set.of() : Set.copyOf(disputedWeeklyHours);
+        seasonalHours = seasonalHours == null ? List.of() : List.copyOf(seasonalHours);
+        closures = closures == null ? List.of() : List.copyOf(closures);
         closedDays = closedDays == null ? null : Set.copyOf(closedDays);
         sources = sources == null ? List.of() : List.copyOf(sources);
+        dishes = dishes == null ? List.of() : List.copyOf(dishes);
+    }
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources, List<String> dishes, List<Closure> closures, HoursCorrection hoursCorrection,
+                      List<SeasonalHours> seasonalHours, Boolean regularMeal, Set<String> disputedWeeklyHours) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, dishes, closures, hoursCorrection, seasonalHours, regularMeal,
+                disputedWeeklyHours, List.of());
+    }
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources, List<String> dishes, List<Closure> closures, HoursCorrection hoursCorrection) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, dishes, closures, hoursCorrection, List.of(), null, Set.of(), List.of());
+    }
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, List.of(), List.of(), null);
+    }
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources, List<String> dishes, List<Closure> closures) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, dishes, closures, null);
     }
 
     public static final VisitFacts NONE = new VisitFacts(null, null, null, null, null, false, null, null, List.of());

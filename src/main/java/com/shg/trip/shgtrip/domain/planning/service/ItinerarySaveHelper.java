@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryRepository;
@@ -47,12 +48,27 @@ public class ItinerarySaveHelper {
     @Transactional
     public Saved save(ItineraryData data, EnrichedInput input, Long userId,
                       List<double[]> referenceCenters, QualityGate.PlanContext planContext) {
+        return save(data, input, userId, referenceCenters, planContext, null);
+    }
+
+    @Transactional
+    public Saved save(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
+                      QualityGate.PlanContext planContext, SavedTripRevision revision) {
         Long ownerId = activeUserGuard.lockOwner(userId);
+        if (revision != null) {
+            var source = itineraryRepository.findByIdForUpdate(revision.itineraryId())
+                    .filter(it -> ownerId.equals(it.getUserId()) && it.getVersion() == revision.version());
+            if (source.isEmpty()) throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
+                    "생성 중 원본 일정이 바뀌었어요. 최신 일정에서 다시 상담해 주세요.");
+        }
         Itinerary itinerary = itineraryDataMapper.toEntity(data, input, ownerId, referenceCenters);
         // 매퍼는 DB에서 못 찾은 장소의 스텝을 버린다. 전부 버려지면 제목만 있는 빈 일정이 저장되고
         // 성공으로 집계돼 쿼터까지 깎이므로, 저장 전에 실패로 돌린다.
         if (itinerary.getSteps().isEmpty()) {
             throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA);
+        }
+        if (revision != null && !revision.preservesChoices(itinerary)) {
+            throw new BusinessException(ErrorCode.QUALITY_GATE_FAILED, "직접 편집한 날짜·순서 또는 제외 장소를 지키는 변경안을 찾지 못했어요. 원래 일정은 그대로 이용할 수 있어요.");
         }
         ItineraryRules.Verdict verdict = qualityGate.admit(itinerary, planContext);
         itinerary.assignCoverFromSteps();

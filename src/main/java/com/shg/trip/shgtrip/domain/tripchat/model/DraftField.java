@@ -34,8 +34,11 @@ public enum DraftField {
     BUDGET(Slot.EXTRAS, false),
     /** total·per_person·excluding_lodging */
     BUDGET_SCOPE(Slot.EXTRAS, false),
+    BUDGET_POLICY(Slot.EXTRAS, false),
     ARRIVAL_TIME(Slot.EXTRAS, false),
     DEPARTURE_TIME(Slot.EXTRAS, false),
+    ARRIVAL_HUB(Slot.EXTRAS, false),
+    DEPARTURE_HUB(Slot.EXTRAS, false),
     ARRIVAL_NOTE(Slot.EXTRAS, false),
     DEPARTURE_NOTE(Slot.EXTRAS, false),
     FOOD_LIKES(Slot.EXTRAS, true),

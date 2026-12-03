@@ -1,0 +1,312 @@
+package com.shg.trip.shgtrip.domain.itinerary.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryResponse;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
+import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryStepResponse;
+import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
+import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryRepository;
+import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules;
+import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
+import com.shg.trip.shgtrip.domain.planning.service.QualityGate;
+import com.shg.trip.shgtrip.domain.planning.service.TripRoutes;
+import com.shg.trip.shgtrip.domain.routing.LegMode;
+import com.shg.trip.shgtrip.domain.routing.RouteBasis;
+import com.shg.trip.shgtrip.domain.routing.RouteEngine;
+import com.shg.trip.shgtrip.domain.routing.RouteItinerary;
+import com.shg.trip.shgtrip.domain.routing.RouteLeg;
+import com.shg.trip.shgtrip.domain.routing.RouteQuery;
+import com.shg.trip.shgtrip.domain.routing.RouteResult;
+import com.shg.trip.shgtrip.domain.routing.RouteSource;
+import com.shg.trip.shgtrip.domain.user.entity.User;
+import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
+import com.shg.trip.shgtrip.global.exception.BusinessException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionTemplate;
+import software.amazon.awssdk.services.s3.S3Client;
+
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+
+/** 편집(장소 추가·다른 날로 옮기기·순서 변경)이 저장된 일정에 남기는 순서·시각·이벤트를 실제 DB로 확인한다. */
+@SpringBootTest
+@ActiveProfiles("test")
+@Tag("integration")
+class ItineraryEditIntegrationTest {
+
+    @MockBean S3Client s3Client;
+    @MockitoSpyBean TripRoutes tripRoutes;
+
+    @Autowired private ItineraryService itineraryService;
+    @Autowired private ItineraryRepository itineraryRepository;
+    @Autowired private UserRepository userRepository;
+    @Autowired private TransactionTemplate tx;
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private ObjectMapper objectMapper;
+
+    private Long userId;
+    private Long itineraryId;
+
+    @BeforeEach
+    void setUp() {
+        userId = userRepository.save(User.builder().email("edit-it@invalid").nickname(null).build()).getId();
+        LocalDate start = LocalDate.of(2027, 3, 2);
+        itineraryId = itineraryRepository.save(Itinerary.builder().userId(userId).title("부산 2일").destination("부산")
+                .startDate(start).endDate(start.plusDays(1)).build()).getId();
+        step(1, 0, "edit-it-a", 35.1009, 129.0323, "10:00", "11:00");
+        step(1, 1, "edit-it-b", 35.1050, 129.0350, "11:30", "12:30");
+        step(1, 2, "edit-it-c", 35.1100, 129.0400, "13:00", "14:30");
+        step(2, 3, "edit-it-d", 35.1580, 129.1600, "10:00", "11:00");
+    }
+
+    @AfterEach
+    void tearDown() {
+        jdbc.update("DELETE FROM itinerary_edit_events WHERE itinerary_id = ?", itineraryId);
+        jdbc.update("DELETE FROM alternative_options WHERE step_id IN (SELECT id FROM itinerary_steps WHERE itinerary_id = ?)",
+                itineraryId);
+        jdbc.update("DELETE FROM itinerary_steps WHERE itinerary_id = ?", itineraryId);
+        tx.executeWithoutResult(s -> itineraryRepository.deleteAllByUserId(userId));
+        jdbc.update("DELETE FROM places WHERE name LIKE 'edit-it-%'");
+        userRepository.deleteById(userId);
+    }
+
+    @Test
+    @DisplayName("장소를 넣으면 그날 순서·시각을 다시 맞추고 저장된 순서가 일차 순으로 이어진다")
+    void addStepPersistsRetimedDay() {
+        Long cafe = place("edit-it-cafe", 35.1030, 129.0340, "Dining and Drinking > Cafe");
+
+        ItineraryResponse res = itineraryService.addStep(itineraryId, userId, 1, cafe);
+
+        List<ItineraryStepResponse> day1 = res.steps().stream().filter(s -> s.dayNumber() == 1).toList();
+        assertThat(day1).hasSize(4);
+        assertThat(day1.get(0).startTime()).isEqualTo("10:00");
+        for (int i = 1; i < day1.size(); i++) {
+            assertThat(day1.get(i).startTime()).isGreaterThanOrEqualTo(day1.get(i - 1).endTime());
+        }
+        assertThat(stored()).extracting(r -> r.get("step_order")).containsExactly(0, 1, 2, 3, 4);
+        assertThat(events()).containsExactly("ADD_STEP");
+    }
+
+    @Test
+    @DisplayName("다른 날로 옮기면 두 날이 모두 다시 맞춰지고, 날짜 밖 일차는 거부된다")
+    void moveStepPersistsBothDays() {
+        Long moving = stepIdOf("edit-it-b");
+
+        ItineraryResponse res = itineraryService.moveStep(itineraryId, userId, moving, 2);
+
+        assertThat(res.steps().stream().filter(s -> s.dayNumber() == 2).toList()).hasSize(2);
+        assertThat(stored()).extracting(r -> r.get("day_number")).containsExactly(1, 1, 2, 2);
+        assertThat(events()).containsExactly("MOVE_STEP");
+        assertThatThrownBy(() -> itineraryService.moveStep(itineraryId, userId, moving, 3))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    @DisplayName("순서를 바꾸면 하루 시작은 그대로 두고 스텝마다 제 머무는 시간으로 다시 잰다")
+    void reorderRetimesKeepingStays() {
+        Long a = stepIdOf("edit-it-a");
+        Long b = stepIdOf("edit-it-b");
+        Long c = stepIdOf("edit-it-c");
+        Integer version = itineraryRepository.findById(itineraryId).orElseThrow().getVersion();
+
+        ItineraryResponse res = itineraryService.reorderSteps(itineraryId, userId, 1, List.of(c, a, b));
+
+        List<ItineraryStepResponse> day1 = res.steps().stream().filter(s -> s.dayNumber() == 1).toList();
+        assertThat(day1).extracting(ItineraryStepResponse::id).containsExactly(c, a, b);
+        assertThat(day1.get(0).startTime()).isEqualTo("10:00");
+        assertThat(day1.get(0).endTime()).isEqualTo("11:30");
+        assertThat(itineraryRepository.findById(itineraryId).orElseThrow().getVersion()).isGreaterThan(version);
+    }
+
+    @Test
+    void legacyScheduleRejectsMoveToClosedDay() {
+        Long moving = stepIdOf("edit-it-b");
+        jdbc.update("UPDATE places SET opening_hours = ? WHERE name = 'edit-it-b'", "수요일: 휴무");
+
+        assertThatThrownBy(() -> itineraryService.moveStep(itineraryId, userId, moving, 2))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("휴무일");
+
+        assertThat(stored()).extracting(row -> row.get("day_number")).containsExactly(1, 1, 1, 2);
+        assertThat(events()).isEmpty();
+    }
+
+    @Test
+    void 예약_삭제는_롤백하고_앞_장소를_삭제해도_예약_시각을_보존한다() throws Exception {
+        Long bookingStep = stepIdOf("edit-it-b");
+        Long placeId = jdbc.queryForObject("SELECT place_id FROM itinerary_steps WHERE id = ?", Long.class,
+                bookingStep);
+        LocalDate date = LocalDate.of(2027, 3, 2);
+        var booking = new VisitReservation(placeId, "테스트 예약", date, LocalTime.of(11, 30), null, 60);
+        var rules = new ItineraryRules.Context("normal", "walk", date, 2, null, Map.of(), null,
+                "KR", List.of(), List.of(booking));
+        var context = new QualityGate.PlanContext(rules, List.of());
+        jdbc.update("UPDATE itineraries SET plan_context = CAST(? AS jsonb) WHERE id = ?",
+                objectMapper.writeValueAsString(context), itineraryId);
+
+        assertThatThrownBy(() -> itineraryService.deleteStep(itineraryId, userId, bookingStep))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("예약");
+        assertThat(stored()).hasSize(4);
+        assertThat(events()).isEmpty();
+
+        ItineraryResponse changed = itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-a"));
+        assertThat(changed.steps()).filteredOn(step -> bookingStep.equals(step.id())).singleElement().satisfies(step -> {
+            assertThat(step.startTime()).isEqualTo("11:30");
+            assertThat(step.reservation().earliestStart()).isEqualTo(LocalTime.of(11, 30));
+            assertThat(step.fixed()).isTrue();
+        });
+        assertThat(events()).containsExactly("DELETE_STEP");
+    }
+
+    @Test
+    void realRouteConflictRollsBackEntireEditAndEvent() {
+        Long deleting = stepIdOf("edit-it-b");
+        jdbc.update("UPDATE places SET category = ?, opening_hours = ? WHERE name = 'edit-it-c'",
+                "Arts and Entertainment > Museum", "화요일: 09:00 ~ 13:00");
+        jdbc.update("UPDATE itinerary_steps SET start_time = '11:30', end_time = '13:00' WHERE id = ?",
+                stepIdOf("edit-it-c"));
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.route(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var arrive = depart.plusMinutes(90);
+            var leg = new RouteLeg(LegMode.WALK, "A", "C", query.origin(), query.destination(), depart, arrive,
+                    5_400, 1_500, null, null, false);
+            var source = new RouteSource("test-road", RouteBasis.ROAD_NETWORK, false, null, null, null);
+            return RouteResult.found("test-road", List.of(new RouteItinerary(depart, arrive, 5_400, 0,
+                    List.of(leg), List.of(), source)));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(new TripRoutes(engine, Clock.systemUTC()).editSession("KR")).when(tripRoutes).editSession("KR");
+
+        assertThatThrownBy(() -> itineraryService.deleteStep(itineraryId, userId, deleting))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("영업시간");
+        assertThat(stored()).hasSize(4);
+        assertThat(events()).isEmpty();
+        assertThat(stepIdOf("edit-it-b")).isEqualTo(deleting);
+    }
+
+    @Test
+    void laterEditRecoversAnUnchangedTimedOutLeg() {
+        Long destination = stepIdOf("edit-it-b");
+        Long from = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-a'", Long.class);
+        Long to = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-b'", Long.class);
+        var failed = new TransportRoute("ESTIMATED", "DISTANCE_ESTIMATE", "UNAVAILABLE", "otp-kr", null,
+                from, to, "2027-03-02T11:00+09:00", null, null, null, List.of(), null, null, null, "timeout");
+        jdbc.update("UPDATE itinerary_steps SET transportation_mode = 'WALK', transportation_duration = 15,"
+                + " transportation_route = CAST(? AS jsonb) WHERE id = ?", failed.toJson(), destination);
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.route(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var arrive = depart.plusMinutes(15);
+            var leg = new RouteLeg(LegMode.WALK, "A", "B", query.origin(), query.destination(), depart, arrive,
+                    900, 650, null, null, false);
+            var source = new RouteSource("test-road", RouteBasis.ROAD_NETWORK, false, null, null, null);
+            return RouteResult.found("test-road", List.of(new RouteItinerary(depart, arrive, 900, 0,
+                    List.of(leg), List.of(), source)));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(new TripRoutes(engine, Clock.systemUTC()).editSession("KR")).when(tripRoutes).editSession("KR");
+
+        var result = itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-c"));
+
+        assertThat(result.steps()).filteredOn(step -> destination.equals(step.id())).singleElement().satisfies(step -> {
+            assertThat(step.transportationRoute().status()).isEqualTo("FOUND");
+            assertThat(step.transportationRoute().departAt()).startsWith("2027-03-02T11:00");
+        });
+        verify(engine).route(any(), any());
+        assertThat(events()).containsExactly("DELETE_STEP");
+    }
+
+    @Test
+    @DisplayName("연박 숙소를 대안으로 바꾸면 이어진 밤이 모두 그 숙소가 되고 다음 날 첫 구간은 새 숙소에서 잰다")
+    void lodgingChangeCoversWholeStay() {
+        jdbc.update("UPDATE itineraries SET end_date = start_date + 2 WHERE id = ?", itineraryId);
+        Long hotel = place("edit-it-hotel", 35.1000, 129.0300, "Travel and Transportation > Lodging > Hotel");
+        Long other = place("edit-it-hotel-far", 35.1600, 129.1600, "Travel and Transportation > Lodging > Hotel");
+        jdbc.update("UPDATE places SET place_role = 'LODGING' WHERE id IN (?, ?)", hotel, other);
+        jdbc.update("UPDATE itinerary_steps SET step_order = step_order + 1 WHERE itinerary_id = ? AND day_number = 2",
+                itineraryId);
+        Long night1 = stepAt(1, 3, hotel, "15:00", "15:30");
+        Long night2 = stepAt(2, 5, hotel, "12:00", "12:30");
+        stepAt(3, 6, place("edit-it-e", 35.1050, 129.0350, "Landmarks and Outdoors > Scenic Lookout"), "10:00", "11:00");
+        Long alt = jdbc.queryForObject("""
+                INSERT INTO alternative_options (step_id, place_id, option_order, generated_at, created_at, updated_at)
+                VALUES (?, ?, 1, now(), now(), now()) RETURNING id
+                """, Long.class, night1, other);
+
+        ItineraryResponse res = itineraryService.selectAlternative(itineraryId, night1, alt, userId);
+
+        assertThat(res.steps().stream().filter(x -> x.id().equals(night1) || x.id().equals(night2)))
+                .extracting(x -> x.place().name()).containsExactly("edit-it-hotel-far", "edit-it-hotel-far");
+        ItineraryStepResponse day3First = res.steps().stream().filter(x -> x.dayNumber() == 3).findFirst().orElseThrow();
+        Integer fromFar = jdbc.queryForObject("SELECT transportation_duration FROM itinerary_steps WHERE id = ?",
+                Integer.class, day3First.id());
+        assertThat(fromFar).as("먼 숙소에서 나서는 구간").isGreaterThan(10);
+        assertThat(day3First.startTime()).as("원래 출발 09:55에 새 숙소에서 출발")
+                .isEqualTo(java.time.LocalTime.of(9, 55).plusMinutes(fromFar).toString());
+    }
+
+    private Long stepAt(int day, int order, Long placeId, String start, String end) {
+        return jdbc.queryForObject("""
+                INSERT INTO itinerary_steps (itinerary_id, step_order, day_number, start_time, end_time, place_id,
+                                             transportation_mode, transportation_duration)
+                VALUES (?, ?, ?, ?, ?, ?, 'WALK', 5) RETURNING id
+                """, Long.class, itineraryId, order, day, start, end, placeId);
+    }
+
+    private Long place(String name, double lat, double lng, String category) {
+        return jdbc.queryForObject("""
+                INSERT INTO places (name, address, latitude, longitude, category, region, country, active)
+                VALUES (?, ?, ?, ?, ?, 'Busan', 'KR', true) RETURNING id
+                """, Long.class, name, name + " 주소", lat, lng, category);
+    }
+
+    private void step(int day, int order, String name, double lat, double lng, String start, String end) {
+        Long placeId = place(name, lat, lng, "Landmarks and Outdoors > Scenic Lookout");
+        jdbc.update("""
+                INSERT INTO itinerary_steps (itinerary_id, step_order, day_number, start_time, end_time, place_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """, itineraryId, order, day, start, end, placeId);
+    }
+
+    private Long stepIdOf(String placeName) {
+        return jdbc.queryForObject("SELECT s.id FROM itinerary_steps s JOIN places p ON p.id = s.place_id "
+                + "WHERE s.itinerary_id = ? AND p.name = ?", Long.class, itineraryId, placeName);
+    }
+
+    private List<Map<String, Object>> stored() {
+        return jdbc.queryForList("SELECT step_order, day_number FROM itinerary_steps WHERE itinerary_id = ? "
+                + "ORDER BY step_order", itineraryId);
+    }
+
+    private List<String> events() {
+        return jdbc.queryForList("SELECT type FROM itinerary_edit_events WHERE itinerary_id = ? ORDER BY id",
+                String.class, itineraryId);
+    }
+}

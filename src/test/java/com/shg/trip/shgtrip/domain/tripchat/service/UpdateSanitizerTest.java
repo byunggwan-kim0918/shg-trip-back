@@ -28,6 +28,14 @@ class UpdateSanitizerTest {
     }
 
     @Test
+    void 취소된_출발편은_이전_시각을_지운다() {
+        var update = new Interpretation.Update("DEPARTURE_TIME", "clear", "", "none", "user",
+                "귀국편을 취소했어요", "", "");
+        assertThat(run(update.raw(), "answered", update))
+                .anyMatch(e -> e.field() == DraftField.DEPARTURE_TIME && e.op() == EventOp.CLEAR);
+    }
+
+    @Test
     @DisplayName("원문 조각이 답에 없으면 사용자 발언이 아니라 추론으로 낮춘다")
     void downgradesUnsupportedUserSource() {
         List<DraftEvent> events = run("부산 가고 싶어",
@@ -104,6 +112,25 @@ class UpdateSanitizerTest {
                 u("BUDGET", "set", "500,000", "user", "50만원"));
 
         assertThat(events).extracting(DraftEvent::value).containsExactly("09:30", "500000");
+    }
+
+    @Test
+    void changesBudgetPolicyOnlyWithExplicitEvidence() {
+        assertThat(run("둘이 쓰는 예산은 30만원을 넘기면 안 돼요", "answered",
+                u("BUDGET_POLICY", "set", "cap", "user", "30만원을 넘기면 안 돼요")))
+                .extracting(DraftEvent::value).containsExactly("cap");
+        assertThat(run("30만원 안팎을 생각해요", "answered",
+                u("BUDGET_POLICY", "set", "target", "user", "30만원 안팎")))
+                .extracting(DraftEvent::value).containsExactly("target");
+        assertThat(run("30만원", "answered",
+                u("BUDGET_POLICY", "set", "cap", "user", "30만원"),
+                u("BUDGET_POLICY", "clear", null, "user", "30만원"))).isEmpty();
+        assertThat(run("30만원 상한일까요?", "answered",
+                u("BUDGET_POLICY", "set", "cap", "tentative", "30만원 상한"))).isEmpty();
+        assertThat(run("가능하면 30만원 이내요", "answered",
+                u("BUDGET_POLICY", "set", "cap", "user", "가능하면 30만원 이내"),
+                u("BUDGET_POLICY", "set", "target", "user", "가능하면 30만원 이내")))
+                .extracting(DraftEvent::value).containsExactly("target");
     }
 
     @Test

@@ -84,7 +84,11 @@ final class CandidateTraits {
 
     /** 테마파크. 놀이공원을 피하는 조건과 같은 판정이다. */
     static boolean isThemePark(PlaceCandidate c) {
-        return c != null && THEME_PARKS.violatedBy(c) != null;
+        if (c == null) return false;
+        // 공원 주변의 상점·식당에도 공원 이름과 태그가 붙는다. 파크 관람 시간을 배정할 장소만 본다.
+        var role = CandidatePolicy.roleOf(c);
+        return (role == CandidatePolicy.Role.SIGHT || role == CandidatePolicy.Role.ACTIVITY)
+                && THEME_PARKS.violatedBy(c) != null;
     }
 
     static boolean isHikeOfAtLeast(PlaceCandidate c, int minMinutes) {

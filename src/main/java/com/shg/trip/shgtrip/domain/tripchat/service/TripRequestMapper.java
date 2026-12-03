@@ -1,6 +1,8 @@
 package com.shg.trip.shgtrip.domain.tripchat.service;
 
+import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.itinerary.dto.WizardOptionIds;
@@ -16,6 +18,7 @@ import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.Objects;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
@@ -69,8 +72,8 @@ public final class TripRequestMapper {
         }
     }
 
-    /** @param asked 대화에서 이미 물은 질문 키. 넣을 수 없다는 되묻기에 답하고도 남긴 바람을 그대로 둘 요청으로 넘긴다 */
-    public static Result map(Draft draft, Map<String, PlaceMatch> matches, LocalDate today, Set<String> asked) {
+    /** @param acceptedKeys 여행자가 누락을 명시적으로 수락한 질문과 요구의 키 */
+    public static Result map(Draft draft, Map<String, PlaceMatch> matches, LocalDate today, Set<String> acceptedKeys) {
         Map<Slot, List<String>> notes = new EnumMap<>(Slot.class);
         List<Blocker> blockers = new ArrayList<>();
         List<String> fragments = new ArrayList<>();
@@ -111,12 +114,12 @@ public final class TripRequestMapper {
 
         Set<Long> placeIds = new LinkedHashSet<>();
         List<ItineraryGenerateRequest.RequiredExperience> required = requiredExperiences(draft, matches, destination);
-        long unmatched = userItems(draft, DraftField.MUST_VISIT).stream()
-                .filter(i -> !matches.containsKey(PlaceMatcher.key(DraftField.MUST_VISIT, i.text()))).count();
-        if (required.size() >= MAX_REQUIRED_EXPERIENCES && unmatched > required.size()) {
-            addNote(notes, Slot.ANCHORS, GeneratorSupport.MUST_VISIT_TRIMMED);
-        }
         anchors(draft, matches, required, placeIds, notes, fragments);
+        if (required.size() > MAX_REQUIRED_EXPERIENCES || placeIds.size() > MAX_SELECTED_PLACES) {
+            blockers.add(new Blocker("required_visits_limit", Slot.ANCHORS, "꼭 지킬 방문 조건을 정리해 주세요.",
+                    "한 일정에 고정할 장소와 별도로 지정할 경험은 각각 최대 10건이에요. 꼭 갈 곳과 조정해도 되는 곳을 나눠 주세요.",
+                    "예: 미술관은 꼭 가고, 전망대는 시간 되면 갈게요", List.of()));
+        }
 
         String arrival = time(draft.value(DraftField.ARRIVAL_TIME));
         String departure = time(draft.value(DraftField.DEPARTURE_TIME));
@@ -141,7 +144,7 @@ public final class TripRequestMapper {
 
         TripLayout layout = layout(draft, start, end, notes);
 
-        List<String> acceptedUnmet = TripFeasibilityQuestions.acknowledged(draft, asked);
+        List<String> acceptedUnmet = TripFeasibilityQuestions.acknowledged(draft, acceptedKeys);
         acceptedUnmet.forEach(text -> addNote(notes, Slot.ANCHORS, text + " · " + GeneratorSupport.KEPT_UNMET));
 
         String description = fragments.isEmpty() ? null : String.join(SEPARATOR, fragments);
@@ -151,18 +154,46 @@ public final class TripRequestMapper {
                     "예: 해산물은 못 먹어", List.of()));
         }
 
+        List<VisitReservation> reservations = reservations(draft, matches);
+        if (start != null && end != null && reservations.stream().anyMatch(r -> !r.isValidTimeWindow()
+                || r.date().isBefore(start) || r.date().isAfter(end))) {
+            blockers.add(new Blocker("reservation_window", Slot.ANCHORS, "예약 시간을 확인해 주세요.",
+                    "예약 날짜는 여행 기간 안이어야 하고 가장 늦은 시작이 가장 이른 시작보다 빨라서는 안 돼요.",
+                    "예: 둘째 날 14시 예약이에요", List.of()));
+        }
+        TimedVisitFix timedWish = TimedVisitFix.pending(draft, matches);
+        if (timedWish != null) blockers.add(timedWish.question());
+        Blocker reservationConflict = reservationConflict(reservations);
+        if (reservationConflict != null) blockers.add(reservationConflict);
+        if (reservations.size() > 10) {
+            blockers.add(new Blocker("reservations_limit", Slot.ANCHORS, "시간이 정해진 예약을 줄여 주세요.",
+                    "한 일정에 최대 10건을 넣을 수 있어요.", "예: 첫날 공연 예약은 빼줘", List.of()));
+        }
+        String budgetIntent = userValue(draft, DraftField.BUDGET_POLICY);
+        if ("cap".equals(budgetIntent) && budget == null) {
+            blockers.add(new Blocker("budget_cap_scope", Slot.EXTRAS, "예산 상한을 확인해 주세요.",
+                    "상한을 판단할 수 있도록 숙박을 포함한 일행 전체 예산을 알려주세요.",
+                    "예: 숙박까지 일행 전체 최대 30만원", List.of()));
+        }
         if (!blockers.isEmpty()) return new Result(null, blockers, notes, description, days);
 
         List<Long> selected = List.copyOf(placeIds);
         // 선택 장소는 모드와 관계없이 일정에 들어가지만, MANUAL은 선택 장소가 있어야 요청 검증을 통과한다.
         ItineraryGenerateRequest.PlanningMode planningMode = selected.isEmpty()
                 ? ItineraryGenerateRequest.PlanningMode.AUTO : ItineraryGenerateRequest.PlanningMode.MANUAL;
+        String arrivalHub = userValue(draft, DraftField.ARRIVAL_HUB);
+        String departureHub = userValue(draft, DraftField.DEPARTURE_HUB);
+        var endpoints = arrivalHub == null && departureHub == null ? null
+                : new ItineraryGenerateRequest.Endpoints(arrivalHub, departureHub);
         ItineraryGenerateRequest request = new ItineraryGenerateRequest(planningMode, destination,
                 themes.stream().limit(10).toList(), categories.stream().limit(10).toList(), pace, transportPref,
                 budget, start, end, description, selected, List.of(), companion, partySize, arrival, departure,
                 required.isEmpty() ? null : required, avoidPlaceIds.isEmpty() ? null : avoidPlaceIds,
                 restrictions.isEmpty() ? null : List.copyOf(restrictions), avoidPlaceNames.isEmpty() ? null : avoidPlaceNames,
-                acceptedUnmet.isEmpty() ? null : acceptedUnmet, layout);
+                acceptedUnmet.isEmpty() ? null : acceptedUnmet, layout,
+                reservations.isEmpty() ? null : reservations,
+                budget == null || budgetIntent == null ? null : "cap".equals(budgetIntent)
+                        ? ItineraryGenerateRequest.BudgetPolicy.CAP : ItineraryGenerateRequest.BudgetPolicy.TARGET, null, endpoints, null);
         return new Result(request, blockers, notes, description, days);
     }
 
@@ -228,6 +259,7 @@ public final class TripRequestMapper {
         if (blockerKey.startsWith("dates_")) return List.of(DraftField.START_DATE, DraftField.END_DATE,
                 DraftField.DATE_APPROX, DraftField.NIGHTS);
         if (blockerKey.equals("destination_missing")) return List.of(DraftField.DESTINATION);
+        if (blockerKey.equals("budget_cap_scope")) return List.of(DraftField.BUDGET_SCOPE);
         if (blockerKey.equals("budget_floor")) return List.of(DraftField.BUDGET, DraftField.BUDGET_SCOPE);
         if (blockerKey.equals("description_too_long")) return List.of(DraftField.FOOD_LIKES, DraftField.FOOD_AVOID,
                 DraftField.AVOID_ACTIVITIES, DraftField.NOTES, DraftField.ARRIVAL_NOTE, DraftField.DEPARTURE_NOTE);
@@ -301,7 +333,7 @@ public final class TripRequestMapper {
         String lodging = userValue(draft, DraftField.LODGING);
         if (lodging != null && "booked".equals(lodgingState)) {
             PlaceMatch m = matches.get(PlaceMatcher.key(DraftField.LODGING, lodging));
-            if (m != null && "LODGING".equals(m.major()) && placeIds.size() < MAX_SELECTED_PLACES) {
+            if (m != null && "LODGING".equals(m.major())) {
                 placeIds.add(m.placeId());
                 addNote(notes, Slot.ANCHORS, m.name() + " · " + GeneratorSupport.LODGING_FIXED);
             } else {
@@ -317,34 +349,64 @@ public final class TripRequestMapper {
         List<String> unmatched = new ArrayList<>();
         for (Item item : userItems(draft, DraftField.MUST_VISIT)) {
             PlaceMatch m = matches.get(PlaceMatcher.key(DraftField.MUST_VISIT, item.text()));
-            if (m != null && !"LODGING".equals(m.major()) && placeIds.size() < MAX_SELECTED_PLACES) {
+            if (m != null && !"LODGING".equals(m.major())) {
                 placeIds.add(m.placeId());
                 addNote(notes, Slot.ANCHORS, GeneratorSupport.placeLabel(m) + " · " + GeneratorSupport.PLACE_INCLUDED);
             } else {
                 unmatched.add(item.text());
                 String unmatchedNote = requiredTexts.contains(TextNormalizer.cap(item.text(), 100))
                         ? GeneratorSupport.PLACE_BY_AREA : GeneratorSupport.PLACE_REFERENCE;
-                addNote(notes, Slot.ANCHORS, item.text() + " · " + (m == null ? unmatchedNote
-                        : "LODGING".equals(m.major()) ? GeneratorSupport.PLACE_IS_LODGING : GeneratorSupport.PLACES_FULL));
+                addNote(notes, Slot.ANCHORS, item.text() + " · "
+                        + (m == null ? unmatchedNote : GeneratorSupport.PLACE_IS_LODGING));
             }
         }
         if (!unmatched.isEmpty()) fragments.add("가고 싶은 곳: " + String.join(", ", unmatched));
 
         for (Item item : userItems(draft, DraftField.BOOKED)) {
             PlaceMatch m = matches.get(PlaceMatcher.key(DraftField.BOOKED, item.text()));
-            String when = String.join(" ", nonBlank(item.date(), item.time()));
+            String when = String.join(" ", nonBlank(item.date(), item.timeLabel()));
             fragments.add("예약: " + item.text() + (when.isBlank() ? "" : " " + when));
-            if (m != null && !"LODGING".equals(m.major()) && placeIds.size() < MAX_SELECTED_PLACES) {
+            if (item.date() != null && item.time() != null) {
+                String state = m == null ? "예약 장소를 확인해야 해요." : "지정한 날짜와 시각 조건을 지켜요.";
+                addNote(notes, Slot.ANCHORS, item.text() + " · " + state);
+            } else if (m != null && !"LODGING".equals(m.major())) {
                 placeIds.add(m.placeId());
                 addNote(notes, Slot.ANCHORS, GeneratorSupport.placeLabel(m) + " · " + GeneratorSupport.BOOKED_INCLUDED);
             } else {
                 addNote(notes, Slot.ANCHORS, item.text() + " · "
-                        + (m == null ? GeneratorSupport.PLACE_REFERENCE : GeneratorSupport.PLACES_FULL));
+                        + (m == null ? GeneratorSupport.PLACE_REFERENCE : GeneratorSupport.PLACE_IS_LODGING));
             }
             if (item.date() == null || item.time() == null) {
                 addNote(notes, Slot.ANCHORS, item.text() + " · " + GeneratorSupport.BOOKED_TIME_MISSING);
             }
         }
+    }
+
+    static List<VisitReservation> reservations(Draft draft, Map<String, PlaceMatch> matches) {
+        return userItems(draft, DraftField.BOOKED).stream()
+                .filter(item -> item.date() != null && item.time() != null).map(item -> {
+                    PlaceMatch match = matches.get(PlaceMatcher.key(DraftField.BOOKED, item.text()));
+                    return new VisitReservation(match == null ? null : match.placeId(), item.text(),
+                            LocalDate.parse(item.date()), java.time.LocalTime.parse(item.time()),
+                            item.latestTime() == null ? null : java.time.LocalTime.parse(item.latestTime()),
+                            item.durationMinutes());
+                }).toList();
+    }
+
+    static Blocker reservationConflict(List<VisitReservation> reservations) {
+        for (int i = 0; i < reservations.size(); i++) {
+            VisitReservation first = reservations.get(i);
+            for (int j = i + 1; j < reservations.size(); j++) {
+                VisitReservation second = reservations.get(j);
+                if (!first.overlaps(second)) continue;
+                return new Blocker("reservation_overlap", Slot.ANCHORS, "예약 시간이 겹쳐요.",
+                        first.name() + " (" + first.displayTime() + ")와 " + second.name() + " ("
+                                + second.displayTime() + ")을 함께 지키기 어려워요.",
+                        "어떤 예약을 조정할지 알려주세요.",
+                        List.of(first.name() + " 예약 시간을 바꿀게", second.name() + " 예약은 빼줘"));
+            }
+        }
+        return null;
     }
 
     // names에는 빼지 않기로 한 공항·역·꼭 넣을 곳을 담지 않는다. 맞춘 곳은 지역 낱말("해운대") 대신 장소 이름으로 담아 지역 전체를 피하지 않게 한다.
@@ -384,15 +446,40 @@ public final class TripRequestMapper {
             Draft draft, Map<String, PlaceMatch> matches, String destination) {
         List<ItineraryGenerateRequest.RequiredExperience> out = new ArrayList<>();
         for (Item item : userItems(draft, DraftField.MUST_VISIT)) {
-            if (out.size() >= MAX_REQUIRED_EXPERIENCES) break;
-            if (matches.containsKey(PlaceMatcher.key(DraftField.MUST_VISIT, item.text()))) continue;
-            String area = areaKeyword(item.text(), destination);
+            PlaceMatch matched = matches.get(PlaceMatcher.key(DraftField.MUST_VISIT, item.text()));
+            String timing = GeneratorSupport.experienceTiming(item.text());
+            String wish = item.text();
+            if (matched != null && timing == null) {
+                // 장소와 "그곳 야경 보기"가 서로 다른 답변 필드로 해석돼도 여행자가 지정한 시간대를 남긴다.
+                for (Item priority : userItems(draft, DraftField.PRIORITIES)) {
+                    if (PlaceNames.mentions(priority.text(), item.text()) && GeneratorSupport.experienceTiming(priority.text()) != null) {
+                        wish = priority.text();
+                        timing = GeneratorSupport.experienceTiming(wish);
+                        break;
+                    }
+                }
+                if (timing == null) continue;
+            }
+            String area = matched != null ? TextNormalizer.cap(matched.name(), 50) : areaKeyword(item.text(), destination);
             if (area == null) continue;
-            out.add(new ItineraryGenerateRequest.RequiredExperience(TextNormalizer.cap(item.text(), 100), area,
-                    GeneratorSupport.experienceTiming(item.text())));
+            out.add(new ItineraryGenerateRequest.RequiredExperience(TextNormalizer.cap(wish, 100), area, timing));
+        }
+        // 해석기가 장소를 바람에만 담더라도, 사용자가 그 경험을 필수라고 명시한 원문은 보존한다.
+        for (Item priority : userItems(draft, DraftField.PRIORITIES)) {
+            var explicit = REQUIRED_ACTIVITY.matcher(Objects.toString(priority.raw(), "").strip());
+            if (!explicit.matches()) continue;
+            String text = explicit.group(1).strip();
+            String timing = GeneratorSupport.experienceTiming(text);
+            String area = areaKeyword(text, destination);
+            if (timing == null || area == null || out.stream().anyMatch(e ->
+                    timing.equals(e.timing()) && PlaceNames.mentions(text, e.areaKeyword()))) continue;
+            out.add(new ItineraryGenerateRequest.RequiredExperience(TextNormalizer.cap(text, 100), area, timing));
         }
         return out;
     }
+
+    private static final java.util.regex.Pattern REQUIRED_ACTIVITY =
+            java.util.regex.Pattern.compile("(.+?)(?:은|는|이|가)\\s*필수(?:고|예요|에요|야|입니다)?[.!]?");
 
     /** 시간대 낱말과 여행지 이름·종류("야시장")만 있는 낱말을 뺀 나머지. 남는 것이 없으면 후보 이름에서 찾을 것이 없다. */
     static String areaKeyword(String text, String destination) {
@@ -448,7 +535,8 @@ public final class TripRequestMapper {
             total = amount;
         }
         if (total > MAX_BUDGET) return null;
-        addNote(notes, Slot.EXTRAS, GeneratorSupport.BUDGET_REFERENCE);
+        addNote(notes, Slot.EXTRAS, "cap".equals(userValue(draft, DraftField.BUDGET_POLICY))
+                ? "일행 전체 예산 상한을 적용해요." : GeneratorSupport.BUDGET_REFERENCE);
         if (days != null && total / days < GeneratorSupport.MIN_BUDGET_PER_DAY) {
             blockers.add(new Blocker("budget_floor", Slot.EXTRAS, "예산을 다시 알려줄래요?",
                     "하루 5만원보다 적은 예산으로는 일정을 만들기 어려워요.", "예: 예산은 일행 전체 50만원",

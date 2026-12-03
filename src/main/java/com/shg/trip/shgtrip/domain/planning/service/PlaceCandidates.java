@@ -14,7 +14,7 @@ final class PlaceCandidates {
                 index, place.getId(), place.getName(), place.getAddress(),
                 place.getCategory(), place.getTags(), place.getRegion(), place.getCountry(),
                 place.getLatitude(), place.getLongitude(), place.getDescription(),
-                place.getRating(), 0.0, null, place.getOpeningHours(),
+                place.getRating(), 0.0, place.getPriceLevel(), place.getOpeningHours(),
                 place.getRecommendedTimeSlots(), place.getRecommendedDurationMinutes(),
                 false, KrwRates.admissionWon(place),
                 PlaceCategoryConstants.subRegionOf(place.getAddress(), place.getRegion()),

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""재생 일정의 요구(장소·음식)를 하나씩 판정하고, 빠진 요구는 원인별로 나눈다.
+
+생성기 판정(위반 WANT_*·REQUIRED_*)과 이름 대조(장소 이름·한국어 이름에 요구 이름이 있는지)를 함께 적어,
+생성기가 신원(장소 id·합쳐진 행)으로 채웠다고 본 것과 이름만으로 채웠다고 보이는 것을 구분한다.
+
+빠진 요구의 원인
+  data_gap        같은 나라 DB에 그 이름(또는 음식이 이름·메뉴·태그)에 든 장소가 없다
+  region_gap      DB에는 있지만 여행 지역 밖이다
+  time_infeasible 생성기가 넣을 시간이 없다고 판정했다(REQUIRED_NO_SLOT·WANT_NO_SLOT·출발 허브 시간 부족)
+  generator_miss  여행 지역 DB에 있는데 일정에 없다
+
+사용: want-audit.py --db trip_p5_jp --drafts ../eval-records/jp15/rec build/eval-p5/new10-jp [--list]
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from collections import Counter
+
+
+def psql(db, sql, *params):
+    out = subprocess.run(["docker", "exec", "-i", "shg-trip-postgres", "psql", "-U", "weShg", "-d", db, "-At",
+                          "-v", "ON_ERROR_STOP=1"] + sum([["-v", f"p{i}={p}"] for i, p in enumerate(params)], [])
+                         + ["-c", sql], capture_output=True, text=True, check=True).stdout
+    return [line for line in out.splitlines() if line]
+
+
+def key(s):
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"[\s·・()\[\]（）'\"\-_.,/]", "", s)
+
+
+def sql_literal(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def find_rows(db, country, names, food=False):
+    """이름 키가 든 활성 장소의 지역 목록. 음식이면 메뉴·태그·업종도 본다."""
+    keys = [k for k in {key(n) for n in names if n} if len(k) >= 2]
+    if not keys:
+        return []
+    likes = " OR ".join(f"place_name_key(name) LIKE {sql_literal('%' + k + '%')} "
+                        f"OR place_name_key(coalesce(name_ko,'')) LIKE {sql_literal('%' + k + '%')}" for k in keys)
+    if food:
+        likes += " OR " + " OR ".join(f"lower(coalesce(cuisine,'')) LIKE {sql_literal('%' + k + '%')} "
+                                      f"OR lower(coalesce(array_to_string(tags, ' '),'')) LIKE {sql_literal('%' + k + '%')}"
+                                      for k in keys)
+    rows = psql(db, f"select distinct region from places where active and merged_into_id is null "
+                    f"and country = {sql_literal(country)} and ({likes}) limit 50")
+    return rows
+
+
+def load(path):
+    with open(os.path.join(path, "draft-itineraries.jsonl"), encoding="utf-8") as f:
+        return {r["id"]: r for r in (json.loads(line) for line in f if line.strip())}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--drafts", required=True)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("run")
+    args = ap.parse_args()
+    runs = load(args.run)
+    ids = {s["placeId"] for r in runs.values() for s in r.get("steps") or [] if s.get("placeId")}
+    names = {}
+    if ids:
+        for line in psql(args.db, "select json_build_object('id', id, 'n', name, 'k', name_ko, 'r', region, 'c', country)::text "
+                                  "from places where id in (" + ",".join(map(str, ids)) + ")"):
+            d = json.loads(line)
+            names[d["id"]] = d
+    tally = Counter()
+    rows = []
+    for rid, run in sorted(runs.items()):
+        draft_path = os.path.join(args.drafts, rid + ".json")
+        if not os.path.exists(draft_path):
+            continue
+        with open(draft_path, encoding="utf-8") as f:
+            plan = json.load(f).get("plan") or {}
+        violations = run.get("violations") or []
+        missing = {}
+        for v in violations:
+            if v.get("rule", "").startswith(("WANT_", "REQUIRED_")) and v.get("rule") != "WANT_TIME":
+                for e in v.get("evidence") or []:
+                    missing[key(e)] = v["rule"]
+        departure_drops = {key(o.get("name")) for o in run.get("omissions") or [] if o.get("cause") == "DEPARTURE"}
+        step_keys = [key(x) for s in run.get("steps") or [] if s.get("placeId") in names
+                     for x in (names[s["placeId"]]["n"], names[s["placeId"]]["k"]) if x]
+        regions = {names[s["placeId"]]["r"] for s in run.get("steps") or [] if s.get("placeId") in names}
+        country = next((names[s["placeId"]]["c"] for s in run.get("steps") or [] if s.get("placeId") in names), None)
+        for w in plan.get("wants") or []:
+            if w.get("kind") not in ("place", "food", "activity"):
+                continue
+            text = w.get("text") or ""
+            food = w.get("kind") == "food"
+            rule = missing.get(key(text))
+            wanted_names = (w.get("satisfy") or []) + [w.get("place"), w.get("food")] + (w.get("food_aliases") or [])
+            by_name = not food and any(len(k) >= 2 and (k in s or s in k) for k in map(key, filter(None, wanted_names))
+                                       for s in step_keys)
+            if rule is None:
+                status = "met" if by_name or food else "met_by_identity"
+            elif rule in ("REQUIRED_NO_SLOT", "WANT_NO_SLOT") or key(w.get("place")) in departure_drops:
+                status = "time_infeasible"
+            else:
+                found = find_rows(args.db, country or "JP", wanted_names, food) if country else []
+                status = "data_gap" if not found else ("generator_miss" if set(found) & regions else "region_gap")
+            tally[(w["kind"], status)] += 1
+            rows.append((rid, w["kind"], text, status, rule or ""))
+    print(f"{'kind':<9}{'status':<17}count")
+    for (kind, status), n in sorted(tally.items()):
+        print(f"{kind:<9}{status:<17}{n}")
+    if args.list:
+        for r in rows:
+            if r[3] not in ("met",):
+                print("  ", *r)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

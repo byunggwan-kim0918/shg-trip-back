@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import org.junit.jupiter.api.DisplayName;
@@ -38,6 +39,52 @@ class DayBuilderTest {
                 false, hardEnd, null, false, "walk", spares, earlier, Integer.MAX_VALUE, 1.0, null, "KR", 0);
     }
 
+    @Test
+    void requiredMorningVisitCanUseTheNextOpenMorningAfterLateArrival() {
+        var market = place("Covered market", "Market", "SIGHT", 35.11, 129.04,
+                "수요일: 09:00 ~ 18:00 / 목요일: 13:00 ~ 18:00 / 금요일: 09:00 ~ 18:00").withIntentTime("morning");
+        var visit = new DayBuilder.Stop(market, "sight", "morning", List.of(), true);
+        var request = TripPlannerTest.request(java.time.LocalTime.of(15, 0), null);
+        var city = request.cities().getFirst();
+        List<List<DayBuilder.Stop>> days = List.of(new java.util.ArrayList<>(List.of(visit)),
+                new java.util.ArrayList<>(), new java.util.ArrayList<>());
+        DraftItineraryPlanner.moveClosedRequests(days, List.of(city, city, city), WEDNESDAY, request, new java.util.ArrayList<>());
+        assertThat(days.get(0)).isEmpty();
+        assertThat(days.get(1)).isEmpty();
+        assertThat(days.get(2)).containsExactly(visit);
+        var friday = WEDNESDAY.plusDays(2);
+        var morning = DayBuilder.build(frame(friday, 9 * 60, 18 * 60, false, List.of(), List.of()), days.get(2));
+        assertThat(morning.steps()).singleElement().satisfies(s -> assertThat(s.startTime()).isEqualTo("09:00"));
+        var afternoon = DayBuilder.build(frame(friday, 12 * 60, 18 * 60, false, List.of(), List.of()), days.get(2));
+        assertThat(afternoon.steps()).isEmpty();
+    }
+
+    @Test
+    void 예약_시각과_명시된_체류시간을_지킨다() {
+        PlaceCandidate museum = place("시립미술관", "Arts and Entertainment > Museum", "SIGHT",
+                35.11, 129.04, "수요일: 10:00 ~ 18:00");
+        var reserved = new com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation(museum.placeId(),
+                museum.name(), WEDNESDAY, java.time.LocalTime.of(14, 10), null, 75);
+        var stop = new DayBuilder.Stop(museum, "sight", "afternoon", List.of(), true, null, null, reserved);
+        var built = DayBuilder.build(frame(WEDNESDAY, 9 * 60, 20 * 60, false, List.of(), List.of()), List.of(stop));
+        assertThat(built.steps()).singleElement().satisfies(step -> {
+            assertThat(step.startTime()).isEqualTo("14:10");
+            assertThat(step.endTime()).isEqualTo("15:25");
+        });
+    }
+
+    @Test
+    void 예약_체류시간이_영업_종료와_충돌하면_단축해서_성공으로_처리하지_않는다() {
+        PlaceCandidate museum = place("시립미술관", "Arts and Entertainment > Museum", "SIGHT",
+                35.11, 129.04, "수요일: 10:00 ~ 18:00");
+        var reserved = new com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation(museum.placeId(),
+                museum.name(), WEDNESDAY, java.time.LocalTime.of(17, 0), java.time.LocalTime.of(17, 10), 75);
+        var stop = new DayBuilder.Stop(museum, "sight", "afternoon", List.of(), true, null, null, reserved);
+        var built = DayBuilder.build(frame(WEDNESDAY, 9 * 60, 20 * 60, false, List.of(), List.of()), List.of(stop));
+        assertThat(built.steps()).isEmpty();
+        assertThat(built.missed()).singleElement().satisfies(drop -> assertThat(drop.stop()).isEqualTo(stop));
+    }
+
     @org.junit.jupiter.api.Test
     @DisplayName("대중교통으로만 다니는 지역은 가까운 구간도 버스, 택시로 다니는 지역은 먼 구간도 택시다")
     void areaTransitAndTaxiLegs() {
@@ -72,12 +119,153 @@ class DayBuilderTest {
         assertThat(f.leg(canal, hotel).mode()).as("렌터카 지역에서 떠나는 구간").isEqualTo("CAR");
     }
 
+    @Test
+    void twoRequestedMealsHaveTimeToEatAndAGapWhenBreakfastHoursAreKnown() {
+        var early = place("Soup", "Dining and Drinking > Restaurant", "MEAL", 35.1, 129.0, "Wednesday: 07:00 ~ 14:00");
+        var midday = place("Rice", "Dining and Drinking > Restaurant", "MEAL", 35.101, 129.001, "Wednesday: 10:00 ~ 16:00");
+        var frame = frame(WEDNESDAY, 9 * 60, 18 * 60, false, List.of(), List.of());
+        var built = DayBuilder.build(frame, List.of(new DayBuilder.Stop(early, "meal", "morning", List.of(), true),
+                new DayBuilder.Stop(midday, "meal", "lunch", List.of(), true)));
+        assertThat(built.steps()).hasSize(2);
+        var breakfastEnd = java.time.LocalTime.parse(built.steps().getFirst().endTime());
+        var lunchStart = java.time.LocalTime.parse(built.steps().getLast().startTime());
+        assertThat(java.time.Duration.between(breakfastEnd, lunchStart).toMinutes()).isGreaterThanOrEqualTo(120);
+        var unknown = restaurant("Unknown", 35.1, 129.0);
+        assertThat(DayBuilder.build(frame, List.of(new DayBuilder.Stop(unknown, "meal", "morning", List.of(), true)))
+                .steps()).isEmpty();
+    }
+
+    @Test
+    void overlappingTravelAreasDoNotOverrideAChosenOvernightTown() {
+        var town = new com.shg.trip.shgtrip.domain.planning.dto.TripConditions.Area("East", 35.1, 129.0, 10, 25, "East", "Coast");
+        var neighbor = new com.shg.trip.shgtrip.domain.planning.dto.TripConditions.Area("West", 35.12, 129.0, 10, 25, "Busan", "Coast");
+        var hotel = place("Harbor Inn", "Hotel", "LODGING", 35.11, 129.0, null);
+        assertThat(town.coversNight(hotel, List.of(town, neighbor))).isFalse();
+        assertThat(neighbor.coversNight(hotel, List.of(town, neighbor))).isTrue();
+        assertThat(town.coversNight(hotel, List.of(town))).isTrue();
+    }
+
+    @Test
+    void restoresAnIntendedMealWithAnAvailableAlternativeWithoutAddingAnOmittedMeal() {
+        var day = frame(WEDNESDAY, 9 * 60, 20 * 60, false, List.of(), List.of());
+        var museum = new DayBuilder.Stop(sight("City Museum", 35.1, 129.0), "sight", "morning", List.of(), true);
+        var original = restaurant("Museum Dining Room", 35.1, 129.0);
+        var alternate = restaurant("Neighbourhood Kitchen", 35.101, 129.0);
+        var lunch = new DayBuilder.Stop(original, "meal", "lunch", List.of(alternate));
+        var missing = DayBuilder.build(day, List.of(museum));
+
+        var repaired = DayBuilder.recoverMealSlots(day, List.of(museum, lunch), missing);
+        assertThat(repaired.placed()).contains(museum.place(), alternate);
+        assertThat(DayBuilder.hasLunch(repaired)).isTrue();
+        assertThat(DayBuilder.recoverMealSlots(day, List.of(museum), missing)).isSameAs(missing);
+        var fixed = new DayBuilder.Stop(original, "meal", "lunch", List.of(alternate), true);
+        assertThat(DayBuilder.recoverMealSlots(day, List.of(museum, fixed), missing)).isSameAs(missing);
+    }
+
+    @Test
+    void coLocatedFacilitiesKeepDistinctRouteEndpoints() {
+        var station = sight("Station", 35.1, 129.0);
+        var gallery = sight("Gallery", 35.2, 129.1);
+        var cafe = restaurant("Gallery cafe", 35.2, 129.1);
+        assertThat(DayBuilder.hopKey(station, gallery)).isNotEqualTo(DayBuilder.hopKey(station, cafe));
+        assertThat(DayBuilder.hopKey(gallery, cafe)).isNotEqualTo(DayBuilder.hopKey(cafe, gallery));
+    }
+
     private static DayBuilder.Stop stop(PlaceCandidate p, String kind, String slot) {
         return new DayBuilder.Stop(p, kind, slot, List.of());
     }
 
     private static List<String> names(DayBuilder.Built built) {
         return built.steps().stream().map(s -> s.place().name()).toList();
+    }
+
+    @Test
+    @DisplayName("저녁에 도시를 옮기는 날 저녁을 새 도시에서 먹으면 숙소까지는 도시 간 이동을 다시 붙이지 않는다")
+    void eveningTransferDoesNotRepeatIntercityLeg() {
+        PlaceCandidate oldHotel = kyoto("전주 호텔", "Travel and Transportation > Lodging > Hotel", "LODGING", 35.8150,
+                127.1530);
+        PlaceCandidate newHotel = kyoto("여수 호텔", "Travel and Transportation > Lodging > Hotel", "LODGING", 34.7299,
+                127.7235);
+        PlaceCandidate park = kyotoSight("덕진공원", 35.8475, 127.1219);
+        PlaceCandidate dinner = kyoto("여수 식당", "Dining and Drinking > Restaurant > Korean Restaurant", "MEAL",
+                34.7398, 127.7352);
+        TransportLeg intercity = new TransportLeg("DRIVE", 133, BigDecimal.valueOf(170), BigDecimal.valueOf(40000));
+        DayBuilder.Frame day = new DayBuilder.Frame(3, LocalDate.of(2027, 10, 10), 9 * 60 + 30, 22 * 60 - 133, 22 * 60,
+                18 * 60, 6 * 60 + 30, oldHotel, null, newHotel, false, false, null, false, "car", List.of(), List.of(), 3,
+                1.0, intercity, "KR", 0);
+
+        DayBuilder.Built built = DayBuilder.build(day, List.of(stop(park, "sight", "afternoon"),
+                stop(dinner, "meal", "dinner")));
+
+        StepData last = built.steps().get(built.steps().size() - 1);
+        assertThat(last.place().name()).isEqualTo("여수 호텔");
+        assertThat(last.transportationMode()).isNotEqualTo("DRIVE");
+        assertThat(last.transportationDuration()).isLessThan(30);
+    }
+
+    @Test
+    void flexibleCafeCanMoveBeforeDinnerToReachAnIntercityHotelEarlier() {
+        var lunch = stop(restaurant("Lunch", 46.200, 6.15), "meal", "lunch");
+        var dinner = stop(restaurant("Dinner", 46.201, 6.15), "meal", "dinner");
+        var cafe = place("Coffee House", "Dining and Drinking > Cafe", "CAFE", 46.201, 6.151, null);
+        var hotel = place("Lake Hotel", "Travel and Transportation > Lodging > Hotel", "LODGING", 46.8, 7.6, null);
+        var rail = new TransportLeg("TRAIN", 90, BigDecimal.valueOf(120), BigDecimal.valueOf(18000));
+        var day = new DayBuilder.Frame(1, WEDNESDAY, 10 * 60, 21 * 60, 23 * 60, 18 * 60, 6 * 60,
+                null, null, hotel, false, false, null, false, "transit", List.of(), List.of(), 3, 1, rail, "CH", 0);
+        var flexible = DayBuilder.build(day, List.of(lunch, dinner, stop(cafe, "cafe", "evening")));
+        var reserved = new com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation(cafe.placeId(), cafe.name(),
+                WEDNESDAY, java.time.LocalTime.of(19, 0), java.time.LocalTime.of(19, 0), 50);
+        var fixed = DayBuilder.build(day, List.of(lunch, dinner,
+                new DayBuilder.Stop(cafe, "cafe", "evening", List.of(), true, null, null, reserved)));
+        assertThat(names(flexible)).containsSubsequence("Lunch", "Coffee House", "Dinner", "Lake Hotel");
+        assertThat(names(fixed)).containsSubsequence("Lunch", "Dinner", "Coffee House", "Lake Hotel");
+        assertThat(flexible.steps().getLast().startTime()).isLessThan(fixed.steps().getLast().startTime());
+    }
+
+    @Test
+    void lodgingDayKeepsLunchBeforeALateOutdoorVisit() {
+        String times = "수요일: 16:00 ~ 22:00";
+        PlaceCandidate hotel = place("Central Hotel", "Travel and Transportation > Lodging > Hotel",
+                "LODGING", 46.2, 6.15, null);
+        var facts = new VisitFacts(null, null, null, null, null, false, null, null,
+                List.of(), List.of(), List.of(), null, List.of(), null, java.util.Set.of(times));
+        PlaceCandidate park = place("Terraced Garden", "Landmarks and Outdoors > Park", "SIGHT",
+                46.201, 6.15, times).withVisit(facts);
+        var lunch = restaurant("Bistro", 46.202, 6.15);
+        var dinner = restaurant("Trattoria", 46.203, 6.15);
+        var day = new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 21 * 60 + 30, 22 * 60,
+                18 * 60, 6 * 60, hotel, null, hotel, false, false, null, false,
+                "walk", List.of(), List.of(), 4, 1.0, null, "CH", 0);
+        var built = DayBuilder.build(day, List.of(new DayBuilder.Stop(park, "sight", "morning", List.of(), true),
+                stop(lunch, "meal", "lunch"), stop(dinner, "meal", "dinner")));
+        assertThat(names(built)).containsSubsequence("Bistro", "Terraced Garden", "Trattoria");
+        assertThat(built.steps().stream().filter(s -> s.place().name().equals("Terraced Garden")).findFirst()
+                .orElseThrow().endTime()).isLessThanOrEqualTo("18:00");
+    }
+
+    @Test
+    @DisplayName("저녁에야 여는 요청 장소는 아침 칸에 적혀 있어도 낮 일정을 먼저 돌고 그날 끝에 간다")
+    void lateOpeningRequestGoesLast() {
+        String night = "월요일: 17:30 ~ 21:00, 화요일: 17:30 ~ 21:00, 수요일: 17:30 ~ 21:00, 목요일: 17:30 ~ 21:00, "
+                + "금요일: 17:30 ~ 21:00, 토요일: 17:30 ~ 21:00, 일요일: 17:30 ~ 21:00";
+        PlaceCandidate temple = kyotoSight("清水寺", 34.9949, 135.7850).withOpeningHours(night);
+        PlaceCandidate lane = kyotoSight("三年坂", 34.9965, 135.7810);
+        PlaceCandidate shrine = kyotoSight("八坂神社", 35.0037, 135.7785);
+        PlaceCandidate tofu = kyoto("奥丹清水", "Dining and Drinking > Restaurant > Tofu Restaurant", "MEAL",
+                34.9975, 135.7815);
+        DayBuilder.Frame day = new DayBuilder.Frame(2, LocalDate.of(2027, 1, 7), 9 * 60, 21 * 60, 22 * 60, 17 * 60,
+                7 * 60, KYOTO_HOTEL, null, KYOTO_HOTEL, false, false, null, false, "walk", List.of(), List.of(), 4,
+                1.0, null, "JP", 0);
+
+        DayBuilder.Built built = DayBuilder.build(day, List.of(
+                new DayBuilder.Stop(temple, "sight", "morning", List.of(), true),
+                stop(lane, "sight", "afternoon"),
+                stop(tofu, "meal", "lunch"),
+                stop(shrine, "sight", "afternoon")));
+
+        assertThat(names(built)).contains("清水寺", "三年坂", "奥丹清水", "八坂神社");
+        assertThat(built.steps().get(0).startTime()).isLessThan("12:00");
+        assertThat(names(built).indexOf("清水寺")).isEqualTo(names(built).size() - 2);
     }
 
     @Test
@@ -186,7 +374,7 @@ class DayBuilderTest {
     }
 
     @Test
-    @DisplayName("도보 여행은 2km까지 걷고, 3km까지는 택시, 그보다 멀면 대중교통이다")
+    @DisplayName("도보 여행은 도보 한도를 넘으면 대중교통을 사용한다")
     void walkLegSwitchesToTransit() {
         PlaceCandidate a = sight("A", 35.1000, 129.0000);
         PlaceCandidate near = sight("B", 35.1100, 129.0000);
@@ -194,7 +382,7 @@ class DayBuilderTest {
 
         assertThat(DayBuilder.legOf(a, near, "walk", false).mode()).isEqualTo("WALK");
         assertThat(DayBuilder.legOf(a, far, "walk", false).mode()).isEqualTo("BUS");
-        assertThat(DayBuilder.legOf(a, near, "walk", true).mode()).isEqualTo("TAXI");
+        assertThat(DayBuilder.legOf(a, near, "walk", true).mode()).isEqualTo("BUS");
     }
 
     @Test
@@ -233,6 +421,26 @@ class DayBuilderTest {
                         new DayBuilder.Stop(closed, "meal", "lunch", List.of(open), true)));
 
         assertThat(names(built)).containsExactly("부산박물관", "쌍둥이돼지국밥");
+    }
+
+    @Test
+    void shortMealWindowDoesNotReplaceEnoughTimeForDinner() {
+        PlaceCandidate shortService = place("일찍 닫는 식당", "Dining and Drinking > Restaurant", "MEAL",
+                35.1295, 129.0935, "수요일: 17:00~17:52");
+        PlaceCandidate open = restaurant("영업 중인 식당", 35.1298, 129.0938);
+        DayBuilder.Built built = DayBuilder.build(frame(WEDNESDAY, 9 * 60, 21 * 60, false, List.of(), List.of()),
+                List.of(new DayBuilder.Stop(shortService, "meal", "dinner", List.of(open), true)));
+        assertThat(names(built)).containsExactly("영업 중인 식당");
+    }
+
+    @Test
+    void lunchCannotWaitUntilAnAfternoonOpening() {
+        PlaceCandidate opensLate = place("오후 영업 식당", "Dining and Drinking > Restaurant", "MEAL",
+                35.1295, 129.0935, "수요일: 16:00~22:00");
+        PlaceCandidate open = restaurant("점심 영업 식당", 35.1298, 129.0938);
+        DayBuilder.Built built = DayBuilder.build(frame(WEDNESDAY, 9 * 60, 21 * 60, false, List.of(), List.of()),
+                List.of(new DayBuilder.Stop(opensLate, "meal", "lunch", List.of(open), true)));
+        assertThat(names(built)).containsExactly("점심 영업 식당");
     }
 
     @Test
@@ -405,6 +613,36 @@ class DayBuilderTest {
     }
 
     @Test
+    @DisplayName("늦어서 요청 장소까지 빼면 그 요청 때문에 먼저 빠진 가까운 장소를 되살린다")
+    void lateVictimsComeBackWhenRequestIsDropped() {
+        PlaceCandidate haneda = kyoto("Haneda Airport", "Travel and Transportation > Transport Hub > Airport",
+                "TRANSIT", 35.5494, 139.7798);
+        PlaceCandidate airportHotel = kyoto("羽田エクセルホテル東急", "Travel and Transportation > Lodging > Hotel",
+                "LODGING", 35.5490, 139.7865);
+        PlaceCandidate oshino = kyoto("忍野八海", "Landmarks and Outdoors > Historic and Protected Site", "SIGHT",
+                35.4732, 138.9797);
+        PlaceCandidate lookout = kyoto("天上山公園", "Landmarks and Outdoors > Scenic Lookout", "SIGHT", 35.5040,
+                138.7721);
+        PlaceCandidate fujiQ = kyoto("Fuji-Q Highland", "Arts and Entertainment > Amusement Park", "SIGHT", 35.4869,
+                138.7805);
+        PlaceCandidate udon = kyoto("村松うどん店", "Dining and Drinking > Restaurant > Japanese Restaurant", "MEAL",
+                35.5548, 139.0310);
+        PlaceCandidate museum = kyoto("JAL Sky Museum", "Arts and Entertainment > Museum", "SIGHT", 35.5412,
+                139.7891);
+        DayBuilder.Frame arrivalDay = new DayBuilder.Frame(1, LocalDate.of(2027, 3, 7), 15 * 60, 21 * 60 + 30,
+                22 * 60, 17 * 60 + 40, 6 * 60, null, haneda, airportHotel, false, false, null, false, "any",
+                List.of(stop(museum, "sight", "afternoon")), List.of(), 3, 1.0, null, "JP", 0);
+
+        DayBuilder.Built built = DayBuilder.build(arrivalDay, List.of(
+                stop(lookout, "sight", "afternoon"),
+                new DayBuilder.Stop(udon, "meal", "dinner", List.of(), true),
+                stop(fujiQ, "sight", "afternoon"),
+                new DayBuilder.Stop(oshino, "sight", "afternoon", List.of(), true)));
+
+        assertThat(names(built)).contains("JAL Sky Museum").doesNotContain("忍野八海");
+    }
+
+    @Test
     @DisplayName("공항 가까운 장소는 숙소에서 공항까지로 잡은 그날 끝보다 늦게 끝나도 넣는다")
     void placeNearHubMayEndAfterLodgingBasedEnd() {
         PlaceCandidate nearAirport = kyotoSight("りんくう公園", 34.4096, 135.2969);
@@ -445,10 +683,106 @@ class DayBuilderTest {
         assertThat(tower.transportationMode()).isEqualTo("TRAIN");
     }
 
+    private static String daily(String range) {
+        return String.join(", ", List.of("월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일").stream()
+                .map(d -> d + ": " + range).toList());
+    }
+
+    @Test
+    @DisplayName("저녁 전에 닫는 곳과 영업시간을 모르는 박물관은 저녁에 갈 수 없고, 밤까지 여는 곳과 모르는 상점은 갈 수 있다")
+    void closedInEvening() {
+        assertThat(DayBuilder.closedInEvening(place("オルゴール堂", "Retail > Antique Store", "SHOPPING", 43.19, 141.0,
+                daily("09:00 ~ 18:00")))).isTrue();
+        assertThat(DayBuilder.closedInEvening(sight("Music Box Museum", 43.19, 141.0))).isTrue();
+        assertThat(DayBuilder.closedInEvening(place("出抜小路", "Retail", "SHOPPING", 43.19, 141.0,
+                daily("10:00 ~ 22:00")))).isFalse();
+        assertThat(DayBuilder.closedInEvening(place("硝子店", "Retail > Gift Store", "SHOPPING", 43.19, 141.0, null)))
+                .isFalse();
+    }
+
+    @Test
+    @DisplayName("출발일에 늦게 여는 시장이 먼저 적혀 먼 요청 장소가 빠지면, 먼 곳을 먼저 도는 순서로 둘 다 넣는다")
+    void protectedOrderPermutedWhenOneIsLost() {
+        PlaceCandidate market = kyoto("錦市場", "Retail > Food and Beverage Retail > Market", "MARKET", 35.0050, 135.7649)
+                .withOpeningHours(daily("10:00 ~ 18:00"));
+        PlaceCandidate kurama = kyotoSight("鞍馬寺", 35.1180, 135.7710);
+        List<DayBuilder.Stop> wanted = List.of(
+                new DayBuilder.Stop(market, "market", "morning", List.of(), true),
+                new DayBuilder.Stop(kurama, "sight", "morning", List.of(), true));
+        int deadline = 14 * 60 + 30;
+        DayBuilder.Frame f = new DayBuilder.Frame(3, KYOTO_DEPARTURE, 8 * 60, TripHubs.latestLeave(deadline, null),
+                22 * 60, 17 * 60 + 10, 7 * 60 + 5, KYOTO_HOTEL, null, KANSAI_AIRPORT, true, true, null, false, "car",
+                List.of(), List.of(), 3, 1.0, null, "JP", deadline);
+
+        DayBuilder.Built built = DayBuilder.build(f, wanted);
+
+        assertThat(names(built)).contains("鞍馬寺", "錦市場");
+        assertThat(names(built).indexOf("鞍馬寺")).isLessThan(names(built).indexOf("錦市場"));
+    }
+
+    @Test
+    @DisplayName("점심 무렵 도착해 긴 관광을 먼저 하면 점심 시각이 지나는 날은 점심을 먼저 한다")
+    void lunchBeforeLongVisitAtNoon() {
+        PlaceCandidate village = withStay("合掌集落", "Landmarks and Outdoors > Historic Site", "SIGHT", 150);
+        PlaceCandidate soba = place("そば処", "Dining and Drinking > Restaurant > Soba Restaurant", "MEAL", 35.631,
+                139.881, null);
+        List<DayBuilder.Stop> stops = List.of(stop(village, "sight", "morning"), stop(soba, "meal", "lunch"));
+
+        DayBuilder.Built built = DayBuilder.build(frame(WEDNESDAY, 11 * 60 + 40, 21 * 60, false, List.of(),
+                List.of()), stops, true);
+
+        assertThat(names(built)).containsExactly("そば処", "合掌集落");
+    }
+
     private static PlaceCandidate withStay(String name, String category, String role, int minutes) {
         return new PlaceCandidate(1, nextId++, name, null, category, List.of(), "Tokyo", "JP",
                 BigDecimal.valueOf(35.63), BigDecimal.valueOf(139.88), null, null, 0.0, null, null, null, minutes,
                 false, null, null, null, null, role, null, false, null, null, null, null);
+    }
+
+    @Test
+    void longTrailNeedsItsWholeRouteAndIsNeverAnIdleTimeFiller() {
+        PlaceCandidate trail = withStay("Coastal Hiking Trail", "Landmarks and Outdoors > Hiking Trail", "ACTIVITY", 330);
+        var visit = new DayBuilder.Stop(trail, "sight", "morning", List.of(), true, null, 90);
+        var morning = frame(WEDNESDAY, 9 * 60, 21 * 60, false, List.of(), List.of());
+        assertThat(DayBuilder.minutesOf(visit, 0.85)).isEqualTo(330);
+        assertThat(DayBuilder.build(morning, List.of(visit)).steps()).singleElement().satisfies(s -> {
+            assertThat(s.startTime()).isEqualTo("09:00");
+            assertThat(s.endTime()).isEqualTo("14:30");
+        });
+        var late = frame(WEDNESDAY, 16 * 60, 22 * 60, false, List.of(), List.of());
+        assertThat(DayBuilder.build(late, List.of(visit)).missed()).isNotEmpty();
+        var gap = frame(WEDNESDAY, 9 * 60, 21 * 60, false,
+                List.of(stop(trail, "sight", "afternoon")), List.of());
+        assertThat(DayBuilder.build(gap, List.of()).steps()).isEmpty();
+    }
+
+    @Test
+    void shoppingNearAParkDoesNotInheritParkVisitTime() {
+        var mall = place("테마파크 광장", "Retail > Shopping Mall", "SHOPPING", 45, 8, null);
+        assertThat(CandidateTraits.isThemePark(mall)).isFalse();
+        assertThat(DayBuilder.minutesOf(stop(mall, "shop", "afternoon"), 1)).isEqualTo(60);
+    }
+
+    @Test
+    void mealServiceCorrectsDiningRolesWithoutPromotingTheParentAttraction() {
+        VisitFacts lunch = new VisitFacts(null, null, null, null, null, false, null, null, List.of(),
+                List.of(), List.of(), null, List.of(), true, null);
+        VisitFacts snack = new VisitFacts(null, null, null, null, null, false, null, null, List.of(),
+                List.of(), List.of(), null, List.of(), false, null);
+        var cafe = place("Gallery Cafe", "Dining and Drinking > Cafe", "CAFE", 45, 8, null);
+        var gallery = sight("City Gallery", 45, 8);
+        assertThat(cafe.withVisit(lunch).mealEligible()).isTrue();
+        assertThat(restaurant("Corner Bakery", 45, 8).withVisit(snack).mealEligible()).isFalse();
+        assertThat(gallery.withVisit(lunch).mealEligible()).isFalse();
+    }
+
+    @Test
+    void requiredDaytimeGardenDoesNotBecomeANightView() {
+        var garden = withStay("Botanic Garden", "Landmarks and Outdoors > Garden", "SIGHT", 90);
+        var day = frame(WEDNESDAY, 20 * 60, 22 * 60, false, List.of(), List.of());
+        var visit = new DayBuilder.Stop(garden, "sight", "afternoon", List.of(), true);
+        assertThat(DayBuilder.build(day, List.of(visit)).missed()).isNotEmpty();
     }
 
     @Test

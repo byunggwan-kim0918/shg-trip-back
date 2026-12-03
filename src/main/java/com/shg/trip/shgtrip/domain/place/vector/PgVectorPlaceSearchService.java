@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.place.vector;
 
+import com.shg.trip.shgtrip.global.util.GeoUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,6 +26,7 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
 
     /** iterative_scan이 읽는 튜플 상한. 기본값(2만)은 전체 행이 늘수록 작은 지역의 필터 통과분을 다 찾기 전에 멈춘다. */
     private static final int HNSW_MAX_SCAN_TUPLES = 100_000;
+    private static final double WIDE_SEARCH_KM = 8;
 
     /**
      * 인기도 시딩 갈래의 상·하한. 유사도 갈래와 비슷한 규모로 두어 한쪽이 윈도를 독식하지 않게 한다.
@@ -206,7 +208,7 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
         for (String region : regions) {
             List<VectorSearchResult> regionResults = executeRegionQuery(
                     vectorString, request.destination(), region, limitPerRegion,
-                    request.excludedCategoryPatterns(), request.popularitySeed()
+                    request.excludedCategoryPatterns(), request.popularitySeed(), request.placeRole()
             );
             allResults.addAll(regionResults);
         }
@@ -243,10 +245,25 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
         }
 
         appendCategoryExclusions(where, whereParams, request.excludedCategoryPatterns());
+        appendPlaceRole(where, whereParams, request.placeRole());
         appendRadiusFilter(where, whereParams, request.center(), request.radiusKm());
 
-        return queryTwoLeg(vectorString, where.toString(), whereParams, request.limit(), request.popularitySeed(),
-                regions != null && !regions.isEmpty() && smallEnoughForExactScan(regions));
+        boolean exact = regions != null && !regions.isEmpty() && smallEnoughForExactScan(regions);
+        if (!exact && request.center() != null && request.radiusKm() >= WIDE_SEARCH_KM) {
+            // 범위 확장 쿼리의 일반 계획은 지역별 밀도와 반경을 몰라 큰 결과를 읽고 정렬할 수 있다.
+            jdbcTemplate.execute("SET LOCAL plan_cache_mode = force_custom_plan");
+        }
+        if (request.center() == null || !log.isDebugEnabled()) {
+            return queryTwoLeg(vectorString, where.toString(), whereParams, request.limit(), request.popularitySeed(), exact);
+        }
+        long started = System.nanoTime();
+        List<VectorSearchResult> results = queryTwoLeg(vectorString, where.toString(), whereParams, request.limit(),
+                request.popularitySeed(), exact);
+        log.debug("near-query country={} regions={} center={} radius={}km limit={} role={} excludes={} seed={} exact={} rows={} elapsedMs={}",
+                request.destination(), regions, request.center(), request.radiusKm(), request.limit(), request.placeRole(),
+                request.excludedCategoryPatterns(), request.popularitySeed(), exact, results.size(),
+                (System.nanoTime() - started) / 1_000_000);
+        return results;
     }
 
     /**
@@ -304,7 +321,7 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
 
     private List<VectorSearchResult> executeRegionQuery(
             String vectorString, String country, String targetRegion, int limitPerRegion,
-            List<String> excludedCategoryPatterns, boolean popularitySeed) {
+            List<String> excludedCategoryPatterns, boolean popularitySeed, String placeRole) {
 
         StringBuilder where = new StringBuilder("""
                 WHERE p.embedding IS NOT NULL
@@ -320,6 +337,7 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
         whereParams.add(targetRegion);
 
         appendCategoryExclusions(where, whereParams, excludedCategoryPatterns);
+        appendPlaceRole(where, whereParams, placeRole);
 
         return queryTwoLeg(vectorString, where.toString(), whereParams, limitPerRegion, popularitySeed,
                 smallEnoughForExactScan(List.of(targetRegion)));
@@ -359,14 +377,20 @@ public class PgVectorPlaceSearchService implements PlaceVectorSearchService {
      */
     private void appendRadiusFilter(StringBuilder sql, List<Object> params, double[] center, double radiusKm) {
         if (center == null || radiusKm <= 0) return;
-        double latDelta = radiusKm / 111.0;
-        double lngDelta = radiusKm / (111.0 * Math.max(0.2, Math.cos(Math.toRadians(center[0]))));
+        GeoUtils.RadiusBounds bounds = GeoUtils.radiusBounds(center[0], center[1], radiusKm);
         sql.append("  AND p.latitude BETWEEN ? AND ?\n");
-        sql.append("  AND p.longitude BETWEEN ? AND ?\n");
-        params.add(java.math.BigDecimal.valueOf(center[0] - latDelta));
-        params.add(java.math.BigDecimal.valueOf(center[0] + latDelta));
-        params.add(java.math.BigDecimal.valueOf(center[1] - lngDelta));
-        params.add(java.math.BigDecimal.valueOf(center[1] + lngDelta));
+        sql.append(bounds.west() > bounds.east()
+                ? "  AND (p.longitude >= ? OR p.longitude <= ?)\n" : "  AND p.longitude BETWEEN ? AND ?\n");
+        params.add(BigDecimal.valueOf(bounds.south()));
+        params.add(BigDecimal.valueOf(bounds.north()));
+        params.add(BigDecimal.valueOf(bounds.west()));
+        params.add(BigDecimal.valueOf(bounds.east()));
+    }
+
+    private void appendPlaceRole(StringBuilder sql, List<Object> params, String placeRole) {
+        if (placeRole == null) return;
+        sql.append("  AND p.place_role = ?\n");
+        params.add(placeRole);
     }
 
     /**

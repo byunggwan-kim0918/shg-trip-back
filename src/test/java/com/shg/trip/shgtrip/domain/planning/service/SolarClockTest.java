@@ -4,6 +4,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -23,5 +25,30 @@ class SolarClockTest {
     void sunsetInLocalTime() {
         int hanoi = SolarClock.sunset(LocalDate.of(2026, 12, 21), 21.0285, 105.8542, "VN");
         assertThat(hanoi).isBetween(17 * 60 + 10, 17 * 60 + 30);
+    }
+
+    @Test
+    void explicitZoneUsesTheOffsetOnTheTravelDate() {
+        var berlin = ZoneId.of("Europe/Berlin");
+        var summer = LocalDate.of(2027, 6, 21);
+        var winter = LocalDate.of(2027, 12, 21);
+
+        assertThat(SolarClock.eventMinute(summer, 52.52, 13.405, berlin, false)
+                - SolarClock.eventMinute(summer, 52.52, 13.405, ZoneOffset.UTC, false)).isEqualTo(120);
+        assertThat(SolarClock.eventMinute(winter, 52.52, 13.405, berlin, false)
+                - SolarClock.eventMinute(winter, 52.52, 13.405, ZoneOffset.UTC, false)).isEqualTo(60);
+    }
+
+    @Test
+    void unknownZoneAndPolarDayDoNotInventAnEvent() {
+        var summer = LocalDate.of(2027, 6, 21);
+        assertThat(SolarClock.sunset(summer, 40.71, -74.00, "US")).isNull();
+        assertThat(SolarClock.eventMinute(summer, 78.22, 15.65, ZoneId.of("Arctic/Longyearbyen"), false)).isNull();
+    }
+
+    @Test
+    void localSunriseIsReturnedForTheRequestedDateAcrossTheDateLine() {
+        assertThat(SolarClock.eventMinute(LocalDate.of(2027, 1, 2), -36.85, 174.76,
+                ZoneId.of("Pacific/Auckland"), true)).isBetween(5 * 60 + 45, 6 * 60 + 20);
     }
 }

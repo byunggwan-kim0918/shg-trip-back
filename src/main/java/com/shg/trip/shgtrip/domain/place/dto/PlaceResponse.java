@@ -65,6 +65,16 @@ public record PlaceResponse(
                 hoursConfirmed, websiteUrl, phone, images, placeFacts);
     }
 
+    public PlaceResponse withVisitFacts(VisitFacts visit) {
+        VisitFacts.Status status = visit.weeklyHoursStatus(openingHours);
+        if (status == null) return withFacts(PlaceFactsResponse.of(visit));
+        String hours = visit.regularHours(openingHours);
+        return new PlaceResponse(id, name, address, latitude, longitude, category, description, rating, priceLevel,
+                hours, imageUrl, region, savedAt, nameKo, imageCredit, imageLicense, imageSourceUrl,
+                hours != null && status == VisitFacts.Status.CONFIRMED,
+                websiteUrl, phone, images, PlaceFactsResponse.of(visit));
+    }
+
     public static PlaceResponse from(Place place) {
         return new PlaceResponse(
                 place.getId(),

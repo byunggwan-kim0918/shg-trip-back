@@ -229,7 +229,7 @@ public class ItineraryDataMapper {
             lngs.add(p.getLongitude().doubleValue());
         }
         if (lats.size() < MEDIAN_MIN_SAMPLE) return null;
-        return new double[]{GeoUtils.median(lats), GeoUtils.median(lngs)};
+        return new double[]{GeoUtils.median(lats), GeoUtils.medianLongitude(lngs)};
     }
 
     /** 모든 중심점에서 멀어야 true. 중심점·좌표가 없거나 (0,0) fallback 마커면 false. */

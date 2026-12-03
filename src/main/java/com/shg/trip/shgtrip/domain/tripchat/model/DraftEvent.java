@@ -14,8 +14,15 @@ public record DraftEvent(
         FieldSource source,
         String raw,
         String date,
-        String time
+        String time,
+        String latestTime,
+        Integer durationMinutes
 ) {
+    public DraftEvent(long seq, Slot slot, DraftField field, EventOp op, String value, FieldStatus status,
+                      FieldSource source, String raw, String date, String time) {
+        this(seq, slot, field, op, value, status, source, raw, date, time, null, null);
+    }
+
     public static DraftEvent slotOutcome(long seq, Slot slot, FieldStatus status, String raw) {
         return new DraftEvent(seq, slot, null, EventOp.SET, null, status, FieldSource.USER, raw, null, null);
     }

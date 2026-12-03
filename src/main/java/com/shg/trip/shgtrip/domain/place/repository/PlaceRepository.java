@@ -80,7 +80,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                     OR CAST(function('place_name_key', p.nameKo) AS String) LIKE CONCAT('%', :compact, '%'))))
             """;
 
-    String KEYWORD_RANK = """
+    String KEYWORD_RELEVANCE = """
             ORDER BY CASE
                        WHEN LOWER(p.name) = :exact OR LOWER(p.nameKo) = :exact THEN 0
                        WHEN :compact <> '' AND (CAST(function('place_name_key', p.name) AS String) = :compact
@@ -92,11 +92,14 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                          OR LOWER(p.nameKo) LIKE CONCAT('%', :keyword, '%') ESCAPE '\\' THEN 2
                        ELSE 3
                      END,
+            """;
+    String KEYWORD_TIEBREAK = """
                      p.wikidataSitelinks DESC NULLS LAST,
                      p.rating DESC NULLS LAST,
                      LENGTH(p.name),
                      p.id
             """;
+    String KEYWORD_RANK = KEYWORD_RELEVANCE + KEYWORD_TIEBREAK;
 
     /**
      * 평점은 대부분 비어 있어 평점순이면 설명에만 키워드가 든 장소가 실제 명소보다 앞선다.
@@ -139,6 +142,35 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                         @Param("regions") Collection<String> regions,
                                         @Param("roles") Collection<String> roles);
 
+    /** 전체 이름의 표기 변형을 한 번에 대조해 이름 일부만 같은 지점과 구별한다. */
+    @Query(value = """
+            SELECT p.* FROM places p WHERE p.active AND p.region IN (:regions)
+              AND p.merged_into_id IS NULL AND p.place_role IN (:roles)
+              AND (place_name_key(p.name) IN (:keys) OR place_name_key(p.name_ko) IN (:keys))
+            ORDER BY p.id LIMIT 2
+            """, nativeQuery = true)
+    List<Place> findExactSpellings(@Param("keys") Collection<String> keys,
+                                   @Param("regions") Collection<String> regions, @Param("roles") Collection<String> roles);
+
+    /** 이름 컬럼으로 못 찾은 현역 거점만 공식 별칭으로 확인한다. 두 대표가 나오면 호출부에서 보류한다. */
+    @Query(value = """
+            SELECT p.* FROM places p
+            WHERE p.active AND p.merged_into_id IS NULL AND p.place_role = 'TRANSIT'
+              AND p.region IN (:regions) AND p.latitude IS NOT NULL AND p.longitude IS NOT NULL
+              AND EXISTS (SELECT 1 FROM place_fact_claims c WHERE c.place_id = p.id
+                  AND c.field = 'venue_identity' AND c.superseded_at IS NULL
+                  AND c.source_kind IN ('OFFICIAL','OPEN_DATA','TOURISM')
+                  AND lower(c.source_ref) NOT LIKE '%hotpepper.jp%'
+                  AND coalesce(c.value->>'stale','false') = 'false'
+                  AND coalesce(c.value->>'partial','false') = 'false'
+                  AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(c.value->'aliases') = 'array' THEN c.value->'aliases'
+                           ELSE '[]'::jsonb END) alias
+                      WHERE place_name_key(alias) = :key))
+            ORDER BY p.id LIMIT 2
+            """, nativeQuery = true)
+    List<Place> findTransitByIdentityAlias(@Param("key") String key, @Param("regions") Collection<String> regions);
+
     /** 이름 키(또는 한국어 이름 키)가 {@code head}로 시작하고 {@code tail}로 끝나는 행. 역할 없는 행·합쳐진 행 포함은 위와 같다. */
     @Query(value = """
             SELECT * FROM places
@@ -153,6 +185,29 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                       @Param("regions") Collection<String> regions,
                                       @Param("roles") Collection<String> roles);
 
+    @Query(value = """
+            SELECT * FROM places
+            WHERE active AND merged_into_id IS NULL AND place_role = 'LODGING' AND country = :country
+              AND latitude BETWEEN :lat - :dy AND :lat + :dy
+              AND longitude BETWEEN :lng - :dx AND :lng + :dx
+              AND (price_level = 1 OR attributes ->> 'lodgingType' IN ('GUESTHOUSE', 'HOSTEL')
+                   OR lower(category) LIKE '%hostel%' OR lower(category) LIKE '%guest%'
+                   OR name ~* 'guest ?house|hostel|게스트하우스|호스텔')
+            ORDER BY power((latitude - :lat) / :dy, 2) + power((longitude - :lng) / :dx, 2), id
+            LIMIT 32
+            """, nativeQuery = true)
+    List<Place> findBudgetLodgingNear(String country, double lat, double lng, double dy, double dx);
+
+    @Query(value = """
+            SELECT * FROM places
+            WHERE active AND merged_into_id IS NULL AND place_role = 'LODGING' AND country = :country
+              AND latitude BETWEEN :lat - :dy AND :lat + :dy
+              AND longitude BETWEEN :lng - :dx AND :lng + :dx
+            ORDER BY power((latitude - :lat) / :dy, 2) + power((longitude - :lng) / :dx, 2), id
+            LIMIT 16
+            """, nativeQuery = true)
+    List<Place> findLodgingNearGateway(String country, double lat, double lng, double dy, double dx);
+
     /**
      * 이름이나 관광공사 공식 메뉴(대표·취급 메뉴)·태그에 음식 이름이 든 식당·카페를 기준 좌표에서 가까운 순으로 찾는다.
      * 큰 도시는 "칼국수"만 수백 곳이라 거리 순서 없이 자르면 동선 근처 식당이 빠진다. 낱말 경계 확인은 호출부가 한다.
@@ -160,7 +215,8 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
     @Query(value = """
             SELECT * FROM places
             WHERE active AND merged_into_id IS NULL AND region IN (:regions) AND place_role IN ('MEAL', 'CAFE')
-              AND latitude IS NOT NULL AND longitude IS NOT NULL
+              AND latitude BETWEEN :lat - :dy AND :lat + :dy
+              AND longitude BETWEEN :lng - :dx AND :lng + :dx
               AND (place_name_key(name) LIKE '%' || :word || '%'
                    OR place_name_key(name_ko) LIKE '%' || :word || '%'
                    OR coalesce(attributes -> 'official' ->> 'firstmenu', '') LIKE '%' || :word || '%'
@@ -170,7 +226,110 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
             LIMIT 200
             """, nativeQuery = true)
     List<Place> findMealsByDishNear(@Param("word") String word, @Param("regions") Collection<String> regions,
-                                    @Param("lat") double lat, @Param("lng") double lng);
+                                    @Param("lat") double lat, @Param("lng") double lng,
+                                    @Param("dy") double dy, @Param("dx") double dx);
+
+    /** 짧은 음식명은 완전한 태그로만 고른다. 경도 경계 양쪽을 같은 반경으로 검색한다. */
+    @Query(value = """
+            SELECT * FROM places
+            WHERE active AND merged_into_id IS NULL AND region IN (:regions) AND place_role IN ('MEAL', 'CAFE')
+              AND latitude BETWEEN :lat - :dy AND :lat + :dy
+              AND (longitude BETWEEN :lng - :dx AND :lng + :dx
+                   OR :lng - :dx < -180 AND longitude >= :lng - :dx + 360
+                   OR :lng + :dx > 180 AND longitude <= :lng + :dx - 360)
+              AND EXISTS (SELECT 1 FROM unnest(tags) AS dish(tag) WHERE place_name_key(dish.tag) = :word)
+            ORDER BY power(sin(radians(latitude - :lat) / 2), 2)
+                   + cos(radians(latitude)) * cos(radians(:lat)) * power(sin(radians(longitude - :lng) / 2), 2), id
+            LIMIT 50
+            """, nativeQuery = true)
+    List<Place> findMealsByExactDishTagNear(String word, Collection<String> regions,
+                                           double lat, double lng, double dy, double dx);
+
+    /**
+     * 웹에서 모은 메뉴·소개 글에 음식 이름이 든 식당·카페를 기준 좌표에서 가까운 순으로 찾는다. 어느 출처의 글을 근거로
+     * 믿을지는 장소 사실을 읽는 쪽이 정하고, 이 조회는 후보만 모은다.
+     */
+    @Query(value = """
+            SELECT p.* FROM places p
+            WHERE p.active AND p.merged_into_id IS NULL AND p.region IN (:regions) AND p.place_role IN ('MEAL', 'CAFE')
+              AND p.latitude BETWEEN :lat - :dy AND :lat + :dy
+              AND p.longitude BETWEEN :lng - :dx AND :lng + :dx
+              AND EXISTS (SELECT 1 FROM place_fact_claims c
+                          WHERE c.place_id = p.id AND c.superseded_at IS NULL AND c.field IN ('menu', 'description')
+                            AND c.source_kind <> 'MODEL' AND c.source_ref NOT LIKE '%hotpepper.jp%'
+                            AND (c.value::text LIKE '%' || :word || '%' OR (
+                                c.field = 'menu' AND c.source_kind IN ('OFFICIAL', 'TOURISM', 'OPEN_DATA')
+                                AND c.value ->> 'stale' IS DISTINCT FROM 'true'
+                                AND c.value ->> 'partial' IS DISTINCT FROM 'true'
+                                AND c.value ->> 'seasonal' IS DISTINCT FROM 'true'
+                                AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+                                    CASE WHEN jsonb_typeof(c.value -> 'aliases') = 'array'
+                                         THEN c.value -> 'aliases' ELSE '[]'::jsonb END) AS a(name)
+                                    WHERE place_name_key(a.name) = :word))))
+            ORDER BY power(p.latitude - :lat, 2) + power((p.longitude - :lng) * 0.82, 2), p.id
+            LIMIT 50
+            """, nativeQuery = true)
+    List<Place> findMealsByDishClaimNear(@Param("word") String word, @Param("regions") Collection<String> regions,
+                                         @Param("lat") double lat, @Param("lng") double lng,
+                                         @Param("dy") double dy, @Param("dx") double dx);
+
+    /** 같은 좌표에 있어도 소속 근거가 있는 독립 식당만 시설 내부 식사에 사용한다. */
+    @Query(value = """
+            SELECT p.* FROM places p
+            WHERE p.active AND p.merged_into_id IS NULL AND p.place_role IN ('MEAL', 'CAFE')
+              AND EXISTS (SELECT 1 FROM place_fact_claims c
+                          WHERE c.place_id = p.id AND c.field = 'venue_membership' AND c.superseded_at IS NULL
+                            AND c.source_kind IN ('OFFICIAL', 'TOURISM', 'OPEN_DATA')
+                            AND c.source_ref NOT ILIKE '%hotpepper.jp%'
+                            AND c.value ->> 'stale' IS DISTINCT FROM 'true'
+                            AND c.value ->> 'partial' IS DISTINCT FROM 'true'
+                            AND c.value ->> 'relation' = 'inside'
+                            AND c.value ->> 'parent_place_id' = CAST(:parentId AS text)
+                            AND (:visitingParent OR c.value ->> 'requires_park_admission' = 'false'))
+            ORDER BY p.id LIMIT 24
+            """, nativeQuery = true)
+    List<Place> findDiningInside(@Param("parentId") Long parentId, @Param("visitingParent") boolean visitingParent);
+
+    /**
+     * 같은 곳으로 보는 장소 행의 대표 id. 같은 곳으로 합쳐진 행(SAME)·같은 위키데이터 항목·같은 Foursquare id를 따라가고,
+     * 합쳐진 행은 대표 행 id로 바꾼다. 딸린 일부(PART)는 다른 곳이라 넣지 않는다.
+     */
+    @Query(value = """
+            WITH q AS (
+                SELECT CASE WHEN merge_relation = 'SAME' AND merged_into_id IS NOT NULL THEN merged_into_id ELSE id END AS rep
+                FROM places WHERE id = :id),
+            ids AS (
+                SELECT p.wikidata_id, p.fsq_place_id FROM places p, q WHERE p.id = :id OR p.id = q.rep)
+            SELECT DISTINCT CASE WHEN p.merge_relation = 'SAME' AND p.merged_into_id IS NOT NULL
+                                 THEN p.merged_into_id ELSE p.id END
+            FROM places p, q
+            WHERE p.active
+              AND (p.id = q.rep
+                   OR (p.merged_into_id = q.rep AND p.merge_relation = 'SAME')
+                   OR (p.merge_relation IS DISTINCT FROM 'PART'
+                       AND (p.wikidata_id IN (SELECT wikidata_id FROM ids WHERE wikidata_id IS NOT NULL)
+                            OR p.fsq_place_id IN (SELECT fsq_place_id FROM ids WHERE fsq_place_id IS NOT NULL))))
+            ORDER BY 1
+            LIMIT 20
+            """, nativeQuery = true)
+    List<Long> findSamePlaceIds(@Param("id") Long id);
+
+    String NEAR_DISTANCE = """
+            (power(sin(radians(p.latitude - :lat) / 2.0), 2)
+             + cos(radians(:lat)) * cos(radians(p.latitude)) * power(sin(radians(p.longitude - :lng) / 2.0), 2))
+            """;
+
+    /** 일정에 넣을 후보는 요청 이름의 일치도를 지키고 같은 등급 안에서 그날 동선에 가까운 순으로 반환한다. */
+    @Query("SELECT p FROM Place p WHERE " + KEYWORD_MATCH + " AND p.mergedIntoId IS NULL"
+            + " AND (p.placeRole IS NULL OR p.placeRole NOT IN ('LODGING', 'TRANSIT'))"
+            + " AND NOT (p.latitude = 0 AND p.longitude = 0)"
+            + " AND p.latitude BETWEEN :minLat AND :maxLat"
+            + " AND (p.longitude BETWEEN :minLng AND :maxLng"
+            + " OR (:minLng > :maxLng AND (p.longitude >= :minLng OR p.longitude <= :maxLng)))"
+            + " AND " + NEAR_DISTANCE + " <= :maxDistance " + KEYWORD_RELEVANCE + NEAR_DISTANCE + ", " + KEYWORD_TIEBREAK)
+    List<Place> searchByKeywordWithin(String keyword, String exact, String compact,
+                                      double lat, double lng, double minLat, double maxLat, double minLng, double maxLng,
+                                      double maxDistance, Pageable pageable);
 
     /** {@link #searchByKeyword}와 같은 조건·순서를 여행지 지역 안에서만 쓴다. */
     @Query("SELECT p FROM Place p WHERE " + KEYWORD_MATCH + " AND p.region IN :regions " + KEYWORD_RANK)

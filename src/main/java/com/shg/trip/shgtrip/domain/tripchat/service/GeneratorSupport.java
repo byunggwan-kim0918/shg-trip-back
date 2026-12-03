@@ -80,13 +80,13 @@ public final class GeneratorSupport {
         };
     }
 
-    /** 생성기는 이동 구간을 1km 미만 도보, 그 외 시속 40km 차로 추정하고 노선·시간표를 모른다. */
+    /** 경로가 확보되기 전 대화 요약에서 보여 주는 안내. */
     public static String transportNote(String mode, boolean tentative) {
         if (tentative) return "걷는 쪽으로 생각 중이라 이동 수단을 정하지 않고 짜요.";
         if (mode == null) return null;
         return switch (mode) {
             case "transit", "walk_transit", "taxi", "mixed" ->
-                    "버스·지하철 노선과 시간표는 반영되지 않아요. 이동 시간은 차 기준으로 추정해요.";
+                    "이용 가능한 경로와 시간표를 조회하고, 확인하지 못한 구간은 추정으로 표시해요.";
             default -> null;
         };
     }

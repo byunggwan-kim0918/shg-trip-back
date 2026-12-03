@@ -12,7 +12,16 @@ public record Draft(
 ) {
     public record Fact(String value, FieldSource source, String raw, long seq) {}
 
-    public record Item(String text, FieldSource source, String raw, String date, String time, long seq) {}
+    public record Item(String text, FieldSource source, String raw, String date, String time, long seq,
+                       String latestTime, Integer durationMinutes) {
+        public Item(String text, FieldSource source, String raw, String date, String time, long seq) {
+            this(text, source, raw, date, time, seq, null, null);
+        }
+
+        public String timeLabel() {
+            return latestTime == null ? time : time + "–" + latestTime;
+        }
+    }
 
     public Optional<Fact> fact(DraftField field) {
         return Optional.ofNullable(values.get(field));

@@ -52,6 +52,30 @@ class DraftPlaceResolverMatchingTest {
     }
 
     @Test
+    void aDistrictMuseumNeedsEvidenceOfTheMoreSpecificNamedCollection() {
+        var civic = place(1, "Quartier Museum", "항구 미술관", SIGHT, "SIGHT", 46.2, 6.1);
+        assertThat(DraftItineraryPlanner.lacksFacilityName("항구 유리공예 미술관", "항구", civic)).isTrue();
+        assertThat(DraftItineraryPlanner.lacksFacilityName("항구 미술관", "항구", civic)).isFalse();
+        assertThat(DraftItineraryPlanner.lacksFacilityName("항구대로 미술관", "항구", civic)).isFalse();
+    }
+
+    @Test
+    void aRopewayQualifierAlsoWorksWithLatinNames() {
+        rows(place("CH", 1, "Lakeside", null, "Landmarks and Outdoors > Lake", "SIGHT", 46.2, 6.1),
+                place("CH", 2, "Lakeside Panorama Ropeway", null, SIGHT, "SIGHT", 46.201, 6.1));
+        assertThat(resolver.resolve("Lakeside Ropeway", "sight", List.of("Alps"), List.of(), null).place())
+                .extracting(Place::getId).isEqualTo(2L);
+    }
+
+    @Test
+    void aPlaceNamePrefixCannotReplaceItsNamedVisitorFacility() {
+        rows(place(1, "호숫마을", null, SIGHT, "SIGHT", 46.2, 6.1),
+                place(2, "호숫마을 파노라마 로프웨이", null, SIGHT, "SIGHT", 46.201, 6.1));
+        var found = resolver.resolve("호숫마을 로프웨이", "sight", List.of("Lakeside"), List.of(), null);
+        assertThat(found.place()).extracting(Place::getId).isEqualTo(2L);
+    }
+
+    @Test
     @DisplayName("경포해변은 앞부분만 맞는 딸린 광장보다 별칭 이름의 해수욕장에 잇는다")
     void beachAliasBeatsAttachedPlaza() {
         rows(place(1, "경포해변 중앙광장", null, SIGHT, "SIGHT", 37.80, 128.90),
@@ -108,6 +132,18 @@ class DraftPlaceResolverMatchingTest {
 
         assertThat(resolver.resolve("수원화성 화서문", "sight", List.of("Suwon"), List.of("수원"), null).place())
                 .extracting(Place::getId).isEqualTo(1L);
+    }
+
+    @Test
+    void genericLookoutDoesNotMatchNamedLookout() {
+        Place unnamed = place(1, "展望台", "전망대", SIGHT, "SIGHT", 24.36, 124.00);
+        rows(unnamed);
+
+        assertThat(resolver.resolve("다마토리자키 전망대", "sight", List.of("Ishigaki"), List.of("이시가키"), null).place())
+                .isNull();
+        assertThat(WantMatcher.matches("다마토리자키 전망대", SavedItineraryFacts.candidateOf(unnamed))).isFalse();
+        assertThat(resolver.resolve("전망대", "sight", List.of("Ishigaki"), List.of("이시가키"), null).place())
+                .isEqualTo(unnamed);
     }
 
     @Test
@@ -210,9 +246,10 @@ class DraftPlaceResolverMatchingTest {
                 .tags(List.of("멘타이코", "정식"))
                 .latitude(BigDecimal.valueOf(33.59)).longitude(BigDecimal.valueOf(130.40)).build();
         given(repository.findMealsByDishNear(anyString(), any(), org.mockito.ArgumentMatchers.anyDouble(),
+                org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble(),
                 org.mockito.ArgumentMatchers.anyDouble())).willReturn(List.of(ramen, mentai, tagged));
 
-        assertThat(resolver.findMealsByDish("멘타이코", List.of("Fukuoka"), new double[]{33.59, 130.40}))
+        assertThat(resolver.findMealsByDish("멘타이코", List.of("Fukuoka"), new double[]{33.59, 130.40}, 6))
                 .extracting(Place::getId).containsExactly(3L);
     }
 
@@ -239,8 +276,13 @@ class DraftPlaceResolverMatchingTest {
 
     private static Place place(long id, String name, String nameKo, String category, String role, double lat,
                                double lng) {
+        return place(nameKo == null ? "KR" : "JP", id, name, nameKo, category, role, lat, lng);
+    }
+
+    private static Place place(String country, long id, String name, String nameKo, String category, String role,
+                               double lat, double lng) {
         return Place.builder().id(id).name(name).nameKo(nameKo).address("주소 " + id).category(category)
-                .region("Test").country(nameKo == null ? "KR" : "JP").placeRole(role)
+                .region("Test").country(country).placeRole(role)
                 .latitude(BigDecimal.valueOf(lat)).longitude(BigDecimal.valueOf(lng)).build();
     }
 }

@@ -13,12 +13,14 @@ import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules;
 import com.shg.trip.shgtrip.domain.planning.service.OpeningCheck;
-import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
 import com.shg.trip.shgtrip.domain.planning.service.PartyCosts;
 import com.shg.trip.shgtrip.domain.planning.service.QualityGate;
+import com.shg.trip.shgtrip.domain.planning.service.SavedDayEdits;
 import com.shg.trip.shgtrip.domain.planning.service.SavedItineraryFacts;
 import com.shg.trip.shgtrip.domain.planning.service.ScheduleTuning;
+import com.shg.trip.shgtrip.domain.planning.service.CriticalConnectionReview;
 import com.shg.trip.shgtrip.domain.planning.service.TransportLeg;
 import com.shg.trip.shgtrip.domain.planning.service.TripRoutes;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
@@ -26,6 +28,7 @@ import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -57,6 +60,8 @@ import java.util.stream.Collectors;
 public class ItineraryService {
 
     private static final int SHARE_EXPIRE_DAYS = 7;
+    /** 하루 스텝 상한. 장소 추가로 한 날에 끝없이 쌓이지 않게 한다(생성 일정 하루 최대보다 넉넉하다). */
+    static final int MAX_STEPS_PER_DAY = 14;
 
     private final ItineraryRepository itineraryRepository;
     private final PlaceRepository placeRepository;
@@ -114,7 +119,9 @@ public class ItineraryService {
                         s.getAlternatives().stream().map(AlternativeOption::getPlace)))
                 .filter(Objects::nonNull).map(Place::getId).distinct().toList();
         Map<Long, VisitFacts> out = new java.util.HashMap<>();
-        placeFactsReader.find(ids).forEach((id, fact) -> out.put(id, fact.visit()));
+        var conditions = qualityGate.conditionsOf(itinerary);
+        placeFactsReader.find(ids).forEach((id, fact) -> out.put(id,
+                conditions == null ? fact.visit() : conditions.visitFacts(id, fact.visit())));
         return out;
     }
 
@@ -126,13 +133,15 @@ public class ItineraryService {
                 .filter(p -> p != null && coverId.equals(p.getId()))
                 .findFirst()
                 .orElseGet(() -> placeRepository.findById(coverId).orElse(null));
-        return ItineraryResponse.from(itinerary, cover, enrichingPlaceIds, visitFacts(itinerary));
+        return ItineraryResponse.from(itinerary, cover, enrichingPlaceIds, visitFacts(itinerary),
+                qualityGate.reservations(itinerary), qualityGate.budgetComparison(itinerary));
     }
 
     @Transactional
     public ItineraryResponse updateItinerary(Long itineraryId, Long userId, ItineraryUpdateRequest request) {
         Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
-        itinerary.updateInfo(request.title(), request.tags());
+        itinerary.updateInfo(request.title(), request.tags(), request.totalBudget());
+        if (request.totalBudget() != null) qualityGate.enforceBudgetAfterEdit(itinerary);
         return toResponse(itinerary);
     }
 
@@ -194,12 +203,11 @@ public class ItineraryService {
     public ItineraryResponse selectAlternative(Long itineraryId, Long stepId, Long alternativeId, Long userId) {
         return edit(itineraryId, userId, routes -> {
             Itinerary itinerary = routes.lock();
-            return selectAlternative(itinerary, stepId, alternativeId, userId, routes);
+            selectAlternative(itinerary, stepId, alternativeId, userId, routes);
         });
     }
 
-    private ItineraryResponse selectAlternative(Itinerary itinerary, Long stepId, Long alternativeId, Long userId,
-                                                EditRoutes routes) {
+    private void selectAlternative(Itinerary itinerary, Long stepId, Long alternativeId, Long userId, EditRoutes routes) {
 
         ItineraryStep step = itinerary.getSteps().stream()
                 .filter(s -> s.getId().equals(stepId))
@@ -211,20 +219,34 @@ public class ItineraryService {
                 .findFirst()
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
                         "대안 장소를 찾을 수 없습니다. 이미 선택된 대안이거나 유효하지 않은 요청입니다."));
+        if (selected.getPlace() != null && Boolean.FALSE.equals(selected.getPlace().getActive())) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "사용할 수 있는 장소 목록에서 빠진 대안이에요. 다른 장소를 골라 주세요.");
+        }
 
         Long fromPlaceId = placeIdOf(step);
+        boolean lodging = SavedDayEdits.isLodging(step.getPlace()) && selected.getPlace() != null;
+        List<ItineraryStep> nights = lodging ? sameStay(itinerary, step) : List.of(step);
+        Map<Integer, String> starts = new java.util.TreeMap<>();
+        nights.forEach(night -> starts.put(night.getDayNumber(), dayStartOf(itinerary, night.getDayNumber())));
         step.selectAlternative(selected);
+        // 연박 숙소는 밤마다 다른 숙소가 되면 짐을 매일 옮기는 일정이 된다.
+        for (ItineraryStep night : nights) {
+            if (night != step) night.stayAt(step.getPlace(), step.getNotes(), step.getEstimatedCost(), step.getCostBasis());
+        }
         recordEdit(itinerary, userId, ItineraryEditEvent.Type.SELECT_ALTERNATIVE, step.getDayNumber(), stepId,
-                payload("fromPlaceId", fromPlaceId, "toPlaceId", placeIdOf(step), "stepOrder", step.getStepOrder()));
+                payload("fromPlaceId", fromPlaceId, "toPlaceId", placeIdOf(step), "stepOrder", step.getStepOrder(),
+                        "days", nights.stream().map(ItineraryStep::getDayNumber).toList()));
 
         // DELETE가 INSERT보다 먼저 나가야 Hibernate orphanRemoval flush가 충돌하지 않는다.
         entityManager.flush();
 
-        recalculateTransportation(routes, step);
-        itinerary.recalculateEstimatedCost();
-        qualityGate.reflectEdit(itinerary);
-
-        return toResponse(itinerary);
+        for (ItineraryStep night : nights) {
+            recalculateTransportation(routes, night);
+            if (lodging) leaveLodging(routes, night, starts);
+        }
+        starts.forEach((day, start) -> {
+            if (start != null) retimeDay(routes, day, start);
+        });
     }
 
     /**
@@ -237,7 +259,7 @@ public class ItineraryService {
         AlternativePreviewResponse estimated = transactionTemplate.execute(s ->
                 previewAlternative(itineraryId, stepId, alternativeId, userId, routes, Map.of()));
         if (routes.pending.isEmpty() || !tripRoutes.editRoutingAllowed(userId)) return estimated;
-        Map<Long, TransportLeg> routed = routes.routeOutsideLock();
+        Map<Long, TransportLeg> routed = routes.routeOutsideLock(false);
         return transactionTemplate.execute(s ->
                 previewAlternative(itineraryId, stepId, alternativeId, userId, new EditRoutes(null), routed));
     }
@@ -250,7 +272,7 @@ public class ItineraryService {
                                                           Map<Long, TransportLeg> routed) {
         Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
         routes.itinerary = itinerary;
-        verifyEditable(itinerary);
+        routes.preference = qualityGate.transportPreference(itinerary);
         ItineraryStep step = itinerary.getSteps().stream()
                 .filter(s -> s.getId().equals(stepId))
                 .findFirst()
@@ -279,15 +301,24 @@ public class ItineraryService {
                 .map(ItineraryStep::getDayNumber)
                 .findFirst().orElse(null);
 
+        Set<String> before = qualityGate.editBlocking(itinerary).stream().map(ItineraryService::blockingKey)
+                .collect(Collectors.toSet());
+        String blocked = quality == null ? null : quality.blocking().stream()
+                .filter(v -> !before.contains(blockingKey(v))).findFirst().map(ItineraryService::blockedReason)
+                .orElse(null);
+        int nights = SavedDayEdits.isLodging(step.getPlace()) ? sameStay(itinerary, step).size() : 1;
+        VisitFacts replacementFacts = quality == null ? null : quality.replacementFacts();
+
         return new AlternativePreviewResponse(
                 prev == null ? null : legChange(step, incoming),
                 next == null ? null : legChange(next, outgoing),
                 step.getEstimatedCost(), selected.getEstimatedCost(),
-                OpeningCheck.openDuring(to, date, step.getStartTime(), step.getEndTime()),
-                OpeningCheck.closedOn(to, date),
+                OpeningCheck.openDuring(to, replacementFacts, date, step.getStartTime(), step.getEndTime()),
+                OpeningCheck.closedOn(to, replacementFacts, date),
                 alreadyOnDay,
                 now.stream().filter(n -> !after.contains(n)).toList(),
-                after.stream().filter(n -> !now.contains(n)).toList());
+                after.stream().filter(n -> !now.contains(n)).toList(),
+                blocked, nights);
     }
 
     private static AlternativePreviewResponse.LegChange legChange(ItineraryStep arriving,
@@ -298,15 +329,15 @@ public class ItineraryService {
     }
 
     /**
-     * 시간(startTime/endTime)은 슬롯에 고정되고 장소만 재배치되며, 교통 정보는 새 순서로 재계산한다.
+     * 새 순서로 이동을 다시 재고, 스텝마다 제 머무는 시간을 들고 그날 시각을 다시 맞춘다. 하루 시작 시각은 그대로다.
      * orderedStepIds가 해당 day의 전체 스텝 집합과 정확히 일치하지 않으면 거부한다.
      */
     public ItineraryResponse reorderSteps(Long itineraryId, Long userId, Integer dayNumber, List<Long> orderedStepIds) {
         return edit(itineraryId, userId, routes -> reorderSteps(routes.lock(), userId, dayNumber, orderedStepIds, routes));
     }
 
-    private ItineraryResponse reorderSteps(Itinerary itinerary, Long userId, Integer dayNumber,
-                                           List<Long> orderedStepIds, EditRoutes routes) {
+    private void reorderSteps(Itinerary itinerary, Long userId, Integer dayNumber, List<Long> orderedStepIds,
+                              EditRoutes routes) {
 
         List<ItineraryStep> daySteps = itinerary.getSteps().stream()
                 .filter(s -> dayNumber.equals(s.getDayNumber()))
@@ -324,16 +355,11 @@ public class ItineraryService {
 
         verifyAnchorsKept(daySteps, orderedStepIds);
         TransferLeg transfer = transferLegOf(daySteps);
-
-        // 슬롯 시간을 스텝 변경 전에 먼저 캡처해야 뮤테이션 중 값이 섞이지 않는다.
+        String dayStart = dayStartOf(itinerary, dayNumber);
         List<Integer> slots = daySteps.stream()
                 .map(ItineraryStep::getStepOrder)
                 .sorted()
                 .toList();
-        Map<Integer, String[]> slotTimes = daySteps.stream()
-                .collect(Collectors.toMap(
-                        ItineraryStep::getStepOrder,
-                        s -> new String[]{s.getStartTime(), s.getEndTime()}));
         Map<Long, ItineraryStep> byId = daySteps.stream()
                 .collect(Collectors.toMap(ItineraryStep::getId, s -> s));
         List<Long> placesBefore = daySteps.stream()
@@ -346,16 +372,12 @@ public class ItineraryService {
                     payload("before", placesBefore, "after", placesAfter));
         }
         for (int i = 0; i < orderedStepIds.size(); i++) {
-            int slot = slots.get(i);
-            String[] times = slotTimes.get(slot);
-            byId.get(orderedStepIds.get(i)).assignSlot(slot, times[0], times[1]);
+            byId.get(orderedStepIds.get(i)).assignOrder(slots.get(i));
         }
         entityManager.flush();
 
         recalculateDayTransportation(routes, dayNumber, transfer);
-        itinerary.recalculateEstimatedCost();
-        qualityGate.reflectEdit(itinerary);
-        return toResponse(itinerary);
+        retimeDay(routes, dayNumber, dayStart);
     }
 
     /**
@@ -365,7 +387,7 @@ public class ItineraryService {
         return edit(itineraryId, userId, routes -> deleteStep(routes.lock(), userId, stepId, routes));
     }
 
-    private ItineraryResponse deleteStep(Itinerary itinerary, Long userId, Long stepId, EditRoutes routes) {
+    private void deleteStep(Itinerary itinerary, Long userId, Long stepId, EditRoutes routes) {
 
         ItineraryStep target = itinerary.getSteps().stream()
                 .filter(s -> s.getId().equals(stepId))
@@ -383,6 +405,7 @@ public class ItineraryService {
                 payload("placeId", placeIdOf(target), "stepOrder", target.getStepOrder()));
         TransferLeg transfer = transferLegOf(itinerary.getSteps().stream()
                 .filter(s -> dayNumber.equals(s.getDayNumber())).toList());
+        String dayStart = dayStartOf(itinerary, dayNumber);
 
         itinerary.removeStep(target);
         entityManager.flush(); // orphanRemoval DELETE가 재정렬 UPDATE보다 먼저 나가야 한다
@@ -397,38 +420,311 @@ public class ItineraryService {
         entityManager.flush();
 
         recalculateDayTransportation(routes, dayNumber, transfer);
-        itinerary.recalculateEstimatedCost();
-        qualityGate.reflectEdit(itinerary);
-        return toResponse(itinerary);
+        retimeDay(routes, dayNumber, dayStart);
     }
 
     /**
-     * 편집 한 번. 잠금을 잡은 트랜잭션에서 편집하고 바뀐 구간을 거리 추정으로 적은 뒤 커밋하고, 경로 엔진이 켜져 있으면
-     * 잠금 밖에서 그 구간만 묻는다. 다시 잠가 그 사이 바뀌지 않은 구간에만 결과를 적어, 늦게 온 답이 다른 편집을 덮지 않는다.
+     * 그날 동선에서 덜 돌아가는 자리에 장소를 넣고 그날 이동·시각을 다시 맞춘다. 숙소·공항·역은 넣지 않는다.
      */
-    private ItineraryResponse edit(Long itineraryId, Long userId,
-                                   java.util.function.Function<EditRoutes, ItineraryResponse> change) {
-        EditRoutes routes = new EditRoutes(null);
-        routes.itineraryId = itineraryId;
-        routes.userId = userId;
-        ItineraryResponse edited = transactionTemplate.execute(s -> change.apply(routes));
-        if (routes.pending.isEmpty() || !tripRoutes.editRoutingAllowed(userId)) return edited;
-        Map<Long, TransportLeg> routed = routes.routeOutsideLock();
-        if (routed.isEmpty()) return edited;
-        try {
-            return transactionTemplate.execute(s -> {
-                Itinerary itinerary = findEditableForUpdate(itineraryId, userId);
-                int applied = routes.applyStillValid(itinerary, routed);
-                if (applied == 0) return toResponse(itinerary);
-                itinerary.recalculateEstimatedCost();
-                qualityGate.reflectEdit(itinerary);
-                return toResponse(itinerary);
-            });
-        } catch (RuntimeException e) {
-            // 편집은 이미 커밋됐다. 그 사이 확정·삭제됐으면 경로만 못 적은 것이라 편집 결과를 돌려준다.
-            log.warn("edit route apply skipped itineraryId={} cause={}", itineraryId, e.getClass().getSimpleName());
-            return edited;
+    public ItineraryResponse addStep(Long itineraryId, Long userId, Integer dayNumber, Long placeId) {
+        return edit(itineraryId, userId, routes -> addStep(routes.lock(), userId, dayNumber, placeId, routes));
+    }
+
+    private void addStep(Itinerary itinerary, Long userId, Integer dayNumber, Long placeId, EditRoutes routes) {
+        verifyDay(itinerary, dayNumber);
+        Place place = placeRepository.findById(placeId)
+                .filter(p -> Boolean.TRUE.equals(p.getActive()) && p.getMergedIntoId() == null)
+                .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "장소를 찾을 수 없습니다."));
+        if (!SavedDayEdits.isVisitable(place)) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "숙소와 공항·역은 일정에 장소로 넣을 수 없어요.");
         }
+        if (itinerary.getSteps().stream().anyMatch(s -> Objects.equals(placeIdOf(s), place.getId()))) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "이미 일정에 있는 장소예요.");
+        }
+        List<ItineraryStep> daySteps = daySteps(itinerary, dayNumber);
+        if (daySteps.size() >= MAX_STEPS_PER_DAY) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "이 날에는 장소를 더 넣을 수 없어요.");
+        }
+        if (!SavedDayEdits.reachableFrom(daySteps, place)) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "이 날 동선에서 너무 먼 장소예요.");
+        }
+        TransferLeg transfer = transferLegOf(daySteps);
+        String dayStart = dayStartOf(itinerary, dayNumber);
+        int at = SavedDayEdits.bestInsertIndex(daySteps, place);
+        var fact = placeFactsReader.find(List.of(place.getId())).get(place.getId());
+        SavedDayEdits.NewVisit visit = SavedDayEdits.newVisit(place, fact == null ? VisitFacts.NONE : fact.visit());
+        String from = at == 0 ? dayStart : daySteps.get(at - 1).getEndTime();
+        ItineraryStep added = ItineraryStep.builder()
+                .dayNumber(dayNumber)
+                .stepOrder(0)
+                .startTime(from)
+                .endTime(SavedDayEdits.plusMinutes(from, visit.minutes()))
+                .place(place)
+                .notes(SavedItineraryFacts.placeNote(place))
+                .estimatedCost(forParty(visit.won(), itinerary))
+                .costBasis(visit.costBasis())
+                .build();
+        itinerary.addStep(added);
+        List<ItineraryStep> ordered = new ArrayList<>(daySteps);
+        ordered.add(at, added);
+        renumber(itinerary, Map.of(dayNumber, ordered));
+        entityManager.flush();
+        recordEdit(itinerary, userId, ItineraryEditEvent.Type.ADD_STEP, dayNumber, added.getId(),
+                payload("placeId", place.getId(), "position", at));
+
+        recalculateDayTransportation(routes, dayNumber, transfer);
+        retimeDay(routes, dayNumber, dayStart);
+    }
+
+    /**
+     * 장소를 다른 날로 옮긴다. 옮긴 날에서 덜 돌아가는 자리에 넣고, 두 날의 이동·시각을 다시 맞춘다.
+     */
+    public ItineraryResponse moveStep(Long itineraryId, Long userId, Long stepId, Integer toDay) {
+        return edit(itineraryId, userId, routes -> moveStep(routes.lock(), userId, stepId, toDay, routes));
+    }
+
+    private void moveStep(Itinerary itinerary, Long userId, Long stepId, Integer toDay, EditRoutes routes) {
+        verifyDay(itinerary, toDay);
+        ItineraryStep step = itinerary.getSteps().stream()
+                .filter(s -> s.getId().equals(stepId))
+                .findFirst()
+                .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "일정 단계를 찾을 수 없습니다."));
+        Integer fromDay = step.getDayNumber();
+        if (fromDay.equals(toDay)) return;
+        if (SavedDayEdits.isAnchor(step.getPlace())) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "숙소와 공항·역은 다른 날로 옮길 수 없어요.");
+        }
+        List<ItineraryStep> source = new ArrayList<>(daySteps(itinerary, fromDay));
+        List<ItineraryStep> target = new ArrayList<>(daySteps(itinerary, toDay));
+        if (source.size() <= 1) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "해당 날짜의 마지막 일정은 옮길 수 없습니다.");
+        }
+        if (target.size() >= MAX_STEPS_PER_DAY) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "옮길 날에는 장소를 더 넣을 수 없어요.");
+        }
+        if (!SavedDayEdits.reachableFrom(target, step.getPlace())) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "옮길 날 동선에서 너무 먼 장소예요.");
+        }
+        TransferLeg sourceTransfer = transferLegOf(source);
+        TransferLeg targetTransfer = transferLegOf(target);
+        String sourceStart = dayStartOf(itinerary, fromDay);
+        String targetStart = dayStartOf(itinerary, toDay);
+        source.remove(step);
+        int at = SavedDayEdits.bestInsertIndex(target, step.getPlace());
+        target.add(at, step);
+        recordEdit(itinerary, userId, ItineraryEditEvent.Type.MOVE_STEP, fromDay, stepId,
+                payload("placeId", placeIdOf(step), "toDay", toDay, "position", at));
+        step.moveTo(toDay, step.getStepOrder());
+        renumber(itinerary, Map.of(fromDay, source, toDay, target));
+        entityManager.flush();
+
+        recalculateDayTransportation(routes, fromDay, sourceTransfer);
+        recalculateDayTransportation(routes, toDay, targetTransfer);
+        retimeDay(routes, fromDay, sourceStart);
+        retimeDay(routes, toDay, targetStart);
+    }
+
+    /** 고른 숙소에 이어서 묵는 밤들의 숙소 스텝(그날 마지막 스텝). 일차 순이다. */
+    private static List<ItineraryStep> sameStay(Itinerary itinerary, ItineraryStep step) {
+        Long lodging = placeIdOf(step);
+        java.util.function.IntFunction<ItineraryStep> nightOf = day -> {
+            List<ItineraryStep> steps = daySteps(itinerary, day);
+            ItineraryStep last = steps.isEmpty() ? null : steps.get(steps.size() - 1);
+            return last != null && Objects.equals(placeIdOf(last), lodging) ? last : null;
+        };
+        int from = step.getDayNumber();
+        while (from > 1 && nightOf.apply(from - 1) != null) from--;
+        List<ItineraryStep> out = new ArrayList<>();
+        for (int day = from; nightOf.apply(day) != null; day++) out.add(nightOf.apply(day));
+        return out.contains(step) ? out : List.of(step);
+    }
+
+    /**
+     * 숙소 교체 전 아침 출발 시각을 보존해 다음 날 첫 구간과 방문 시각을 다시 잰다.
+     */
+    private static void leaveLodging(EditRoutes routes, ItineraryStep lodgingStep, Map<Integer, String> starts) {
+        List<ItineraryStep> next = daySteps(lodgingStep.getItinerary(), lodgingStep.getDayNumber() + 1);
+        if (next.isEmpty()) return;
+        ItineraryStep first = next.get(0);
+
+        Integer prior = first.getTransportationDuration();
+        if (first.getStartTime() == null) return;
+        if (prior == null) {
+            GeoUtils.TransportLeg estimate = SavedItineraryFacts.legBetween(lodgingStep.getPlace(), first.getPlace(),
+                    routes.preference);
+            if (estimate == null) return;
+            prior = estimate.durationMin();
+        }
+        String depart = SavedDayEdits.plusMinutes(first.getStartTime(), -prior);
+        GeoUtils.TransportLeg leg = routes.remember(lodgingStep, lodgingStep.getPlace(), first.getPlace(), first, depart);
+        if (leg == null) {
+            first.updateTransportation(null, null, null, null);
+        } else {
+            first.updateTransportation(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost());
+            starts.put(first.getDayNumber(), SavedDayEdits.plusMinutes(depart, leg.durationMin()));
+        }
+    }
+
+    /**
+     * 편집으로 새로 생긴, 그 시각에 들어갈 수 없거나 갈 수 없는 장소가 있으면 편집을 받지 않는다. 편집 전부터 있던 위반
+     * (데이터가 서로 맞지 않는 휴무 등)은 그날의 다른 편집을 막지 않는다.
+     */
+    private void rejectNewBlocking(EditRoutes routes) {
+        ItineraryRules.Violation added = qualityGate.editBlocking(routes.itinerary).stream()
+                .filter(v -> !routes.blockingBefore.contains(blockingKey(v))).findFirst().orElse(null);
+        if (added != null) throw new BusinessException(ErrorCode.INVALID_INPUT, blockedReason(added));
+        qualityGate.criticalConnections(routes.itinerary).stream()
+                .filter(current -> routes.connectionsBefore.stream().noneMatch(current::wasAlreadyUnconfirmed))
+                .findFirst().ifPresent(connection -> {
+                    String issue = connection.confirmedConflict() ? "이어지는 교통편이 없어요. "
+                            : "여행일의 교통편을 확인하지 못했어요. ";
+                    throw new BusinessException(ErrorCode.INVALID_INPUT, connection.to() + "까지 " + issue
+                            + "출발편이나 예약에 필요한 이동이어서 일정을 바꾸지 않았어요.");
+                });
+    }
+
+    private static String blockedReason(ItineraryRules.Violation v) {
+        if (v.rule() == ItineraryRules.Rule.RESERVATION_MISSED) {
+            return v.evidence().getFirst() + " 예약(" + v.evidence().get(1)
+                    + ")을 지킬 수 없어 일정을 바꾸지 않았어요. " + v.message();
+        }
+        if (v.rule() == ItineraryRules.Rule.SCHEDULE_OVERLAP) {
+            return v.day() + "일차에 이전 방문을 끝낸 뒤 " + v.evidence().get(1)
+                    + "에 제때 도착할 수 없어 일정을 바꾸지 않았어요.";
+        }
+        return "이렇게 바꾸면 " + v.day() + "일차에 들어갈 수 없는 곳이 생겨 바꾸지 않았어요(" + v.message() + ").";
+    }
+
+    private static String blockingKey(ItineraryRules.Violation v) {
+        return v.rule() + "|" + v.day() + "|" + String.join(",", v.evidence());
+    }
+
+    private static void verifyDay(Itinerary itinerary, Integer dayNumber) {
+        int days = itinerary.getStartDate() == null || itinerary.getEndDate() == null ? 0
+                : (int) java.time.temporal.ChronoUnit.DAYS.between(itinerary.getStartDate(), itinerary.getEndDate()) + 1;
+        if (dayNumber == null || dayNumber < 1 || dayNumber > days) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "여행 날짜 밖의 일차입니다.");
+        }
+    }
+
+    private static List<ItineraryStep> daySteps(Itinerary itinerary, Integer dayNumber) {
+        return itinerary.getSteps().stream()
+                .filter(s -> dayNumber.equals(s.getDayNumber()))
+                .sorted(Comparator.comparingInt(ItineraryStep::getStepOrder))
+                .toList();
+    }
+
+    /** 편집 전 그날 첫 시작. 스텝이 없거나 시각을 모르면 null이고 그날은 다시 재지 않는다. */
+    private static String dayStartOf(Itinerary itinerary, Integer dayNumber) {
+        List<ItineraryStep> steps = daySteps(itinerary, dayNumber);
+        return steps.isEmpty() ? null : steps.get(0).getStartTime();
+    }
+
+    /** 일정 전체 스텝 순서를 일차·그날 순서대로 다시 매긴다. {@code days}에 없는 날은 지금 순서를 쓴다. */
+    private static void renumber(Itinerary itinerary, Map<Integer, List<ItineraryStep>> days) {
+        List<Integer> dayNumbers = itinerary.getSteps().stream().map(ItineraryStep::getDayNumber).distinct()
+                .collect(Collectors.toCollection(ArrayList::new));
+        days.keySet().stream().filter(d -> !dayNumbers.contains(d)).forEach(dayNumbers::add);
+        dayNumbers.sort(Comparator.naturalOrder());
+        int order = 0;
+        for (Integer d : dayNumbers) {
+            List<ItineraryStep> steps = days.containsKey(d) ? days.get(d) : daySteps(itinerary, d);
+            for (ItineraryStep s : steps) s.moveTo(d, order++);
+        }
+    }
+
+    /** 잠금 밖에서 물을 시각을 계산한다. 출발 마감은 최종 경로 또는 남은 추정으로 판정한다. */
+    private void retimeDay(EditRoutes routes, Integer dayNumber, String dayStart) {
+        Itinerary itinerary = routes.itinerary;
+        LocalDate date = itinerary.getStartDate() == null ? null
+                : itinerary.getStartDate().plusDays(dayNumber - 1L);
+        String arrival = routes.changedFirstArrivals.remove(dayNumber);
+        if (arrival != null) dayStart = arrival;
+        List<ItineraryStep> steps = daySteps(itinerary, dayNumber);
+        routes.loadTimingFacts(itinerary, steps);
+        if (SavedDayEdits.retimeBeforeRoute(steps, date, dayStart,
+                qualityGate.reservations(itinerary), routes.timingFacts) != SavedDayEdits.Retimed.OK) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT,
+                    dayNumber + "일차가 자정을 넘겨요. 다른 장소를 빼거나 다른 날에 넣어 주세요.");
+        }
+        routes.retimedDays.add(dayNumber);
+        routes.syncDepartures(dayNumber);
+    }
+
+    private BigDecimal forParty(BigDecimal perPerson, Itinerary itinerary) {
+        Integer party = qualityGate.partySize(itinerary);
+        return perPerson == null || party == null || party <= 1 ? perPerson
+                : perPerson.multiply(BigDecimal.valueOf(party));
+    }
+
+
+    /** 조회가 필요하면 편집안을 롤백하고 잠금 밖에서 묻는다. 같은 버전의 일정에 검증된 편집안만 커밋한다. */
+    private ItineraryResponse edit(Long itineraryId, Long userId,
+                                   java.util.function.Consumer<EditRoutes> change) {
+        EditRoutes draft = new EditRoutes(itineraryId, userId, null);
+        ItineraryResponse saved = editAttempt(draft, change, Map.of(), tripRoutes.editRoutingEnabled());
+        if (saved != null) return saved;
+
+        Map<RouteKey, TransportLeg> evidence = new LinkedHashMap<>();
+        if (tripRoutes.editRoutingAllowed(userId)) {
+            evidence.putAll(draft.queryEvidence(draft.pending.size() > 1));
+            if (!evidence.isEmpty()) {
+                EditRoutes retimed = new EditRoutes(itineraryId, userId, draft.originalVersion);
+                retimed.timingFacts.putAll(draft.timingFacts);
+                saved = editAttempt(retimed, change, evidence, true);
+                if (saved != null) return saved;
+                retimed.session = draft.session;
+                evidence.putAll(retimed.queryEvidence(false));
+            }
+        }
+        EditRoutes finalAttempt = new EditRoutes(itineraryId, userId, draft.originalVersion);
+        finalAttempt.timingFacts.putAll(draft.timingFacts);
+        return editAttempt(finalAttempt, change, evidence, false);
+    }
+
+    private ItineraryResponse editAttempt(EditRoutes routes, java.util.function.Consumer<EditRoutes> change,
+                                          Map<RouteKey, TransportLeg> evidence, boolean queryPending) {
+        return transactionTemplate.execute(transaction -> {
+            change.accept(routes);
+            routes.queueUnconfirmedRetry();
+            if (applyEvidence(routes, evidence)) {
+                applyEvidence(routes, evidence);
+            }
+            if (queryPending && routes.pending.stream().anyMatch(p -> !evidence.containsKey(p.key()))) {
+                transaction.setRollbackOnly();
+                return null;
+            }
+            routes.verifyDepartureConnections();
+            rejectNewBlocking(routes);
+            routes.itinerary.recalculateEstimatedCost();
+            qualityGate.enforceBudgetAfterEdit(routes.itinerary);
+            qualityGate.reflectEdit(routes.itinerary);
+            advanceEditVersion(routes.itinerary);
+            return toResponse(routes.itinerary);
+        });
+    }
+
+    private boolean applyEvidence(EditRoutes routes, Map<RouteKey, TransportLeg> evidence) {
+        Map<Long, TransportLeg> matching = new LinkedHashMap<>();
+        for (EditRoutes.Pending p : routes.pending) {
+            TransportLeg answer = evidence.get(p.key());
+            if (answer != null) matching.put(p.stepId(), answer);
+        }
+        if (matching.isEmpty()) return false;
+        Itinerary itinerary = routes.itinerary;
+        int applied = routes.applyStillValid(itinerary, matching);
+        routes.pending.removeIf(p -> matching.containsKey(p.stepId()));
+        if (applied == 0) return false;
+        for (Integer day : routes.routedDays(itinerary, matching.keySet())) {
+            retimeDay(routes, day, routes.morningStarts.getOrDefault(day, dayStartOf(itinerary, day)));
+        }
+        routes.morningStarts.clear();
+        return true;
+    }
+
+    private void advanceEditVersion(Itinerary itinerary) {
+        entityManager.flush();
+        entityManager.lock(itinerary, LockModeType.PESSIMISTIC_FORCE_INCREMENT);
     }
 
     /** 다른 도시에서 넘어온 날 첫 스텝의 도시 간 이동 구간. 그날 순서를 바꿔도 이동 자체는 그대로다. */
@@ -459,6 +755,7 @@ public class ItineraryService {
         for (int i = 0; i < daySteps.size(); i++) {
             ItineraryStep step = daySteps.get(i);
             if (i == 0) {
+                if (routes.refreshMorning(step)) continue;
                 if (transfer != null) {
                     step.updateTransportation(transfer.mode(), transfer.duration(), transfer.distance(), transfer.cost(),
                             EditRoutes.arrivesAt(transfer.route(), step.getPlace()) ? transfer.route() : null);
@@ -480,22 +777,61 @@ public class ItineraryService {
         List<ItineraryStep> sorted = byStepOrder(routes.itinerary.getSteps());
         ItineraryStep prev = sameDayNeighbor(sorted, changedStep, -1);
         ItineraryStep next = sameDayNeighbor(sorted, changedStep, 1);
+        if (prev == null) routes.refreshMorning(changedStep);
         if (prev != null && !routes.update(prev, changedStep)) EditRoutes.dropRoute(changedStep);
         if (next != null && !routes.update(changedStep, next)) EditRoutes.dropRoute(next);
     }
+
+    private record RouteKey(Long from, Long to, LocalDate date, String departTime, String mode, boolean overnight) {}
 
     /**
      * 편집 한 번에서 바뀐 구간. 잠금 안에서는 거리 추정을 적고 그 구간을 기억한다. 잠금 밖에서 경로를 물은 뒤 앞 장소·도착
      * 장소·떠나는 시각·적어 둔 추정이 그대로인 구간에만 결과를 적는다. 교통 데이터가 바뀌어도 고치지 않은 구간은 건드리지 않는다.
      */
     private final class EditRoutes {
+        private final Map<Long, VisitFacts> timingFacts = new LinkedHashMap<>();
+
+        private void loadTimingFacts(Itinerary itinerary, List<ItineraryStep> steps) {
+            List<Long> missing = steps.stream().map(ItineraryStep::getPlace).filter(Objects::nonNull)
+                    .map(Place::getId).filter(Objects::nonNull).filter(id -> !timingFacts.containsKey(id)).distinct().toList();
+            if (missing.isEmpty()) return;
+            missing.forEach(id -> timingFacts.put(id, VisitFacts.NONE));
+            var conditions = qualityGate.conditionsOf(itinerary);
+            placeFactsReader.find(missing).forEach((id, fact) -> timingFacts.put(id,
+                    conditions == null ? fact.visit() : conditions.visitFacts(id, fact.visit())));
+        }
+
         private Itinerary itinerary;
+        private String preference;
         private Long itineraryId;
         private Long userId;
+        private Integer expectedVersion;
+        private Integer originalVersion;
+        private final Map<Integer, String> morningStarts = new LinkedHashMap<>();
+        private record Morning(Long firstPlace, Long lodging, String departure) {}
+        private final Map<Integer, Morning> mornings = new LinkedHashMap<>();
+        private final Map<Integer, String> changedFirstArrivals = new LinkedHashMap<>();
+        private final Map<Long, String> originalStarts = new LinkedHashMap<>();
+        private final Set<Integer> retimedDays = new LinkedHashSet<>();
+        private final Map<Long, Pending> unreachable = new LinkedHashMap<>();
+        private record ScheduledLeg(String start, String mode, Integer duration) {
+            static ScheduledLeg of(ItineraryStep step) {
+                return new ScheduledLeg(step.getStartTime(), step.getTransportationMode(), step.getTransportationDuration());
+            }
+        }
+        private final Map<Long, ScheduledLeg> scheduledLegs = new LinkedHashMap<>();
+        private TripRoutes.Session session;
         private final List<Pending> pending = new ArrayList<>();
+        private Long retryStepId;
 
         EditRoutes(Itinerary itinerary) {
             this.itinerary = itinerary;
+        }
+
+        EditRoutes(Long itineraryId, Long userId, Integer expectedVersion) {
+            this.itineraryId = itineraryId;
+            this.userId = userId;
+            this.expectedVersion = expectedVersion;
         }
 
         /**
@@ -505,19 +841,110 @@ public class ItineraryService {
          */
         private record Pending(Long stepId, Long prevStepId, Long fromPlaceId, Long toPlaceId, String departTime,
                                LocalDate date, String country, PlaceCandidate from, PlaceCandidate to,
-                               GeoUtils.TransportLeg estimate, String modeHint) {}
+                               GeoUtils.TransportLeg estimate, String modeHint, boolean overnight) {
+            RouteKey key() {
+                return new RouteKey(fromPlaceId, toPlaceId, date, departTime, modeHint, overnight);
+            }
+        }
+
+        /** 편집 전에 이미 있던 막는 위반. 편집이 새로 만든 위반만 거부한다. */
+        private Set<String> blockingBefore = Set.of();
+        private List<CriticalConnectionReview> connectionsBefore = List.of();
 
         Itinerary lock() {
             itinerary = findEditableForUpdate(itineraryId, userId);
+            originalVersion = itinerary.getVersion();
+            if (expectedVersion != null && !expectedVersion.equals(originalVersion)) {
+                throw new BusinessException(ErrorCode.ITINERARY_VERSION_CONFLICT);
+            }
+            preference = qualityGate.transportPreference(itinerary);
+            ItineraryStep previous = null;
+            for (ItineraryStep step : byStepOrder(itinerary.getSteps())) {
+                originalStarts.put(step.getId(), step.getStartTime());
+                if (previous != null && previous.getDayNumber() + 1 == step.getDayNumber()
+                        && SavedDayEdits.isLodging(previous.getPlace()) && step.getStartTime() != null) {
+                    String departure = morningDeparture(previous, step);
+                    mornings.put(step.getDayNumber(), new Morning(placeIdOf(step), placeIdOf(previous), departure));
+                }
+                previous = step;
+            }
+            blockingBefore = qualityGate.editBlocking(itinerary).stream().map(ItineraryService::blockingKey)
+                    .collect(Collectors.toSet());
+            connectionsBefore = qualityGate.criticalConnections(itinerary);
             return itinerary;
+        }
+
+        void verifyDepartureConnections() {
+            for (Integer day : retimedDays) {
+                List<ItineraryStep> steps = daySteps(itinerary, day);
+                if (steps.isEmpty()) continue;
+                ItineraryStep last = steps.getLast();
+                boolean lastDay = itinerary.getStartDate() != null
+                        && itinerary.getStartDate().plusDays(day - 1L).equals(itinerary.getEndDate());
+                Integer deadline = lastDay ? qualityGate.departureDeadline(itinerary) : null;
+                if (SavedDayEdits.lateDeparture(last, deadline, originalStarts.get(last.getId()))) {
+                    throw new BusinessException(ErrorCode.INVALID_INPUT,
+                            day + "일차 출발 시각에 맞출 수 없어요. 다른 장소를 빼거나 다른 날에 넣어 주세요.");
+                }
+                for (ItineraryStep step : steps) {
+                    Pending asked = unreachable.get(step.getId());
+                    TransportRoute route = TransportRoute.fromJson(step.getTransportationRoute());
+                    if (asked == null || route == null || !route.unreachable()) continue;
+                    throw new BusinessException(ErrorCode.INVALID_INPUT, "선택한 교통수단으로 " + asked.departTime()
+                            + "에 " + asked.from().displayName() + "에서 " + asked.to().displayName()
+                            + "까지 이어지는 편을 찾지 못했어요. 순서나 방문 날짜를 바꿔 주세요.");
+                }
+            }
+        }
+
+        /** 첫 방문이 개점을 기다렸더라도 숙소 출발은 경로를 조회한 현지 시각으로 보존한다. */
+        private String morningDeparture(ItineraryStep lodging, ItineraryStep first) {
+            TransportRoute route = TransportRoute.fromJson(first.getTransportationRoute());
+            if (sameEnds(route, lodging.getPlace(), first.getPlace()) && route.departAt() != null
+                    && itinerary.getStartDate() != null) {
+                try {
+                    OffsetDateTime departure = OffsetDateTime.parse(route.departAt());
+                    if (departure.toLocalDate().equals(itinerary.getStartDate().plusDays(first.getDayNumber() - 1L))) {
+                        return departure.toLocalTime().withSecond(0).withNano(0).toString();
+                    }
+                } catch (java.time.format.DateTimeParseException ignored) {
+                    // 이전 저장본에 출발 시각이 불완전하면 방문 시각에서 이동분을 뺀다.
+                }
+            }
+            return SavedDayEdits.plusMinutes(first.getStartTime(),
+                    -Objects.requireNonNullElse(first.getTransportationDuration(), 0));
+        }
+
+        /** 첫 장소를 옮겨도 전날 숙소에서 아침에 출발하는 구간은 남는다. */
+        boolean refreshMorning(ItineraryStep first) {
+            Morning morning = mornings.get(first.getDayNumber());
+            if (morning == null) return false;
+            List<ItineraryStep> yesterday = daySteps(itinerary, first.getDayNumber() - 1);
+            if (yesterday.isEmpty()) return false;
+            ItineraryStep lodging = yesterday.getLast();
+            if (!SavedDayEdits.isLodging(lodging.getPlace())) return false;
+            if (Objects.equals(placeIdOf(first), morning.firstPlace())
+                    && Objects.equals(placeIdOf(lodging), morning.lodging()) && first.getTransportationDuration() != null) {
+                return true;
+            }
+            GeoUtils.TransportLeg leg = remember(lodging, lodging.getPlace(), first.getPlace(), first, morning.departure());
+            if (leg == null) return false;
+            first.updateTransportation(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost());
+            changedFirstArrivals.put(first.getDayNumber(), SavedDayEdits.plusMinutes(morning.departure(), leg.durationMin()));
+            return true;
         }
 
         /** 앞 장소·도착 장소·떠나는 시각이 저장된 경로 근거와 같은 구간. 다시 묻지 않는다. */
         boolean unchanged(ItineraryStep from, ItineraryStep to) {
+            return unchanged(from, to, from.getEndTime());
+        }
+
+        private boolean unchanged(ItineraryStep from, ItineraryStep to, String departure) {
             TransportRoute r = TransportRoute.fromJson(to.getTransportationRoute());
             return sameEnds(r, from.getPlace(), to.getPlace())
                     && r.departAt() != null && r.departAt().length() >= 16
-                    && r.departAt().substring(11, 16).equals(from.getEndTime());
+                    && itinerary.getStartDate() != null && r.departAt().startsWith(
+                            itinerary.getStartDate().plusDays(to.getDayNumber() - 1L) + "T" + departure);
         }
 
         private static boolean sameEnds(TransportRoute r, Place from, Place to) {
@@ -560,14 +987,21 @@ public class ItineraryService {
 
         /** 거리 추정을 내고 잠금 밖에서 물을 구간으로 기억한다. 잴 수 없으면 null이다. */
         private GeoUtils.TransportLeg remember(ItineraryStep departing, Place from, Place to, ItineraryStep arriving) {
-            GeoUtils.TransportLeg estimate = computeLeg(from, to);
+            return remember(departing, from, to, arriving, departing.getEndTime());
+        }
+
+        private GeoUtils.TransportLeg remember(ItineraryStep departing, Place from, Place to, ItineraryStep arriving,
+                                                String departTime) {
+            GeoUtils.TransportLeg estimate = SavedItineraryFacts.legBetween(from, to, preference);
             if (estimate == null) return null;
             LocalDate date = itinerary.getStartDate() == null ? null
                     : itinerary.getStartDate().plusDays(arriving.getDayNumber() - 1L);
             pending.add(new Pending(arriving.getId(), departing.getId(), from.getId(), to.getId(),
-                    departing.getEndTime(), date, to.getCountry(), SavedItineraryFacts.candidate(from),
-                    SavedItineraryFacts.candidate(to), estimate, modeHint(arriving, from, to)));
-            return estimate;
+                    departTime, date, to.getCountry(), SavedItineraryFacts.candidate(from),
+                    SavedItineraryFacts.candidate(to), estimate, modeHint(arriving, from, to),
+                    !departing.getDayNumber().equals(arriving.getDayNumber())));
+            return new GeoUtils.TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(),
+                    PartyCosts.estimatedTotal(estimate.mode(), estimate.cost(), qualityGate.partySize(itinerary)));
         }
 
         /**
@@ -591,17 +1025,117 @@ public class ItineraryService {
             return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), fare.totalWon(), r.withFare(fare));
         }
 
-        /** 기억한 구간을 잠금 밖에서 묻는다. 경로를 받지 못한 구간은 빠진다(이미 거리 추정이 적혀 있다). */
-        Map<Long, TransportLeg> routeOutsideLock() {
+        /** 잠금 밖에서 바뀐 구간을 묻고, 시간표가 없는 구간에도 조회 상태를 남긴다. */
+        Map<Long, TransportLeg> routeOutsideLock(boolean reserveForRetime) {
+            if (pending.isEmpty()) return Map.of();
+            if (session == null) session = tripRoutes.editSession(pending.getFirst().country());
+            var reservations = qualityGate.reservations(itinerary);
+            List<Pending> ordered = pending.stream().sorted(Comparator.comparingInt(p -> {
+                if (Objects.equals(retryStepId, p.stepId())) return 2;
+                boolean timed = reservations.stream().anyMatch(r -> Objects.equals(r.date(), p.date())
+                        && (r.placeId() != null ? r.placeId().equals(p.toPlaceId()) : r.name().equals(p.to().displayName())));
+                return timed || "TRANSIT".equals(p.to().placeRole()) ? 0 : 1;
+            })).toList();
+            List<TripRoutes.Session.EditLeg> edits = ordered.stream()
+                    .map(p -> new TripRoutes.Session.EditLeg(p.date(), p.departTime(), p.from(), p.to(), p.estimate(),
+                            p.modeHint(), Objects.equals(retryStepId, p.stepId())))
+                    .toList();
+            List<TransportLeg> answers = session.betweenAll(edits, reserveForRetime);
             Map<Long, TransportLeg> out = new LinkedHashMap<>();
-            TripRoutes.Session session = null;
-            for (Pending p : pending) {
-                if (session == null) session = tripRoutes.editSession(p.country());
-                TransportLeg leg = session.between(p.date(), p.departTime(), p.from(), p.to(), p.estimate(),
-                        p.modeHint());
-                if (leg.route() != null) out.put(p.stepId(), leg);
+            for (int i = 0; i < ordered.size(); i++) {
+                TransportLeg leg = answers.get(i);
+                if (leg.route() != null) out.put(ordered.get(i).stepId(), leg);
             }
             return out;
+        }
+
+        Map<RouteKey, TransportLeg> queryEvidence(boolean reserveForRetime) {
+            Map<Long, TransportLeg> answers = routeOutsideLock(reserveForRetime);
+            Map<RouteKey, TransportLeg> evidence = new LinkedHashMap<>();
+            for (Pending p : pending) {
+                TransportLeg leg = answers.get(p.stepId());
+                if (leg != null) evidence.put(p.key(), leg);
+            }
+            return evidence;
+        }
+
+        /** 변경된 구간을 먼저 묻고, 영향을 받은 날의 이전 조회 실패도 편집당 한 건만 다시 묻는다. */
+        void queueUnconfirmedRetry() {
+            List<ItineraryStep> steps = byStepOrder(itinerary.getSteps());
+            for (int i = 1; i < steps.size(); i++) {
+                ItineraryStep from = steps.get(i - 1);
+                ItineraryStep to = steps.get(i);
+                if (!retimedDays.contains(to.getDayNumber()) || !retryable(to)
+                        || pending.stream().anyMatch(p -> p.stepId().equals(to.getId()))) continue;
+                String departure = from.getEndTime();
+                if (!from.getDayNumber().equals(to.getDayNumber())) {
+                    Morning morning = mornings.get(to.getDayNumber());
+                    if (morning == null || from.getDayNumber() + 1 != to.getDayNumber()
+                            || !Objects.equals(placeIdOf(from), morning.lodging())
+                            || !Objects.equals(placeIdOf(to), morning.firstPlace())) continue;
+                    departure = morning.departure();
+                }
+                if (!unchanged(from, to, departure)
+                        || remember(from, from.getPlace(), to.getPlace(), to, departure) == null) continue;
+                retryStepId = to.getId();
+                scheduledLegs.put(to.getId(), ScheduledLeg.of(to));
+                return;
+            }
+        }
+
+        private static boolean retryable(ItineraryStep step) {
+            TransportRoute route = TransportRoute.fromJson(step.getTransportationRoute());
+            return route != null && "UNAVAILABLE".equals(route.status()) && !route.unreachable();
+        }
+
+        /** 다시 잰 시각으로 기억한 구간의 떠나는 시각을 고친다. 잠금 밖 조회는 실제로 떠나는 시각으로 묻는다. */
+        void syncDepartures(Integer dayNumber) {
+            List<ItineraryStep> steps = daySteps(itinerary, dayNumber);
+            LocalDate date = itinerary.getStartDate() == null ? null : itinerary.getStartDate().plusDays(dayNumber - 1L);
+            for (int i = 1; i < steps.size(); i++) {
+                ItineraryStep to = steps.get(i);
+                ItineraryStep from = steps.get(i - 1);
+                if (to.getTransportationRoute() == null || unchanged(from, to)) continue;
+                TransportRoute route = TransportRoute.fromJson(to.getTransportationRoute());
+                if ("WALK".equals(to.getTransportationMode()) && sameEnds(route, from.getPlace(), to.getPlace())) {
+                    TransportRoute shifted = TripRoutes.reuseWalkingRoute(route, date, from.getEndTime(), from.getPlace().getCountry());
+                    if (shifted != null) {
+                        to.updateTransportation(to.getTransportationMode(), to.getTransportationDuration(),
+                                to.getTransportationDistance(), to.getTransportationCost(), shifted.toJson());
+                        continue;
+                    }
+                }
+                // 출발이 바뀐 편의 승차시각을 보여주지 않는다. 다시 묻는 동안에는 직전 소요시간만 사용한다.
+                if (to.getTransportationDuration() != null && from.getPlace() != null && to.getPlace() != null) {
+                    GeoUtils.TransportLeg estimate = SavedItineraryFacts.legBetween(from.getPlace(), to.getPlace(), preference);
+                    if (estimate == null) {
+                        dropRoute(to);
+                        continue;
+                    }
+                    pending.add(new Pending(to.getId(), from.getId(), placeIdOf(from), placeIdOf(to), from.getEndTime(),
+                            date, to.getPlace().getCountry(), SavedItineraryFacts.candidate(from.getPlace()),
+                            SavedItineraryFacts.candidate(to.getPlace()), estimate, modeHint(to, from.getPlace(), to.getPlace()), false));
+                }
+                dropRoute(to);
+            }
+            Map<Long, String> ends = itinerary.getSteps().stream().filter(s -> s.getId() != null)
+                    .collect(Collectors.toMap(ItineraryStep::getId, s -> Objects.toString(s.getEndTime(), "")));
+            // 경로 시간으로 다시 잰 구간에는 거리 추정과 다른 시간·수단이 이미 저장돼 있다.
+            for (ItineraryStep step : steps) {
+                if (pending.stream().anyMatch(p -> Objects.equals(p.stepId(), step.getId()))) {
+                    scheduledLegs.put(step.getId(), ScheduledLeg.of(step));
+                }
+            }
+            pending.replaceAll(p -> !p.overnight() && ends.containsKey(p.prevStepId()) && !ends.get(p.prevStepId()).isEmpty()
+                    ? new Pending(p.stepId(), p.prevStepId(), p.fromPlaceId(), p.toPlaceId(), ends.get(p.prevStepId()),
+                    p.date(), p.country(), p.from(), p.to(), p.estimate(), p.modeHint(), false)
+                    : p);
+        }
+
+        /** 경로를 받은 구간이 있는 날. 이동 시간이 바뀌어 그날 시각을 다시 잰다. */
+        List<Integer> routedDays(Itinerary current, Set<Long> routedStepIds) {
+            return current.getSteps().stream().filter(s -> routedStepIds.contains(s.getId()))
+                    .map(ItineraryStep::getDayNumber).distinct().sorted().toList();
         }
 
         /** 다시 잠근 일정에서 그 사이 바뀌지 않은 구간에만 경로를 적는다. @return 적은 구간 수 */
@@ -614,16 +1148,26 @@ public class ItineraryService {
                 ItineraryStep step = sorted.stream().filter(x -> x.getId().equals(p.stepId())).findFirst().orElse(null);
                 if (leg == null || step == null) continue;
                 ItineraryStep prev = sameDayNeighbor(sorted, step, -1);
+                if (p.overnight() && prev == null) {
+                    List<ItineraryStep> yesterday = daySteps(current, step.getDayNumber() - 1);
+                    if (!yesterday.isEmpty()) prev = yesterday.getLast();
+                }
+                String departure = p.overnight() ? p.departTime() : prev == null ? null : prev.getEndTime();
+                boolean recovering = step.getId().equals(retryStepId) && retryable(step);
+                // 개점 대기로 방문 시작이 밀려도 아침 경로를 조회한 출발 시각은 그대로다.
                 boolean same = prev != null && prev.getId().equals(p.prevStepId())
                         && Objects.equals(placeIdOf(prev), p.fromPlaceId()) && Objects.equals(placeIdOf(step), p.toPlaceId())
-                        && Objects.equals(prev.getEndTime(), p.departTime())
-                        && Objects.equals(step.getTransportationMode(), p.estimate().mode())
-                        && Objects.equals(step.getTransportationDuration(), p.estimate().durationMin())
-                        && step.getTransportationRoute() == null;
+                        && Objects.equals(departure, p.departTime())
+                        && current.getStartDate() != null && current.getStartDate().plusDays(step.getDayNumber() - 1L).equals(p.date())
+                        && ScheduledLeg.of(step).equals(scheduledLegs.get(step.getId()))
+                        && (recovering ? "FOUND".equals(leg.route().status()) && !leg.unreachable()
+                                : step.getTransportationRoute() == null);
                 if (!same) continue;
+                if (leg.unreachable()) unreachable.put(step.getId(), p);
                 TransportLeg priced = priced(leg);
                 step.updateTransportation(priced.mode(), priced.durationMin(), priced.distanceKm(), priced.cost(),
                         priced.route().toJson());
+                if (p.overnight()) morningStarts.put(step.getDayNumber(), SavedDayEdits.plusMinutes(departure, priced.durationMin()));
                 applied++;
             }
             return applied;
@@ -650,10 +1194,6 @@ public class ItineraryService {
     }
 
     /** 좌표가 없거나(0,0 포함) 비현실 구간이면 null. */
-    private static GeoUtils.TransportLeg computeLeg(Place fromPlace, Place toPlace) {
-        return SavedItineraryFacts.legBetween(fromPlace, toPlace);
-    }
-
     /**
      * 숙소·공항·역은 체크인·출발 시각에 묶여 있어 슬롯 시간만 받는 재정렬로 옮기면 09:30 체크인 같은 일정이 된다.
      */
@@ -663,36 +1203,17 @@ public class ItineraryService {
                 .toList();
         for (int i = 0; i < current.size(); i++) {
             ItineraryStep step = current.get(i);
-            if (isAnchor(step) && !step.getId().equals(orderedStepIds.get(i))) {
+            if (SavedDayEdits.isAnchor(step.getPlace()) && !step.getId().equals(orderedStepIds.get(i))) {
                 throw new BusinessException(ErrorCode.INVALID_INPUT, "숙소와 공항·역은 자리를 옮길 수 없어요.");
             }
         }
-    }
-
-    private static boolean isAnchor(ItineraryStep step) {
-        Place place = step.getPlace();
-        if (place == null) return false;
-        if (place.getPlaceRole() != null) {
-            return "LODGING".equals(place.getPlaceRole()) || "TRANSIT".equals(place.getPlaceRole());
-        }
-        String major = PlaceCategoryConstants.majorCategory(place.getCategory());
-        return "LODGING".equals(major) || "TRANSIT_HUB".equals(major);
     }
 
     /** 행 잠금을 먼저 잡아야 동시에 들어온 두 번째 편집이 앞 편집이 지운 대안·스텝을 다시 지우려다 500이 나지 않는다. */
     private Itinerary findEditableForUpdate(Long itineraryId, Long userId) {
         itineraryRepository.findByIdForUpdate(itineraryId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.ITINERARY_NOT_FOUND, "일정을 찾을 수 없습니다."));
-        Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
-        verifyEditable(itinerary);
-        return itinerary;
-    }
-
-    /** 확정은 장소 구성을 잠근다. 제목·태그는 표시 정보라 확정 뒤에도 고칠 수 있다. */
-    private void verifyEditable(Itinerary itinerary) {
-        if (itinerary.getStatus() == Itinerary.ItineraryStatus.FINALIZED) {
-            throw new BusinessException(ErrorCode.ITINERARY_FINALIZED);
-        }
+        return findAndVerifyOwner(itineraryId, userId);
     }
 
     private Itinerary findAndVerifyOwner(Long itineraryId, Long userId) {

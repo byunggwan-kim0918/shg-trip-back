@@ -45,8 +45,15 @@ final class CostEstimator {
     }
 
     /** 카테고리가 총칭(교통·공공기관)이어도 관광 역할로 넣은 곳은 입장료를 따진다. 아니면 비용이 0원으로 숨는다. */
+    static String categoryForItinerary(PlaceCandidate c) {
+        return "LODGING".equals(c.placeRole()) && !"LODGING".equals(PlaceCategoryConstants.majorCategory(c.category()))
+                ? "Travel and Transportation > Lodging" : c.category();
+    }
+
     private static String costCategory(PlaceCandidate c) {
+        if ("LODGING".equals(c.placeRole())) return "LODGING";
         String major = PlaceCategoryConstants.majorCategory(c.category());
+        if (c.visit() != null && Boolean.TRUE.equals(c.visit().regularMeal()) && c.mealEligible()) return "DINING";
         boolean noCostConcept = !List.of("DINING", "CAFE", "ATTRACTION", "LODGING").contains(major);
         return noCostConcept && CandidatePolicy.roleOf(c).isVisit() ? "ATTRACTION" : major;
     }
@@ -75,7 +82,7 @@ final class CostEstimator {
     private static long estimateLodgingCost(PlaceCandidate c, Integer priceLevel) {
         if (priceLevel != null) return priceLevel * LODGING_WON_PER_PRICE_LEVEL;
         String type = c.attributes() == null ? null : c.attributes().lodgingType();
-        if (type != null) {
+        if (type != null && !"OTHER".equals(type)) {
             return switch (type) {
                 case "HOSTEL", "GUESTHOUSE" -> LODGING_HOSTEL_DEFAULT_WON;
                 case "RESORT" -> LODGING_RESORT_DEFAULT_WON;
@@ -83,7 +90,7 @@ final class CostEstimator {
             };
         }
         String lower = c.category() == null ? "" : c.category().toLowerCase();
-        if (lower.contains("hostel") || lower.contains("guest")) return LODGING_HOSTEL_DEFAULT_WON;
+        if (PlaceCategoryConstants.isDormLodging(c.name(), c.category(), List.of()) || lower.contains("guest")) return LODGING_HOSTEL_DEFAULT_WON;
         if (lower.contains("resort") || lower.contains("pool villa") || lower.contains("villa")) {
             return LODGING_RESORT_DEFAULT_WON;
         }

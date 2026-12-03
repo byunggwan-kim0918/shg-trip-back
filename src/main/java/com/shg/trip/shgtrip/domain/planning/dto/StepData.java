@@ -62,4 +62,15 @@ public record StepData(
                 transportationRoute, costBasis);
     }
 
+    public StepData withPlaceCost(BigDecimal cost, CostBasis basis) {
+        return new StepData(stepOrder, dayNumber, startTime, endTime, place, alternatives, transportationMode,
+                transportationDuration, transportationDistance, transportationCost, notes, cost, transportationRoute, basis);
+    }
+
+    public StepData withAlternatives(List<AlternativeData> newAlternatives) {
+        return new StepData(stepOrder, dayNumber, startTime, endTime, place, newAlternatives, transportationMode,
+                transportationDuration, transportationDistance, transportationCost, notes, estimatedCost,
+                transportationRoute, costBasis);
+    }
+
 }

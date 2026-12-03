@@ -58,16 +58,17 @@ class TripHubs {
         return resolver.resolve(name, "transit", regions, List.of(), new double[]{city.lat(), city.lng()}).place();
     }
 
-    /** 요청이 이름으로 정한 허브(김포공항, 나리타). 여행 도시의 허브로 찾지 못하면 null. */
+    /** 요청이 이름으로 정한 공항·역·터미널. 해외에서는 관문 등록과 현역 교통 거점 이름을 모두 확인한다. */
     Place named(String name, List<Destination> cities, Collection<String> regions) {
         if (name == null || name.isBlank() || cities.isEmpty()) return null;
         if (!TripCalendar.isKorea(cities.get(0).country())) {
             String key = PlaceNames.exactKey(name);
-            return cities.stream().flatMap(c -> gateways(c).stream())
+            Place listed = cities.stream().flatMap(c -> gateways(c).stream())
                     .filter(g -> PlaceNames.exactKey(g.getName()).contains(key)
                             || key.contains(PlaceNames.exactKey(g.getName()))
                             || g.getNameKo() != null && PlaceNames.exactKey(g.getNameKo()).contains(key))
                     .findFirst().orElse(null);
+            if (listed != null) return listed;
         }
         Destination first = cities.get(0);
         return resolver.resolve(name, "transit", regions, cities.stream().map(Destination::nameKo).toList(),
@@ -86,6 +87,12 @@ class TripHubs {
         return listed.get().gateways().stream()
                 .flatMap(g -> rows.stream().filter(p -> g.name().equals(p.getName())).limit(1))
                 .toList();
+    }
+
+    static int arrivalMinutes(PlaceCandidate hub, String country) {
+        if (hub == null) return 0;
+        return TripCalendar.isKorea(country) || !isAirport(hub) ? DayBuilder.HUB_MINUTES
+                : ScheduleTuning.ARRIVAL_HUB_MINUTES;
     }
 
     static boolean isAirport(PlaceCandidate hub) {
@@ -148,6 +155,12 @@ class TripHubs {
     static int legSlack(Integer legMinutes, com.shg.trip.shgtrip.domain.planning.dto.TransportRoute route) {
         boolean confirmed = route != null && "FOUND".equals(route.status()) && !route.estimated();
         return confirmed ? 0 : estimatedLegSlack(legMinutes);
+    }
+
+    /** 같은 도착 기한을 계획 생성, 편집, 저장 검증에서 사용한다. 양수는 늦는 분이다. */
+    static int arrivalDelay(int arrival, int deadline, Integer minutes,
+                            com.shg.trip.shgtrip.domain.planning.dto.TransportRoute route) {
+        return arrival + legSlack(minutes, route) - deadline;
     }
 
     /** 국제선은 출국 수속에 국내선보다 오래 걸린다. */

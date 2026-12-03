@@ -117,6 +117,19 @@ public class ItineraryStep extends BaseTimeEntity {
         }
     }
 
+    /** 같은 숙소에 묵는 다른 밤을 고른 숙소로 맞춘다. 그 밤 대안에 같은 숙소가 있으면 그 대안을 고른 것과 같다. */
+    public void stayAt(Place lodging, String newNotes, BigDecimal cost, String basis) {
+        AlternativeOption option = alternatives.stream()
+                .filter(a -> a.getPlace() != null && a.getPlace().getId().equals(lodging.getId()))
+                .findFirst().orElse(null);
+        if (option == null) {
+            option = AlternativeOption.builder().place(lodging).notes(newNotes).estimatedCost(cost).costBasis(basis)
+                    .optionOrder(alternatives.size() + 1).generatedAt(java.time.OffsetDateTime.now()).build();
+            addAlternative(option);
+        }
+        selectAlternative(option);
+    }
+
     /** 시간(startTime/endTime)은 건드리지 않는다. */
     public void assignOrder(int order) {
         this.stepOrder = order;
@@ -130,6 +143,18 @@ public class ItineraryStep extends BaseTimeEntity {
         this.stepOrder = order;
         this.startTime = startTime;
         this.endTime = endTime;
+    }
+
+    /** 편집 뒤 그날을 다시 잰 시각. 순서는 그대로다. */
+    public void retime(String startTime, String endTime) {
+        this.startTime = startTime;
+        this.endTime = endTime;
+    }
+
+    /** 다른 날로 옮긴 스텝. 그날 다시 재기 전까지 시각은 옮기기 전 값이다. */
+    public void moveTo(int dayNumber, int order) {
+        this.dayNumber = dayNumber;
+        this.stepOrder = order;
     }
 
     public void updateTransportationDistance(BigDecimal distance) {

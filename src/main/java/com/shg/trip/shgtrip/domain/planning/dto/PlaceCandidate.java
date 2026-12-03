@@ -1,8 +1,9 @@
 package com.shg.trip.shgtrip.domain.planning.dto;
 
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
-
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
+import com.shg.trip.shgtrip.domain.planning.service.CandidatePolicy;
+import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -241,6 +242,14 @@ public record PlaceCandidate(
                 intentProtected, intentTime, attributes, nameKo, travelerFame, newVisit);
     }
 
+    public PlaceCandidate withIntentTime(String time) {
+        return new PlaceCandidate(index, placeId, name, address, category, tags, region, country,
+                latitude, longitude, description, rating, similarityScore,
+                priceLevel, openingHours, recommendedTimeSlots, recommendedDurationMinutes,
+                userSelected, admissionFee, subRegion, userRatingCount, wikidataSitelinks, placeRole, cuisine,
+                intentProtected, time, attributes, nameKo, travelerFame, visit);
+    }
+
     /** 사용자 필수이거나 요청 의도의 핵심이면 트림·교체·이월에서 빼지 않는다. */
     public boolean keepsPlace() {
         return userSelected || intentProtected;
@@ -251,21 +260,22 @@ public record PlaceCandidate(
      * 복사본마다 플래그를 옮겨 적으면 한 곳만 빠져도 낡은 값이 남아 파생 계산으로 둔다.
      */
     public boolean mealEligible() {
+        if (visit != null && visit.regularMeal() != null) {
+            return visit.regularMeal() && CandidatePolicy.roleOf(this) == CandidatePolicy.Role.MEAL
+                    && !PlaceCategoryConstants.isAggregatePoi(name, category);
+        }
         // 보강 역할은 LLM이 이름·설명까지 보고 정한 값이라 우선한다.
         // 집합 POI(음식거리)는 역할과 무관하게 한 끼 식사 자리가 될 수 없다.
         if (placeRole != null && !placeRole.isBlank()) {
             return "MEAL".equalsIgnoreCase(placeRole.trim())
-                    && !com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants
-                    .isAggregatePoi(name, category);
+                    && !PlaceCategoryConstants.isAggregatePoi(name, category);
         }
         // 카테고리가 총칭이면 이름 추정이 베이커리를 식당으로 본다.
         if (attributes != null && attributes.venue() != null) {
             return "MEAL".equals(attributes.venue())
-                    && !com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants
-                    .isAggregatePoi(name, category);
+                    && !PlaceCategoryConstants.isAggregatePoi(name, category);
         }
-        return com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants
-                .isMealPlace(name, category, tags);
+        return PlaceCategoryConstants.isMealPlace(name, category, tags);
     }
 
     /** 화면·스토리에 쓰는 이름. 한국어 이름이 있으면 그것이다. */

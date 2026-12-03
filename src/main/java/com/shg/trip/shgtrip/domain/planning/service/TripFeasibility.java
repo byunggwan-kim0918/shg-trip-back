@@ -1,8 +1,10 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts.Closure;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
+import com.shg.trip.shgtrip.domain.planning.dto.TripCities;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 
@@ -44,7 +46,8 @@ public final class TripFeasibility {
      */
     public static boolean hasEvening(LocalDate date, double lat, double lng, String country, boolean firstDay,
                                      boolean lastDay, LocalTime arrival, LocalTime departure) {
-        int sunset = SolarClock.sunset(date, lat, lng, country);
+        Integer sunset = SolarClock.sunset(date, lat, lng, country);
+        if (sunset == null) return true;
         int start = firstDay && arrival != null ? minutes(arrival) : DAY_START;
         int end;
         if (!lastDay) {
@@ -55,6 +58,36 @@ public final class TripFeasibility {
             end = TripHubs.latestLeave(TripHubs.departureDeadline(departure, null, false, country), null);
         }
         return end - Math.max(start, sunset + DayBuilder.NIGHT_AFTER_SUNSET) >= MIN_EVENING_MINUTES;
+    }
+
+    /** 되묻기에서 권할 수 있는 가장 늦은 출발. 이보다 늦어야 저녁이 남으면 출발을 늦추는 안을 내지 않는다. */
+    private static final LocalTime LATEST_SUGGESTED_DEPARTURE = LocalTime.of(23, 0);
+    private static final int SUGGESTION_STEP_MINUTES = 30;
+
+    /**
+     * 마지막 날 저녁 요구를 둘 수 있는 가장 이른 출발(30분 단위). 되묻기가 권하는 시각이 판정을 풀지 못하면 여행자가 고쳐도
+     * 같은 질문을 다시 받는다.
+     *
+     * @return 23:00까지 그런 시각이 없으면 null
+     */
+    public static LocalTime eveningDeparture(LocalDate start, LocalDate end, double lat, double lng, String country,
+                                             LocalTime arrival) {
+        if (start == null || end == null || end.isBefore(start)) return null;
+        if (SolarClock.sunset(end, lat, lng, country) == null) return null;
+        for (LocalTime t = LocalTime.of(17, 0); !t.isAfter(LATEST_SUGGESTED_DEPARTURE);
+             t = t.plusMinutes(SUGGESTION_STEP_MINUTES)) {
+            if (hasEvening(end, lat, lng, country, start.equals(end), true, arrival, t)) return t;
+        }
+        return null;
+    }
+
+    /** 하루 여행에서 일출 전에 닿으려면 도착해야 하는 가장 늦은 시각(30분 단위로 내림). */
+    public static LocalTime sunriseArrival(LocalDate date, double lat, double lng, String country) {
+        Integer sunrise = SolarClock.sunrise(date, lat, lng, country);
+        if (sunrise == null) return null;
+        int latest = sunrise - TripSkeletonPlanner.SUNRISE_LEAD;
+        int rounded = Math.max(0, latest - Math.floorMod(latest, SUGGESTION_STEP_MINUTES));
+        return LocalTime.of(rounded / 60, rounded % 60);
     }
 
     /** 여행의 어느 날에도 저녁 요구를 둘 시간이 없는지. */
@@ -69,14 +102,16 @@ public final class TripFeasibility {
 
     /** 첫날 일출 전에 그곳에 닿을 수 있는지. 도착 시각을 모르면 닿지 못한다고 본다. */
     public static boolean sunriseOnFirstDay(LocalDate date, double lat, double lng, String country, LocalTime arrival) {
-        return arrival != null && minutes(arrival) <= SolarClock.sunrise(date, lat, lng, country)
-                - TripSkeletonPlanner.SUNRISE_LEAD;
+        Integer sunrise = SolarClock.sunrise(date, lat, lng, country);
+        return arrival != null && sunrise != null && minutes(arrival) <= sunrise - TripSkeletonPlanner.SUNRISE_LEAD;
     }
 
     /** 일출을 볼 날이 없는지. 둘째 날부터는 전날 밤을 그 근처에 묵으면 되어 하루 여행만 해당한다. */
     public static boolean noSunriseDay(LocalDate start, LocalDate end, double lat, double lng, String country,
                                        LocalTime arrival) {
-        if (start == null || end == null || !start.equals(end)) return false;
+        if (start == null || end == null || !start.equals(end) || SolarClock.sunrise(start, lat, lng, country) == null) {
+            return false;
+        }
         return !sunriseOnFirstDay(start, lat, lng, country, arrival);
     }
 
@@ -181,6 +216,52 @@ public final class TripFeasibility {
                 .minutes();
     }
 
+    /** 여행지에서 지내는 최소 시간. 대표 명소 두 곳과 끼니 한 번이다. */
+    static final int MIN_STAY_MINUTES = AREA_VISIT_MINUTES;
+    /** 꼭 갈 곳 한 곳을 보는 시간(오가는 시간 포함). */
+    private static final int WISH_VISIT_MINUTES = 90;
+    /** 이 시각까지 숙소에 들어간다. 출발일 전날 밤을 허브 가까이 묵으면 그 전에 허브 쪽으로 돌아간다. */
+    private static final int LODGING_BY = 22 * 60;
+
+    /**
+     * 도착·출발 허브와 여행지 사이 이동을 빼고 여행지에서 쓸 수 있는 시간(분). 허브까지는 생성이 허브 구간에 쓰는 추정과 같다.
+     * 마지막 날 여행지에서 출발편에 닿지 못하면 전날 밤을 허브 가까이 묵으므로 전날 저녁도 허브로 돌아가는 시간을 뺀다.
+     *
+     * @param gateway 여행지가 들고 나는 공항 좌표. 모르면 null이고 허브 구간을 0분으로 본다
+     */
+    public static int stayMinutes(double[] city, double[] gateway, LocalDate start, LocalDate end, LocalTime arrival,
+                                  LocalTime departure, String country, String transportPref) {
+        if (city == null || start == null || end == null || end.isBefore(start)) return Integer.MAX_VALUE;
+        int transfer = gateway == null ? 0 : hubTransferMinutes(city, gateway, country, transportPref);
+        int leaveLast = departure == null ? minutes(DraftItineraryPlanner.LAST_DAY_END)
+                : TripHubs.departureDeadline(departure, null, false, country) - transfer;
+        boolean nightAtHub = departure != null
+                && leaveLast < DAY_START - ScheduleTuning.EARLY_DEPARTURE_LEAD_MINUTES && !start.equals(end);
+        int total = 0;
+        for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
+            boolean first = d.equals(start);
+            boolean last = d.equals(end);
+            int from = first && arrival != null
+                    ? Math.max(DAY_START, minutes(arrival) + ScheduleTuning.ARRIVAL_HUB_MINUTES + transfer) : DAY_START;
+            int to = last ? (nightAtHub ? 0 : leaveLast)
+                    : nightAtHub && d.plusDays(1).equals(end) ? Math.min(DAY_END, LODGING_BY - transfer) : DAY_END;
+            total += Math.max(0, to - from);
+        }
+        return total;
+    }
+
+    /** 여행지에서 쓸 수 있는 시간이 최소 체류와 꼭 갈 곳들을 보는 시간에 못 미치는지. */
+    public static boolean tooShortStay(int stayMinutes, int wishes) {
+        return stayMinutes < Math.max(MIN_STAY_MINUTES, wishes * WISH_VISIT_MINUTES);
+    }
+
+    private static int hubTransferMinutes(double[] city, double[] gateway, String country, String transportPref) {
+        TransportLeg leg = DayBuilder.legOf(city, gateway, true, transportPref, false);
+        if (leg != null) return leg.durationMin();
+        return IntercityLegs.legBetween(new TripCities.City("hub", "hub", country, gateway[0], gateway[1]),
+                new TripCities.City("city", "city", country, city[0], city[1]), transportPref).minutes();
+    }
+
     /** 그 지역 안 어딘가에서 reachKm 안에 그곳이 있는지. 지역 범위 가장자리에 묵으면 닿는 곳까지 받는다. */
     public static boolean withinReach(double[] spot, TripConditions.Area area, double reachKm) {
         return area.kmTo(spot) <= area.rangeKm() + reachKm;
@@ -203,10 +284,18 @@ public final class TripFeasibility {
     public static boolean closedEveryDay(String name, String openingHours, Set<DayOfWeek> closedDays,
                                          LocalDate start, LocalDate end) {
         if (start == null || end == null || end.isBefore(start)) return false;
+        return closedEveryDay(name, openingHours, closedDays, start, end, List.of());
+    }
+
+    public static boolean closedEveryDay(String name, String openingHours, Set<DayOfWeek> closedDays,
+                                         LocalDate start, LocalDate end,
+                                         List<Closure> closures) {
+        if (start == null || end == null || end.isBefore(start)) return false;
         String hours = OpeningHoursText.withClosedDays(DayTiming.openingHoursOf(name, null, openingHours), closedDays);
-        if (hours == null || hours.isBlank()) return false;
         for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
-            if (!OpeningHoursText.isClosedOnDay(hours, d.getDayOfWeek())) return false;
+            LocalDate date = d;
+            if (closures != null && closures.stream().anyMatch(p -> p.includes(date))) continue;
+            if (hours == null || !OpeningHoursText.isClosedOnDay(OpeningHoursText.onDate(hours, d), d.getDayOfWeek())) return false;
         }
         return true;
     }

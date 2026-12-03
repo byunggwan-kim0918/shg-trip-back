@@ -231,6 +231,26 @@ class PgVectorPlaceSearchServiceTest {
         }
 
         @Test
+        @DisplayName("역할을 주면 그 역할로 분류된 장소만 찾는다")
+        void search_withPlaceRole_filtersByRole() {
+            float[] vector = {0.1f, 0.2f};
+            VectorSearchRequest request = new VectorSearchRequest(
+                    vector, "KR", List.of("Suwon"), List.of(), List.of(), null, 10, List.of(),
+                    new double[]{37.28, 127.03}, 12, false, "LODGING");
+
+            given(jdbcTemplate.query(anyString(), any(Object[].class), any(RowMapper.class)))
+                    .willReturn(List.of());
+
+            service.search(request);
+
+            ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<Object[]> paramsCaptor = ArgumentCaptor.forClass(Object[].class);
+            verify(jdbcTemplate).query(sqlCaptor.capture(), paramsCaptor.capture(), any(RowMapper.class));
+            assertThat(sqlCaptor.getValue()).contains("p.place_role = ?");
+            assertThat(paramsCaptor.getValue()).contains("LODGING");
+        }
+
+        @Test
         @DisplayName("지역별 분리 조회 시 전체 limit을 초과하지 않는다")
         void search_multipleRegions_respectsTotalLimit() {
             float[] vector = {0.1f, 0.2f};

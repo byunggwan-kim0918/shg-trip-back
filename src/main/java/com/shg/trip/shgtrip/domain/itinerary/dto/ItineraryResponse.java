@@ -32,7 +32,8 @@ public record ItineraryResponse(
         /** 이야기 작성 상태(PENDING·DONE·FAILED). 화면은 PENDING일 때만 다시 조회한다. 판별하지 못한 옛 일정은 null이다. */
         String storyStatus,
         /** 장소·이동 비용 합계. 요금을 모르는 이동을 따로 세어 아는 금액 합과 구분한다. */
-        CostSummary costSummary
+        CostSummary costSummary,
+        BudgetComparison budgetComparison
 ) {
     /**
      * @param cover coverPlaceId로 읽은 장소. 없으면 null. 저장된 coverImage 컬럼은 만료된 주소라 쓰지 않는다.
@@ -44,12 +45,34 @@ public record ItineraryResponse(
     /** @param facts 스텝·대안 장소 id → 웹 사실(입장료·마지막 입장·휴무). 없는 장소는 사실 없이 보인다 */
     public static ItineraryResponse from(Itinerary itinerary, Place cover, List<Long> enrichingPlaceIds,
                                          java.util.Map<Long, com.shg.trip.shgtrip.domain.place.dto.VisitFacts> facts) {
+        return from(itinerary, cover, enrichingPlaceIds, facts, List.of());
+    }
+
+    public static ItineraryResponse from(Itinerary itinerary, Place cover, List<Long> enrichingPlaceIds,
+                                         java.util.Map<Long, com.shg.trip.shgtrip.domain.place.dto.VisitFacts> facts,
+                                         List<VisitReservation> reservations) {
+        return from(itinerary, cover, enrichingPlaceIds, facts, reservations, null);
+    }
+
+    public static ItineraryResponse from(Itinerary itinerary, Place cover, List<Long> enrichingPlaceIds,
+                                         java.util.Map<Long, com.shg.trip.shgtrip.domain.place.dto.VisitFacts> facts,
+                                         List<VisitReservation> reservations, BudgetComparison budgetComparison) {
+        List<VisitReservation> bookings = reservations == null ? List.of() : reservations;
+        var breaks = com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals.forTrip(
+                com.shg.trip.shgtrip.domain.planning.service.SavedItineraryFacts.steps(itinerary),
+                com.shg.trip.shgtrip.domain.planning.service.SavedItineraryFacts.candidates(itinerary),
+                itinerary.getStartDate()).stream().collect(java.util.stream.Collectors.groupingBy(
+                        com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals.Break::stepOrder));
         boolean hasImage = cover != null && cover.getImageUrl() != null;
         List<ItineraryStepResponse> steps = itinerary.getSteps().stream()
                 // reorder는 stepOrder 필드만 바꾸므로 배열 순서를 실제 순서에 맞춰 다시 정렬한다.
                 .sorted(Comparator.comparingInt(ItineraryStep::getDayNumber)
                         .thenComparingInt(ItineraryStep::getStepOrder))
-                .map(step -> ItineraryStepResponse.from(step, facts))
+                .map(step -> ItineraryStepResponse.from(step, facts,
+                        com.shg.trip.shgtrip.domain.planning.service.SavedDayEdits.reservationOf(step,
+                                itinerary.getStartDate() == null ? null
+                                        : itinerary.getStartDate().plusDays(step.getDayNumber() - 1L), bookings),
+                        breaks.getOrDefault(step.getStepOrder(), List.of())))
                 .toList();
         return new ItineraryResponse(
                 itinerary.getId(),
@@ -69,7 +92,8 @@ public record ItineraryResponse(
                 steps,
                 enrichingPlaceIds,
                 itinerary.getStoryStatus() != null ? itinerary.getStoryStatus().name() : null,
-                CostSummary.of(steps, itinerary.getTotalBudget())
+                CostSummary.of(steps, itinerary.getTotalBudget()),
+                budgetComparison
         );
     }
 
@@ -113,7 +137,12 @@ public record ItineraryResponse(
                 unknownPlaceByDay.putIfAbsent(day, 0);
                 if (s.estimatedCost() != null) sums[0] = sums[0].add(s.estimatedCost());
                 if ("UNKNOWN".equals(s.costBasis())) unknownPlaceByDay.merge(day, 1, Integer::sum);
-                if (s.estimatedCost() != null && s.estimatedCost().signum() > 0 && !"CONFIRMED".equals(s.costBasis())) {
+                if (!s.mealBreaks().isEmpty()) {
+                    unknownPlaceByDay.merge(day, s.mealBreaks().size(), Integer::sum);
+                    placeConfirmed = false;
+                }
+                if ("ESTIMATED".equals(s.costBasis())
+                        || s.estimatedCost() != null && s.estimatedCost().signum() > 0 && !"CONFIRMED".equals(s.costBasis())) {
                     placeConfirmed = false;
                 }
                 if (s.transportationMode() == null) continue;
@@ -153,6 +182,6 @@ public record ItineraryResponse(
     public ItineraryResponse forSharing() {
         return new ItineraryResponse(id, title, destination, startDate, endDate, totalBudget, estimatedCost, coverImage,
                 coverImageCredit, coverImageLicense, coverImageSourceUrl, tags, status, List.of(), steps, List.of(),
-                storyStatus, costSummary);
+                storyStatus, costSummary, null);
     }
 }

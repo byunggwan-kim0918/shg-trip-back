@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
@@ -97,7 +98,7 @@ final class TripConditionChecks {
                     && usableBeforeDeparture(conditions, day, ctx.country()) < MIN_DEPARTURE_DAY_MINUTES;
             // 관광 없이 허브로 가는 출발일도 허브에 늦게 닿으면 출발편을 놓친다.
             if (last && conditions.departure() != null && !day.isEmpty()) {
-                departure(day, d, conditions, ctx.country(), out);
+                departure(day, d, conditions, ctx, out);
             }
             if (activities(day).isEmpty()) {
                 if (!lateArrival && !earlyDeparture) {
@@ -149,45 +150,80 @@ final class TripConditionChecks {
         return day.stream().filter(v -> !v.stayOrHub()).toList();
     }
 
+    /** 저장된 일정에서 다시 지은 장소는 웹 사실이 없다. 짓는 쪽과 같은 메뉴 근거로 요청 음식을 판정한다. */
+    private static PlaceCandidate withFacts(PlaceCandidate c, PlaceFactsReader.PlaceFact fact) {
+        if (fact == null || c.visit() != null && c.visit() != VisitFacts.NONE) return c;
+        return c.withVisit(fact.visit());
+    }
+
     private static void wants(TripConditions conditions, Map<Integer, List<Visit>> days, LocalDate startDate,
                               String country, Map<Long, PlaceFactsReader.PlaceFact> facts, List<Violation> out) {
         PlaceRestrictions restrictions = PlaceRestrictions.of(conditions.avoid());
         for (TripConditions.Want want : conditions.wants()) {
-            // 피할 조건과 부딪치는 요구는 대화에서 되물어 정리할 입력이라 짓는 쪽의 위반으로 세지 않는다.
-            if (restrictions.violatedByDish(want.food() != null ? want.food() : want.text()) != null) continue;
+            // 음식 선호보다 회피 조건이 우선한다. 필수 음식까지 겹치면 여행자의 선택이 필요하다.
+            if (restrictions.violatedByDish(want.food() != null ? want.food() : want.text()) != null) {
+                if (want.required() && want.food() != null) {
+                    out.add(new Violation(missingRule(want), 0, "요청 음식과 피할 음식이 겹침", List.of(want.text()),
+                            "피할 음식을 유지하면서 허용할 대체 메뉴를 선택해 주세요."));
+                }
+                continue;
+            }
+            WantMatcher.AreaMeal areaMeal = WantMatcher.areaMeal(want, conditions.layout());
+            Set<Long> selected = want.placeIds().isEmpty() ? Set.of() : want.placeIds().stream()
+                    .filter(conditions.chosenPlaceIds()::contains).collect(java.util.stream.Collectors.toSet());
             List<Visit> hits = new ArrayList<>();
             for (List<Visit> day : days.values()) {
                 for (Visit v : activities(day)) {
-                    if (WantMatcher.matches(want, v.place())
-                            || WantMatcher.partOf(want, facts.get(v.place().placeId()))) hits.add(v);
+                    PlaceFactsReader.PlaceFact fact = facts.get(v.place().placeId());
+                    PlaceCandidate place = withFacts(v.place(), fact);
+                    boolean satisfied = !selected.isEmpty() ? place.placeId() != null && selected.contains(place.placeId())
+                            : areaMeal != null ? areaMeal.satisfiedBy(place, v.start(), v.end())
+                            : WantMatcher.matches(want, place) || WantMatcher.partOf(want, fact);
+                    if (satisfied && (want.food() == null || place.visit() == null || place.visit().serviceDishes().isEmpty()
+                            || place.visit().allowsDishAt(mealPeriod(place, v, startDate), want.food(), want.foodAliases()))) {
+                        hits.add(v);
+                    }
                 }
             }
             // 같은 장소를 낮에도 지나가면 시각 조건을 지킨 방문을 찾는다.
             Visit hit = hits.stream().filter(v -> timingMet(want, v, startDate, country)).findFirst()
                     .orElse(hits.isEmpty() ? null : hits.get(0));
             if (hit == null) {
+                String fix = want.food() == null ? "'" + want.text() + "'을(를) 넣을 날짜와 시간대를 정한다"
+                        : "이용할 수 있는 식당과 메뉴를 지정하거나 허용할 대체 음식을 선택해 주세요.";
                 out.add(new Violation(missingRule(want), 0, "요청한 '" + want.text() + "'이(가) 없음",
-                        List.of(want.text()), "'" + want.text() + "'을(를) 넣을 날짜와 시간대를 정한다"));
+                        List.of(want.text()), fix));
                 continue;
             }
-            if (DayTiming.hoursUnknown(hit.place(), facts.get(hit.place().placeId()))) {
+            LocalDate date = startDate.plusDays(hit.step().dayNumber() - 1);
+            if (DayTiming.hoursUnknown(hit.place(), facts.get(hit.place().placeId()), date)) {
                 out.add(new Violation(Rule.HOURS_UNKNOWN, hit.step().dayNumber(), hit.name() + " 영업시간 미확인",
                         List.of(want.text(), hit.name())));
             }
             String timing = want.timing();
             if (timing == null) continue;
-            LocalDate date = startDate.plusDays(hit.step().dayNumber() - 1);
-            double[] at = CandidateGeo.coordsOf(hit.place());
-            if (at == null) continue;
-            int sunrise = SolarClock.sunrise(date, at[0], at[1], country);
-            int sunset = SolarClock.sunset(date, at[0], at[1], country);
+            if ("morning".equals(timing)) {
+                if (!timingMet(want, hit, startDate, country)) {
+                    out.add(new Violation(Rule.WANT_TIME, hit.step().dayNumber(), "'" + want.text()
+                            + "' 오전 방문 요청에 " + hit.step().startTime() + " 시작", List.of(want.text()),
+                            "현지 정오 전에 시작하는 날로 방문을 옮긴다"));
+                }
+                continue;
+            }
             boolean sunriseWant = "sunrise".equals(timing) || want.text().contains("일출");
-            if (sunriseWant && hit.start() > sunrise + SUNRISE_SLACK) {
+            if (!sunriseWant && !"evening".equals(timing)) continue;
+            double[] at = CandidateGeo.coordsOf(hit.place());
+            Integer solar = at == null ? null : sunriseWant
+                    ? SolarClock.sunrise(date, at[0], at[1], country) : SolarClock.sunset(date, at[0], at[1], country);
+            if (solar == null) {
+                out.add(new Violation(Rule.SOLAR_TIME_UNKNOWN, hit.step().dayNumber(),
+                        "'" + want.text() + "'의 현지 일출·일몰 시각을 확인하지 못함", List.of(want.text())));
+            } else if (sunriseWant && hit.start() > solar + SUNRISE_SLACK) {
                 out.add(new Violation(Rule.WANT_TIME, hit.step().dayNumber(),
-                        "'" + want.text() + "'을(를) 일출(" + ScheduleTimes.formatMinutes(sunrise) + ")이 아닌 "
+                        "'" + want.text() + "'을(를) 일출(" + ScheduleTimes.formatMinutes(solar) + ")이 아닌 "
                                 + hit.step().startTime() + "에 감", List.of(want.text()),
                         "전날 밤을 그 근처에서 묵고 일출 전에 도착한다"));
-            } else if ("evening".equals(timing) && hit.start() < sunset - EVENING_EARLY) {
+            } else if (!sunriseWant && hit.start() < solar - EVENING_EARLY) {
                 out.add(new Violation(Rule.WANT_TIME, hit.step().dayNumber(),
                         "'" + want.text() + "'을(를) 해 지기 전 " + hit.step().startTime() + "에 감",
                         List.of(want.text()), "해 진 뒤로 옮긴다"));
@@ -197,12 +233,11 @@ final class TripConditionChecks {
 
     /**
      * 일정에 없는 요구의 규칙. 넣을 수 있었던 요구는 짓는 쪽의 잘못이다. 넣을 수 없던 요구는 여행자가 대화에서 알고도
-     * 두기로 했으면 안내만 하고, 꼭 갈 곳으로 직접 정했는데 동의를 받지 않았으면 저장하지 않는다. 음식 요구는 메뉴
-     * 데이터로만 확인되어 저장을 막지 않는다.
+     * 두기로 했으면 안내한다. 필수 음식·방문을 확인하지 못하면 선택을 다시 받는다.
      */
     private static Rule missingRule(TripConditions.Want want) {
         if (want.accepted()) return Rule.WANT_ACCEPTED_UNMET;
-        if (want.food() != null) return Rule.WANT_FOOD_MISSING;
+        if (want.food() != null) return want.required() ? Rule.REQUIRED_FOOD_MISSING : Rule.WANT_FOOD_MISSING;
         return switch (want.reach()) {
             case PLACEABLE -> Rule.WANT_MISSING;
             case NOT_FOUND -> want.required() ? Rule.REQUIRED_NOT_FOUND : Rule.WANT_NOT_FOUND;
@@ -210,16 +245,36 @@ final class TripConditionChecks {
         };
     }
 
+    static String mealPeriod(PlaceCandidate place, Visit visit, LocalDate startDate) {
+        int start = visit.start();
+        if (startDate != null) {
+            LocalDate date = startDate.plusDays(visit.step().dayNumber() - 1L);
+            var windows = OpeningHoursText.rangesFor(DayTiming.openingHoursOn(place, date), date.getDayOfWeek());
+            if (windows != null) {
+                for (int[] window : windows) {
+                    if (start < window[0] || start >= window[1]) continue;
+                    boolean lunch = window[0] <= ScheduleTuning.LUNCH_END && window[1] > ScheduleTuning.LUNCH_START;
+                    boolean dinner = window[0] <= ScheduleTuning.DINNER_END && window[1] > ScheduleTuning.DINNER_START;
+                    if (lunch != dinner) return lunch ? "lunch" : "dinner";
+                }
+            }
+        }
+        if (InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)) return "lunch";
+        if (InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END)) return "dinner";
+        return "";
+    }
+
     private static boolean timingMet(TripConditions.Want want, Visit v, LocalDate startDate, String country) {
         if (want.timing() == null) return true;
+        if ("morning".equals(want.timing())) return v.start() < ScheduleTuning.LOCAL_NOON;
+        boolean sunrise = "sunrise".equals(want.timing()) || want.text().contains("일출");
+        if (!sunrise && !"evening".equals(want.timing())) return true;
         double[] at = CandidateGeo.coordsOf(v.place());
-        if (at == null) return true;
+        if (at == null) return false;
         LocalDate date = startDate.plusDays(v.step().dayNumber() - 1);
-        if ("sunrise".equals(want.timing()) || want.text().contains("일출")) {
-            return v.start() <= SolarClock.sunrise(date, at[0], at[1], country) + SUNRISE_SLACK;
-        }
-        return !"evening".equals(want.timing())
-                || v.start() >= SolarClock.sunset(date, at[0], at[1], country) - EVENING_EARLY;
+        Integer solar = sunrise ? SolarClock.sunrise(date, at[0], at[1], country)
+                : SolarClock.sunset(date, at[0], at[1], country);
+        return solar != null && (sunrise ? v.start() <= solar + SUNRISE_SLACK : v.start() >= solar - EVENING_EARLY);
     }
 
     private static void cityDays(TripConditions conditions, Map<Integer, List<Visit>> days,
@@ -298,7 +353,7 @@ final class TripConditionChecks {
             if (last == null || last.role() != CandidatePolicy.Role.LODGING) return;
             // 예약한 숙소는 여행자가 고른 것이라 숙박 계획과 달라도 따른다.
             if (chosen.contains(last.place().placeId())) return;
-            if (!area.covers(CandidateGeo.coordsOf(last.place()))) {
+            if (!area.coversNight(last.place(), layout.visitAreas()) || !area.coversNight(last.place(), layout.nights().values())) {
                 out.add(new Violation(Rule.STAY_MISMATCH, night, night + "일차 밤 숙소 " + last.name() + "이(가) '"
                         + area.name() + "'이 아님", List.of(area.name(), last.name())));
             }
@@ -368,17 +423,21 @@ final class TripConditionChecks {
         }
     }
 
-    private static void departure(List<Visit> day, int d, TripConditions conditions, String country,
+    private static void departure(List<Visit> day, int d, TripConditions conditions, ItineraryRules.Context ctx,
                                   List<Violation> out) {
         Visit end = day.get(day.size() - 1);
         // 관광 없이 허브로만 가는 날이 늦으면 숙소에서 바로 가도 닿지 못한 것이라 장소를 고쳐서는 맞출 수 없다.
         Rule rule = activities(day).isEmpty() ? Rule.DEPARTURE_UNREACHABLE : Rule.DEPARTURE_MISSED;
         PlaceCandidate hub = hubOrNull(end.place());
-        int deadline = TripHubs.departureDeadline(conditions.departure(), hub, drivesHome(hub, conditions), country);
+        int deadline = TripHubs.departureDeadline(conditions.departure(), hub, drivesHome(hub, conditions), ctx.country());
+        if (TripHubs.isAirport(hub) && ctx.lastDayHubDeadline() != null) {
+            deadline = Math.min(deadline, ctx.lastDayHubDeadline());
+        }
         // 추정한 허브 구간은 여유를 더한 도착으로 보아 빠듯한 일정을 확정하지 않는다. 시간표로 확인한 구간은 그 시각이다.
         int slack = hub == null ? 0
                 : TripHubs.legSlack(end.step().transportationDuration(), end.step().transportationRoute());
-        if (end.start() + slack > deadline) {
+        if (hub == null ? end.start() > deadline : TripHubs.arrivalDelay(end.start(), deadline,
+                end.step().transportationDuration(), end.step().transportationRoute()) > 0) {
             out.add(new Violation(rule, d, "출발 " + conditions.departure() + "인데 " + end.name()
                     + " " + end.step().startTime() + " 도착(추정 이동 여유 " + slack + "분)", List.of(end.name())));
         }

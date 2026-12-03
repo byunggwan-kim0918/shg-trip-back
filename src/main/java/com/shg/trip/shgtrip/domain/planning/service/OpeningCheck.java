@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 
 import java.time.LocalDate;
@@ -15,22 +16,41 @@ public final class OpeningCheck {
 
     /** @return 영업시간이나 날짜·시각을 모르거나 숙소·교통 거점이면 null */
     public static Boolean openDuring(Place place, LocalDate date, String startTime, String endTime) {
+        return openDuring(place, null, date, startTime, endTime);
+    }
+
+    public static Boolean openDuring(Place place, VisitFacts facts, LocalDate date, String startTime, String endTime) {
         Integer start = ScheduleTimes.toMinutesOrNull(startTime);
         Integer end = ScheduleTimes.toMinutesOrNull(endTime);
-        if (!keepsHours(place) || date == null || start == null || end == null
-                || OpeningHoursText.rangesFor(hoursOf(place), date.getDayOfWeek()) == null) {
-            return null;
+        if (!keepsHours(place) || date == null || start == null || end == null) return null;
+        if (facts != null) {
+            if (confirmedClosed(facts, date)) return false;
+            if (facts.unresolvedSeasonalHours(place.getOpeningHours(), date)) return null;
         }
-        return OpeningHoursText.isOpenDuring(hoursOf(place), date.getDayOfWeek(), start, end);
+        String hours = hoursOf(place, facts, date);
+        return OpeningHoursText.rangesFor(hours, date.getDayOfWeek()) == null ? null
+                : OpeningHoursText.isOpenDuring(hours, date.getDayOfWeek(), start, end);
     }
 
     public static boolean closedOn(Place place, LocalDate date) {
-        return keepsHours(place) && date != null
-                && OpeningHoursText.isClosedOnDay(hoursOf(place), date.getDayOfWeek());
+        return closedOn(place, null, date);
     }
 
-    private static String hoursOf(Place place) {
-        return DayTiming.openingHoursOf(place.getName(), place.getCategory(), place.getOpeningHours());
+    public static boolean closedOn(Place place, VisitFacts facts, LocalDate date) {
+        if (!keepsHours(place) || date == null) return false;
+        if (facts != null) {
+            if (confirmedClosed(facts, date)) return true;
+            if (facts.unresolvedSeasonalHours(place.getOpeningHours(), date)) return false;
+        }
+        return OpeningHoursText.isClosedOnDay(hoursOf(place, facts, date), date.getDayOfWeek());
+    }
+
+    private static String hoursOf(Place place, VisitFacts facts, LocalDate date) {
+        return DayTiming.openingHoursOn(place.getName(), place.getCategory(), place.getOpeningHours(), facts, date);
+    }
+
+    private static boolean confirmedClosed(VisitFacts facts, LocalDate date) {
+        return facts.closedOn(date) || facts.confirmedClosedDays() && facts.closedDays().contains(date.getDayOfWeek());
     }
 
     private static boolean keepsHours(Place place) {

@@ -38,6 +38,12 @@ public class TripChatController {
         return ApiResponse.success(tripChatService.create(userId(principal), request.clientRequestId()));
     }
 
+    @PostMapping("/from-itinerary/{itineraryId}")
+    public ApiResponse<TripChatResponse> continueItinerary(@PathVariable Long itineraryId,
+                                                          @AuthenticationPrincipal UserPrincipal principal) {
+        return ApiResponse.success(tripChatService.continueItinerary(userId(principal), itineraryId));
+    }
+
     @DeleteMapping("/current")
     public ApiResponse<Void> archive(@AuthenticationPrincipal UserPrincipal principal) {
         tripChatService.archiveCurrent(userId(principal));

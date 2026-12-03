@@ -52,12 +52,13 @@ class PartyCostsTest {
     }
 
     @Test
-    void 경로_근거가_없는_구간은_전처럼_도시_간_열차만_인원수를_곱한다() {
+    void 경로가_없는_경우에도_대중교통은_인원별로_자동차는_차량별로_추정한다() {
         List<StepData> scaled = PartyCosts.scale(List.of(leg("TRAIN", new BigDecimal("59800"), null),
-                leg("CAR", new BigDecimal("8000"), null)), 2);
+                leg("CAR", new BigDecimal("8000"), null), leg("BUS", new BigDecimal("1500"), null)), 2);
 
         assertThat(scaled.get(0).transportationCost()).isEqualByComparingTo("119600");
         assertThat(scaled.get(1).transportationCost()).isEqualByComparingTo("8000");
+        assertThat(scaled.get(2).transportationCost()).isEqualByComparingTo("3000");
     }
 
     @Test

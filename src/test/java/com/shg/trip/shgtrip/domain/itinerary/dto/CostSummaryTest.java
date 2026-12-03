@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.itinerary.dto;
 
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
+import com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -20,7 +21,7 @@ class CostSummaryTest {
                 "otp", null, null, null, null, null, 0, 0, List.of(), fare, null, null, null);
         return new ItineraryStepResponse(1L, 1, day, "10:00", "11:00", null, mode, mode == null ? null : 20,
                 BigDecimal.ONE, cost == null ? null : new BigDecimal(cost), null, null, null,
-                placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route, costBasis);
+                placeCost == null ? null : new BigDecimal(placeCost), List.of(), false, route, costBasis, false, null, List.of());
     }
 
     @Test
@@ -42,6 +43,22 @@ class CostSummaryTest {
         assertThat(c.overBudget()).as("아는 금액만으로 예산을 넘는다").isTrue();
         assertThat(c.days()).extracting(ItineraryResponse.CostSummary.Day::unknownTransportLegs).containsExactly(0, 1);
         assertThat(c.fareBasis()).containsEntry("PUBLIC_DATA", 1).containsEntry("UNKNOWN", 1);
+    }
+
+    @Test
+    void 시설_입장료가_확인돼도_내부_식사비는_별도로_미확인이다() {
+        var lunch = new EmbeddedMeals.Break(1, EmbeddedMeals.Meal.LUNCH, EmbeddedMeals.Setting.INSIDE_FACILITY,
+                "12:00", "12:40", "테마파크", "UNKNOWN");
+        var day = new ItineraryStepResponse(1L, 1, 1, "10:00", "18:00", null, null, null,
+                null, null, null, null, null, BigDecimal.valueOf(55_000), List.of(),
+                false, null, "CONFIRMED", false, null, List.of(lunch));
+        var costs = ItineraryResponse.CostSummary.of(List.of(day), BigDecimal.valueOf(85_000));
+
+        assertThat(costs.total()).isEqualByComparingTo("55000");
+        assertThat(costs.unknownPlaceCosts()).isEqualTo(1);
+        assertThat(costs.days().getFirst().unknownPlaceCosts()).isEqualTo(1);
+        assertThat(costs.complete()).isFalse();
+        assertThat(costs.overBudget()).isNull();
     }
 
     @Test

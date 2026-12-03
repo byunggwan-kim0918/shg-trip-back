@@ -115,7 +115,8 @@ public record RoutingProperties(
             List<String> verifiers,
             Set<String> unverifiedFeeds,
             String feedCoverageFile,
-            Integer maxConcurrent
+            Integer maxConcurrent,
+            Duration initialDepartureWindow
     ) {
         public ProviderSettings(String type, boolean enabled, int priority, String baseUrl, String apiKey,
                                 Set<TravelMode> modes, List<Area> coverage, List<String> coverageAreas, Duration timeout,
@@ -128,7 +129,7 @@ public record RoutingProperties(
             this(type, enabled, priority, baseUrl, apiKey, modes, coverage, coverageAreas, timeout, dailyLimit,
                     perMinuteLimit, cacheTtl, noConnectionTtl, cacheBucket, officialData, attribution, timezone,
                     snapToStopMeters, stopToStop, stopModes, unverifiedAgencies, transferMinutes, monthlyLimit,
-                    commercialUse, external, verifiers, unverifiedFeeds, feedCoverageFile, null);
+                    commercialUse, external, verifiers, unverifiedFeeds, feedCoverageFile, null, null);
         }
 
         @ConstructorBinding
@@ -154,6 +155,8 @@ public record RoutingProperties(
             if (commercialUse == null) commercialUse = true;
             verifiers = verifiers == null ? List.of() : List.copyOf(verifiers);
             unverifiedFeeds = unverifiedFeeds == null ? Set.of() : Set.copyOf(unverifiedFeeds);
+            if (initialDepartureWindow == null) initialDepartureWindow = Duration.ZERO;
+            if (initialDepartureWindow.isNegative()) throw new IllegalArgumentException("initial-departure-window must be non-negative");
             if (maxConcurrent == null || maxConcurrent < 0) maxConcurrent = 0;
         }
 

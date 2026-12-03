@@ -1,13 +1,77 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
+import com.shg.trip.shgtrip.domain.place.destination.Destinations;
+import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.name.PlaceNames.Match;
+import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class DraftPlaceResolverTest {
+
+    @Test
+    void stationUsesLiveTransitIdentityEvenWhenTheFormerStationIsCloser() {
+        var repo = mock(PlaceRepository.class);
+        var destinations = Destinations.fromClasspath();
+        var resolver = new DraftPlaceResolver(repo, destinations, new PlaceCatalog(""), null);
+        var regions = List.of("Sapporo");
+        var former = Place.builder().id(11L).name("旧札幌駅").nameKo("삿포로역").region("Sapporo")
+                .placeRole("TRANSIT").latitude(BigDecimal.valueOf(43.060)).longitude(BigDecimal.valueOf(141.350)).build();
+        var station = Place.builder().id(12L).name("札幌駅").nameKo("삿포로역").region("Sapporo")
+                .placeRole("TRANSIT").latitude(BigDecimal.valueOf(43.069)).longitude(BigDecimal.valueOf(141.350)).build();
+        when(repo.findActiveByCompactName("삿포로역", 4, regions, List.of("TRANSIT")))
+                .thenReturn(List.of(former, station)).thenReturn(List.of(former));
+        var coordinates = new double[]{43.060, 141.350};
+
+        var city = destinations.find("Sapporo").orElseThrow();
+        assertThat(new TripHubs(resolver, repo, destinations).named("삿포로역", List.of(city), regions)).isEqualTo(station);
+        assertThat(resolver.resolve("삿포로역", "transit", regions, regions, coordinates).place()).isNull();
+        assertThat(DraftPlaceResolver.hubName("옛 삿포로역", "sight")).isFalse();
+    }
+
+    @Test
+    void railServiceSuffixIsAnAliasButTheBusStopIsASeparatePlace() {
+        var repo = mock(PlaceRepository.class);
+        var destinations = Destinations.fromClasspath();
+        var resolver = new DraftPlaceResolver(repo, destinations, new PlaceCatalog(""), null);
+        var regions = List.of("Gyeongju");
+        var stop = Place.builder().id(21L).name("신경주역 버스 승강장").region("Gyeongju").placeRole("TRANSIT")
+                .category("Travel and Transportation > Transport Hub > Bus Station")
+                .latitude(BigDecimal.valueOf(35.7987)).longitude(BigDecimal.valueOf(129.1399)).build();
+        var station = Place.builder().id(22L).name("신경주역 KTX/SRT").region("Gyeongju").placeRole("TRANSIT")
+                .category("Travel and Transportation > Transport Hub > Rail Station")
+                .latitude(BigDecimal.valueOf(35.7983)).longitude(BigDecimal.valueOf(129.1391)).build();
+        when(repo.findActiveByCompactName("신경주역", 4, regions, List.of("TRANSIT")))
+                .thenReturn(List.of(stop, station));
+
+        var matched = resolver.resolve("신경주역", "transit", regions, List.of("경주"), new double[]{35.799, 129.139});
+
+        assertThat(matched.place()).isEqualTo(station);
+        assertThat(matched.match()).isEqualTo(Match.ALIAS);
+    }
+
+    @Test
+    void stationWithOperatorAliasWinsOverNumberedBusStop() {
+        PlaceRepository repo = mock(PlaceRepository.class);
+        var resolver = new DraftPlaceResolver(repo, Destinations.fromClasspath(), new PlaceCatalog(""), null);
+        var regions = List.of("region");
+        Place bus = Place.builder().id(31L).name("중앙역 (12345)").placeRole("TRANSIT").category("Bus Station")
+                .latitude(BigDecimal.ONE).longitude(BigDecimal.ONE).build();
+        Place rail = Place.builder().id(32L).name("중앙역 TGV/Operator").placeRole("TRANSIT").category("Rail Station")
+                .latitude(BigDecimal.ONE).longitude(BigDecimal.ONE).build();
+        when(repo.findActiveByCompactName("중앙역", 3, regions, List.of("TRANSIT"))).thenReturn(List.of(bus, rail));
+        assertThat(resolver.resolve("중앙역", "transit", regions, List.of(), null).place()).isEqualTo(rail);
+        when(repo.findActiveByCompactName("중앙역", 3, regions, List.of("TRANSIT"))).thenReturn(List.of(bus));
+        assertThat(resolver.resolve("중앙역", "transit", regions, List.of(), null).place()).isNull();
+    }
 
     @Test
     @DisplayName("목록 밖 광역 지역 값은 앞의 나라 코드로 해외인지 본다. 국내 지역 값·국내 접두어는 해외가 아니다")

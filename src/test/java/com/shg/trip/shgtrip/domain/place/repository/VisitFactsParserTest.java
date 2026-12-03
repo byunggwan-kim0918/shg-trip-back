@@ -7,6 +7,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Set;
@@ -24,6 +25,132 @@ class VisitFactsParserTest {
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    @Test
+    void onlyTheRequestedServiceAndItemSetTheEstimatedMealPrice() {
+        var lunch = claim("menu", """
+                {"service_period":"lunch","currency":"KRW","items":[{"name":"Linguine","price":21000}],"aliases":["링귀네"]}
+                """, "OFFICIAL");
+        var dinner = claim("menu", """
+                {"service_period":"dinner","currency":"KRW","items":[{"name":"Linguine","price":28500},{"name":"Ravioli"}],
+                 "aliases":["이탈리아 요리"]}
+                """, "OFFICIAL");
+        var facts = VisitFactsParser.parse(List.of(lunch, dinner));
+        assertThat(facts.dishPrice("lunch", "링귀네", List.of())).isEqualTo(21000);
+        assertThat(facts.dishPrice("dinner", "링귀네", List.of("Linguine"))).isEqualTo(28500);
+        assertThat(facts.dishPrice("dinner", "이탈리아 요리", List.of())).isNull();
+        assertThat(facts.allowsDishAt("lunch", "이탈리아 요리", List.of())).isFalse();
+        assertThat(facts.allowsDishAt("dinner", "이탈리아 요리", List.of())).isTrue();
+        assertThat(facts.allowsDishAt("lunch", "Ravioli", List.of())).isFalse();
+        assertThat(facts.allowsDishAt("dinner", "Ravioli", List.of())).isTrue();
+        assertThat(facts.dishPrice("dinner", "Ravioli", List.of())).isNull();
+        var conflicting = claim("menu", """
+                {"service_period":"lunch","currency":"KRW","items":[{"name":"Linguine","price":24000}]}
+                """, "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(lunch, conflicting))
+                .dishPrice("lunch", "Linguine", List.of())).isNull();
+    }
+
+    @Test
+    void scopedMonthHoursApplyOnlyToTheMainVisit() {
+        var facts = VisitFactsParser.parse(List.of(claim("seasonal_hours", """
+                {"seasonal":true,"windows":[
+                  {"months":[1],"scope":"viewing_area","opens":520,"closes":990},
+                  {"months":[1],"scope":"alpaca_ranch","opens":520,"closes":960},
+                  {"scope":"winter_facilities","condition":"by facility and date"}]}
+                """, "OFFICIAL")));
+        assertThat(facts.seasonalHoursOn(LocalDate.of(2027, 1, 16))).isEqualTo(new VisitFacts.HoursWindow(520, 990));
+        assertThat(facts.seasonalHoursOn(LocalDate.of(2027, 4, 16))).isNull();
+    }
+
+    @Test
+    void aRequestedFacilityUsesItsPublishedWindowWithoutChangingParentHours() {
+        var facts = VisitFactsParser.parse(List.of(claim("seasonal_hours", """
+                {"facility_name":"Winter Garden","windows":[
+                  {"scope":"regular_visit","months":[1],"opens":540,"closes":1020},
+                  {"scope":"greenhouse","months":[1],"opens":600,"closes":960},
+                  {"scope":"greenhouse","months":[4],"opens":600,"closes":960,"condition":"early April only"}]}
+                """, "OFFICIAL")));
+        var january = LocalDate.of(2027, 1, 12);
+        assertThat(facts.seasonalHoursOn(january)).isEqualTo(new VisitFacts.HoursWindow(540, 1020));
+        var facility = facts.forExperiences(List.of("겨울 온실에서 꽃 보기"));
+        assertThat(facility.seasonalHoursOn(january)).isEqualTo(new VisitFacts.HoursWindow(600, 960));
+        assertThat(facility.seasonalHoursOn(january.plusMonths(3))).isNull();
+    }
+
+    @Test
+    void conflictingMonthHoursDoNotBecomeConfirmedHours() {
+        var facts = VisitFactsParser.parse(List.of(
+                claim("seasonal_hours", """
+                        {"months":[7],"scope":"regular_visit","opens":360,"closes":1110}
+                        """, "OFFICIAL"),
+                claim("seasonal_hours", """
+                        {"months":[7],"scope":"regular_visit","opens":360,"closes":1080}
+                        """, "OFFICIAL")));
+        assertThat(facts.seasonalHoursOn(LocalDate.of(2027, 7, 20))).isNull();
+    }
+
+    @Test
+    void eventHoursCannotReplaceOrdinaryHours() throws Exception {
+        var temporary = JSON.readTree("{\"days\":{\"mon\":[[1050,1260]]},\"seasonal\":false}");
+        var regular = JSON.readTree("{\"days\":{\"mon\":[[360,1080]]}}");
+        var entry = JSON.readTree("{\"minute\":840}");
+        var facts = VisitFactsParser.parse(List.of(
+                new VisitFactsParser.Claim("opening_hours", temporary, "OFFICIAL", "https://example.org/news/exhibition", null),
+                new VisitFactsParser.Claim("opening_hours", regular, "REFERENCE", "osm:1", null),
+                new VisitFactsParser.Claim("opening_hours", regular, "REFERENCE", "https://guide.example.net/art", null),
+                new VisitFactsParser.Claim("last_entry", entry, "OFFICIAL", "https://example.org/event/", null)));
+        assertThat(facts.regularHours("월요일: 17:30 ~ 21:00")).isEqualTo("월요일: 06:00 ~ 18:00");
+        assertThat(facts.hoursCorrection().status()).isEqualTo(Status.ESTIMATED);
+        assertThat(facts.confirmedLastEntry()).isNull();
+        assertThat(facts.regularHours("월요일: 09:00 ~ 18:00")).isEqualTo("월요일: 09:00 ~ 18:00");
+    }
+
+    @Test
+    void seasonalProjectionDoesNotConfirmYearRoundNightOpening() {
+        String evening = "월요일: 17:00 ~ 22:00";
+        var seasonal = claim("opening_hours", """
+                {"days":{"mon":[[1020,1320]]},"seasonal":true}
+                """, "OFFICIAL");
+        var regular = claim("opening_hours", """
+                {"days":{"mon":[[0,1440]]}}
+                """, "TOURISM");
+        var winter = claim("seasonal_hours", """
+                {"scope":"regular_visit","months":[1],"opens":1020,"closes":1320}
+                """, "OFFICIAL");
+        var facts = VisitFactsParser.parse(List.of(seasonal, regular, winter));
+        assertThat(facts.weeklyHoursStatus(evening)).isEqualTo(Status.ESTIMATED);
+        assertThat(facts.unresolvedSeasonalHours(evening, LocalDate.of(2027, 8, 2))).isTrue();
+        assertThat(facts.unresolvedSeasonalHours(evening, LocalDate.of(2027, 1, 4))).isFalse();
+        assertThat(facts.weeklyHoursStatus("월요일: 00:00 ~ 24:00")).isNull();
+        var alsoOrdinary = claim("opening_hours", """
+                {"days":{"mon":[[1020,1320]]}}
+                """, "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(seasonal, alsoOrdinary)).weeklyHoursStatus(evening)).isNull();
+    }
+
+    @Test
+    void seasonalOpeningRemainsWhenThereIsNoVerifiedReplacement() throws Exception {
+        var winter = JSON.readTree("{\"days\":{\"mon\":[[520,990]]},\"seasonal\":true}");
+        var facts = VisitFactsParser.parse(List.of(
+                new VisitFactsParser.Claim("opening_hours", winter, "OFFICIAL", "https://example.org/winter", null),
+                new VisitFactsParser.Claim("opening_hours", winter, "OFFICIAL", "https://example.org/news/winter", null)));
+
+        assertThat(facts.hoursCorrection()).isNull();
+        assertThat(facts.regularHours("월요일: 08:40 ~ 16:30")).isEqualTo("월요일: 08:40 ~ 16:30");
+    }
+
+    @Test
+    void respectsOnlyConfirmedDatedClosures() {
+        String period = "{\"from\":\"2027-01-23\",\"through\":\"2027-02-12\"}";
+        VisitFacts facts = VisitFactsParser.parse(List.of(claim("closure_period", period, "OFFICIAL")));
+        assertThat(facts.closedOn(LocalDate.of(2027, 1, 23))).isTrue();
+        assertThat(facts.closedOn(LocalDate.of(2027, 2, 12))).isTrue();
+        assertThat(facts.closedOn(LocalDate.of(2027, 2, 13))).isFalse();
+        assertThat(facts.closedOn(LocalDate.of(2028, 1, 23))).isFalse();
+        assertThat(VisitFactsParser.parse(List.of(claim("closure_period", period, "LISTING"),
+                claim("closure_period", "{}", "OFFICIAL"))).closures()).isEmpty();
     }
 
     @Test
@@ -83,6 +210,32 @@ class VisitFactsParserTest {
     }
 
     @Test
+    @DisplayName("메뉴 이름과 공식·관광기관 소개는 음식 근거로 싣고 목록 사이트 소개는 싣지 않는다")
+    void dishTextsFromMenuAndOfficialDescription() {
+        VisitFacts f = VisitFactsParser.parse(List.of(
+                claim("menu", "{\"items\":[{\"name\":\"串カツ盛り合わせ\",\"price\":1200}],\"currency\":\"JPY\"}", "LISTING"),
+                claim("description", "{\"lang\":\"ja\",\"text\":\"石垣牛のステーキをはじめ\"}", "OFFICIAL"),
+                claim("description", "{\"text\":\"SUN,カフェ,富士山,うどん,ほうとう,お土産,レストラン\"}", "OFFICIAL"),
+                claim("description", "{\"lang\":\"ja\",\"text\":\"大阪名物のどて焼き\"}", "LISTING"),
+                claim("menu", "{\"items\":[{\"name\":\"ほうとう\",\"price\":1300}]}", "MODEL")));
+
+        assertThat(f.dishes()).containsExactly("串カツ盛り合わせ", "石垣牛のステーキをはじめ");
+    }
+
+    @Test
+    void regularMealsRequireCurrentEvidenceForTheVenue() {
+        var takeaway = claim("menu", "{\"regular_meal\":false}", "OFFICIAL");
+        var lunch = claim("meal_service", "{\"regular_meal\":true}", "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(takeaway)).regularMeal()).isFalse();
+        assertThat(VisitFactsParser.parse(List.of(lunch)).regularMeal()).isTrue();
+        assertThat(VisitFactsParser.parse(List.of(lunch, takeaway)).regularMeal()).isNull();
+        assertThat(VisitFactsParser.parse(List.of(
+                claim("meal_service", "{\"regular_meal\":true,\"scope\":\"onsite restaurant\"}", "OFFICIAL"),
+                claim("menu", "{\"regular_meal\":true,\"stale\":true}", "OFFICIAL"),
+                claim("menu", "{\"regular_meal\":true}", "LISTING"))).regularMeal()).isNull();
+    }
+
+    @Test
     @DisplayName("식사 가격은 메뉴 중앙값을 쓰고 연도처럼 읽힌 값·한 끼 범위 밖 값은 버린다")
     void mealFromMenuMedian() {
         VisitFacts f = VisitFactsParser.parse(List.of(claim("menu",
@@ -94,7 +247,8 @@ class VisitFactsParserTest {
         VisitFacts years = VisitFactsParser.parse(List.of(claim("menu",
                 "{\"items\":[{\"name\":\"감기\",\"price\":2026},{\"name\":\"월드컵\",\"price\":2026}],\"currency\":\"KRW\"}",
                 "LISTING")));
-        assertThat(years).isSameAs(VisitFacts.NONE);
+        assertThat(years.mealWon()).isNull();
+        assertThat(years.sources()).isEmpty();
 
         VisitFacts range = VisitFactsParser.parse(List.of(claim("price_range",
                 "{\"min\":10000,\"max\":30000,\"currency\":\"KRW\"}", "LISTING")));

@@ -84,6 +84,18 @@ class TripPlannerTest {
         assertThat(TripPlanner.better(first, built(result, List.of(closed)))).isSameAs(first);
     }
 
+    @Test
+    void improvingHardCountCannotTradeAwayAnotherRequestedExperience() {
+        var empty = result(List.of(), null);
+        var closed = new Violation(Rule.CLOSED_DAY, 1, "휴무일");
+        var missingFood = new Violation(Rule.WANT_FOOD_MISSING, 0, "지역 음식 없음", List.of("지역 음식"));
+        var wrongTime = new Violation(Rule.WANT_TIME, 1, "야경을 낮에 방문", List.of("항구 야경"));
+        var first = built(empty, List.of(closed, missingFood));
+
+        assertThat(TripPlanner.better(first, built(empty, List.of(wrongTime)))).isSameAs(first);
+        assertThat(TripPlanner.better(first, built(empty, List.of(missingFood)))).isNotSameAs(first);
+    }
+
     static DraftItineraryPlanner.Request request(LocalTime arrival, LocalTime departure) {
         VectorEnrichedInput input = new VectorEnrichedInput("서울", List.of("food"), List.of("restaurant"), "normal",
                 "any", new BigDecimal("500000"), LocalDate.of(2027, 2, 26), LocalDate.of(2027, 2, 27), "서울 여행",

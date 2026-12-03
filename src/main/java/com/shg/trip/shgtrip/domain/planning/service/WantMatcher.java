@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.name.LocalNameCheck;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
@@ -14,6 +15,38 @@ import java.util.stream.Collectors;
 
 /** 일정의 장소가 사용자 요구(장소·경험·음식)를 채우는지. 짓는 쪽과 검사가 같은 기준을 써야 넣은 요구가 빠졌다고 판정되지 않는다. */
 public final class WantMatcher {
+
+    private static final Pattern MEAL_IN_AREA = Pattern.compile(
+            "^(.+?)에서\\s*(점심|저녁)(?:을|를)?(?:\\s*따로)?(?:\\s*(?:먹기|식사하기|식사))?$");
+
+    record AreaMeal(TripConditions.Area area, int windowStart, int windowEnd) {
+        boolean satisfiedBy(PlaceCandidate restaurant, int start, int end) {
+            return restaurant.mealEligible() && area.region() != null && area.region().equals(restaurant.region())
+                    && area.kmTo(CandidateGeo.coordsOf(restaurant)) <= area.radiusKm()
+                    && InvariantChecker.inMealWindow(start, windowStart, windowEnd)
+                    && end - start >= DayBuilder.MEAL_MINUTES;
+        }
+    }
+
+    /** 특정 메뉴 없이 한 권역에서 별도 한 끼를 요청한 경우만 지명, 장소 역할, 체류시간으로 검증한다. */
+    static AreaMeal areaMeal(TripConditions.Want want, TripConditions.Layout layout) {
+        if (want.food() != null || !want.placeIds().isEmpty() || !want.foodAliases().isEmpty()
+                || !want.localNames().isEmpty() || want.satisfy() != null && !want.satisfy().isEmpty()) return null;
+        return areaMeal(want.text(), layout);
+    }
+
+    static AreaMeal areaMeal(String text, TripConditions.Layout layout) {
+        if (text == null) return null;
+        var match = MEAL_IN_AREA.matcher(text.strip());
+        if (!match.matches()) return null;
+        String regionName = PlaceNames.exactKey(match.group(1));
+        for (var area : layout.visitAreas()) {
+            if (!PlaceNames.exactKey(area.name()).equals(regionName)) continue;
+            return "점심".equals(match.group(2)) ? new AreaMeal(area, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)
+                    : new AreaMeal(area, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END);
+        }
+        return null;
+    }
 
     private static final Set<String> TIME_WORDS = Set.of("일출", "일몰", "야경", "야간", "산책", "구경", "투어", "밤바다");
     static final Pattern LOCALITY = Pattern.compile(".+[동읍면리]");
@@ -35,6 +68,7 @@ public final class WantMatcher {
                     || role == CandidatePolicy.Role.BAR;
             return eatery && serves(want.food(), want.foodAliases(), want.satisfy(), place);
         }
+        if (place.placeId() != null && want.placeIds().contains(place.placeId())) return true;
         if (matches(want.text(), place)) return true;
         for (String s : want.satisfy() == null ? List.<String>of() : want.satisfy()) {
             if (matches(s, place)) return true;
@@ -42,6 +76,16 @@ public final class WantMatcher {
         // 현지어 이름은 모델이 추측한 표기라 일부만 맞으면 이름을 딴 근처 가게("清水寺前 湯豆腐")도 요구를 채운다.
         String bare = PlaceNames.bareKey(Objects.toString(place.name(), ""));
         return want.localNames().stream().map(PlaceNames::bareKey).anyMatch(l -> l.length() >= 2 && l.equals(bare));
+    }
+
+    /**
+     * 바람 문장에서 시각을 뜻하는 낱말(야경·일출·산책)을 뗀 장소 이름. 대화의 장소 맞추기와 생성이 같은 이름으로 찾아야
+     * "하코다테산 야경"이 이름에 '야경'이 든 다른 공원으로 가지 않는다. "성산일출봉 일출"의 뒤쪽 '일출'만 떼고 이름 속
+     * '일출'은 남긴다.
+     */
+    public static String withoutTimeWords(String wantText) {
+        return Arrays.stream(Objects.toString(wantText, "").trim().split("\\s+"))
+                .filter(w -> !TIME_WORDS.contains(w)).collect(Collectors.joining(" "));
     }
 
     /** 요청한 곳 안의 장소(엑스포과학공원의 한빛탑)에 갔으면 그곳에 간 것이다. */
@@ -52,13 +96,11 @@ public final class WantMatcher {
     }
 
     /**
-     * 장소 이름이나 식당 메뉴에 요청한 말이 들어 있는지. 일출·야경 같은 시간 말은 떼고 본다. 해외 장소는 요청과 이름 규칙이
+     * 요청 장소가 후보의 이름과 일치하는지. 일출·야경 같은 시간 말은 떼고 본다. 해외 장소는 요청과 이름 규칙이
      * 한국어라 한국어 이름으로 본다.
      */
     static boolean matches(String wantText, PlaceCandidate place) {
-        // "성산일출봉 일출"의 뒤쪽 '일출'만 시각 말이다. 이름 속 '일출'(일출봉)은 남긴다.
-        String cleaned = Arrays.stream(wantText.trim().split("\\s+"))
-                .filter(w -> !TIME_WORDS.contains(w)).collect(Collectors.joining(" "));
+        String cleaned = withoutTimeWords(wantText);
         for (String alias : PlaceNames.variants(cleaned)) {
             if (matchesName(alias, place)) return true;
         }
@@ -69,7 +111,9 @@ public final class WantMatcher {
         String want = key(cleaned);
         if (want.isEmpty()) return false;
         String name = key(BRACKETS.matcher(Objects.toString(place.displayName(), "")).replaceAll(""));
-        if (name.contains(want) || (want.length() >= 3 && want.contains(name) && name.length() >= 3)) return true;
+        if (name.contains(want)) return true;
+        if (LocalNameCheck.isGenericWord(name)) return false;
+        if (want.length() >= 3 && want.contains(name) && name.length() >= 3) return true;
         if (DraftPlaceResolver.dropsInfix(name, want)) return true;
         // "고소동 벽화마을"과 "고소동 천사벽화마을"처럼 낱말이 모두 이름에 들어 있으면 같은 곳이다.
         List<String> words = Arrays.stream(cleaned.trim().split("\\s+")).map(WantMatcher::key)
@@ -77,9 +121,8 @@ public final class WantMatcher {
         if (words.size() >= 2 && words.stream().allMatch(name::contains)) return true;
         // 앞에 붙은 동네 이름은 장소 이름에 없을 수 있다("고소동 벽화마을"과 "여수천사벽화마을").
         List<String> named = words.stream().filter(w -> !LOCALITY.matcher(w).matches()).toList();
-        if (words.size() >= 2 && named.size() < words.size() && !named.isEmpty()
-                && String.join("", named).length() >= 3 && named.stream().allMatch(name::contains)) return true;
-        return CandidatePolicy.roleOf(place) == CandidatePolicy.Role.MEAL && serves(cleaned, place);
+        return words.size() >= 2 && named.size() < words.size() && !named.isEmpty()
+                && String.join("", named).length() >= 3 && named.stream().allMatch(name::contains);
     }
 
     /**
@@ -92,6 +135,9 @@ public final class WantMatcher {
         if (serves(food, c)) return true;
         if (aliases != null && aliases.stream().map(WantMatcher::key)
                 .anyMatch(a -> !DISH_CATEGORY.contains(a) && servesDish(a, c))) return true;
+        if (named != null && c.visit() != null
+                && named.stream().map(WantMatcher::key).filter(n -> n.codePointCount(0, n.length()) >= 2)
+                .anyMatch(n -> c.visit().dishes().stream().map(WantMatcher::key).anyMatch(n::equals))) return true;
         if (named == null || c.attributes() != null && c.attributes().official() != null
                 && !c.attributes().official().isEmpty()) return false;
         String bare = PlaceNames.bareKey(c.name());
@@ -100,7 +146,7 @@ public final class WantMatcher {
     }
 
     /**
-     * 식당 이름·메뉴·음식 종류에 그 음식이 있는지. 일정에 붙은 이름표나 모델이 적은 식당 이름은 보지 않는다. 피순대를
+     * 식당 이름·메뉴·음식 종류·공식 소개에 그 음식이 있는지. 일정에 붙은 이름표나 모델이 적은 식당 이름은 보지 않는다. 피순대를
      * 찾아 넣은 칸에 통닭집이 들어가도 이름표는 피순대다.
      */
     static boolean serves(String food, PlaceCandidate c) {
@@ -110,13 +156,25 @@ public final class WantMatcher {
     }
 
     private static boolean servesDish(String dish, PlaceCandidate c) {
-        if (dish.length() < 2) return false;
+        if (dish.codePointCount(0, dish.length()) < 2) {
+            return isSingleLetterDish(dish) && hasExactDishTag(c, dish);
+        }
         if (GENERIC_DISH.contains(dish)) return false;
         List<String> texts = new java.util.ArrayList<>(List.of(Objects.toString(c.name(), ""),
                 Objects.toString(c.nameKo(), ""), Objects.toString(c.cuisine(), "")));
         if (c.tags() != null) texts.addAll(c.tags());
         if (c.attributes() != null && c.attributes().official() != null) texts.addAll(c.attributes().official().values());
+        if (c.visit() != null) texts.addAll(c.visit().dishes());
         return texts.stream().anyMatch(t -> PlaceNames.mentions(t, dish));
+    }
+
+    static boolean isSingleLetterDish(String key) {
+        return key.codePointCount(0, key.length()) == 1 && Character.isLetter(key.codePointAt(0));
+    }
+
+    static boolean hasExactDishTag(PlaceCandidate candidate, String key) {
+        return candidate.tags() != null && candidate.tags().stream()
+                .anyMatch(tag -> key.equals(PlaceNames.exactKey(tag)));
     }
 
     private static String key(String s) {

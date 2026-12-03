@@ -87,6 +87,7 @@ public class VectorSearchQueryService {
     public final class NearSearch {
         private final VectorEnrichedInput input;
         private final Map<SearchRole, Prepared> prepared = new EnumMap<>(SearchRole.class);
+        private final Map<NearQuery, List<PlaceCandidate>> candidates = new HashMap<>();
 
         private NearSearch(VectorEnrichedInput input) {
             this.input = input;
@@ -106,7 +107,7 @@ public class VectorSearchQueryService {
             return search(role, center, radiusKm, limit, startIndex, null);
         }
 
-        private List<PlaceCandidate> search(SearchRole role, double[] center, double radiusKm, int limit,
+        List<PlaceCandidate> search(SearchRole role, double[] center, double radiusKm, int limit,
                                             int startIndex, List<String> regions) {
             if (center == null || limit <= 0) return List.of();
             Prepared p = prepared.computeIfAbsent(role, r -> {
@@ -114,9 +115,16 @@ public class VectorSearchQueryService {
                 return new Prepared(slot, slot == null ? null : embedOne(slot.queryText()));
             });
             if (p.vector() == null) return List.of();
-            return searchNearWith(input, regions, role, p.slot(), p.vector(), center, radiusKm, limit, startIndex);
+            NearQuery query = new NearQuery(role, center[0], center[1], radiusKm, limit, regions == null ? null : List.copyOf(regions));
+            List<PlaceCandidate> found = candidates.computeIfAbsent(query, ignored -> List.copyOf(
+                    searchNearWith(input, regions, role, p.slot(), p.vector(), center, radiusKm, limit, 0)));
+            if (startIndex == 0 || found.isEmpty()) return found;
+            return found.stream().map(candidate -> candidate.reindexed(startIndex + candidate.index())).toList();
         }
     }
+
+    private record NearQuery(SearchRole role, double latitude, double longitude, double radiusKm, int limit,
+                             List<String> regions) {}
 
     private record Prepared(SearchSlot slot, float[] vector) {
     }
@@ -145,7 +153,7 @@ public class VectorSearchQueryService {
                 vector, input.country(), regions, null, input.searchTags(),
                 input.budgetRange(), overfetchFor(role, limit),
                 PlaceCategoryConstants.excludedCategoryPatterns(role),
-                center, radiusKm, role == SearchRole.ATTRACTION);
+                center, radiusKm, role == SearchRole.ATTRACTION, PlaceCategoryConstants.requiredPlaceRole(role));
 
         long queryStart = System.nanoTime();
         List<VectorSearchResult> raw = placeVectorSearchService.search(request);

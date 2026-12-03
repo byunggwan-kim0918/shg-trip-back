@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -44,8 +45,17 @@ public class DraftPlaceResolver {
     private static final Pattern BRANCH_SUFFIX = Pattern.compile("\\s*본점$");
     /** 명소 이름을 담고 있지만 방문할 곳이 아닌 시설(경포해변 인증센터, 구청 여권과). */
     private static final Pattern NOT_A_PLACE = Pattern.compile(
-            "인증센터|인증부스|매표소|주차장|안내소|안내센터|관광안내|여권|민원|구청|시청|군청|정부청사|사무소|관리소|입구|정류장|출구");
+            "인증센터|인증부스|매표소|주차장|안내소|안내센터|관광안내|여권|민원|구청|시청|군청|정부청사|사무소|관리소|입구|정류장|출구"
+                    + "|信号場|信号所|駐車場|案内所");
     /** 정류장·역 행. 명소 이름을 단 버스 노선 행("해운대해수욕장(09-116)")이 관광지 자리에 잡힌다. */
+    private static final Pattern HISTORIC_TRANSPORT = Pattern.compile(
+            "^(?:옛|구\\s|旧|former\\b|old\\b)|폐역|구역사|駅跡|廃駅|記念館|railway museum|철도박물관",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern HUB_NAME = Pattern.compile(
+            ".+(?:역|공항|터미널|駅|空港|station|airport|terminal)$", Pattern.CASE_INSENSITIVE);
+    private static final String RAIL_SERVICE = "(?:KTX|SRT|JR|TGV|ICE|AMTRAK)";
+    private static final Pattern RAIL_SERVICE_SUFFIX = Pattern.compile(
+            "\\s+" + RAIL_SERVICE + "(?:\\s*/\\s*[\\p{L}\\p{N}-]+)*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern TRANSIT_CATEGORY = Pattern.compile(
             "bus (line|stop|station)|metro station|train station|rail station|subway", Pattern.CASE_INSENSITIVE);
 
@@ -96,14 +106,39 @@ public class DraftPlaceResolver {
         }
     }
 
-    /** 이름·공식 메뉴·태그에 음식 이름이 든 식당({@link PlaceNames#mentions}). 기준 좌표에서 가까운 순이다. */
-    List<Place> findMealsByDish(String word, Collection<String> regions, double[] near) {
+    List<Place> diningInside(Long parentId, boolean visitingParent) {
+        return placeRepository.findDiningInside(parentId, visitingParent);
+    }
+
+    /**
+     * 이름·공식 메뉴·태그에 음식 이름이 든 식당({@link PlaceNames#mentions})과 웹 메뉴·소개 글에 든 식당. 기준 좌표에서
+     * 가까운 순이다. 웹 글로 찾은 곳은 장소 사실을 실은 뒤 요청 음식 판정({@link WantMatcher#serves})이 다시 본다.
+     */
+    List<Place> findMealsByDish(String word, Collection<String> regions, double[] near, double maxKm) {
         String k = PlaceNames.exactKey(word);
-        if (k.length() < 2 || near == null) return List.of();
-        return placeRepository.findMealsByDishNear(k, regions, near[0], near[1]).stream()
+        boolean exactTag = WantMatcher.isSingleLetterDish(k);
+        if (near == null || k.codePointCount(0, k.length()) < 2 && !exactTag) return List.of();
+        // 여러 권역으로 쪼개진 여행은 지금 끼니에서 닿을 수 없는 권역까지 이름·메뉴를 읽지 않는다.
+        // 한 권역의 조회는 기존 후보 윈도를 유지한다. 실제 원형 반경은 항상 계획기가 확인한다.
+        boolean multiRegion = regions != null && regions.size() > 1;
+        double dy = multiRegion || exactTag ? maxKm / 110.5 : 180;
+        double poleward = Math.abs(near[0]) + dy;
+        double dx = poleward >= 90 ? 360 : dy / Math.cos(Math.toRadians(poleward));
+        if (exactTag) {
+            return placeRepository.findMealsByExactDishTagNear(k, regions, near[0], near[1], dy, dx).stream()
+                    .filter(p -> !NOT_A_PLACE.matcher(p.getName()).find()).toList();
+        }
+        if (Math.abs(near[1]) + dx > 180) dx = 360;
+        List<Place> out = new ArrayList<>(placeRepository.findMealsByDishNear(k, regions, near[0], near[1], dy, dx).stream()
                 .filter(p -> !NOT_A_PLACE.matcher(p.getName()).find())
                 .filter(p -> servesDish(p, word))
-                .toList();
+                .toList());
+        Set<Long> seen = new HashSet<>();
+        out.forEach(p -> seen.add(p.getId()));
+        placeRepository.findMealsByDishClaimNear(k, regions, near[0], near[1], dy, dx).stream()
+                .filter(p -> seen.add(p.getId()) && !NOT_A_PLACE.matcher(p.getName()).find())
+                .forEach(out::add);
+        return out;
     }
 
     private static boolean servesDish(Place p, String word) {
@@ -124,7 +159,9 @@ public class DraftPlaceResolver {
      */
     public Resolution resolve(String name, String kind, Collection<String> regions, Collection<String> cityNames,
                               double[] anchor) {
-        Resolution found = resolveIn(dbLookup(), name, kind, regions, cityNames, anchor);
+        if (hubName(name, kind)) return resolveActiveHub(name, List.of(), regions, anchor);
+        Resolution found = preferWholeName(resolveIn(dbLookup(), name, kind, regions, cityNames, anchor),
+                name, kind, regions);
         if (strong(found) || "ambiguous".equals(found.status()) || !catalog.enabled() || "transit".equals(kind)) {
             return found;
         }
@@ -132,6 +169,26 @@ public class DraftPlaceResolver {
         Resolution pulled = found.place() == null ? resolveIn(lookup, name, kind, regions, cityNames, anchor)
                 : resolveExact(lookup, name, kind, regions, cityNames, anchor);
         return pulled.place() != null && (found.place() == null || strong(pulled)) ? promoted(lookup, pulled, found) : found;
+    }
+
+    private Resolution preferWholeName(Resolution candidate, String name, String kind, Collection<String> regions) {
+        if (candidate.match() != Match.FUZZY || name == null || regions.isEmpty()) return candidate;
+        String query = PlaceNames.exactKey(name);
+        if (query.length() < 3 || forms(candidate.place(), false).stream()
+                .noneMatch(form -> form.key().startsWith(query) && !form.key().equals(query))) return candidate;
+        List<String> keys = PlaceNames.spellingVariants(name, isJapanese(regions)).stream()
+                .map(PlaceNames::exactKey).filter(key -> !key.equals(query)).distinct().toList();
+        if (keys.isEmpty()) return candidate;
+        List<Place> full = placeRepository.findExactSpellings(keys, regions, ROLES.getOrDefault(
+                kind == null ? "sight" : kind, ROLES.get("sight")));
+        if (full.size() > 1) return Resolution.miss("ambiguous");
+        return full.isEmpty() ? candidate : new Resolution(full.getFirst(), "ok", Match.VARIANT);
+    }
+
+    /** 이 장소와 같은 곳인 장소 행(대표 id). 요구를 이름이 아니라 장소 신원으로 확인할 때 쓴다. */
+    public java.util.Set<Long> sameIdentity(Place place) {
+        if (place == null || place.getId() == null) return java.util.Set.of();
+        return new java.util.HashSet<>(placeRepository.findSamePlaceIds(place.getId()));
     }
 
     /**
@@ -144,7 +201,9 @@ public class DraftPlaceResolver {
     public Resolution resolveNamed(String name, List<String> localNames, String kind, Collection<String> regions,
                                    Collection<String> cityNames, double[] anchor) {
         List<String> locals = localNames == null || !overseas(regions) ? List.of() : localNames;
-        Resolution found = bestOf(dbLookup(), name, locals, kind, regions, cityNames, anchor);
+        if (hubName(name, kind)) return resolveActiveHub(name, locals, regions, anchor);
+        Resolution found = preferWholeName(bestOf(dbLookup(), name, locals, kind, regions, cityNames, anchor),
+                name, kind, regions);
         if (strong(found) || "ambiguous".equals(found.status())) return found;
         if (catalog.enabled()) {
             // DB에는 핵심 장소만 있어, DB에서 이름 일부만 맞은 곳(大涌谷自然研究路)보다 카탈로그에서 이름이 정확히 같은 본체가 낫다.
@@ -157,10 +216,74 @@ public class DraftPlaceResolver {
         List<String> nearby = neighborRegions(regions);
         if (nearby.isEmpty()) return found;
         Resolution near = unlessCommon(exactOf(dbLookup(), name, name, locals, kind, nearby, cityNames, anchor));
+        if (near.place() == null && isJapanese(regions) && name != null && PlaceNames.exactKey(name).length() >= 4) {
+            for (String variant : PlaceNames.spellingVariants(name, true)) {
+                Resolution spelled = unlessCommon(resolveExact(dbLookup(), variant, kind, nearby, cityNames, anchor));
+                if (spelled.place() != null) {
+                    near = spelled.as(Match.VARIANT);
+                    break;
+                }
+            }
+        }
         if (near.place() != null || !catalog.enabled()) return near.place() != null ? near : found;
         CatalogLookup lookup = new CatalogLookup(catalog);
         Resolution pulled = unlessCommon(exactOf(lookup, name, name, locals, kind, nearby, cityNames, anchor));
         return pulled.place() != null ? promoted(lookup, pulled, found) : found;
+    }
+
+    static boolean hubName(String name, String kind) {
+        String written = Objects.toString(name, "").strip();
+        return "transit".equals(kind) || !HISTORIC_TRANSPORT.matcher(written).find()
+                && HUB_NAME.matcher(written).matches();
+    }
+
+    private Resolution resolveActiveHub(String name, List<String> localNames,
+                                        Collection<String> regions, double[] anchor) {
+        Set<String> keys = new LinkedHashSet<>(PlaceNames.variants(name));
+        keys.addAll(PlaceNames.spellingVariants(name, isJapanese(regions)));
+        Map<String, List<Hit>> fetched = new java.util.HashMap<>();
+        Lookup lookup = dbLookup();
+        for (String term : keys) {
+            Resolution r = exactActiveHub(lookup, term, regions, anchor, fetched);
+            if (strong(r)) return r;
+        }
+        for (String local : localNames) {
+            // 현지어는 모델이 제안한 검색어이므로 원래 이름과 연결되는 근거도 필요하다.
+            Resolution r = exactActiveHub(lookup, local, regions, anchor, fetched);
+            if (strong(r) && sameAsKorean(r.place(), name, List.of())) return r;
+        }
+        String key = PlaceNames.exactKey(name);
+        if (key.length() >= 2 && !regions.isEmpty()) {
+            List<Place> aliases = placeRepository.findTransitByIdentityAlias(key, regions);
+            if (aliases.size() == 1 && isActiveHub(aliases.get(0)) && compatibleHubCategory(name, aliases.get(0).getCategory())) {
+                return new Resolution(aliases.get(0), "ok", Match.ALIAS);
+            }
+        }
+        return Resolution.miss("active_hub_not_found");
+    }
+
+    private Resolution exactActiveHub(Lookup lookup, String name, Collection<String> regions, double[] anchor,
+                                      Map<String, List<Hit>> fetched) {
+        String key = PlaceNames.exactKey(trimmed(name));
+        if (key.length() < 2) return Resolution.miss("too_short");
+        return resolveKey(lookup, key, List.of("TRANSIT"), regions, anchor, 0, fetched,
+                hit -> isActiveHub(hit.place()) && compatibleHubCategory(name, hit.place().getCategory()));
+    }
+
+    /** 역 앞 정류장과 플랫폼은 철도역 본체의 승하차 지점을 대체할 수 없다. */
+    private static boolean compatibleHubCategory(String name, String category) {
+        String term = name.strip().toLowerCase(Locale.ROOT);
+        if (!(term.endsWith("역") || term.endsWith("駅") || term.endsWith("railway station")
+                || term.endsWith("train station") || term.endsWith("rail station"))) return true;
+        String type = Objects.toString(category, "").toLowerCase(Locale.ROOT);
+        return !(type.contains("bus stop") || type.contains("bus station") || type.contains("taxi stand")
+                || type.contains("platform"));
+    }
+
+    private static boolean isActiveHub(Place place) {
+        return "TRANSIT".equals(place.getPlaceRole()) && coords(place) != null
+                && !HISTORIC_TRANSPORT.matcher(Objects.toString(place.getName(), "")).find()
+                && !HISTORIC_TRANSPORT.matcher(Objects.toString(place.getNameKo(), "")).find();
     }
 
     /** 같은 이름이 이만큼 많은 여행지에 있으면 흔한 이름("八幡神社")이다. */
@@ -385,7 +508,7 @@ public class DraftPlaceResolver {
         Resolution last = Resolution.miss("too_short");
         List<String> variants = queryVariants(name, cityNames);
         List<String> aliases = PlaceNames.variants(name);
-        Set<String> asWritten = new HashSet<>(List.of(PlaceNames.exactKey(trimmed(name)), queryKey(name, cityNames)));
+        Set<String> asWritten = new LinkedHashSet<>(List.of(PlaceNames.exactKey(trimmed(name)), queryKey(name, cityNames)));
         Set<String> lastWords = new HashSet<>();
         for (String alias : aliases) {
             String w = lastWord(alias);
@@ -401,13 +524,23 @@ public class DraftPlaceResolver {
         }
         java.util.function.Predicate<Hit> keepsRest = keepsRestOf(aliases, cityNames);
         for (String query : variants) {
-            last = resolveKey(lookup, query, roles, regions, anchor, 3, fetched, lastWords.contains(query) ? keepsRest : p -> true);
+            // "Harbor Museum"의 Harbor처럼 앞부분만 일치하면 별개 시설일 수 있다.
+            // 전체 이름의 약한 일치로 검색을 끝내기 전에 뒤의 식별어로도 찾는다.
+            boolean headOnly = lastWords.contains(query);
+            last = resolveKey(lookup, query, roles, regions, anchor, 3, fetched, hit -> {
+                if (headOnly) return keepsRest.test(hit);
+                String matched = hit.best(query).key();
+                Place place = hit.place();
+                return !query.startsWith(matched) || query.equals(matched) || lastWords.stream()
+                        .noneMatch(word -> LocalNameCheck.lacksFacilityEvidence(word, place.getName(), place.getNameKo(),
+                                place.getCategory()));
+            });
             if (last.place() != null) return writtenAs(last, query, asWritten, lastWords);
         }
         // 모델이 명소로 적은 카페·빵집(테라로사 커피공장, 성심당)은 이름이 거의 같을 때만 잇는다.
-        for (String query : variants) {
-            last = resolveKey(lookup, query, ANY_VISIT, regions, anchor, 2, fetched,
-                    lastWords.contains(query) ? keepsRest : p -> true);
+        for (String query : asWritten) {
+            if (query.length() < 2) continue;
+            last = resolveKey(lookup, query, ANY_VISIT, regions, anchor, 0, fetched, p -> true);
             if (last.place() != null) return writtenAs(last, query, asWritten, lastWords);
         }
         for (String query : variants.subList(0, Math.min(2, variants.size()))) {
@@ -415,11 +548,20 @@ public class DraftPlaceResolver {
             if (infixed.place() != null) return infixed;
         }
         // 표기 변형은 근거가 약해 다른 단계가 모두 실패했을 때 같은 이름이거나 앞부분이 맞을 때만 받는다.
-        for (String spelled : PlaceNames.spellingVariants(trimmed(name), isJapanese(regions))) {
+        boolean japanese = isJapanese(regions);
+        if (japanese && name != null && name.endsWith("하마") && PlaceNames.exactKey(name).length() >= 5) {
+            String translated = PlaceNames.exactKey(name.substring(0, name.length() - 2) + "해변");
+            Resolution coast = resolveKey(lookup, translated, roles, regions, anchor, 0, fetched,
+                    hit -> hit.place().getName().contains("浜"));
+            if (coast.place() != null) return coast.as(Match.VARIANT);
+        }
+        for (String spelled : PlaceNames.spellingVariants(trimmed(name), japanese)) {
             for (String query : new java.util.LinkedHashSet<>(List.of(PlaceNames.exactKey(spelled),
                     queryKey(spelled, cityNames)))) {
                 if (query.length() < 2) continue;
-                Resolution spelledHit = resolveKey(lookup, query, roles, regions, anchor, 1, fetched, p -> true);
+                Resolution spelledHit = resolveKey(lookup, query, roles, regions, anchor, 2, fetched,
+                        hit -> hit.forms().stream().anyMatch(form -> tier(form.key(), query) <= 1
+                                || cityNames.stream().anyMatch(city -> form.key().equals(PlaceNames.exactKey(city) + query))));
                 if (spelledHit.place() != null) return spelledHit.as(Match.VARIANT);
             }
         }
@@ -510,7 +652,8 @@ public class DraftPlaceResolver {
         }
         boolean onlyLocalities = !rest.isEmpty() && rest.stream().allMatch(k -> WantMatcher.LOCALITY.matcher(k).matches());
         return h -> {
-            if (h.forms().stream().anyMatch(f -> lasts.contains(f.key()))) return true;
+            if (h.forms().stream().anyMatch(f -> lasts.contains(f.key())
+                    && (!LocalNameCheck.isGenericWord(f.key()) || rest.isEmpty()))) return true;
             String names = h.forms().stream().map(Form::full).collect(Collectors.joining("|"));
             return rest.isEmpty() || onlyLocalities || rest.stream().anyMatch(names::contains);
         };
@@ -566,6 +709,8 @@ public class DraftPlaceResolver {
         order = order.thenComparingInt(h -> PlaceNames.exactKey(h.place().getName()).length());
         List<Hit> ranked = rows.stream()
                 .filter(h -> tier(h.best(query).key(), query) <= maxTier)
+                .filter(h -> h.best(query).key().length() >= query.length()
+                        || !LocalNameCheck.isGenericWord(h.best(query).key()))
                 .filter(h -> readableName(h.place()))
                 .filter(accepts)
                 .filter(h -> !NOT_A_PLACE.matcher(h.place().getName()).find() || NOT_A_PLACE.matcher(query).find())
@@ -646,6 +791,14 @@ public class DraftPlaceResolver {
         }
         for (String name : new String[]{p.getName(), p.getNameKo()}) {
             for (String alias : PlaceNames.bracketAliasKeys(name)) out.add(new Form(alias, alias, true));
+            if (name != null && "TRANSIT".equals(p.getPlaceRole())
+                    && Objects.toString(p.getCategory(), "").toLowerCase(Locale.ROOT).contains("rail station")) {
+                String base = RAIL_SERVICE_SUFFIX.matcher(name).replaceFirst("");
+                if (!base.equals(name) && hubName(base, null)) {
+                    String alias = PlaceNames.exactKey(base);
+                    out.add(new Form(alias, alias, true));
+                }
+            }
         }
         return out;
     }

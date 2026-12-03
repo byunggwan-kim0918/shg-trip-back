@@ -1,15 +1,20 @@
 package com.shg.trip.shgtrip.domain.place.repository;
 
+import java.time.format.DateTimeParseException;
+import java.time.LocalDate;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.shg.trip.shgtrip.domain.place.destination.KrwRates;
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
+import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts.Status;
+import com.shg.trip.shgtrip.domain.place.web.WebFacts;
 
 import java.time.DayOfWeek;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,6 +36,7 @@ final class VisitFactsParser {
     private static final Map<String, Integer> RANK = Map.of(
             "OFFICIAL", 6, "TOURISM", 5, "OPEN_DATA", 4, "REFERENCE", 3, "LISTING", 2, ENRICHED, 1);
     private static final int CONFIRMED_RANK = 4;
+    private static final Set<String> PRIMARY_VISIT_SCOPES = Set.of("regular_visit", "viewing_area");
     private static final Map<String, DayOfWeek> DAYS = Map.of(
             "mon", DayOfWeek.MONDAY, "tue", DayOfWeek.TUESDAY, "wed", DayOfWeek.WEDNESDAY,
             "thu", DayOfWeek.THURSDAY, "fri", DayOfWeek.FRIDAY, "sat", DayOfWeek.SATURDAY, "sun", DayOfWeek.SUNDAY);
@@ -40,11 +46,17 @@ final class VisitFactsParser {
     private static final int MIN_MEAL_WON = 2_000;
     private static final int MAX_MEAL_WON = 150_000;
     private static final int MIN_MENU_ITEMS = 2;
+    /** 소개 글이 음식 근거가 되는 출처. 목록·참고 사이트 소개는 그 지역·업종 이야기를 섞어 적는다. */
+    private static final Set<String> DISH_DESCRIPTION_KINDS = Set.of("OFFICIAL", "TOURISM", "OPEN_DATA");
+    /** 한 장소에서 음식 판정에 싣는 글 수. 메뉴 판독이 전단·안내문을 통째로 읽은 행은 이보다 길다. */
+    private static final int MAX_DISH_TEXTS = 80;
     private static final Pattern AMOUNT = Pattern.compile("(\\d{1,3}(?:,\\d{3})+|\\d{3,6})");
     // 개장 직후를 마지막 입장으로 적은 값은 개장 시각을 잘못 읽은 것이다.
     private static final int MIN_ENTRY_AFTER_OPEN = 60;
     // 개장 시각을 모를 때 마지막 입장으로 믿는 가장 이른 시각.
     private static final int EARLIEST_PLAUSIBLE_LAST_ENTRY = 12 * 60;
+    private static final Pattern EVENT_PAGE = Pattern.compile(
+            "(?i)^https?://[^/]+/(?:[^/?#]+/)*(?:events?|news|announcements?)(?:[/?.#]|$)");
 
     record Claim(String field, JsonNode value, String kind, String ref, OffsetDateTime observedAt) {
         int rank() {
@@ -63,6 +75,9 @@ final class VisitFactsParser {
 
     static VisitFacts parse(List<Claim> claims) {
         List<VisitFacts.Source> sources = new ArrayList<>();
+        VisitFacts.HoursCorrection hours = regularHours(claims, sources);
+        Set<String> disputedHours = disputedWeeklyHours(claims);
+        List<VisitFacts.SeasonalHours> seasonalHours = seasonalHours(claims, sources);
         VisitFacts.Fee admission = null;
         Predicate<Claim> usableFee = c -> admissionWon(c) != null;
         Claim fee = best(claims, "admission_fee", usableFee);
@@ -74,7 +89,7 @@ final class VisitFactsParser {
         Integer lastEntry = null;
         Status lastEntryStatus = null;
         Integer opensAt = earliestOpening(claims);
-        Predicate<Claim> usableEntry = c -> plausibleLastEntry(minuteOf(c.value()), opensAt);
+        Predicate<Claim> usableEntry = c -> !eventPage(c) && !scoped(c) && plausibleLastEntry(minuteOf(c.value()), opensAt);
         Claim entry = best(claims, "last_entry", usableEntry);
         if (entry != null) {
             lastEntry = minuteOf(entry.value());
@@ -111,12 +126,213 @@ final class VisitFactsParser {
             reservation = booking.value().path("required").asBoolean();
             sources.add(source(booking));
         }
+        Boolean regularMeal = regularMeal(claims, sources);
+        List<String> dishes = dishTexts(claims);
+        List<VisitFacts.Closure> periods = new ArrayList<>();
+        for (Claim claim : claims) {
+            if (!"closure_period".equals(claim.field()) || !"OFFICIAL".equals(claim.kind())
+                    || claim.status() != Status.CONFIRMED) continue;
+            try {
+                var from = LocalDate.parse(claim.value().path("from").asText());
+                var through = LocalDate.parse(claim.value().path("through").asText());
+                if (!through.isBefore(from)) {
+                    periods.add(new VisitFacts.Closure(from, through));
+                    sources.add(source(claim));
+                }
+            } catch (DateTimeParseException ignored) {
+                // 연도나 종료일이 없는 공지는 반복 휴무로 해석하지 않는다.
+            }
+        }
         if (admission == null && lastEntry == null && closed == null && !irregular && meal == null
-                && reservation == null) {
+                && reservation == null && regularMeal == null && dishes.isEmpty() && periods.isEmpty() && hours == null
+                && seasonalHours.isEmpty() && disputedHours.isEmpty()) {
             return VisitFacts.NONE;
         }
         return new VisitFacts(admission, lastEntry, lastEntryStatus, closed, closedStatus, irregular, meal,
-                reservation, sources);
+                reservation, sources, dishes, periods, hours, seasonalHours, regularMeal, disputedHours, serviceDishes(claims, sources));
+    }
+
+    /** 계절표만 저장된 시각과 일치하고 공식 일반 관람표는 다르면, 해당 주간 시각을 연중 확정할 수 없다. */
+    private static Set<String> disputedWeeklyHours(List<Claim> claims) {
+        List<Claim> seasonal = claims.stream().filter(c -> c.field().equals("opening_hours")
+                && c.value().path("seasonal").asBoolean() && c.value().path("days").isObject()).toList();
+        if (seasonal.isEmpty()) return Set.of();
+        Set<String> ordinary = new java.util.HashSet<>();
+        for (Claim c : claims) {
+            if (!c.field().equals("opening_hours") || c.status() != Status.CONFIRMED || scoped(c) || eventPage(c)
+                    || c.value().hasNonNull("scope")) continue;
+            String text = WebFacts.openingHoursText(c.value(), null);
+            if (text != null) ordinary.add(text);
+        }
+        if (ordinary.isEmpty()) return Set.of();
+        Set<String> disputed = new java.util.HashSet<>();
+        for (Claim c : seasonal) {
+            String text = WebFacts.openingHoursText(c.value(), null);
+            if (text != null && !ordinary.contains(text)) disputed.add(text);
+        }
+        return disputed;
+    }
+
+    private static List<VisitFacts.SeasonalHours> seasonalHours(List<Claim> claims, List<VisitFacts.Source> sources) {
+        List<VisitFacts.SeasonalHours> out = new ArrayList<>();
+        for (Claim claim : claims) {
+            if (!"seasonal_hours".equals(claim.field()) || !"OFFICIAL".equals(claim.kind())
+                    || claim.value().path("stale").asBoolean() || claim.value().path("partial").asBoolean()) continue;
+            var value = claim.value();
+            Iterable<JsonNode> windows = value.path("windows").isArray() ? value.path("windows") : List.of(value);
+            boolean hasWindow = false;
+            for (JsonNode window : windows) {
+                var months = window.path("months");
+                int opens = window.path("opens").asInt(-1);
+                int closes = window.path("closes").asInt(-1);
+                String scope = window.path("scope").asText();
+                boolean primary = PRIMARY_VISIT_SCOPES.contains(scope);
+                if (scope.isBlank() || !window.path("condition").asText().isBlank() || window.has("days")
+                        || !months.isArray() || months.isEmpty() || opens < 0 || closes <= opens || closes > 24 * 60) continue;
+                Set<Integer> monthSet = new java.util.HashSet<>();
+                months.forEach(month -> monthSet.add(month.asInt(-1)));
+                if (monthSet.stream().anyMatch(month -> month < 1 || month > 12)) continue;
+                var period = new VisitFacts.HoursWindow(opens, closes);
+                if (primary) {
+                    out.add(new VisitFacts.SeasonalHours(monthSet, period));
+                } else {
+                    Set<String> terms = new java.util.LinkedHashSet<>();
+                    terms.add(scope.replace('_', ' '));
+                    String local = value.path("facility_name").asText();
+                    if (!local.isBlank()) terms.add(local);
+                    if (scope.equals("greenhouse")) terms.addAll(List.of("온실", "温室"));
+                    out.add(new VisitFacts.SeasonalHours(monthSet, period, scope, terms, false));
+                }
+                hasWindow = true;
+            }
+            if (hasWindow) {
+                sources.add(new VisitFacts.Source(claim.field(), claim.kind(), claim.ref(), claim.observedAt(), Status.CONFIRMED));
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * 행사 페이지의 한시 운영 시간이 주간 개장시간으로 재사용된 경우만 고친다.
+     * 정규 계절 영업과 범위가 확인되지 않은 행은 이 보정에서 건드리지 않는다.
+     */
+    private static VisitFacts.HoursCorrection regularHours(List<Claim> claims, List<VisitFacts.Source> sources) {
+        List<Claim> hours = claims.stream().filter(c -> "opening_hours".equals(c.field()) && c.rank() > 0)
+                .filter(c -> c.value().path("days").isObject()).toList();
+        if (hours.stream().noneMatch(VisitFactsParser::eventPage)) return null;
+        Predicate<Claim> regular = c -> !eventPage(c) && !scoped(c) && !c.value().path("stale").asBoolean()
+                // 기존 텍스트 출력은 중간 휴식 구간을 합치므로 이 대체 경로에서는 단일 영업 구간만 사용한다.
+                && java.util.stream.StreamSupport.stream(c.value().path("days").spliterator(), false)
+                .allMatch(windows -> windows.isArray() && windows.size() <= 1)
+                && WebFacts.openingHoursText(c.value(), null) != null;
+        List<Claim> ordinary = hours.stream().filter(regular).toList();
+        Claim selected = best(ordinary, "opening_hours", c -> c.rank() >= CONFIRMED_RANK
+                && statusOf(ordinary, c, regular) == Status.CONFIRMED || hasMatchingHours(ordinary, c));
+        if (selected == null) return null;
+        String replacement = WebFacts.openingHoursText(selected.value(), null);
+        Set<String> temporary = new java.util.HashSet<>();
+        for (Claim c : hours) {
+            if (!eventPage(c) || scoped(c)) continue;
+            String text = WebFacts.openingHoursText(c.value(), null);
+            if (text != null && !text.equals(replacement)) temporary.add(text);
+        }
+        if (temporary.isEmpty()) return null;
+        Status status = statusOf(ordinary, selected, regular);
+        sources.add(source(selected));
+        return new VisitFacts.HoursCorrection(temporary, replacement, status);
+    }
+
+    private static boolean hasMatchingHours(List<Claim> claims, Claim chosen) {
+        return claims.stream().anyMatch(c -> !java.util.Objects.equals(c.ref(), chosen.ref())
+                && c.value().path("days").equals(chosen.value().path("days")));
+    }
+
+    private static boolean eventPage(Claim c) {
+        return c.ref() != null && EVENT_PAGE.matcher(c.ref()).find();
+    }
+
+    private static boolean scoped(Claim c) {
+        return c.value().path("seasonal").asBoolean() || c.value().path("partial").asBoolean()
+                || c.value().hasNonNull("from") || c.value().hasNonNull("through");
+    }
+
+    private static Boolean regularMeal(List<Claim> claims, List<VisitFacts.Source> sources) {
+        List<Claim> evidence = claims.stream()
+                .filter(c -> c.field().equals("menu") || c.field().equals("meal_service"))
+                .filter(c -> c.status() == Status.CONFIRMED && !scoped(c) && !eventPage(c) && !c.value().hasNonNull("scope"))
+                .filter(c -> c.value().path("regular_meal").isBoolean()).toList();
+        Claim strongest = evidence.stream().max(Comparator.comparingInt(Claim::rank)).orElse(null);
+        if (strongest == null) return null;
+        boolean regular = strongest.value().get("regular_meal").booleanValue();
+        if (evidence.stream().anyMatch(c -> c.rank() == strongest.rank()
+                && c.value().get("regular_meal").booleanValue() != regular)) return null;
+        var source = source(strongest);
+        if (!sources.contains(source)) sources.add(source);
+        return regular;
+    }
+
+    /** 메뉴 이름과 공식·관광기관 소개. 낡은 메뉴도 그 음식을 내는 집이라는 근거는 된다. */
+    static List<String> dishTexts(List<Claim> claims) {
+        List<String> out = new ArrayList<>();
+        for (Claim c : claims) {
+            if (c.rank() == 0 || out.size() >= MAX_DISH_TEXTS) continue;
+            if ("menu".equals(c.field())) {
+                JsonNode aliases = c.value().path("aliases");
+                if (c.status() == Status.CONFIRMED && aliases.isArray()) aliases.forEach(alias -> {
+                    if (alias.isTextual() && !alias.asText().isBlank() && out.size() < MAX_DISH_TEXTS) {
+                        out.add(alias.asText());
+                    }
+                });
+                c.value().path("items").forEach(item -> {
+                    String name = item.path("name").asText("");
+                    if (!name.isBlank() && out.size() < MAX_DISH_TEXTS) out.add(name);
+                });
+            } else if ("description".equals(c.field()) && DISH_DESCRIPTION_KINDS.contains(c.kind())) {
+                String text = c.value().path("text").asText("");
+                if (!text.isBlank() && !keywordList(text)) out.add(text);
+            }
+        }
+        return out;
+    }
+
+    private static List<VisitFacts.ServiceDish> serviceDishes(List<Claim> claims, List<VisitFacts.Source> sources) {
+        List<VisitFacts.ServiceDish> out = new ArrayList<>();
+        for (Claim claim : claims) {
+            if (!"menu".equals(claim.field()) || claim.status() != Status.CONFIRMED
+                    || scoped(claim) || eventPage(claim) || claim.value().hasNonNull("scope")) continue;
+            var value = claim.value();
+            String period = value.path("service_period").asText("");
+            if (!period.equals("lunch") && !period.equals("dinner")) continue;
+            var items = value.path("items");
+            if (!items.isArray()) continue;
+            int before = out.size();
+            Set<String> aliases = new HashSet<>();
+            for (var alias : value.path("aliases")) {
+                String key = alias.isTextual() ? PlaceNames.exactKey(alias.asText()) : "";
+                if (!key.isEmpty()) aliases.add(key);
+            }
+            for (var item : items) {
+                String name = PlaceNames.exactKey(item.path("name").asText(""));
+                var price = item.path("price");
+                if (name.isEmpty()) continue;
+                Integer won = price.isIntegralNumber() && price.canConvertToInt() && price.intValue() > 0
+                        ? KrwRates.toWon(price.intValue(), value.path("currency").asText(null)) : null;
+                if (won != null && (won < MIN_MEAL_WON || won > MAX_MEAL_WON)) won = null;
+                var names = new HashSet<>(Set.of(name));
+                if (items.size() == 1) names.addAll(aliases);
+                else aliases.remove(name);
+                out.add(new VisitFacts.ServiceDish(period, names, won));
+            }
+            if (out.size() == before) continue;
+            // 여러 품목을 묶는 별칭은 제공 끼니만 식별한다. 특정 품목의 가격으로 연결할 수 없다.
+            if (items.size() > 1 && !aliases.isEmpty()) out.add(new VisitFacts.ServiceDish(period, aliases, null));
+            if (!sources.contains(source(claim))) sources.add(source(claim));
+        }
+        return out;
+    }
+
+    private static boolean keywordList(String text) {
+        return text.split("[,，、]", 7).length == 7 && !text.matches("(?s).*[。！？.!?].*");
     }
 
     private static Claim best(List<Claim> claims, String field, Predicate<Claim> usable) {
@@ -151,7 +367,8 @@ final class VisitFactsParser {
     private static Integer earliestOpening(List<Claim> claims) {
         Integer earliest = null;
         for (Claim c : claims) {
-            if (!"opening_hours".equals(c.field()) || c.value().path("stale").asBoolean(false)) continue;
+            if (!"opening_hours".equals(c.field()) || c.value().path("stale").asBoolean(false)
+                    || eventPage(c) || scoped(c)) continue;
             for (JsonNode ranges : (Iterable<JsonNode>) () -> c.value().path("days").elements()) {
                 for (JsonNode range : ranges) {
                     int open = range.path(0).asInt(-1);
@@ -180,6 +397,7 @@ final class VisitFactsParser {
             case "last_entry" -> java.util.Objects.toString(minuteOf(c.value()));
             case "closed_days" -> java.util.Objects.toString(closedDaysOf(c.value()))
                     + c.value().path("irregular").asBoolean(false);
+            case "opening_hours" -> c.value().path("days");
             default -> c.value();
         };
     }

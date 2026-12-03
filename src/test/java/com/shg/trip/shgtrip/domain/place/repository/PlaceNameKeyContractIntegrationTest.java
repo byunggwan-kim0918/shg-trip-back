@@ -1,6 +1,8 @@
 package com.shg.trip.shgtrip.domain.place.repository;
 
+import com.shg.trip.shgtrip.domain.place.dto.PlaceResponse;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
+import com.shg.trip.shgtrip.domain.place.service.PlaceService;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -40,6 +42,34 @@ class PlaceNameKeyContractIntegrationTest {
 
     @Autowired
     PlaceRepository placeRepository;
+
+    @Autowired
+    PlaceService placeService;
+
+    @Test
+    void nearbySearchPreservesNameRelevanceAndRanksInsideTheRadiusAcrossTheDateLine() {
+        placeAt("Orbit longer name", 0, -179.999);
+        placeAt("Orbit shorter", 0, 179.96);
+        placeAt("Orbit", 0, 179.94);
+        placeAt("Orbit corner", 0.05, 179.94);
+        assertThat(placeService.searchKeywordNear("Orbit", 0, 179.99, 6, 5)).extracting(PlaceResponse::name)
+                .containsExactly("Orbit", "Orbit longer name", "Orbit shorter");
+    }
+
+    @Test
+    void nearbySearchCrossesThePoleAndAcceptsPrimeMeridianCoordinates() {
+        placeAt("Polar Garden", 89.99, 179);
+        placeAt("Polar Garden Path", 89.99, 0);
+        placeAt("Polar Garden Far", 89.8, 0);
+        assertThat(placeService.searchKeywordNear("Polar", 89.99, 0, 4, 5)).extracting(PlaceResponse::name)
+                .containsExactly("Polar Garden Path", "Polar Garden");
+    }
+
+    private void placeAt(String name, double lat, double lng) {
+        placeRepository.saveAndFlush(Place.builder().name(name).address(REGION)
+                .latitude(BigDecimal.valueOf(lat)).longitude(BigDecimal.valueOf(lng)).placeRole("SIGHT")
+                .category("Landmarks").region(REGION).country("ZZ").source("test").build());
+    }
 
     @Test
     @DisplayName("place_name_key는 계약 파일과 같은 키를 낸다")

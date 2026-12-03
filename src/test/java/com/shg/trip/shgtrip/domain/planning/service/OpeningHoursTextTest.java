@@ -20,6 +20,18 @@ class OpeningHoursTextTest {
     private static final int DINNER_END = 18 * 60 + 40;
 
     @Test
+    void monthlyClosureUsesTheOccurrenceOfTheWeekday() {
+        String hours = "토요일: 09:00 ~ 18:00, 일요일: 09:00 ~ 18:00 (매월 1·3주 휴무)";
+        for (int day : new int[]{3, 10, 17, 24, 31}) {
+            var date = java.time.LocalDate.of(2027, 10, day);
+            String dayHours = OpeningHoursText.onDate(hours, date);
+            assertThat(OpeningHoursText.isOpenDuring(dayHours, DayOfWeek.SUNDAY, 600, 690))
+                    .isEqualTo(day != 3 && day != 17);
+        }
+        assertThat(OpeningHoursText.rangesFor(hours, DayOfWeek.SUNDAY)).isNull();
+    }
+
+    @Test
     @DisplayName("영업시간이 없는 곳은 휴무 요일만 적어 그날은 닫고 다른 날은 판단을 보류한다")
     void closedDaysWithoutHours() {
         String hours = OpeningHoursText.withClosedDays(null, java.util.Set.of(DayOfWeek.MONDAY, DayOfWeek.TUESDAY));
@@ -95,6 +107,19 @@ class OpeningHoursTextTest {
         assertThat(OpeningHoursText.isOpenDuring(hours, DayOfWeek.MONDAY, 15 * 60 + 30, 16 * 60)).isFalse();
         // 쉼표로 자르면 "오후 4:30~10:00"이 화요일에 붙어 화요일이 열린 것으로 오판한다
         assertThat(OpeningHoursText.isClosedOnDay(hours, DayOfWeek.TUESDAY)).isTrue();
+    }
+
+    @Test
+    @DisplayName("슬래시로 구분된 점심·저녁 시간은 휴점 구간이나 다음 요일과 합쳐지지 않는다")
+    void slashSeparatedServiceHours() {
+        String hours = "수요일: 10:30 ~ 15:30 / 18:00 ~ 21:30, 목요일: 10:30 ~ 15:30";
+
+        assertThat(OpeningHoursText.rangesFor(hours, DayOfWeek.WEDNESDAY)).hasSize(2);
+        assertThat(OpeningHoursText.isOpenDuring(hours, DayOfWeek.WEDNESDAY, LUNCH, LUNCH_END)).isTrue();
+        assertThat(OpeningHoursText.isOpenDuring(hours, DayOfWeek.WEDNESDAY, 15 * 60, 19 * 60)).isFalse();
+        assertThat(OpeningHoursText.isOpenDuring(hours, DayOfWeek.WEDNESDAY, DINNER, DINNER_END)).isFalse();
+        assertThat(OpeningHoursText.isOpenDuring(hours, DayOfWeek.WEDNESDAY, 18 * 60, 19 * 60)).isTrue();
+        assertThat(OpeningHoursText.isOpenDuring(hours, DayOfWeek.THURSDAY, 18 * 60, 19 * 60)).isFalse();
     }
 
     @Test

@@ -228,6 +228,24 @@ class TripGenerationExecutorTest {
     }
 
     @Test
+    void conditionalConnectionIsSentWithTheUnsavedUnbilledOutcome() {
+        var verdict = new ItineraryRules.Verdict(ItineraryRules.VERSION, List.of(), 0, 0);
+        var review = new CriticalConnectionReview(CriticalConnectionReview.Evidence.NOT_COVERED,
+                request.endDate(), "기차역 앞 숙소", "출발 공항", "08:20", "09:00", true);
+        var reason = new QualityNotices.Rejection("교통편을 확인하지 못해 저장하지 않았어요.",
+                "여행일의 운행을 확인해 주세요.");
+        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+                .thenThrow(new QualityGate.Rejected(verdict, reason, List.of(review)));
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(lastEvent()).contains("event:error", "conditionalConnections", "NOT_COVERED", "08:20");
+        verify(generationPolicyService).recordUnbilled(1L);
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
+        verifyNoInteractions(resultStore, storyGenerationService);
+    }
+
+    @Test
     @DisplayName("짓기 결과에 스텝이 없으면 빈 일정을 저장하지 않고 장소 부족으로 끝낸다")
     void emptyResult() {
         when(tripPlanner.finish(any(), anyString(), any())).thenReturn(planned(List.of()));

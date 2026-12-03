@@ -66,6 +66,24 @@ class PlaceMatcherTest {
     }
 
     @Test
+    @DisplayName("시간 낱말이 붙은 바람(하코다테산 야경)은 그 낱말을 이름에 단 다른 공원보다 산 자체를 먼저 맞춘다")
+    void timeWordIsNotPartOfPlaceName() {
+        PlaceService placeService = mock(PlaceService.class);
+        PlaceResponse park = overseas(12201, "函館山漁火公園", "하코다테산 야경 공원", "Hakodate",
+                "Landmarks and Outdoors > Park");
+        PlaceResponse mountain = overseas(14959, "Mount Hakodate", "하코다테산", "Hakodate",
+                "Landmarks and Outdoors > Mountain");
+        when(placeService.searchPlacesInRegions(eq("하코다테산 야경"), any(), anyInt())).thenReturn(List.of(park));
+        when(placeService.searchPlacesInRegions(eq("하코다테산"), any(), anyInt())).thenReturn(List.of(park, mountain));
+        when(placeService.searchPlaces(any(), any(Pageable.class))).thenReturn(new PageImpl<>(List.of()));
+        PlaceMatcher matcher = new PlaceMatcher(placeService, Destinations.fromClasspath(), mock(PlaceFactsReader.class));
+        Events trip = Events.of().user(DraftField.DESTINATION, "하코다테").user(DraftField.MUST_VISIT, "하코다테산 야경");
+
+        assertThat(matcher.match(trip.draft()).get(PlaceMatcher.key(DraftField.MUST_VISIT, "하코다테산 야경")).placeId())
+                .isEqualTo(14959L);
+    }
+
+    @Test
     @DisplayName("묶음 여행지(홋카이도)는 들를 지역의 장소로 맞춘다")
     void groupedDestinationMatchesInVisitAreas() {
         PlaceService placeService = mock(PlaceService.class);
@@ -175,6 +193,7 @@ class PlaceMatcherTest {
     @DisplayName("해외 장소는 한국어 이름으로 맞추고, 주소 대신 같은 여행지 묶음인지 본다")
     void matchesOverseasByKoreanNameAndRegion() {
         PlaceService placeService = mock(PlaceService.class);
+        when(placeService.searchPlaces(any(), any(Pageable.class))).thenReturn(Page.empty());
         when(placeService.searchPlaces(eq("센소지"), any(Pageable.class))).thenReturn(new PageImpl<>(List.of(
                 overseas(1, "浅草寺", "센소지", "Osaka", "Spiritual Center > Buddhist Temple"),
                 overseas(2, "浅草寺", "센소지", "Tokyo", "Spiritual Center > Buddhist Temple"))));

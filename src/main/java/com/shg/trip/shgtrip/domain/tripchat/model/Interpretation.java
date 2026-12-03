@@ -34,7 +34,12 @@ public record Interpretation(
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Update(String field, String op, String value, String status, String source, String raw,
-                         String date, String time) {}
+                         String date, String time, String latestTime, String durationMinutes) {
+        public Update(String field, String op, String value, String status, String source, String raw,
+                      String date, String time) {
+            this(field, op, value, status, source, raw, date, time, null, null);
+        }
+    }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record FollowUp(boolean needed, String reason, String title, String desc, List<String> examples,

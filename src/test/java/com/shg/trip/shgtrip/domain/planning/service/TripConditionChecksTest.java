@@ -24,6 +24,43 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** 여행 조건이 있는 판정 입력에서만 보는 규칙을 {@link ItineraryRules}로 확인한다. */
 class TripConditionChecksTest {
 
+    @Test
+    void lateLunchStillBelongsToTheRestaurantsLunchService() {
+        LocalDate monday = LocalDate.of(2027, 6, 7);
+        var restaurant = LUNCH.withOpeningHours("MONDAY: 11:30 ~ 15:00 / 16:00 ~ 20:30");
+        var step = step(1, 1, "14:00", "14:55", restaurant);
+        var visit = new TripConditionChecks.Visit(step, restaurant, 14 * 60, 14 * 60 + 55);
+        assertThat(TripConditionChecks.mealPeriod(restaurant, visit, monday)).isEqualTo("lunch");
+    }
+
+    @Test
+    void anotherPlaceWithTheSameNameCannotFulfillAnExplicitPin() {
+        var wish = new TripConditions.Want("해운대해수욕장", null, List.of(), null, TripConditions.Reach.PLACEABLE, true, false,
+                List.of(), List.of(), java.util.Set.of(33L));
+        var conditions = new TripConditions(List.of(wish), Map.of(), List.of(), false, "any", null, null, "normal", java.util.Set.of(33L));
+        assertThat(evaluate(List.of(step(1, 1, "10:00", "11:30", BEACH_SPOT)), 1, conditions))
+                .extracting(Violation::rule).contains(Rule.WANT_MISSING);
+    }
+
+    @Test
+    void unverifiedRequiredDishNeedsAnExplicitDecision() {
+        var required = new TripConditions.Want("수프", null, List.of(), "수프", TripConditions.Reach.PLACEABLE, true, false);
+        var approved = new TripConditions.Want("굴 요리", null, List.of(), "굴 요리", TripConditions.Reach.PLACEABLE, true, true);
+        var day = List.of(step(1, 1, "10:00", "11:30", BEACH_SPOT));
+        assertThat(evaluate(day, 1, conditions(List.of(required, approved), null, null, List.of())))
+                .extracting(Violation::rule).contains(Rule.REQUIRED_FOOD_MISSING, Rule.WANT_ACCEPTED_UNMET);
+    }
+
+    @Test
+    void morningRequestUsesLocalVisitStartAndChecksEveryOccurrence() {
+        var want = new TripConditions.Want("해운대해수욕장", "morning", List.of(), null);
+        var conditions = conditions(List.of(want), null, null, List.of());
+        var noon = step(1, 1, "12:00", "13:30", BEACH_SPOT);
+        assertThat(evaluate(List.of(noon), 1, conditions)).extracting(Violation::rule).contains(Rule.WANT_TIME);
+        var earlier = step(1, 2, "10:00", "11:30", BEACH_SPOT);
+        assertThat(evaluate(List.of(noon, earlier), 2, conditions)).extracting(Violation::rule).doesNotContain(Rule.WANT_TIME);
+    }
+
     private static final LocalDate START = LocalDate.of(2027, 5, 1);
     private static final String BEACH = "Landmarks and Outdoors > Beach";
     private static final String KOREAN = "Dining and Drinking > Restaurant > Asian Restaurant > Korean Restaurant";

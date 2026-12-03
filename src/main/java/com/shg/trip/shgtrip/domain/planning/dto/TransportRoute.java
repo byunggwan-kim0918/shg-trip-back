@@ -7,6 +7,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.List;
 
 /**
@@ -99,6 +104,34 @@ public record TransportRoute(
         return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, newDepartAt,
                 newArriveAt, waitMinutes, transfers, newLegs, fare, checkedAt, validUntil, note, attribution,
                 unreachable, choice);
+    }
+
+    /** 앞 일정이 끝난 뒤 이미 확인한 같은 편을 기다린다. 승차·하차 편의 시간표는 고정이다. */
+    public TransportRoute waitingFrom(String ready, int extraWait) {
+        return new TransportRoute(confidence, basis, status, provider, dataVersion, fromPlaceId, toPlaceId, ready,
+                arriveAt, (waitMinutes == null ? 0 : waitMinutes) + extraWait, transfers, legs, fare, checkedAt,
+                validUntil, note, attribution, unreachable, choice);
+    }
+
+    /** 같은 날 두 지점 사이의 도보 경로는 출발 시각이 바뀌어도 형상과 소요시간이 같다. */
+    public TransportRoute walkAt(ZonedDateTime after) {
+        if (after == null || departAt == null || !"FOUND".equals(status)
+                || !"ROAD_NETWORK".equals(basis) || legs.isEmpty() || legs.stream().anyMatch(l -> !"WALK".equals(l.mode()))) return null;
+        try {
+            OffsetDateTime before = OffsetDateTime.parse(departAt);
+            if (!before.atZoneSameInstant(after.getZone()).toLocalDate().equals(after.toLocalDate())) return null;
+            Duration shift = Duration.between(before, after);
+            ZoneId zone = after.getZone();
+            List<Leg> shifted = legs.stream()
+                    .map(l -> l.movedTo(shiftTime(l.departAt(), shift, zone), shiftTime(l.arriveAt(), shift, zone))).toList();
+            return movedTo(after.toOffsetDateTime().toString(), shiftTime(arriveAt, shift, zone), shifted);
+        } catch (DateTimeException e) {
+            return null;
+        }
+    }
+
+    private static String shiftTime(String time, Duration shift, ZoneId zone) {
+        return time == null ? null : OffsetDateTime.parse(time).plus(shift).atZoneSameInstant(zone).toOffsetDateTime().toString();
     }
 
     public TransportRoute withFare(Fare newFare) {
@@ -223,18 +256,18 @@ public record TransportRoute(
                       String arriveAt, int minutes, String headsign, String routeId, String tripId, String agencyId,
                       String agencyUrl, String fromStopId, String toStopId, String fromPlatform, String serviceDate,
                       String trainNumber, Integer distanceMeters, BigDecimal fare, String fareCurrency,
-                      String fareBasis) {
+                      String fareBasis, Integer routeType) {
 
         public Leg(String mode, String line, String operator, String from, String to, String departAt,
                    String arriveAt, int minutes) {
             this(mode, line, operator, from, to, departAt, arriveAt, minutes, null, null, null, null, null, null, null,
-                    null, null, null, null, null, null, null);
+                    null, null, null, null, null, null, null, null);
         }
 
         public Leg movedTo(String newDepartAt, String newArriveAt) {
             return new Leg(mode, line, operator, from, to, newDepartAt, newArriveAt, minutes, headsign, routeId,
                     tripId, agencyId, agencyUrl, fromStopId, toStopId, fromPlatform, serviceDate, trainNumber,
-                    distanceMeters, fare, fareCurrency, fareBasis);
+                    distanceMeters, fare, fareCurrency, fareBasis, routeType);
         }
     }
 

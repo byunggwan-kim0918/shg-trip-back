@@ -309,7 +309,7 @@ public final class PlaceCategoryConstants {
     private static final List<String> NON_MEAL_DINING_PATTERNS = List.of(
             "> bar", "bakery", "dessert", "ice cream", "donut", "bagel", "smoothie", "juice",
             "brewery", "winery", "snack place", "food court", "food stand", "food truck",
-            "cafe", "coffee", "patisserie", "cupcake", "tea room");
+            "cafe", "coffee", "patisserie", "cupcake", "tea room", "wagashi place");
 
     private static List<String> restaurantSlotExclusions() {
         List<String> patterns = new java.util.ArrayList<>(
@@ -466,6 +466,11 @@ public final class PlaceCategoryConstants {
         if (role != SearchRole.ATTRACTION || categoryId == null) return base;
         if (!DINING_BASED_ATTRACTION_SUBTYPES.contains(categoryId.trim().toLowerCase())) return base;
         return base.stream().filter(p -> !"dining and drinking".equals(p)).toList();
+    }
+
+    /** 이 역할 검색은 그 역할로 분류된 장소만 받는다. 질의 유사도만으로는 숙소 근처 검색이 상점·시장으로 찬다. */
+    public static String requiredPlaceRole(SearchRole role) {
+        return role == SearchRole.ACCOMMODATION ? "LODGING" : null;
     }
 
     public static double minSimilarity(SearchRole role) {

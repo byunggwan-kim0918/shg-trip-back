@@ -57,6 +57,16 @@ class MultiRegionNearSearchTest {
     }
 
     @Test
+    void radiusSearchFindsNearbyVectorOnOtherSideOfTheDateLine() {
+        Place nearby = save("Pier East", NEAR_REGION, 0.02, -179.99);
+        save("Pier Far", FAR_REGION, 0.02, 170);
+        var found = placeVectorSearchService.search(new VectorSearchRequest(vector, "KR",
+                List.of(NEAR_REGION, FAR_REGION), List.of(), List.of(), null, 4, List.of(),
+                new double[]{0.02, 179.99}, 4, true));
+        assertThat(found).extracting(VectorSearchResult::placeId).containsExactly(nearby.getId());
+    }
+
+    @Test
     @DisplayName("지역이 둘인 반경 검색은 중심 둘레 장소를 받고 다른 지역의 먼 장소는 받지 않는다")
     void radiusSearchAcrossRegionsStaysNearCenter() {
         Place first = save("근처 전망대 하나", NEAR_REGION, 35.1000, 129.0300);

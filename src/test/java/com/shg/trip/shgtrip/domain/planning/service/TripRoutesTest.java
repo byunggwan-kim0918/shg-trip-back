@@ -84,6 +84,116 @@ class TripRoutesTest {
                 null, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE, 1.0, null, "KR", 0);
     }
 
+    @Test
+    void retryWaitsForChangedLegsEvenWhenListedFirst() {
+        answer = query -> RouteResult.of(RouteStatus.NOT_COVERED, "otp-kr", "no provider data");
+        var estimate = new com.shg.trip.shgtrip.global.util.GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE,
+                BigDecimal.valueOf(1_500));
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var session = routes.editSession("KR");
+            var retry = new TripRoutes.Session.EditLeg(WEDNESDAY, "12:00", hotel, market, estimate, "BUS", true);
+            var changed = new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum, estimate, "BUS", false);
+
+            assertThat(session.betweenAll(List.of(retry, changed), true))
+                    .extracting(leg -> leg.route().toPlaceId()).containsExactly(market.placeId(), museum.placeId());
+        } finally {
+            routes.close();
+        }
+        assertThat(asked).extracting(q -> q.departAt().getHour()).containsExactly(11, 12);
+    }
+
+    @Test
+    void noChangedRouteCanReuseTheReservedTimeForOnePriorityLeg() {
+        var queriesForPriority = new java.util.concurrent.atomic.AtomicInteger();
+        answer = query -> query.departAt().getHour() == 11 && queriesForPriority.incrementAndGet() > 1
+                ? bus(query, 0, 15, 5, 1500)
+                : RouteResult.of(RouteStatus.UNAVAILABLE, "otp-kr", "timeout");
+        var estimate = new com.shg.trip.shgtrip.global.util.GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var priority = new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum, estimate, "BUS", false);
+            var other = new TripRoutes.Session.EditLeg(WEDNESDAY, "12:00", museum, market, estimate, "BUS", false);
+            var answers = routes.editSession("KR").betweenAll(List.of(priority, other), true);
+            assertThat(answers).extracting(leg -> leg.route().status()).containsExactly("FOUND", "UNAVAILABLE");
+        } finally {
+            routes.close();
+        }
+        assertThat(asked).hasSize(3);
+        var deadlines = org.mockito.ArgumentCaptor.forClass(CallAllowance.class);
+        verify(engine, org.mockito.Mockito.times(3)).route(any(RouteQuery.class), deadlines.capture());
+        // 첫 묶음에서 결과를 수집하는 시점과 재사용할 공급자 질의가 만료되는 시점은 다르다.
+        assertThat(deadlines.getAllValues()).extracting(CallAllowance::deadline)
+                .containsOnly(now.get().plusSeconds(4));
+    }
+
+    @Test
+    void slowerSecondLegCanStillBeSavedWhenTheFirstRetryFails() {
+        var releaseSecond = new java.util.concurrent.CountDownLatch(1);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        answer = query -> {
+            if (query.departAt().getHour() == 11) {
+                if (attempts.incrementAndGet() == 2) releaseSecond.countDown();
+                return RouteResult.of(RouteStatus.UNAVAILABLE, "otp", "timeout");
+            }
+            try {
+                if (!releaseSecond.await(3, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("missing retry");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return bus(query, 0, 15, 5, 1500);
+        };
+        var estimate = new com.shg.trip.shgtrip.global.util.GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var routes = new TripRoutes(engine, clock);
+        org.springframework.test.util.ReflectionTestUtils.setField(routes, "editBudget", java.time.Duration.ofMillis(240));
+        try {
+            var first = new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum, estimate, "BUS", false);
+            var second = new TripRoutes.Session.EditLeg(WEDNESDAY, "12:00", museum, market, estimate, "BUS", false);
+            assertThat(routes.editSession("KR").betweenAll(List.of(first, second), true))
+                    .extracting(leg -> leg.route().status()).containsExactly("UNAVAILABLE", "FOUND");
+        } finally {
+            releaseSecond.countDown();
+            routes.close();
+        }
+        assertThat(asked).hasSize(3);
+    }
+
+    @Test
+    void editOnlyQueriesWhenTheWallTimeHasAnIdentifiableInstant() {
+        answer = query -> RouteResult.of(RouteStatus.NOT_COVERED, "otp", "no provider data");
+        var estimate = new com.shg.trip.shgtrip.global.util.GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var transition = LocalDate.of(2027, 3, 28);
+        var routes = new TripRoutes(engine, clock);
+        try {
+            assertThat(routes.editSession("US").between(transition, "08:30", hotel, museum, estimate, "BUS").route())
+                    .isNull();
+            var london = routes.editSession("GB");
+            assertThat(london.between(transition, "01:30", hotel, museum, estimate, "BUS").route()).isNull();
+            london.between(transition, "02:30", hotel, museum, estimate, "BUS");
+        } finally {
+            routes.close();
+        }
+        assertThat(asked).extracting(q -> q.departAt().toInstant())
+                .containsExactly(Instant.parse("2027-03-28T01:30:00Z"));
+    }
+
+    @Test
+    void reusedWalkingRouteDoesNotKeepTheOldOffsetAcrossAClockChange() {
+        String before = "2027-03-28T00:15Z";
+        String beforeArrival = "2027-03-28T00:30Z";
+        var walk = new TransportRoute("ESTIMATED", "ROAD_NETWORK", "FOUND", "local", null, 1L, 2L,
+                before, beforeArrival, null, null, List.of(new TransportRoute.Leg("WALK", null, null,
+                "A", "B", before, beforeArrival, 15)), null, null, null, null);
+        var day = LocalDate.of(2027, 3, 28);
+
+        assertThat(TripRoutes.reuseWalkingRoute(walk, day, "01:30", "GB")).isNull();
+        var changed = TripRoutes.reuseWalkingRoute(walk, day, "02:30", "GB");
+        assertThat(changed.departAt()).isEqualTo("2027-03-28T02:30+01:00");
+        assertThat(changed.arriveAt()).isEqualTo("2027-03-28T02:45+01:00");
+        assertThat(changed.legs().getFirst().arriveAt()).isEqualTo(changed.arriveAt());
+    }
+
     /** 요청 시각에서 waitMinutes 뒤 떠나 rideMinutes 타고 walkMinutes 걷는 버스 경로. */
     private static RouteResult bus(RouteQuery q, int waitMinutes, int rideMinutes, int walkMinutes, Integer fareWon) {
         OffsetDateTime boards = q.departAt().toOffsetDateTime().plusMinutes(waitMinutes);
@@ -260,6 +370,26 @@ class TripRoutesTest {
     }
 
     @Test
+    void 실제_경로로_점심이_빠지면_확인한_대안_식당으로_끼니를_살린다() {
+        String restaurant = "Dining and Drinking > Restaurant > Korean Restaurant";
+        PlaceCandidate first = place("첫 식당", restaurant, "MEAL", 35.2000, 129.1500, "수요일: 11:00 ~ 15:00");
+        PlaceCandidate alternate = place("대안 식당", restaurant, "MEAL", 35.1800, 129.1550, "수요일: 11:00 ~ 15:00");
+        answer = q -> q.destination().lat() == 35.2000
+                ? RouteResult.of(RouteStatus.NO_CONNECTION, "otp-kr", "no itinerary")
+                : bus(q, 1, 8, 3, 1500);
+        List<DayBuilder.Stop> stops = List.of(sight(museum), new DayBuilder.Stop(first, "meal", "lunch", List.of(alternate)));
+        DayBuilder.Frame frame = frame();
+        DayBuilder.Built estimated = DayBuilder.build(frame, stops);
+        assertThat(estimated.placed()).contains(first);
+
+        DayBuilder.Built routed = new TripRoutes(engine, clock).session("KR").route(frame, estimated, stops).built();
+
+        assertThat(routed.placed()).contains(museum, alternate).doesNotContain(first);
+        assertThat(DayBuilder.hasLunch(routed)).isTrue();
+        assertThat(stepOf(routed, alternate).transportationRoute().estimated()).isFalse();
+    }
+
+    @Test
     void 대중교통만_다니는_여행의_숙소_구간에_편이_없으면_요청하지_않은_장소부터_덜어_더_일찍_떠난다() {
         PlaceCandidate spare = place("들러도 되는 곳", "Arts and Entertainment > Museum", "SIGHT", 35.1650, 129.1380, null);
         answer = q -> {
@@ -307,7 +437,7 @@ class TripRoutesTest {
     }
 
     @Test
-    void 첫차까지_두_시간_넘게_기다리면_수단을_정하지_않은_여행만_택시로_가고_대중교통_여행은_갈_수_없다고_표시한다() {
+    void 첫차까지의_긴_대기도_반영하고_허용된_택시만_비교한다() {
         answer = q -> q.mode() == TravelMode.TRANSIT ? bus(q, 200, 20, 5, null) : taxi(q, 15, 11000);
         DayBuilder.Frame any = anyModeFrame();
 
@@ -316,9 +446,8 @@ class TripRoutesTest {
         DayBuilder.Built transitOnly = routeDay(List.of(sight(museum))).built();
 
         assertThat(byTaxi.transportationMode()).isEqualTo("TAXI");
-        assertThat(byTaxi.transportationRoute().note()).isEqualTo("transit waits 200 min");
-        assertThat(transitOnly.placed()).doesNotContain(museum);
-        assertThat(transitOnly.missed()).extracting(DayBuilder.Drop::reason).containsExactly(DayBuilder.NO_TRANSIT);
+        assertThat(byTaxi.transportationRoute().choice().alternatives()).anyMatch(o -> o.minutes() == 225);
+        assertThat(stepOf(transitOnly, museum).transportationDuration()).isEqualTo(225);
     }
 
     @Test
@@ -351,7 +480,7 @@ class TripRoutesTest {
     }
 
     @Test
-    void 거리_추정보다_세_배_넘게_돌아가는_경로는_노선_데이터_공백으로_보고_추정_시간을_쓴다() {
+    void 시간표가_거리_추정보다_세_배_넘게_걸려도_조회한_이동시간을_쓴다() {
         answer = q -> bus(q, 5, 220, 5, null);
         DayBuilder.Frame f = frame();
         DayBuilder.Built estimate = DayBuilder.build(f, List.of(sight(market)));
@@ -359,10 +488,9 @@ class TripRoutesTest {
 
         StepData step = stepOf(new TripRoutes(engine, clock).session("KR").route(f, estimate).built(), market);
 
-        assertThat(step.transportationDuration()).isEqualTo(estimated);
-        assertThat(step.transportationRoute().estimated()).isTrue();
-        assertThat(step.transportationRoute().note()).contains("transit data likely missing");
-        assertThat(step.transportationRoute().legs()).isEmpty();
+        assertThat(step.transportationDuration()).isEqualTo(230).isGreaterThan(3 * estimated);
+        assertThat(step.transportationRoute().basis()).isEqualTo("GTFS_SCHEDULE");
+        assertThat(step.transportationRoute().legs()).isNotEmpty();
     }
 
     /** 요청 시각에서 waitMinutes 뒤 떠나 rideMinutes 타는 배. */
@@ -451,6 +579,31 @@ class TripRoutesTest {
         assertThat(TripHubs.legSlack(248, null)).isEqualTo(TripHubs.estimatedLegSlack(248));
         assertThat(TripHubs.latestLeaveOn(12 * 60, new TransportLeg("TRAIN", 248, BigDecimal.TEN, null, timetable)))
                 .isEqualTo(12 * 60 - 248);
+    }
+
+    @Test
+    void 출발_마감_전에_닿는_편으로_거리_추정에서_빠진_필수_방문을_유지한다() {
+        PlaceCandidate airport = place("공항", "Travel and Transportation > Transport Hub > Airport", "TRANSIT",
+                35.185, 128.930, null);
+        var f = new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 11 * 60, 21 * 60, 19 * 60, 5 * 60,
+                hotel, null, airport, true, true, null, false, "transit", List.of(), List.of(),
+                4, 1.0, null, "KR", 12 * 60);
+        var stops = List.of(new DayBuilder.Stop(museum, "sight", "morning", List.of(), true));
+        answer = q -> q.arriveBy()
+                ? bus(new RouteQuery(q.origin(), q.destination(), q.departAt().minusMinutes(38), q.mode()),
+                        0, 30, 5, 1500)
+                : RouteResult.of(RouteStatus.UNAVAILABLE, "otp-kr", "timeout");
+
+        assertThat(DayBuilder.build(f, stops).placed()).doesNotContain(museum);
+        var session = new TripRoutes(engine, clock).session("KR");
+        var primed = session.withHubLegs(f, stops);
+        var built = session.route(primed, DayBuilder.build(primed, stops)).built();
+
+        assertThat(built.placed()).containsExactly(museum);
+        StepData departure = built.steps().getLast();
+        assertThat(departure.startTime()).isEqualTo("11:57");
+        assertThat(departure.transportationRoute().confidence()).isEqualTo("GTFS_SCHEDULE");
+        assertThat(asked).anyMatch(q -> q.arriveBy() && q.departAt().getHour() == 12);
     }
 
     @Test
@@ -613,7 +766,7 @@ class TripRoutesTest {
     }
 
     @Test
-    void 대중교통_경로_안에_긴_걷기가_끼면_노선_데이터_공백으로_보고_추정을_쓴다() {
+    void 대중교통_접근에_긴_걷기가_필요하면_해당_시간과_구간을_보존한다() {
         answer = q -> {
             OffsetDateTime at = q.departAt().toOffsetDateTime();
             List<RouteLeg> legs = List.of(
@@ -629,9 +782,9 @@ class TripRoutesTest {
         TransportLeg leg = new TripRoutes(engine, clock).session("KR").legAt(WEDNESDAY, hotel, market, 10 * 60,
                 estimate, new TripRoutes.Need("transit", false, false, true));
 
-        assertThat(leg.durationMin()).isEqualTo(40);
-        assertThat(leg.route().status()).isEqualTo("NOT_COVERED");
-        assertThat(leg.route().note()).contains("60 min walk");
+        assertThat(leg.durationMin()).isEqualTo(100);
+        assertThat(leg.route().basis()).isEqualTo("GTFS_SCHEDULE");
+        assertThat(leg.route().legs()).anyMatch(part -> "WALK".equals(part.mode()) && part.minutes() == 60);
     }
 
     @Test
@@ -642,9 +795,9 @@ class TripRoutesTest {
         TransportLeg rural = new TransportLeg("BUS", 98, BigDecimal.TEN, null, route);
         TransportLeg estimate = new TransportLeg("CAR", 35, BigDecimal.TEN, null);
 
-        assertThat(TripRoutes.Session.dataGap(rural, estimate)).isNull();
-        assertThat(TripRoutes.Session.dataGap(new TransportLeg("BUS", 110, BigDecimal.TEN, null, route),
-                estimate)).as("세 배를 넘으면 신호 없이도 공백이다").isNotNull();
+        assertThat(TripRoutes.Session.substantialDetour(rural, estimate)).isFalse();
+        assertThat(TripRoutes.Session.substantialDetour(new TransportLeg("BUS", 110, BigDecimal.TEN, null, route),
+                estimate)).isTrue();
     }
 
     @Test

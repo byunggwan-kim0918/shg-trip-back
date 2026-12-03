@@ -1,11 +1,15 @@
 package com.shg.trip.shgtrip.domain.itinerary.dto;
 
+import com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.shg.trip.shgtrip.global.validation.ValidDateRange;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 @ValidDateRange(maxDays = 10)
@@ -93,8 +97,89 @@ public record ItineraryGenerateRequest(
 
         // 대화에서 말한 방문 지역·숙박 순서·지역별 이동 방법. 없으면 null
         @Valid
-        TripLayout layout
+        TripLayout layout,
+
+        @Size(max = 10, message = "시간이 정해진 방문은 최대 10개까지 입력할 수 있습니다.")
+        List<@NotNull @Valid VisitReservation> reservations,
+        BudgetPolicy budgetPolicy,
+        @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+        SavedTripRevision revision,
+        @Valid Endpoints endpoints,
+        @JsonIgnore SavedConsultation consultation
 ) {
+    public record Endpoints(@Size(max = 60) String arrival, @Size(max = 60) String departure) {}
+
+    public enum BudgetPolicy { TARGET, CAP }
+
+    @AssertTrue(message = "상한으로 정할 예산 금액을 입력해주세요.")
+    @JsonIgnore
+    public boolean isBudgetPolicyValid() {
+        return budgetPolicy != BudgetPolicy.CAP || budget != null;
+    }
+
+    public ItineraryGenerateRequest(PlanningMode mode, String destination, List<String> themes, List<String> categories,
+                                    String pace, String transportPref, BigDecimal budget, LocalDate startDate,
+                                    LocalDate endDate, String description, List<Long> selectedPlaceIds,
+                                    List<String> customPlaceNames, String companion, Integer partySize,
+                                    String arrivalTime, String departureTime,
+                                    List<RequiredExperience> requiredExperiences, List<Long> avoidPlaceIds,
+                                    List<PlaceRestriction> restrictions, List<String> avoidPlaceNames,
+                                    List<String> acceptedUnmet, TripLayout layout, List<VisitReservation> reservations,
+                                    BudgetPolicy budgetPolicy) {
+        this(mode, destination, themes, categories, pace, transportPref, budget, startDate, endDate, description,
+                selectedPlaceIds, customPlaceNames, companion, partySize, arrivalTime, departureTime,
+                requiredExperiences, avoidPlaceIds, restrictions, avoidPlaceNames, acceptedUnmet, layout, reservations, budgetPolicy, null, null, null);
+    }
+
+    public ItineraryGenerateRequest fromConsultation(SavedTripRevision source, SavedConsultation conditions) {
+        var omitted = new LinkedHashSet<Long>();
+        if (avoidPlaceIds != null) omitted.addAll(avoidPlaceIds);
+        if (source != null) omitted.addAll(source.excluded().keySet());
+        var selected = new LinkedHashSet<Long>();
+        if (selectedPlaceIds != null) selected.addAll(selectedPlaceIds);
+        if (source != null) source.visits().stream().filter(SavedTripRevision.Visit::keep)
+                .map(SavedTripRevision.Visit::placeId).forEach(selected::add);
+        selected.removeAll(omitted);
+        return new ItineraryGenerateRequest(mode, destination, themes, categories, pace, transportPref, budget,
+                startDate, endDate, description, source == null ? selectedPlaceIds : List.copyOf(selected), customPlaceNames, companion, partySize,
+                arrivalTime, departureTime, requiredExperiences, source == null ? avoidPlaceIds : List.copyOf(omitted), restrictions, avoidPlaceNames,
+                acceptedUnmet, layout, reservations, budgetPolicy, source, endpoints, conditions);
+    }
+
+    public ItineraryGenerateRequest(PlanningMode mode, String destination, List<String> themes, List<String> categories,
+                                    String pace, String transportPref, BigDecimal budget, LocalDate startDate,
+                                    LocalDate endDate, String description, List<Long> selectedPlaceIds,
+                                    List<String> customPlaceNames, String companion, Integer partySize,
+                                    String arrivalTime, String departureTime,
+                                    List<RequiredExperience> requiredExperiences, List<Long> avoidPlaceIds,
+                                    List<PlaceRestriction> restrictions, List<String> avoidPlaceNames,
+                                    List<String> acceptedUnmet, TripLayout layout, List<VisitReservation> reservations) {
+        this(mode, destination, themes, categories, pace, transportPref, budget, startDate, endDate, description,
+                selectedPlaceIds, customPlaceNames, companion, partySize, arrivalTime, departureTime,
+                requiredExperiences, avoidPlaceIds, restrictions, avoidPlaceNames, acceptedUnmet, layout, reservations, null);
+    }
+
+    @AssertTrue(message = "예약 날짜는 여행 기간 안에 있어야 합니다.")
+    @JsonIgnore
+    public boolean isReservationDatesValid() {
+        return reservations == null || startDate == null || endDate == null || reservations.stream()
+                .allMatch(r -> r != null && r.date() != null
+                        && !r.date().isBefore(startDate) && !r.date().isAfter(endDate));
+    }
+
+    public ItineraryGenerateRequest(PlanningMode mode, String destination, List<String> themes, List<String> categories,
+                                    String pace, String transportPref, BigDecimal budget, LocalDate startDate,
+                                    LocalDate endDate, String description, List<Long> selectedPlaceIds,
+                                    List<String> customPlaceNames, String companion, Integer partySize,
+                                    String arrivalTime, String departureTime,
+                                    List<RequiredExperience> requiredExperiences, List<Long> avoidPlaceIds,
+                                    List<PlaceRestriction> restrictions, List<String> avoidPlaceNames,
+                                    List<String> acceptedUnmet, TripLayout layout) {
+        this(mode, destination, themes, categories, pace, transportPref, budget, startDate, endDate, description,
+                selectedPlaceIds, customPlaceNames, companion, partySize, arrivalTime, departureTime,
+                requiredExperiences, avoidPlaceIds, restrictions, avoidPlaceNames, acceptedUnmet, layout, null);
+    }
+
     public ItineraryGenerateRequest(PlanningMode mode, String destination, List<String> themes, List<String> categories,
                                     String pace, String transportPref, BigDecimal budget, LocalDate startDate,
                                     LocalDate endDate, String description, List<Long> selectedPlaceIds,
