@@ -4,6 +4,39 @@ APIS = {"llm_enrich": {"budget_id": "e", "daily_usd": 0.5, "monthly_usd": 5.0, "
         "llm_embedding": {"budget_id": "m", "daily_usd": 0.1, "monthly_usd": 1.0, "zone": "Asia/Seoul"}}
 
 
+class FakePipeline:
+    def __init__(self, redis):
+        self.redis = redis
+        self.commands = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def watch(self, *keys):
+        pass
+
+    def multi(self):
+        pass
+
+    def get(self, key):
+        return self.redis.mget([key])[0]
+
+    def mget(self, keys):
+        return self.redis.mget(keys)
+
+    def __getattr__(self, name):
+        def enqueue(*args, **kwargs):
+            self.commands.append((name, args, kwargs))
+        return enqueue
+
+    def execute(self):
+        for name, args, kwargs in self.commands:
+            getattr(self.redis, name)(*args, **kwargs)
+
+
 class FakeRedis:
     def __init__(self, broken=False):
         self.data, self.broken = {}, broken
@@ -19,7 +52,16 @@ class FakeRedis:
         self.data[key] = self.data.get(key, 0) + amount
         return self.data[key]
 
-    def expire(self, key, ttl):
+    def pipeline(self):
+        return FakePipeline(self)
+
+    def set(self, key, value):
+        self.data[key] = value
+
+    def delete(self, key):
+        self.data.pop(key, None)
+
+    def expire(self, key, ttl, **kwargs):
         pass
 
 
@@ -45,7 +87,10 @@ def test_settling_returns_the_unused_reservation_and_keeps_it_when_the_run_never
     assert book.remaining("llm_enrich") < 0.001
     log = ("배치 결과 처리 완료 - 성공: 10건, 토큰 input=1000000 output=0 캐시읽음=0 캐시쓰기=0\n"
            "BatchEnrichScheduler 완료 - mode=v1, 보강 성공: 10건, 실패: 0건, 중단 0회")
+    log += "\nOpenAI 임베딩 사용량 입력=4000 건수=10"
+    llm_budget.mark_dispatched(book, decision)
     spent = llm_budget.settle(book, decision, log)
+    assert llm_budget.settle(book, decision, log) == spent
     assert spent["llm_enrich"] == 0.05 and abs(spent["llm_embedding"] - 10 * llm_budget.EMBEDDING_USD_PER_PLACE) < 1e-9
     assert abs(book.remaining("llm_enrich") - 0.45) < 1e-6
     assert abs(book.remaining("llm_embedding") - (0.1 - 10 * llm_budget.EMBEDDING_USD_PER_PLACE)) < 1e-6
@@ -82,3 +127,21 @@ def test_request_cap_failure_is_not_a_failure_but_other_stage_failures_are():
     assert llm_budget.request_cap_only(text, ["[3/4] 배치 보강"])
     assert not llm_budget.request_cap_only(text, ["[3/4] 배치 보강", "[2/4-웹 사실] 웹 수집 사실·사진 반영"])
     assert not llm_budget.request_cap_only("", ["[3/4] 배치 보강"])
+
+
+def test_reserved_run_can_be_cancelled_once_but_dispatched_run_cannot():
+    import pytest
+    book = ledger()
+    def reserve(job):
+        return llm_budget.plan({"BATCH_ENRICH_ENABLED":"true","BATCH_ENRICH_MAX_REQUESTS":"1"},
+                               book, 0, run_id=job, scope="KR:enrich")
+    first = reserve("first")
+    assert reserve("second")["reserve_failed"]
+    llm_budget.cancel_reserved(book, first)
+    llm_budget.cancel_reserved(book, first)
+    assert book.spent("llm_enrich") == (0, 0)
+    second = reserve("second")
+    llm_budget.mark_dispatched(book, second)
+    with pytest.raises(RuntimeError):
+        llm_budget.cancel_reserved(book, second)
+    assert reserve("third")["reserve_failed"]

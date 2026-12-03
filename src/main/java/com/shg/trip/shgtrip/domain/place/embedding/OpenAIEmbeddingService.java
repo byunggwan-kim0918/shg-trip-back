@@ -94,7 +94,10 @@ public class OpenAIEmbeddingService implements EmbeddingService {
                     return parseEmbeddingsResponse(response.body(), inputs.size());
                 }
 
-                if (isServerError(response.statusCode()) || response.statusCode() == 429) {
+                if (response.statusCode() >= 500) {
+                    throw new OpenAIApiException("공급자 사용량 대조 필요: OpenAI HTTP " + response.statusCode());
+                }
+                if (response.statusCode() == 429) {
                     log.warn("OpenAI API 일시 오류 (HTTP {}), 재시도 {}/{}",
                             response.statusCode(), attempt + 1, MAX_RETRIES);
                     lastException = new IOException(
@@ -107,16 +110,13 @@ public class OpenAIEmbeddingService implements EmbeddingService {
 
                 // 4xx는 재시도해도 같다
                 throw new OpenAIApiException(
-                        "OpenAI API 호출 실패 (HTTP " + response.statusCode() + "): " + response.body());
+                        "OpenAI API 호출 실패 (HTTP " + response.statusCode() + ")");
 
             } catch (IOException e) {
-                log.warn("OpenAI API 호출 IO 에러, 재시도 {}/{}: {}",
-                        attempt + 1, MAX_RETRIES, e.getMessage());
-                lastException = e;
-                sleepWithBackoff(attempt);
+                throw new OpenAIApiException("공급자 사용량 대조 필요: OpenAI 응답 유실", e);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new OpenAIApiException("OpenAI API 호출 중 인터럽트 발생", e);
+                throw new OpenAIApiException("공급자 사용량 대조 필요: OpenAI 요청 중 인터럽트", e);
             }
         }
 
@@ -141,10 +141,16 @@ public class OpenAIEmbeddingService implements EmbeddingService {
     private List<float[]> parseEmbeddingsResponse(String responseBody, int expectedCount) {
         try {
             JsonNode root = objectMapper.readTree(responseBody);
+            JsonNode tokens = root.path("usage").path("prompt_tokens");
+            if (tokens.isIntegralNumber() && tokens.canConvertToLong() && tokens.longValue() > 0) {
+                log.info("OpenAI 임베딩 사용량 입력={} 건수={}", tokens.longValue(), expectedCount);
+            } else {
+                log.warn("공급자 사용량 대조 필요: OpenAI 토큰 누락");
+            }
             JsonNode dataArray = root.get("data");
 
             if (dataArray == null || !dataArray.isArray()) {
-                throw new OpenAIApiException("OpenAI 응답에 data 배열이 없습니다: " + responseBody);
+                throw new OpenAIApiException("OpenAI 응답에 data 배열이 없습니다");
             }
 
             // 응답 순서가 아니라 index 필드로 입력 순서를 맞춘다
@@ -175,14 +181,6 @@ public class OpenAIEmbeddingService implements EmbeddingService {
         } catch (Exception e) {
             throw new OpenAIApiException("OpenAI 응답 파싱 실패", e);
         }
-    }
-
-    private boolean isServerError(int statusCode) {
-        return statusCode >= 500 && statusCode < 600;
-    }
-
-    private void sleepWithBackoff(int attempt) {
-        sleep(INITIAL_BACKOFF_MS * (1L << attempt));
     }
 
     private void sleep(long millis) {
