@@ -20,7 +20,7 @@ import java.util.Optional;
 
 /**
  * 운영 DB 밖 장소 카탈로그. 나라별 Parquet 파일(place-pipeline 기준 선별 전체)을 DuckDB로 읽는다.
- * 운영 DB에는 장소 수 상한이 있어 핵심 장소만 두고, 초안이 고른 장소가 DB에 없을 때 여기서 찾아 DB로 올린다.
+ * 운영 DB는 국가별 품질과 수요에 따라 핵심 장소를 관리한다. 초안이 고른 장소가 DB에 없을 때 여기서 찾아 DB로 올린다.
  * 경로가 비어 있으면 꺼져 있고 조회는 빈 결과다. 빈은 {@link PlaceCatalogConfig}가 만든다.
  *
  * <p>파일 열: name·name_key·name_ko·name_ko_key·address·latitude·longitude·category·region·country·source·

@@ -67,10 +67,13 @@ def version(config):
     spec = config.raw.get("build") or {}
     if (spec.get("db_budget") or {}).get("destinations"):
         paths.append(config.path(spec["db_budget"]["destinations"]))
+    if spec.get("geonames"):
+        paths.append(config.path(spec["geonames"]))
     for path in paths:
         if os.path.exists(path):
             with open(path, "rb") as f:
-                digest.update(f.read())
+                while chunk := f.read(1 << 20):
+                    digest.update(chunk)
     digest.update(json.dumps({k: v for k, v in spec.items() if k not in SYNC_KEYS}, sort_keys=True).encode())
     return digest.hexdigest()[:16]
 

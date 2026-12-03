@@ -69,7 +69,8 @@ def publish(artifact, pin, bundle, out, applied=None):
     if applied is not None:
         actual = json.loads((applied / "manifest.json").read_bytes())
         required = ("country", "target", "policy_sha256", "input_catalog_sha256", "selected", "catalog", "selection")
-        if actual["mode"] != "isolated" or any(actual[k] != result[k] for k in required):
+        if (actual["mode"] != "isolated" or any(actual[k] != result[k] for k in required)
+                or actual.get("selection_logic_sha256") != result.get("selection_logic_sha256")):
             raise ValueError("read-only plan and isolated rebuild differ")
         if file_hash(applied / actual["catalog"]["name"]) != actual["catalog"]["sha256"]:
             raise ValueError("the isolated catalog file does not match its manifest")
@@ -92,6 +93,7 @@ def publish(artifact, pin, bundle, out, applied=None):
         plan = write(version / "core-plan.json", {
             **identity, "mode": "report", "planned_active": result["selected"], "country_target": result["target"],
             "valid_outside_core": result["valid_tail"], "policy_sha256": result["policy_sha256"],
+            "selection_logic_sha256": result.get("selection_logic_sha256"),
             "result_catalog_sha256": result["catalog"]["sha256"],
             "selection_sha256": result.get("selection", {}).get("sha256"),
         })

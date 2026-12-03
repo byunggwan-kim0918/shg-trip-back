@@ -288,9 +288,12 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
         LIMIT {int(max_new)}""").fetchall()
     for (name, name_ko, address, lat, lon, category, region, source, fsq, qid, sitelinks, ref, members, checked) in rows:
         source_refs = sorted({ref, *(members or [])})
+        lock_refs = [*source_refs, f"fsq:{fsq}"] if fsq else source_refs
         with conn.transaction() as tx:
-            # 웹 승격과 같은 키를 잡아 두 경로가 같은 대표 원천을 동시에 넣지 못하게 한다.
-            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("place-promote:ref:" + ref,))
+            # 앱과 같은 원천 키를 같은 순서로 잠가 두 판의 공유 구성원도 직렬화한다.
+            conn.execute("""SELECT pg_advisory_xact_lock(hashtextextended('place-promote:ref:' || k, 0))
+                            FROM (SELECT DISTINCT k COLLATE "C" AS k FROM unnest(%s::text[]) AS x(k)) keys
+                            ORDER BY k""", (lock_refs,))
             if conn.execute("""SELECT 1 FROM unnest(%s::text[]) AS t(ref) JOIN place_source_refs r
                                ON r.source = split_part(ref, ':', 1) AND r.source_record_id = substr(ref, strpos(ref, ':')+1)
                                LIMIT 1""", (source_refs,)).fetchone():
@@ -310,6 +313,9 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
                                     ON CONFLICT (source, source_record_id) DO NOTHING""", (inserted[0], source_refs))
             if saved.rowcount != len(source_refs):
                 raise Rollback(tx)
+            if config.raw.get("build", {}).get("enqueue_promoted", False):
+                conn.execute("""INSERT INTO place_enrich_requests (place_id) VALUES (%s)
+                                ON CONFLICT (place_id) DO NOTHING""", (inserted[0],))
             out["inserted"] += 1
     out["remaining"] = out["new_candidates"] - out["no_region"] - out["inserted"]
     log(f"[{config.code}] 새 장소 {out['inserted']}곳 넣음(남은 후보 {out['remaining']}곳)")

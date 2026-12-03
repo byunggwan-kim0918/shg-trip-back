@@ -95,11 +95,15 @@ def admin1_regions(con, rows, dump_paths, table="admin1_regions", key="rid"):
         CREATE OR REPLACE TEMP TABLE {table} AS
         WITH p AS (SELECT {key}, country, lat, lon, CAST(floor(lat / {g}) AS INT) AS gy,
                           CAST(floor(lon / {g}) AS INT) AS gx FROM {rows}),
+        cells AS (
+            SELECT p.*, p.gy+dy AS match_y, p.gx+dx AS match_x
+            FROM p CROSS JOIN (VALUES (-1), (0), (1)) y(dy) CROSS JOIN (VALUES (-1), (0), (1)) x(dx)
+        ),
         near AS (
-            SELECT p.{key}, p.country, arg_min(a.admin1, (a.lat - p.lat) ^ 2
-                   + ((a.lon - p.lon) * cos(radians(p.lat))) ^ 2) AS admin1
-            FROM p JOIN gn_anchors a ON a.country = p.country AND a.gy BETWEEN p.gy - 1 AND p.gy + 1
-                                    AND a.gx BETWEEN p.gx - 1 AND p.gx + 1
+            SELECT p.{key}, p.country, arg_min(a.admin1, struct_pack(
+                distance := (a.lat - p.lat) ^ 2 + ((a.lon - p.lon) * cos(radians(p.lat))) ^ 2,
+                admin := a.admin1)) AS admin1
+            FROM cells p JOIN gn_anchors a ON a.country = p.country AND a.gy = p.match_y AND a.gx = p.match_x
             GROUP BY 1, 2)
         SELECT n.{key}, n.admin1, m.admin1_name, n.country || ':adm1:' || n.admin1 AS admin1_key
         FROM near n LEFT JOIN gn_admin1 m USING (country, admin1)""")

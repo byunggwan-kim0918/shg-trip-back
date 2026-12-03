@@ -88,6 +88,12 @@ def plan_query(conn):
                         WHEN length(trim(p.name))=0 OR length(trim(p.region))=0 THEN 'name_or_region'
                         ELSE 'eligible' END AS reason,
                    coalesce(nullif(p.place_role,''), 'OTHER') AS role,
+                   CASE
+                       WHEN p.place_role='TRANSIT' AND p.category ~* '> (Airport|Airport Terminal)$' THEN 'airport'
+                       WHEN p.place_role='TRANSIT' AND p.category ~* '> (Train Station|Railway Station|Rail Station)$'
+                            THEN 'rail'
+                       WHEN p.place_role='TRANSIT' AND p.category ~* '> (Port|Passenger Port|Ferry Terminal)$' THEN 'ferry'
+                   END AS transport_gateway,
                    ((p.active OR p.deactivated_reason='catalog') AND h.place_id IS NULL AND NOT coalesce(c.closed, false)
                     AND p.latitude BETWEEN -90 AND 90 AND p.longitude BETWEEN -180 AND 180
                     AND (p.latitude <> 0 OR p.longitude <> 0)
@@ -110,14 +116,19 @@ def plan_query(conn):
                    row_number() OVER (PARTITION BY region, role
                        ORDER BY referenced DESC, score DESC, id) AS regional_rank,
                    row_number() OVER (PARTITION BY region, role, source
-                       ORDER BY referenced DESC, score DESC, id) AS source_rank
+                       ORDER BY referenced DESC, score DESC, id) AS source_rank,
+                   row_number() OVER (PARTITION BY region, transport_gateway
+                       ORDER BY referenced DESC, (source = 'gateway') DESC NULLS LAST, score DESC, id) AS gateway_rank
             FROM scored WHERE valid AND (role <> 'NOT_VISITABLE' OR referenced)
+        ), prioritized AS (
+            SELECT ranked.*, (referenced OR (transport_gateway IS NOT NULL AND gateway_rank = 1)) AS protected
+            FROM ranked
         ), core AS (
-            SELECT id FROM ranked
-            ORDER BY referenced DESC, (regional_rank <= 8) DESC,
+            SELECT id FROM prioritized
+            ORDER BY protected DESC, referenced DESC, (regional_rank <= 8) DESC,
                      score + CASE WHEN source_rank <= 3 AND regional_rank <= 20 THEN 3 ELSE 0 END DESC,
                      regional_rank, id
-            LIMIT greatest(%(target)s, (SELECT count(*) FROM ranked WHERE referenced))
+            LIMIT greatest(%(target)s, (SELECT count(*) FROM prioritized WHERE protected))
         )
         SELECT scored.*, core.id IS NOT NULL AS selected
         FROM scored LEFT JOIN core USING (id)
@@ -370,7 +381,7 @@ def summarize(conn, plan, params):
 
 def export_selection(conn, plan, params, path):
     command = sql.SQL("""COPY (WITH plan AS ({plan})
-        SELECT id,region,role,source,active,selected,valid,reason,referenced,enriched,embedded
+        SELECT id,region,role,source,active,selected,valid,reason,referenced,enriched,embedded,transport_gateway
         FROM plan ORDER BY id) TO STDOUT (FORMAT CSV, HEADER)""").format(plan=plan)
     with path.open("wb") as file, conn.cursor().copy(command, params) as rows:
         for block in rows:
@@ -398,6 +409,27 @@ def inventory(conn, country):
 def file_hash(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def review(conn, country, out):
+    """Publish a scheduled selection from a read-only PostgreSQL snapshot."""
+    params = {"country": country, "target": target_for(country), "trusted": list(TRUSTED)}
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as pending, conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        configure_transaction(conn, False)
+        plan = plan_query(conn)
+        result = summarize(conn, plan, params) | {
+            "country": country, "target": params["target"], "mode": "report",
+            "policy_sha256": file_hash(TARGETS),
+            "selection_logic_sha256": file_hash(Path(__file__)),
+        }
+        selection = Path(pending) / "selection.csv"
+        export_selection(conn, plan, params, selection)
+        result["selection_sha256"] = file_hash(selection)
+        os.link(selection, out / "selection.csv")
+        return result
 
 
 def run(args):
@@ -446,6 +478,7 @@ def run(args):
             "catalog_source_comparison": overlap, "catalog_scope": args.catalog_scope,
             "selection": {"name": selection.name, "sha256": file_hash(selection)},
             "policy_sha256": file_hash(args.policy),
+            "selection_logic_sha256": file_hash(Path(__file__)),
             "input_catalog_sha256": file_hash(args.catalog) if args.catalog else None,
             "catalog": {"name": path.name, "rows": rows, "archived": archived, "regions": regions,
                         "bytes": path.stat().st_size, "sha256": file_hash(path)},

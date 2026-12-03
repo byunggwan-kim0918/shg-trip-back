@@ -46,9 +46,8 @@ public class PlaceCatalogPromoter {
     /** @return 올린 장소. 같은 장소가 추출 누락 말고 다른 이유로 꺼져 있으면 비어 있다 */
     @Transactional
     public Optional<Place> promote(CatalogPlace c) {
-        // 두 생성이 같은 장소를 동시에 올리면 둘 다 없는 것으로 보고 두 번 넣는다. 인스턴스가 여럿이어도 같은 키로 막는다.
-        named.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))::text",
-                new MapSqlParameterSource("key", "place-promote:" + lockKey(c)), String.class);
+        // 배치와 대표가 달라도 공유하는 구성원 키에서는 같은 잠금을 잡는다.
+        lockPromotion(c);
         List<Map<String, Object>> hits = existing(c);
         Map<String, Object> row = hits.isEmpty() ? null : hits.get(0);
         long id;
@@ -58,6 +57,7 @@ public class PlaceCatalogPromoter {
                 return Optional.empty();
             }
             id = insert(c.withEmbedding(catalog.embeddingOf(c)));
+            for (String ref : c.sourceRefs()) recordSourceRef(ref, id);
         } else {
             id = ((Number) row.get("id")).longValue();
             if (!Boolean.TRUE.equals(row.get("active"))) {
@@ -66,17 +66,25 @@ public class PlaceCatalogPromoter {
                 named.update("UPDATE places SET active = true, deactivated_at = NULL, deactivated_reason = NULL, "
                         + "updated_at = now() WHERE id = :id AND NOT active", new MapSqlParameterSource("id", id));
             }
+            if (!c.sourceRefs().isEmpty() && memberRefsAgree(hits)) recordSourceRef(c.sourceRefs().get(0), id);
         }
-        if (memberRefsAgree(hits)) recordOwnRef(c, id);
         enricher.request(id);
         return placeRepository.findById(id);
     }
 
-    private static String lockKey(CatalogPlace c) {
-        if (!c.sourceRefs().isEmpty()) return "ref:" + c.sourceRefs().get(0);
-        return c.fsqPlaceId() != null ? "fsq:" + c.fsqPlaceId()
-                : c.source() + "|" + c.name() + "|" + address(c) + "|" + Math.round(c.latitude() / SAME_COORDINATE)
-                + "|" + Math.round(c.longitude() / SAME_COORDINATE);
+    private void lockPromotion(CatalogPlace c) {
+        List<String> keys = new java.util.ArrayList<>();
+        c.sourceRefs().forEach(ref -> keys.add("ref:" + ref));
+        if (c.fsqPlaceId() != null && !c.fsqPlaceId().isBlank()) keys.add("ref:fsq:" + c.fsqPlaceId());
+        if (keys.isEmpty()) {
+            keys.add(c.source() + "|" + c.name() + "|" + address(c) + "|"
+                    + Math.round(c.latitude() / SAME_COORDINATE) + "|" + Math.round(c.longitude() / SAME_COORDINATE));
+        }
+        named.queryForList("""
+                SELECT pg_advisory_xact_lock(hashtextextended('place-promote:' || k, 0))::text
+                FROM (SELECT DISTINCT k COLLATE "C" AS k FROM unnest(string_to_array(:keys, chr(31))) AS x(k)) keys
+                ORDER BY k
+                """, new MapSqlParameterSource("keys", String.join(REF_SEPARATOR, keys)), String.class);
     }
 
     /**
@@ -141,9 +149,7 @@ public class PlaceCatalogPromoter {
     }
 
     /** 이 행의 원천 id가 아직 어느 장소에도 없으면 이 장소에 잇는다. 다른 장소에 이어진 원천 id는 옮기지 않는다. */
-    private void recordOwnRef(CatalogPlace c, long id) {
-        if (c.sourceRefs().isEmpty()) return;
-        String ref = c.sourceRefs().get(0);
+    private void recordSourceRef(String ref, long id) {
         int colon = ref.indexOf(':');
         if (colon <= 0 || colon == ref.length() - 1) return;
         named.update("""

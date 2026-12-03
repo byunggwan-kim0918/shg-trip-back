@@ -227,6 +227,30 @@ class PlaceCatalogPromoterIntegrationTest {
     }
 
     @Test
+    void sharedSourceMemberReusesSamePlaceAcrossCatalogVersions() throws Exception {
+        long seed = existing("関係のない別の場所", null, true, null);
+        ref("overture:member-lock-seed", seed);
+        CatalogPlace first = catalog("새 산책로", 35.02, "overture:member-lock-a", "overture:member-lock-common");
+        CatalogPlace second = catalog("新しい散歩道", 35.021, "overture:member-lock-b", "overture:member-lock-common");
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            CountDownLatch start = new CountDownLatch(1);
+            Callable<Long> insertFirst = () -> {
+                start.await();
+                return promoter.promote(first).orElseThrow().getId();
+            };
+            Callable<Long> insertSecond = () -> {
+                start.await();
+                return promoter.promote(second).orElseThrow().getId();
+            };
+            Future<Long> a = executor.submit(insertFirst);
+            Future<Long> b = executor.submit(insertSecond);
+            start.countDown();
+            assertThat(a.get()).isEqualTo(b.get()).isEqualTo(refPlace("overture:member-lock-common"));
+        }
+        assertThat(rows()).isEqualTo(2);
+    }
+
+    @Test
     @DisplayName("구성원 원천 id가 서로 다른 장소를 가리키면 고른 장소에 대표 원천 id를 잇지 않는다")
     void ambiguousMemberRefsDoNotFixTheRepresentativeRef() {
         long a = existing("清水寺", null, true, null);

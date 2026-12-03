@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 COUNTRIES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "countries")
-TASKS = ("sources", "opendata", "releases", "catalog", "sync", "snapshots", "revalidate", "hotpepper", "sites", "crawl", "phones", "apply")
+TASKS = ("sources", "opendata", "releases", "catalog", "sync", "snapshots", "revalidate", "hotpepper", "sites", "crawl", "phones", "apply", "core_review")
 _DURATION = re.compile(r"^(\d+)([hd])$")
 
 
@@ -94,7 +94,9 @@ def validate(country):
     for value in country.refresh.get("needs_more", []):
         duration(value)
     from .web.facts import CURRENCIES
-    if country.currency not in CURRENCIES:
+    # 원천 수집 전용 국가는 가격을 추출하지 않고 원래 ISO 통화 코드만 보존한다.
+    collection_only = country.raw.get("collection_only") is True and not country.enabled
+    if country.currency not in CURRENCIES and not collection_only:
         raise ValueError(f"{country.code}: 금액 규칙이 없는 통화 {country.currency}(pipeline/web/facts.py CURRENCIES)")
 
 
