@@ -47,6 +47,27 @@ python -m pipeline.core_rebuild --country KR --catalog <국가-입력.parquet> -
 복구 파일은 선별 성능 측정용 조회 묶음 밖에 보관한다. 운영 롤백은 백업 복구로 연습하고,
 선택 복구 시에는 복구 파일에서 장소 행을 먼저 검증해 기존 ID로 적재한 뒤 수집 작업 상태를 복구한다.
 
+명시적 ID를 사용해 복원했으면 승격 전에 `python -m pipeline.place_sequence`로 다음 ID를 확인한다.
+같은 도구의 `--apply-isolated`는 로컬 시험 DB에서만 테이블 잠금과 함께 시퀀스를 앞으로 정렬한다.
+운영 전환에서는 쓰기 작업을 드레인한 뒤 복원 담당이 할당기까지 검증한 상태에서 쓰기 창을 연다.
+배치 카탈로그 승격은 허용된 FSQ ID 충돌만 건너뛰며 기본키 충돌은 오류로 기록한다.
+
+## 검증된 보강·임베딩 이관
+
+`./gradlew --max-workers=1 placeDerivedTransfer --args='CN,TW,VN'`으로 두 로컬 사본을 읽기 전용으로 대조한다.
+`PLACE_TRANSFER_SOURCE_JDBC`, `PLACE_TRANSFER_TARGET_JDBC`, `PLACE_TRANSFER_DB_USER`, `PLACE_TRANSFER_DB_PASSWORD`를
+실행 환경에서 주입한다. 대상 DB 이름은 `trip_core_rebuild_*` 형식을 사용한다.
+
+실제 시험 쓰기는 `--apply-isolated`와 `PLACE_TRANSFER_PROOF_FILE`, `PLACE_TRANSFER_PROOF_SHA256`이 필요하다.
+증빙은 `sourceDatabase`와 장소 ID별 `places` 객체를 가진 JSON으로 전달한다. 각 행에는 추적 가능한 근거를 확인한
+`enrichInputFp`, `enrichModel`, `embeddingTextFp`, `embeddingModel`만 기록한다. 현재 설정을 기준으로
+`PLACE_TRANSFER_ENRICH_MODEL`과 일치하는 보강 모델, `text-embedding-3-small`의 유효 768차 벡터를 각각 검증한다.
+과거 행의 지문과 모델 기록이 없으면 새로운 지문만 계산해서 보강이나 벡터를 인증할 수 없다.
+원천 ID가 충돌하거나 대표 위치가 크게 다르면 보류한다. 기존 대상 보강, 유효 벡터와 기존 입장료는 보존한다.
+
+레거시 월간 배치는 정지 상태로 둔다. Foursquare 직접 시딩 또는 TourAPI `apply` 요청은 별도 레거시 쓰기 승인 설정이
+없는 경우 실행 전에 실패한다. 신규 자동 유입은 카탈로그의 공통 승격 경로를 사용한다.
+
 ## AWS report 전달
 
 인프라 실행기의 기존 국가별 `pin.json`과 `catalog.tar`를 사용한다. 읽기 전용 선별 실행의 결과를

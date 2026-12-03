@@ -302,7 +302,8 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
             inserted = conn.execute("""
                 INSERT INTO places (name, name_ko, address, latitude, longitude, category, region, country, source,
                                     fsq_place_id, wikidata_id, wikidata_sitelinks, wikidata_matched_at, active)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, true) ON CONFLICT DO NOTHING RETURNING id""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, true)
+                ON CONFLICT (fsq_place_id) DO NOTHING RETURNING id""",
                                     (name[:255], name_ko, address or "", lat, lon, category, region, config.code, source,
                                      fsq, qid, sitelinks, checked)).fetchone()
             if not inserted:
