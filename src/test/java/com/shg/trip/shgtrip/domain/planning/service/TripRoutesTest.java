@@ -682,6 +682,24 @@ class TripRoutesTest {
     }
 
     @Test
+    void 편집에서_만료된_시간표나_읽을_수_없는_만료_시각은_재조회한다() {
+        var router = new TripRoutes(engine, clock);
+        try {
+            var due = new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND", "otp-kr", null, 1L, 2L,
+                    null, null, null, null, List.of(), null, null, now.get().plusSeconds(30).toString(), null);
+            var invalid = new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND", "otp-kr", null, 1L, 2L,
+                    null, null, null, null, List.of(), null, null, "invalid", null);
+
+            assertThat(router.isRouteEvidenceOutdated(due)).isFalse();
+            now.set(now.get().plusSeconds(30));
+            assertThat(router.isRouteEvidenceOutdated(due)).isTrue();
+            assertThat(router.isRouteEvidenceOutdated(invalid)).isTrue();
+        } finally {
+            router.close();
+        }
+    }
+
+    @Test
     void 같은_구간을_다시_물어도_교체한_그래프의_응답만_재사용한다() {
         var active = new java.util.concurrent.atomic.AtomicReference<>("2026-11-27T18:01:47");
         when(engine.dataVersion("otp-kr")).thenAnswer(invocation -> active.get());

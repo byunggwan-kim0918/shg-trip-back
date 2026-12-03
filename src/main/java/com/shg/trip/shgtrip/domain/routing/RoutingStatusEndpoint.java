@@ -51,8 +51,13 @@ public class RoutingStatusEndpoint {
             RoutingProperties.ProviderSettings s = p.settings();
             var entry = inventory.forRuntime(p.id());
             entry.ifPresent(e -> listed.add(e.id()));
-            runtime.add(row(p.id(), p.id(), s.type(), entry.orElse(null), s.external(), s.apiKey(), s.perMinuteLimit(),
-                    s.dailyLimit(), s.monthlyLimit(), s.zone()));
+            Map<String, Object> provider = row(p.id(), p.id(), s.type(), entry.orElse(null), s.external(), s.apiKey(),
+                    s.perMinuteLimit(), s.dailyLimit(), s.monthlyLimit(), s.zone());
+            provider.put("modes", s.modes().stream().sorted().toList());
+            provider.put("coverageAreas", s.coverageAreas());
+            provider.put("coverageBounds", s.coverage());
+            provider.put("dataVersion", p.dataVersion());
+            runtime.add(provider);
         }
         RoutingProperties.TagoSettings tago = properties.tago();
         if (tago != null && tago.enabled()) {

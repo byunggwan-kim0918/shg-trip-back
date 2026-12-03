@@ -4,10 +4,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.io.ClassPathResource;
 
 import java.io.IOException;
+import java.time.Clock;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.List;
@@ -17,6 +19,48 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** 실제 application-routing.yml의 영역이 나라끼리 겹치지 않는지 본다. 겹치면 다른 나라 서버가 먼저 불린다. */
 class RoutingConfigCoverageTest {
+
+    private static RouteProviderRegistry roadRegistry(Map<String, Object> overrides) throws IOException {
+        var env = new StandardEnvironment();
+        env.getPropertySources().addFirst(new MapPropertySource("road-test", overrides));
+        new YamlPropertySourceLoader().load("routing-road", new ClassPathResource("application-routing-road.yml"))
+                .forEach(env.getPropertySources()::addLast);
+        var properties = Binder.get(env).bind("routing", RoutingProperties.class).get();
+        return new RouteProviderRegistry(properties, new RoutingHttp(), new ObjectMapper(), Clock.systemUTC(),
+                env.getRequiredProperty("routing.valhalla-tiles-sha256"));
+    }
+
+    private static List<String> roadProvidersFor(RouteProviderRegistry registry, GeoPoint from, GeoPoint to, TravelMode mode) {
+        var query = new RouteQuery(from, to, ZonedDateTime.parse("2026-12-04T09:00+09:00[Asia/Seoul]"), mode);
+        return registry.providersFor(query).stream().map(RouteProvider::id).toList();
+    }
+
+    @Test
+    void 도로_프로필은_선택한_권역과_수단에만_버전이_고정된_공급자를_사용한다() throws IOException {
+        String tiles = "a".repeat(64);
+        var registry = roadRegistry(Map.of("ROUTING_ROAD_ENABLED", "true", "ROUTING_VALHALLA_TILES_SHA256", tiles,
+                "ROUTING_VALHALLA_COVERAGE_AREAS", "KR-11,JP-13"));
+        var seoulStation = new GeoPoint(37.5547, 126.9707);
+        var seoulMuseum = new GeoPoint(37.5241, 126.9804);
+        var shinjuku = new GeoPoint(35.6896, 139.7006);
+        var haneda = new GeoPoint(35.5494, 139.7798);
+        var busan = new GeoPoint(35.1151, 129.0422);
+
+        assertThat(registry.providers()).extracting(RouteProvider::dataVersion).containsExactly(tiles);
+        assertThat(roadProvidersFor(registry, seoulStation, seoulMuseum, TravelMode.CAR)).containsExactly("valhalla");
+        assertThat(roadProvidersFor(registry, shinjuku, haneda, TravelMode.WALK)).containsExactly("valhalla");
+        assertThat(roadProvidersFor(registry, seoulStation, seoulMuseum, TravelMode.TRANSIT)).isEmpty();
+        assertThat(roadProvidersFor(registry, shinjuku, haneda, TravelMode.TAXI)).isEmpty();
+        assertThat(roadProvidersFor(registry, seoulStation, busan, TravelMode.CAR)).isEmpty();
+    }
+
+    @Test
+    void 도로_프로필은_기본적으로_비활성이고_켜려면_타일_판이_필요하다() throws IOException {
+        assertThat(roadRegistry(Map.of("ROUTING_ROAD_ENABLED", "false")).providers()).isEmpty();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> roadRegistry(Map.of("ROUTING_ROAD_ENABLED", "true",
+                        "ROUTING_VALHALLA_COVERAGE_AREAS", "KR-11")))
+                .hasMessageContaining("Valhalla 타일 SHA-256");
+    }
 
     private static Map<String, RoutingProperties.ProviderSettings> providers() throws IOException {
         StandardEnvironment env = new StandardEnvironment();

@@ -141,10 +141,21 @@ public class TripRoutes {
     }
 
     /** 기존 저장본에 판 정보가 없으면 호환하고, 현재 공급자 판이 확인된 경우에만 대조한다. */
-    public boolean isRouteVersionOutdated(TransportRoute route) {
+    private boolean isRouteVersionOutdated(TransportRoute route) {
         if (route.provider() == null || route.dataVersion() == null) return false;
         String active = engine.dataVersion(route.provider());
         return active != null && !active.equals(route.dataVersion());
+    }
+
+    public boolean isRouteEvidenceOutdated(TransportRoute route) {
+        if (route == null) return false;
+        if (isRouteVersionOutdated(route)) return true;
+        if (route.validUntil() == null) return false;
+        try {
+            return !Instant.parse(route.validUntil()).isAfter(clock.instant());
+        } catch (java.time.format.DateTimeParseException e) {
+            return true;
+        }
     }
 
     public static TransportRoute reuseWalkingRoute(TransportRoute route, LocalDate date, String time, String country) {
@@ -449,8 +460,7 @@ public class TripRoutes {
 
         private boolean canReuseDeadline(TransportRoute route) {
             return route.validUntil() != null && !"REALTIME".equals(route.basis())
-                    && Instant.parse(route.validUntil()).isAfter(owner.clock.instant())
-                    && !owner.isRouteVersionOutdated(route);
+                    && !owner.isRouteEvidenceOutdated(route);
         }
 
         /**
@@ -825,7 +835,7 @@ public class TripRoutes {
         }
 
         private boolean discardMemo(TransportLeg leg) {
-            return unanswered(leg) || leg != null && leg.route() != null && owner.isRouteVersionOutdated(leg.route());
+            return unanswered(leg) || leg != null && owner.isRouteEvidenceOutdated(leg.route());
         }
 
         private TransportLeg ask(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,

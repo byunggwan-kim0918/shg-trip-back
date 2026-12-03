@@ -18,7 +18,12 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.io.ClassPathResource;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
@@ -32,9 +37,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 @Tag("integration")
-@EnabledIfEnvironmentVariable(named = "PHASE6_REGION", matches = "kr|jp-kanto")
+@EnabledIfEnvironmentVariable(named = "PHASE6_REGION", matches = "kr|jp-kanto|jp-hokkaido")
 class DemandRouteIntegrationTest {
-    private final boolean kr = "kr".equals(System.getenv("PHASE6_REGION"));
+    private final String region = System.getenv("PHASE6_REGION");
+    private final boolean kr = "kr".equals(region);
     private final String country = kr ? "KR" : "JP";
     private final LocalDate day = LocalDate.parse(System.getenv().getOrDefault("PHASE6_DAY", "2026-12-04"));
     private final PlaceCandidate hotel = kr ? place(1, "서울역", 37.5547, 126.9707) : place(1, "신주쿠역", 35.6896, 139.7006);
@@ -60,15 +66,23 @@ class DemandRouteIntegrationTest {
     }
 
     @BeforeEach
-    void startRoutes() {
+    void startRoutes() throws IOException {
         var clock = Clock.systemUTC();
-        var props = new RoutingProperties(true, 4, Map.of("otp-" + System.getenv("PHASE6_REGION"), settings(true),
-                "valhalla", settings(false)), null, null, null, null, null, false, null, null, System.getenv("PHASE6_COVERAGE"));
+        var props = "true".equals(System.getenv("ROUTING_ROAD_ENABLED")) ? roadProperties()
+                : new RoutingProperties(true, 4, Map.of("otp-" + region, settings(true), "valhalla", settings(false)),
+                        null, null, null, null, null, false, null, null, System.getenv("PHASE6_COVERAGE"));
         var registry = new RouteProviderRegistry(props, new RoutingHttp(), new ObjectMapper().findAndRegisterModules(),
                 clock, System.getenv("PHASE6_TILES"));
         var engine = new RouteEngine(registry, mock(RouteCache.class), new ProviderCallBudget(null, clock), props,
                 new DefaultListableBeanFactory().getBeanProvider(MeterRegistry.class), clock, List.of());
         routes = new TripRoutes(engine, clock);
+    }
+
+    private static RoutingProperties roadProperties() throws IOException {
+        var env = new StandardEnvironment();
+        new YamlPropertySourceLoader().load("routing-road", new ClassPathResource("application-routing-road.yml"))
+                .forEach(env.getPropertySources()::addLast);
+        return Binder.get(env).bind("routing", RoutingProperties.class).get();
     }
 
     @AfterEach
@@ -105,6 +119,61 @@ class DemandRouteIntegrationTest {
         for (String mode : List.of("CAR", "WALK")) {
             assertThat(edit(mode)).isNotBlank().isEqualTo(System.getenv("PHASE6_TILES"));
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "ROUTING_ROAD_ENABLED", matches = "true")
+    void 도로_전용_설정에서는_대중교통을_확정하지_않는다() {
+        var estimate = new GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var route = routes.editSession(country).between(day, "10:10", hotel, sight, estimate, "BUS").route();
+        assertThat(route.status()).isEqualTo("NOT_COVERED");
+        assertThat(route.estimated()).isTrue();
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "PHASE6_REGION", matches = "jp-hokkaido")
+    void 홋카이도에서_이틀의_열차_이동과_변경한_출발을_확인한다() {
+        var sapporo = place(4, "삿포로역", 43.0687, 141.3508);
+        var otaru = place(5, "오타루역", 43.1972, 140.9936);
+        var airport = place(6, "신치토세공항역", 42.7871, 141.6814);
+        var visit = LocalDate.of(2026, 12, 18);
+        var departure = LocalDate.of(2026, 12, 21);
+        var session = routes.session(country, null, 2, 1);
+        long started = System.nanoTime();
+        for (var destination : List.of(otaru, airport)) {
+            boolean flightDay = destination.equals(airport);
+            LocalDate date = flightDay ? departure : visit;
+            var frame = new DayBuilder.Frame(flightDay ? 4 : 1, date, 9 * 60, 15 * 60 + 10, 22 * 60, null, null,
+                    sapporo, null, flightDay ? airport : sapporo, flightDay, flightDay, null, false, "transit",
+                    List.of(), List.of(), Integer.MAX_VALUE, 1.0, null, country, flightDay ? 15 * 60 + 10 : 0);
+            var stops = flightDay ? List.<DayBuilder.Stop>of()
+                    : List.of(new DayBuilder.Stop(otaru, "sight", "morning", List.of(), true));
+            var primed = session.withHubLegs(frame, stops);
+            var built = session.route(primed, DayBuilder.build(primed, stops), stops).built();
+            var step = built.steps().stream().filter(s -> s.place().name().equals(destination.name())).findFirst().orElseThrow();
+            var route = step.transportationRoute();
+            System.out.printf("railDay=%s status=%s basis=%s depart=%s arrive=%s%n", date, route.status(), route.basis(),
+                    route.departAt(), route.arriveAt());
+            assertThat(route.status()).isEqualTo("FOUND");
+            assertThat(route.dataVersion()).isNotBlank();
+            assertThat(route.legs()).anyMatch(leg -> "RAIL".equals(leg.mode()));
+            if (flightDay) assertThat(LocalTime.parse(step.startTime())).isBeforeOrEqualTo(LocalTime.of(15, 10));
+        }
+        System.out.printf("railTwoDayMs=%d stats=%s%n", (System.nanoTime() - started) / 1000000, session.stats().summary());
+
+        var edit = routes.editSession(country);
+        var estimate = new GeoUtils.TransportLeg("TRAIN", 45, BigDecimal.TEN, null);
+        started = System.nanoTime();
+        var first = edit.between(departure, "11:00", sapporo, airport, estimate, "BUS");
+        long changedMs = (System.nanoTime() - started) / 1000000;
+        Object calls = edit.stats().summary().get("providerCalls");
+        started = System.nanoTime();
+        var same = edit.between(departure, "11:00", sapporo, airport, estimate, "BUS");
+        long unchangedMs = (System.nanoTime() - started) / 1000000;
+        assertThat(first.route().status()).isEqualTo("FOUND");
+        assertThat(same.route()).isEqualTo(first.route());
+        assertThat(edit.stats().summary().get("providerCalls")).isEqualTo(calls);
+        System.out.printf("railChangedEditMs=%d unchangedMs=%d calls=%s%n", changedMs, unchangedMs, calls);
     }
 
     @Test
