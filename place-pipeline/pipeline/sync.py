@@ -427,7 +427,6 @@ def _missing(conn, con):
 def main():
     import argparse
     from . import countries
-    import psycopg
     parser = argparse.ArgumentParser()
     parser.add_argument("--country", required=True)
     parser.add_argument("--apply", action="store_true", help="DB에 쓴다. 없으면 판정 보고만 한다")
@@ -439,6 +438,8 @@ def main():
     if lock is None:
         raise SystemExit(f"{config.code} 주기가 돌고 있다. 끝난 뒤 다시 실행한다")
     try:
+        import psycopg
+
         with psycopg.connect(os.environ[config.database["dsn_env"]], autocommit=True) as conn:
             print(json.dumps(run(conn, config, dry_run=not args.apply, max_new=args.max_new), ensure_ascii=False, indent=1,
                              default=str))

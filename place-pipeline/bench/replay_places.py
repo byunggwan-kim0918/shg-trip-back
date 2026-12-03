@@ -110,7 +110,7 @@ def _rule_names(con, rows="replay_rows", kana=None):
                 LEFT JOIN jp.candidates c USING (source, source_id))
         SELECT source, source_id,
                coalesce(ko_kana(wd_kana), ko_romaji(wd_en), ko_romaji(en_name), ko_romaji(paren),
-                        CASE WHEN regexp_matches(name, '^[A-Za-z][A-Za-z\s\-.''’ōūāēī]*$') THEN ko_romaji(name) END,
+                        CASE WHEN regexp_matches(name, '^[A-Za-z][A-Za-z\\s\\-.''’ōūāēī]*$') THEN ko_romaji(name) END,
                         ko_kana(name)) AS rule_ko
         FROM src
     """)
