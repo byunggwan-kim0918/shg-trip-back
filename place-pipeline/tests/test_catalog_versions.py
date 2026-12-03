@@ -76,6 +76,7 @@ def test_manual_commands_refuse_a_busy_country(monkeypatch, module_name):
 
     monkeypatch.setattr(countries, "load", lambda _: SimpleNamespace(code="KR"))
     monkeypatch.setattr(cycle, "_file_lock", lambda _: None)
+    monkeypatch.setitem(sys.modules, "psycopg", None)
     monkeypatch.setattr(sys, "argv", [module_name, "--country", "KR"])
     with pytest.raises(SystemExit, match="주기가 돌고 있다"):
         {"catalog": catalog, "sync": sync}[module_name].main()
