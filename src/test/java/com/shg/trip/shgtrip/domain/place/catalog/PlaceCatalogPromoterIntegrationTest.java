@@ -102,6 +102,17 @@ class PlaceCatalogPromoterIntegrationTest {
     }
 
     @Test
+    @DisplayName("카탈로그로 옮긴 장소는 필요한 요청에 같은 ID로 한 번만 승격한다")
+    void catalogOnlyRowIsReactivated() {
+        long id = existing("円山公園", "fsq-it-core-tail", false, "catalog");
+
+        assertThat(promoter.promote(catalog("円山公園", "fsq-it-core-tail"))).get().extracting(Place::getId).isEqualTo(id);
+        assertThat(promoter.promote(catalog("円山公園", "fsq-it-core-tail"))).get().extracting(Place::getId).isEqualTo(id);
+        assertThat(rows()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT active FROM places WHERE id = ?", Boolean.class, id)).isTrue();
+    }
+
+    @Test
     @DisplayName("이름이 바뀌었거나 합쳐진 행과 fsq id가 같으면 새로 넣지 않고 그 행(대표 행)을 쓴다")
     void sameFsqIdReusesRowOrRepresentative() {
         long renamed = existing("円山公園 (旧)", "fsq-it-1", true, null);

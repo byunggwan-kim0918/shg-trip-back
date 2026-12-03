@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * 운영 DB 밖 장소 카탈로그. 나라별 Parquet 파일(place-pipeline 기준 선별 전체)을 DuckDB로 읽는다.
@@ -44,6 +45,7 @@ public class PlaceCatalog implements AutoCloseable {
     private final String twinColumns;
     private final boolean hasBareKey;
     private final boolean hasAliasKeys;
+    private final boolean hasArchiveId;
     /** 한 일정을 짓는 동안 같은 이름을 요구 확인·위치·항목 단계에서 여러 번 해석하고, 파일은 실행 중에 바뀌지 않는다. */
     private final java.util.Map<String, List<CatalogPlace>> cache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger cachedRows = new java.util.concurrent.atomic.AtomicInteger();
@@ -54,6 +56,7 @@ public class PlaceCatalog implements AutoCloseable {
         this.connection = path == null || path.isBlank() ? null : open(path);
         this.hasBareKey = hasColumn("bare_key");
         this.hasAliasKeys = hasColumn("alias_keys");
+        this.hasArchiveId = hasColumn("archive_place_id");
         this.columns = BASE_COLUMNS + (hasColumn("source_ref") && hasColumn("member_refs")
                 ? ", list_prepend(source_ref, member_refs) AS source_refs" : ", []::VARCHAR[] AS source_refs")
                 + (hasColumn("wikidata_checked") ? ", coalesce(wikidata_checked, false) AS wikidata_checked"
@@ -139,6 +142,24 @@ public class PlaceCatalog implements AutoCloseable {
 
     public boolean enabled() {
         return connection != null;
+    }
+
+    public Optional<CatalogPlace> findArchived(long id, String country) {
+        if (!hasArchiveId || country == null || country.isBlank()) return Optional.empty();
+        String sql = "SELECT " + columns + " FROM catalog WHERE archive_place_id = ? AND country = ? LIMIT 2";
+        try (DuckDBConnection c = (DuckDBConnection) connection.duplicate();
+             PreparedStatement statement = c.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            statement.setString(2, country);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) return Optional.empty();
+                CatalogPlace place = row(result, false);
+                return result.next() ? Optional.empty() : Optional.of(place);
+            }
+        } catch (SQLException e) {
+            log.warn("장소 카탈로그 이전 ID 조회 실패: {}", e.getMessage());
+            return Optional.empty();
+        }
     }
 
     /** {@code PlaceRepository.findActiveByCompactName}과 같은 조건(이름·한국어 이름 키가 질의를 담거나 질의에 담김). */

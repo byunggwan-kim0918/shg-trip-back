@@ -26,7 +26,9 @@ class PlaceCatalogAliasTest {
                                  'overture' AS source, NULL::VARCHAR AS fsq_place_id, 'Q1' AS wikidata_id,
                                  3 AS wikidata_sitelinks, NULL::VARCHAR AS place_role, NULL::VARCHAR AS cuisine,
                                  NULL::VARCHAR AS description, []::VARCHAR[] AS tags, NULL::VARCHAR AS embedding %s)
-                    TO '%s' (FORMAT parquet)""".formatted(withAliases ? ", ['青い池'] AS alias_keys, 'overture:rep' AS source_ref, ['fsq:member'] AS member_refs" : "",
+                    TO '%s' (FORMAT parquet)""".formatted(withAliases ? """
+                            , ['青い池'] AS alias_keys, 'overture:rep' AS source_ref, ['fsq:member'] AS member_refs,
+                            42::BIGINT AS archive_place_id""" : "",
                     dir.resolve("jp.parquet")));
         }
         return new PlaceCatalog(dir.toString());
@@ -40,8 +42,11 @@ class PlaceCatalogAliasTest {
                     .extracting(CatalogPlace::name).containsExactly("Blue Pond");
             assertThat(withAliases.findByExactKey("青い池", List.of("Biei"), List.of()).get(0).sourceRefs())
                     .containsExactly("overture:rep", "fsq:member");
+            assertThat(withAliases.findArchived(42, "JP")).get().extracting(CatalogPlace::name).isEqualTo("Blue Pond");
+            assertThat(withAliases.findArchived(42, "KR")).isEmpty();
         }
         try (PlaceCatalog old = catalog(false)) {
+            assertThat(old.findArchived(42, "JP")).isEmpty();
             assertThat(old.findByExactKey("青い池", List.of("Biei"), List.of())).isEmpty();
             assertThat(old.findByExactKey("bluepond", List.of("Biei"), List.of())).extracting(CatalogPlace::sourceRefs)
                     .containsExactly(List.of());

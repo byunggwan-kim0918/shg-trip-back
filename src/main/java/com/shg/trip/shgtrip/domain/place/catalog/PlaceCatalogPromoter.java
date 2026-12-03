@@ -61,7 +61,8 @@ public class PlaceCatalogPromoter {
         } else {
             id = ((Number) row.get("id")).longValue();
             if (!Boolean.TRUE.equals(row.get("active"))) {
-                if (!STALE.equals(row.get("deactivated_reason"))) return Optional.empty();
+                Object reason = row.get("deactivated_reason");
+                if (!STALE.equals(reason) && !"catalog".equals(reason)) return Optional.empty();
                 named.update("UPDATE places SET active = true, deactivated_at = NULL, deactivated_reason = NULL, "
                         + "updated_at = now() WHERE id = :id AND NOT active", new MapSqlParameterSource("id", id));
             }
