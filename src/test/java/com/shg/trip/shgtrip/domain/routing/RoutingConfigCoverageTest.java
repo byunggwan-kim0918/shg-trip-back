@@ -152,6 +152,13 @@ class RoutingConfigCoverageTest {
     }
 
     @Test
+    void 베를린_그래프는_검증되지_않은_폴란드_연결에_선택되지_않는다() throws IOException {
+        var berlin = new GeoPoint(52.5251, 13.3694);
+        assertThat(transitProvidersFor(berlin, new GeoPoint(52.5217, 13.4125))).containsExactly("otp-de-berlin");
+        assertThat(transitProvidersFor(berlin, new GeoPoint(52.4016, 16.9128))).isEmpty();
+    }
+
+    @Test
     void 후쿠오카는_일본_공급자만_다룬다() throws IOException {
         assertThat(transitProvidersFor(new GeoPoint(33.5902, 130.4207), new GeoPoint(33.5215, 130.5348)))
                 .containsExactlyInAnyOrder("otp-jp-kyushu", "otp-jp-rail");

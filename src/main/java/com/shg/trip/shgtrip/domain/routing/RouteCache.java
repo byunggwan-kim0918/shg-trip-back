@@ -114,7 +114,7 @@ public class RouteCache {
         return PREFIX + provider.id() + (version == null ? "" : "@" + version) + ":" + q.mode() + ":"
                 + q.origin().lat() + "," + q.origin().lng()
                 + ">" + q.destination().lat() + "," + q.destination().lng() + ":" + bucket
-                + (q.mode() == TravelMode.TRANSIT ? ":" + q.departAt().getZone().getId() : "")
+                + ":" + q.departAt().getZone().getId()
                 + (q.arriveBy() ? ":arrive:" + q.departAt().toEpochSecond() : "");
     }
 

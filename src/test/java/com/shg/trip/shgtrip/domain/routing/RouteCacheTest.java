@@ -292,6 +292,16 @@ class RouteCacheTest {
         assertThat(RouteCache.key(provider, otherZone)).isNotEqualTo(RouteCache.key(provider, nine));
     }
 
+    @Test
+    void 도로_공급자에_전달하는_현지_시각이_달라지면_경로_키도_다르다() {
+        RouteProvider provider = new RouteEngineTest.Fake("valhalla", 1, null, Set.of(TravelMode.CAR));
+        RouteQuery local = new RouteQuery(nine.origin(), nine.destination(), nine.departAt(), TravelMode.CAR);
+        RouteQuery otherZone = new RouteQuery(local.origin(), local.destination(),
+                local.departAt().withZoneSameInstant(java.time.ZoneId.of("Pacific/Honolulu")), local.mode());
+
+        assertThat(RouteCache.key(provider, otherZone)).isNotEqualTo(RouteCache.key(provider, local));
+    }
+
     private static RouteProvider versioned(RouteProvider p, String version) {
         return new RouteProvider() {
             public String id() { return p.id(); }
