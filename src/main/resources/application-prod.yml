@@ -95,9 +95,13 @@ place:
   catalog:
     # 운영 DB 밖 장소 카탈로그. 앱이 시작할 때 데이터 버킷에서 받아 연다(PlaceCatalogConfig)
     s3-keys: ${PLACE_CATALOG_S3_KEYS:catalog/jp.parquet}
+    require-release: ${PLACE_CATALOG_REQUIRE_RELEASE:false}
   promote-enrich:
     # 생성 중 카탈로그에서 올린 장소를 바로 보강한다(PromotedPlaceEnricher). 다른 프로필은 꺼져 있어 Haiku를 부르지 않는다
     enabled: ${PLACE_PROMOTE_ENRICH_ENABLED:true}
+    shared-cost-ledger: ${PLACE_PROMOTE_ENRICH_SHARED_COST_LEDGER:false}
+    enrich-reservation-micro: ${PLACE_PROMOTE_ENRICH_RESERVATION_MICRO:0}
+    embed-reservation-micro: ${PLACE_PROMOTE_EMBED_RESERVATION_MICRO:0}
     max-per-hour: ${PLACE_PROMOTE_ENRICH_MAX_PER_HOUR:60}
     max-per-day: ${PLACE_PROMOTE_ENRICH_MAX_PER_DAY:300}
 

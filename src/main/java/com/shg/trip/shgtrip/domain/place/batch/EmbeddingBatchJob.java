@@ -41,6 +41,9 @@ public class EmbeddingBatchJob {
     @Value("${batch.embedding.regions:}")
     private List<String> regions;
 
+    @Value("${batch.embedding.country:}")
+    private String country = "";
+
     /** failedIds는 embedding이 여전히 NULL이라 다음 조회에 다시 잡히므로 이번 실행에서 제외할 ID다. */
     record BatchResult(int success, int failed, List<Long> failedIds) {
     }
@@ -75,15 +78,24 @@ public class EmbeddingBatchJob {
             while (true) {
                 List<String> target = regions == null ? List.of()
                         : regions.stream().map(String::trim).filter(r -> !r.isEmpty()).toList();
-                Page<Place> page = target.isEmpty()
-                        ? placeRepository.findByEmbeddingIsNullAndActiveTrue(PageRequest.of(0, batchSize))
-                        : placeRepository.findByEmbeddingIsNullAndActiveTrueAndRegionIn(target, PageRequest.of(0, batchSize));
+                var firstPage = PageRequest.of(0, batchSize);
+                Page<Place> page;
+                if (!country.isBlank()) {
+                    if (!country.matches("[A-Z]{2}") || !target.isEmpty()) {
+                        throw new BatchStageFailed("국가 임베딩에 유효한 국가 코드 한 개가 필요합니다");
+                    }
+                    page = placeRepository.findEmbeddingTargetsByCountry(country, firstPage);
+                } else {
+                    page = target.isEmpty()
+                            ? placeRepository.findByEmbeddingIsNullAndActiveTrue(firstPage)
+                            : placeRepository.findByEmbeddingIsNullAndActiveTrueAndRegionIn(target, firstPage);
+                }
 
                 if (page.isEmpty()) {
                     break;
                 }
                 // 행마다 인덱스를 갱신하면 전량 적재가 몇 배 느려져 내렸다가 끝나고 한 번에 만든다.
-                if (!indexDropped && page.getTotalElements() >= annRebuildMinPending) {
+                if (country.isBlank() && !indexDropped && page.getTotalElements() >= annRebuildMinPending) {
                     placeVectorSearchService.dropAnnIndex();
                     indexDropped = true;
                 }

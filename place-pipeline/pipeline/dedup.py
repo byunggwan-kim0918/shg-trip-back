@@ -67,12 +67,12 @@ def build(con, evidence="evidence", candidates="candidates", roles="selection", 
     return run_id
 
 
-def judge(con):
+def judge(con, *, split_at=None):
     """dd_rows 표의 행끼리 쌍 관계를 판정해 dedup_pairs(a_rid, b_rid, relation, rule, meters, …)를 만든다.
     dd_rows 열: rid, source, source_id, pool_basis, pool_category, name, name_key, names(value 구조체 목록), lat, lon, country,
     phones(끝자리 목록), address_key, own_host, wd_qid, wd_meters, role, large_feature, container, info_rank.
     풀 안 병합과 카탈로그 ↔ 장소 DB 대조(sync)가 같은 규칙을 쓴다."""
-    _pairs(con, load_name_rules())
+    _pairs(con, load_name_rules(), split_at=split_at)
 
 
 def feature_flags(category):
@@ -99,11 +99,15 @@ def _rows(con, evidence, candidates, roles):
     """)
 
 
-def _pairs(con, rules):
+def _pairs(con, rules, *, split_at=None):
     """같은 키(이름·전화·Wikidata·도메인)를 가진 행끼리, 이름 포함은 이웃 칸끼리만 잇는다. 근처 전체 쌍은 만들지 않는다."""
     h = identity._HAVERSINE_M
     compatible = (f"(a.role = b.role OR (a.role IN ({_quoted(SIGHT_ROLES)}) AND b.role IN ({_quoted(SIGHT_ROLES)})))")
     name_meters = max(CORROBORATED_NAME_METERS, LARGE_FEATURE_METERS)
+    # 대조에서는 원천과 DB 사이의 쌍만 소비한다. 전화 공유 건수는 전체 풀을 기준으로 유지한다.
+    def between(left, right):
+        return f" AND {left}.rid < {int(split_at)} AND {right}.rid >= {int(split_at)}" if split_at is not None else ""
+
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE dd_keys AS
         SELECT DISTINCT rid, name_key(n.value) AS k,
@@ -121,14 +125,14 @@ def _pairs(con, rules):
         SELECT least(x.rid, y.rid) AS a_rid, greatest(x.rid, y.rid) AS b_rid, 'name' AS kind
         FROM (SELECT * REPLACE (cy + dy AS cy, cx + dx AS cx)
               FROM dd_keys, (SELECT unnest([-1, 0, 1]) AS dy), (SELECT unnest([-1, 0, 1]) AS dx)) x
-        JOIN dd_keys y ON x.k = y.k AND x.cy = y.cy AND x.cx = y.cx AND x.rid <> y.rid
+        JOIN dd_keys y ON x.k = y.k AND x.cy = y.cy AND x.cx = y.cx AND x.rid <> y.rid {between("x", "y")}
         UNION ALL
         SELECT least(x.rid, y.rid), greatest(x.rid, y.rid), 'phone'
-        FROM dd_phone_rows x JOIN dd_phone_rows y ON x.phone = y.phone AND x.rid < y.rid
+        FROM dd_phone_rows x JOIN dd_phone_rows y ON x.phone = y.phone AND x.rid < y.rid {between("x", "y")}
         UNION ALL
-        SELECT a.rid, b.rid, 'qid' FROM dd_rows a JOIN dd_rows b ON a.wd_qid = b.wd_qid AND a.rid < b.rid
+        SELECT a.rid, b.rid, 'qid' FROM dd_rows a JOIN dd_rows b ON a.wd_qid = b.wd_qid AND a.rid < b.rid {between("a", "b")}
         UNION ALL
-        SELECT a.rid, b.rid, 'host' FROM dd_rows a JOIN dd_rows b ON a.own_host = b.own_host AND a.rid < b.rid
+        SELECT a.rid, b.rid, 'host' FROM dd_rows a JOIN dd_rows b ON a.own_host = b.own_host AND a.rid < b.rid {between("a", "b")}
         UNION ALL
         SELECT a.rid, b.rid, 'contains'
         FROM (SELECT rid, name_key, floor(lat / {_CONTAINS_CELL})::BIGINT + dy AS cy,
@@ -138,7 +142,7 @@ def _pairs(con, rules):
         JOIN (SELECT rid, name_key, floor(lat / {_CONTAINS_CELL})::BIGINT AS cy,
                      floor(lon / {_CONTAINS_CELL})::BIGINT AS cx
               FROM dd_rows WHERE length(name_key) >= 2) b
-          ON a.cy = b.cy AND a.cx = b.cx AND a.rid < b.rid
+          ON a.cy = b.cy AND a.cx = b.cx AND a.rid < b.rid {between("a", "b")}
         WHERE a.name_key <> b.name_key AND (contains(a.name_key, b.name_key) OR contains(b.name_key, a.name_key))
     """)
     con.execute(f"""

@@ -149,8 +149,14 @@ public class BatchJobRunner implements CommandLineRunner, ExitCodeGenerator {
                     runTourApi();
                 });
             } else {
-                runStages();
+                if ((enrichEnabled || embeddingEnabled) && batchRunLock.hasPendingProviderCalls()) {
+                    failedStages.add("승격 보강·임베딩 처리 중");
+                } else {
+                    runStages();
+                }
             }
+        } catch (java.sql.SQLException e) {
+            failedStages.add("보강 실행 소유권 확인");
         } finally {
             batchRunLock.close();
         }

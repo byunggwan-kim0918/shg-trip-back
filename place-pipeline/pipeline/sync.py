@@ -242,7 +242,7 @@ def _judge(con, code):
         LEFT JOIN (SELECT d2.id, arg_max(m.role, length(m.label_prefix)) AS role FROM db d2
                    JOIN role_map m ON starts_with(d2.category, m.label_prefix) GROUP BY 1) m ON m.id = d.id
         WHERE NOT d.merged""")
-    dedup.judge(con)
+    dedup.judge(con, split_at=DB_RID_OFFSET)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE cross_pairs AS
         SELECT CASE WHEN p.a_rid >= {DB_RID_OFFSET} THEN p.a_rid ELSE p.b_rid END - {DB_RID_OFFSET} AS place_id,

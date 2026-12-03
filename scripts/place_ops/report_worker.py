@@ -71,7 +71,7 @@ class Store:
         sha = report_bundle.checksum(path)
         with path.open("rb") as body:
             try:
-                self.client.put_object(
+                return self.client.put_object(
                     Bucket=self.bucket,
                     Key=self.prefix + key,
                     Body=body,
@@ -82,10 +82,13 @@ class Store:
                 if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                     raise
                 check = hashlib.sha256()
-                for part in self.get(key)["Body"].iter_chunks(chunk_size=1024 * 1024):
-                    check.update(part)
+                existing = self.get(key)
+                with existing["Body"] as source:
+                    for part in source.iter_chunks(chunk_size=1024 * 1024):
+                        check.update(part)
                 if check.hexdigest() != sha:
                     raise ValueError("기존 산출물 불일치")
+                return existing
 
 
 def claim(store, spec, now):

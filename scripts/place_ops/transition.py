@@ -4,18 +4,20 @@ import re
 from report_worker import SHA, digest, encode, require
 
 
-def prepare(config, expected_version, target):
+def prepare(config, expected_version, target, *, version_of=None):
     from pipeline import catalog, sync_report, report_bundle
 
+    version_of = version_of or catalog.version
+
     require(config.raw["enabled"] is True and config.raw["build"]["sync_mode"] == "report")
-    require(catalog.version(config) == expected_version)
+    require(version_of(config) == expected_version)
     folder = catalog.version_dir(config.code, expected_version)
     from pathlib import Path
 
     folder = Path(folder)
     if not folder.exists():
         catalog.build(config, expected_version, log=lambda *_: None)
-    require(catalog.version(config) == expected_version)
+    require(version_of(config) == expected_version)
     if target.exists():
         import tempfile
 
@@ -37,7 +39,7 @@ def prepare(config, expected_version, target):
 def approved(spec, grant, step):
     require(grant == {"stage": step, "country": spec["country"], "release": digest(encode(spec))})
     require(spec["owner"] == "aws" and spec["legacy_drained"] is True)
-    require(spec["orphans"] == 0 and spec["duplicate_excess"] == 0 and spec["quality_pass"] is True)
+    require(spec["new_orphans"] == 0 and spec["duplicate_excess"] == 0 and spec["quality_pass"] is True)
     require(spec["generation"] > 0 and re.fullmatch("[A-Z]{2}", spec["country"]))
     for key in ("backup", "report", "catalog", "selection", "policy", "references"):
         require(re.fullmatch(SHA, spec[key]))
@@ -115,7 +117,7 @@ def finish(store, spec, state, step, key, receipt, tag):
     return state["phase"]
 
 
-def collect(config, ownership, prior_version, work, produce_plan):
+def collect(config, ownership, prior_version, work, produce_plan, *, version_of=None):
     """격리 작업 폴더에서 원천을 확인한다. 정책·재적재 파일은 생산자에게 위임한다."""
     from pipeline import releases, catalog
 
@@ -123,10 +125,11 @@ def collect(config, ownership, prior_version, work, produce_plan):
     require(config.raw.get("enabled") is True and config.raw["build"]["sync_mode"] == "report")
     require(bool(config.raw.get("releases")))
     releases.run(config, log=lambda *_: None)
-    version = catalog.version(config)
+    version_of = version_of or catalog.version
+    version = version_of(config)
     if prior_version == version:
         return "UNCHANGED"
-    bundle = prepare(config, version, work / version)
+    bundle = prepare(config, version, work / version, version_of=version_of)
     return produce_plan(config.code, version, bundle, work / version)
 
 

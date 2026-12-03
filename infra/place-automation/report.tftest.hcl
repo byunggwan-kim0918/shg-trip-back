@@ -1,0 +1,90 @@
+mock_provider "aws" {
+  mock_resource "aws_sfn_state_machine" {
+    defaults = { arn = "arn:aws:states:ap-northeast-2:136497099467:stateMachine:mock" }
+  }
+  mock_resource "aws_ecs_task_definition" {
+    defaults = { arn = "arn:aws:ecs:ap-northeast-2:136497099467:task-definition/mock:1" }
+  }
+  mock_resource "aws_iam_role" {
+    defaults = { arn = "arn:aws:iam::136497099467:role/mock" }
+  }
+}
+variables {
+  existing = {
+    security_group  = "sg-0123456789abcdef0"
+    private_subnets = ["subnet-0123456789abcdef0"]
+  }
+}
+
+run "empty" {
+  command = plan
+  assert {
+    condition     = length(aws_scheduler_schedule.phase6_report) == 0 && length(aws_iam_role.report) == 0
+    error_message = "초기 실행 대상 없음"
+  }
+}
+run "country" {
+  command = apply
+  variables {
+    phase6_report_targets = { KR = {
+      workflow_arn       = "arn:aws:states:ap-northeast-2:136497099467:stateMachine:shgtrip-report-kr"
+      scheduler_role_arn = "arn:aws:iam::136497099467:role/shgtrip-report-scheduler-kr"
+      version_id         = "test-v1"
+      policy_version_id  = "test-v2"
+      sha256             = sha256("bundle")
+      policy_sha256      = sha256("policy")
+      schedule           = "rate(1 day)"
+    } }
+    phase6_runtime = { KR = {
+      image         = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("image")}"
+      reader_secret = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-kr-123456"
+      generation    = 1
+      timeout       = 900
+      rebuild       = { selected = 100000, selection_sha256 = sha256("selection"), result_catalog_sha256 = sha256("catalog"), policy_sha256 = sha256("rules") }
+    } }
+    source_jobs = { KR = { image = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("image")}",
+      reader = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-kr-123456",
+    spec_json = jsonencode({ country = "KR", timeout = 900, legacy_drained = true }), schedule = "rate(1 day)", timeout = 900 } }
+    releases = { KR = {
+      image     = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("release")}"
+      spec_json = jsonencode({ country = "KR", catalog = sha256("catalog"), report_run = sha256("report"), generation = 1 })
+      roles = { for stage in ["apply", "publish", "confirm", "enrich", "embed", "reconcile"] : stage => {
+        timeout = 900, secrets = { PLACE_RELEASE_DSN = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/place/kr/${stage}/dsn-123456" }
+      } }
+    } }
+  }
+  assert {
+    condition     = aws_scheduler_schedule.phase6_report["KR"].state == "DISABLED" && length(aws_iam_role.report) == 4 && length(aws_sfn_state_machine.report) == 1 && aws_ecs_task_definition.report["KR"].runtime_platform[0].cpu_architecture == "ARM64"
+    error_message = "권한 분리 및 비활성 상태 필요"
+  }
+  assert {
+    condition = (aws_scheduler_schedule.source["KR"].state == "DISABLED" && length(aws_ecs_task_definition.release) == 6 &&
+      !contains(keys(jsondecode(aws_sfn_state_machine.release["KR"].definition).States), "reconcile") &&
+      jsondecode(aws_sfn_state_machine.release["KR"].definition).States["publish-result"].Choices[0].Next == "Attestation" &&
+    jsondecode(aws_sfn_state_machine.release["KR"].definition).States.AttestationReady.Choices[0].Next == "confirm")
+    error_message = "스케줄 비활성과 배포 확인 경계가 필요합니다."
+  }
+
+}
+run "disabled_country" {
+  command = plan
+  variables {
+    phase6_report_targets = { TW = {
+      workflow_arn       = "arn:aws:states:ap-northeast-2:136497099467:stateMachine:shgtrip-report-tw"
+      scheduler_role_arn = "arn:aws:iam::136497099467:role/shgtrip-report-scheduler-tw"
+      version_id         = "test-v1"
+      policy_version_id  = "test-v2"
+      sha256             = sha256("bundle")
+      policy_sha256      = sha256("policy")
+      schedule           = "rate(1 day)"
+    } }
+    phase6_runtime = { TW = {
+      image         = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("image")}"
+      reader_secret = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-tw-123456"
+      generation    = 1
+      timeout       = 900
+      rebuild       = { selected = 100000, selection_sha256 = sha256("selection"), result_catalog_sha256 = sha256("catalog"), policy_sha256 = sha256("rules") }
+    } }
+  }
+  expect_failures = [aws_scheduler_schedule.phase6_report["TW"]]
+}

@@ -1,0 +1,16 @@
+FROM eclipse-temurin:21-jre-jammy AS runtime
+
+FROM python:3.12-slim-bookworm AS release
+WORKDIR /app
+RUN pip install --no-cache-dir --only-binary=:all: duckdb==1.4.4 numpy==2.5.5 'psycopg[binary]==3.3.9' boto3==1.40.50 redis==6.4.0
+COPY --from=runtime /opt/java/openjdk /opt/java/openjdk
+COPY shg-app.jar /shg-app.jar
+ENV PATH="/opt/java/openjdk/bin:${PATH}"
+COPY place-pipeline/pipeline place-pipeline/pipeline
+COPY place-pipeline/countries place-pipeline/countries
+COPY scripts/pilot/report_job.py scripts/pilot/
+COPY scripts/place_ops/apply_release.py scripts/place_ops/release_job.py scripts/place_ops/report_worker.py scripts/place_ops/transition.py scripts/place_ops/
+RUN mkdir -p /app/place-pipeline/build /logs && chown 10001 /app/place-pipeline/build /logs
+USER 10001
+RUN java -version && PYTHONPATH=place-pipeline:scripts/place_ops python -B -c "import release_job,pipeline.core_rebuild"
+ENTRYPOINT ["python","-B","scripts/place_ops/release_job.py"]

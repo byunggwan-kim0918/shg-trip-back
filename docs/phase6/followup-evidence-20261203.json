@@ -1,0 +1,308 @@
+{
+  "verified_date_kst": "2026-12-03",
+  "middle_commit": "140ec7b",
+  "base_main": "ad2e082542bedd9c276ffc0e3c4e36fcaf02c690",
+  "core_base": "8f9e243",
+  "reference_checks": {
+    "KR": {
+      "itinerary_steps": {
+        "references": 3998,
+        "orphans": 1837,
+        "new_orphans": 0
+      },
+      "alternative_options": {
+        "references": 8468,
+        "orphans": 4117,
+        "new_orphans": 0
+      },
+      "itineraries": {
+        "references": 188,
+        "orphans": 99,
+        "new_orphans": 0
+      }
+    },
+    "JP": {
+      "itinerary_steps": {
+        "references": 0,
+        "orphans": 0,
+        "new_orphans": 0
+      },
+      "alternative_options": {
+        "references": 0,
+        "orphans": 0,
+        "new_orphans": 0
+      },
+      "itineraries": {
+        "references": 0,
+        "orphans": 0,
+        "new_orphans": 0
+      }
+    }
+  },
+  "historic_production_reference_checks_1454_kst": {
+    "itinerary_steps": {
+      "references": 1914,
+      "orphans": 0
+    },
+    "alternative_options": {
+      "references": 3331,
+      "orphans": 0
+    }
+  },
+  "legacy_datasets": {
+    "CN": {
+      "production_20261203": {
+        "places": 51595,
+        "enriched": 51403,
+        "embedded": 51387
+      },
+      "isolated": {
+        "places": 50311,
+        "enriched": 0,
+        "embedded": 0
+      }
+    },
+    "TW": {
+      "production_20261203": {
+        "places": 25140,
+        "enriched": 25093,
+        "embedded": 25096
+      },
+      "isolated": {
+        "places": 24734,
+        "enriched": 0,
+        "embedded": 0
+      }
+    },
+    "VN": {
+      "production_20261203": {
+        "places": 19741,
+        "enriched": 19580,
+        "embedded": 19580
+      },
+      "isolated": {
+        "places": 19207,
+        "enriched": 0,
+        "embedded": 0
+      }
+    }
+  },
+  "japan_contract": {
+    "isolated_catalog_sha256": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+    "read_only_catalog_sha256": "b4e03bb5a38b41b8c4033e3f0c1c76d70dc77a275375e9e3dad69e6effbdd887",
+    "selection_sha256": "9911cda98eae75dc4d3ad390379e1a9f28f06566f7f4449c195a8fef2389e32e",
+    "rows": 1155179,
+    "verified": "common_columns, timestamps, retained_db, db_selected, no_conflicting_source_refs",
+    "bundle_sha256": "de25e5464c120be101a270e1ba7952d1c5dc41f276bd49efb59c3350ddce5f32",
+    "policy_manifest_sha256": "3e36ff2d88969a7e4300b1fb79bd738387773768e6f54f12b141bef4055cf326",
+    "production": false,
+    "full_read_only_report": {
+      "before": {
+        "elapsed_seconds": 932,
+        "status": "STOPPED_WITHOUT_RESULT"
+      },
+      "after": {
+        "elapsed_seconds": 931,
+        "status": "STOPPED_WITHOUT_RESULT"
+      }
+    },
+    "full_report_completion_verified": false,
+    "optimization": "only cross-origin comparisons in report matching, synthetic equality verified",
+    "local_benchmark": {
+      "duckdb_threads": 1,
+      "nice": 15,
+      "target_cutoff_seconds": 900
+    }
+  },
+  "isolated_db_apply": {
+    "result": {
+      "changed": 1147,
+      "current": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+      "status": "APPLIED"
+    },
+    "repeat": {
+      "changed": 0,
+      "current": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+      "status": "UNCHANGED"
+    },
+    "wrong_hash_rejected": true,
+    "apply_seconds": 6.678430792002473,
+    "invalid_seconds": 0.7106505000265315,
+    "active": 49296
+  },
+  "local_tests": {
+    "python": 61,
+    "java_unit": 40,
+    "java_integration": 55,
+    "terraform_mock": 3,
+    "flyway_version": 96,
+    "flyway_applied": 94,
+    "flyway_failed": 0,
+    "identity_and_report_regression": 17,
+    "arm64_offline_imports": [
+      "report_worker",
+      "source_job",
+      "release_job"
+    ],
+    "remaining_report_processes": 0
+  },
+  "cost_scenarios_usd": [
+    {
+      "country": "KR",
+      "scenario": "low",
+      "assumptions": {
+        "report": 0.155,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 4,
+        "build_hours": 0.5,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 8,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 0,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 0,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 4.478888888888889,
+        "external_usd": 0,
+        "build_vcpus": 2
+      },
+      "cost": {
+        "report": 0.155,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 0.21952,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.006,
+        "derived_catalog_and_source_cache": 0.2,
+        "backup_increment": 0.0,
+        "network": 0.0,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 0.24011323333333334,
+        "external_paid": 0
+      },
+      "subtotal": 1.3031509000000001
+    },
+    {
+      "country": "KR",
+      "scenario": "upper_scenario",
+      "assumptions": {
+        "report": 0.155,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 8,
+        "build_hours": 0.5,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 8,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 10,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 20,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 33.59166666666667,
+        "external_usd": 0,
+        "build_vcpus": 2
+      },
+      "cost": {
+        "report": 0.155,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 0.43904,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.009000000000000001,
+        "derived_catalog_and_source_cache": 0.2,
+        "backup_increment": 1.0,
+        "network": 0.2,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 1.80084925,
+        "external_paid": 0
+      },
+      "subtotal": 4.2864069166666665
+    },
+    {
+      "country": "JP",
+      "scenario": "low",
+      "assumptions": {
+        "report": 0.21808005333333333,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 4,
+        "build_hours": 1,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 14,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 0,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 0,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 0.15666666666666668,
+        "external_usd": 0,
+        "build_vcpus": 2
+      },
+      "cost": {
+        "report": 0.21808005333333333,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 0.43904,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.006,
+        "derived_catalog_and_source_cache": 0.35000000000000003,
+        "backup_increment": 0.0,
+        "network": 0.0,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 0.0083989,
+        "external_paid": 0
+      },
+      "subtotal": 1.50403662
+    },
+    {
+      "country": "JP",
+      "scenario": "upper_scenario",
+      "assumptions": {
+        "report": 0.21808005333333333,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 8,
+        "build_hours": 1,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 14,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 10,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 20,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 1.175,
+        "external_usd": 0,
+        "build_vcpus": 4
+      },
+      "cost": {
+        "report": 0.21808005333333333,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 1.7358399999999998,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.009000000000000001,
+        "derived_catalog_and_source_cache": 0.35000000000000003,
+        "backup_increment": 1.0,
+        "network": 0.2,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 0.06299175,
+        "external_paid": 0
+      },
+      "subtotal": 4.05842947
+    }
+  ],
+  "aws_read_only_metadata": {
+    "rds_retention_days": 7,
+    "rds_latest_seen_automated_snapshot_kst": "2026-12-03T03:04:22+09:00",
+    "rds_latest_seen_restorable_kst": "2026-12-03T18:11:19+09:00",
+    "legacy_scheduler": "DISABLED",
+    "valkey_cluster_mode": false
+  },
+  "japan_cost_report_runtime_assumption_seconds": 900,
+  "japan_cost_report_runtime_assumption_note": "planning scenario, successful duration unknown"
+}

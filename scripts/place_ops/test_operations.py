@@ -36,7 +36,7 @@ RELEASE = dict(
     owner="aws",
     legacy_drained=True,
     quality_pass=True,
-    orphans=0,
+    new_orphans=0,
     duplicate_excess=0,
     **{k: "c" * 64 for k in ("backup", "report", "catalog", "selection", "policy", "references")},
 )
@@ -120,7 +120,7 @@ def ready():
     [
         dict(owner="mac"),
         dict(legacy_drained=False),
-        dict(orphans=1),
+        dict(new_orphans=1),
         dict(duplicate_excess=1),
         dict(quality_pass=False),
         dict(backup=""),
