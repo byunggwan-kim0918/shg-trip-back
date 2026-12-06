@@ -220,7 +220,13 @@ public class CommonsImageJob {
                 MAX_LICENSE_LENGTH);
         if (thumb.isEmpty() || license == null) return null;
         String credit = plainText(info.path("extmetadata").path("Artist").path("value").asText(""), MAX_CREDIT_LENGTH);
-        return new CommonsImage(thumb, credit, license, info.path("descriptionurl").asText(null));
+        String page = info.path("descriptionurl").asText("");
+        if (!page.startsWith("https://commons.wikimedia.org/wiki/File:")) return null;
+        if (!license.matches("(?i)CC0( 1[.]0)?|Public domain|PD")
+                && (credit == null || !license.matches("(?i)CC[ -]BY(-SA)? [1-4][.][05]( [a-z]{2})?|KOGL Type [13]"))) {
+            return null;
+        }
+        return new CommonsImage(thumb, credit, license, page);
     }
 
     /** 위키미디어 파일 서버 주소면 쿼리를 뗀 주소, 아니면 null. API가 붙이는 utm 쿼리는 파일 제공과 무관하다. */
