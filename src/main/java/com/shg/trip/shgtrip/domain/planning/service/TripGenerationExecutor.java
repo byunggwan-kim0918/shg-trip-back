@@ -67,6 +67,15 @@ public class TripGenerationExecutor {
     private final PlanningCountries planningCountries;
     private final TransferReadiness transferReadiness;
 
+    private TransferRecovery recovery;
+    private TripRoutes recoveryRoutes;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRecovery(TransferRecovery recovery, TripRoutes routes) {
+        this.recovery = recovery;
+        this.recoveryRoutes = routes;
+    }
+
     @Async("planningExecutor")
     public void execute(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter) {
         if (!emitter.beginExecution(jobId)) return;
@@ -150,10 +159,12 @@ public class TripGenerationExecutor {
             sendTransferReview(emitter, rejected.review(), false);
             Runnable incomplete = () -> reject(jobId, request, userId, emitter, started, prepared, prompt, drafted,
                     planned, rejected, true);
+            boolean parked = park(jobId, userId, request, prepared, drafted, planned, pending);
             boolean accepted = transferReadiness.submit(() -> guarded(jobId, emitter, () -> {
                 long waiting = System.nanoTime();
                 boolean ready = withHeartbeat(emitter, () -> transferReadiness.await(pending, active,
                         () -> sendTransferReview(emitter, rejected.review(), true)));
+                if (parked && (Thread.currentThread().isInterrupted() || recovery.take(jobId) == null)) return;
                 log.info("환승 준비 대기 jobId={} ready={} ms={}", jobId, ready, elapsedMs(waiting));
                 if (!active.getAsBoolean()) throw new CancellationException();
                 if (!ready || !session.canRecheck()) {
@@ -171,10 +182,49 @@ public class TripGenerationExecutor {
                 }
             }));
             if (!accepted) {
+                if (parked && recovery.take(jobId) == null) return;
                 if (!active.getAsBoolean()) throw new CancellationException();
                 incomplete.run();
             }
         }
+    }
+
+    private boolean park(String job, Long user, ItineraryGenerateRequest request, DraftRequestFactory.Prepared prepared,
+                         DraftCallGenerator.Drafted draft, TripPlanner.Planned plan, List<CriticalConnectionReview> pending) {
+        if (recovery == null) return false;
+        var pins = pending.stream().map(CriticalConnectionReview::provider).distinct()
+                .collect(Collectors.toMap(id -> id, transferReadiness::version));
+        if (pins.values().stream().anyMatch(v -> !v.matches("[a-fA-F0-9]{64}"))) return false;
+        var r = plan.built().result();
+        var frozen = new TransferRecovery.Frozen(r);
+        return recovery.park(new TransferRecovery.Snapshot(job, user, java.time.Instant.now(), request,
+                request.revision(), request.consultation(), plan.built().skeleton(), frozen, prepared.notices(),
+                draft, plan.edits(), plan.problems(), plan.inputTokens(), plan.outputTokens(), pins,
+                pending.stream().map(CriticalConnectionReview::date).collect(Collectors.toSet()), r.routes().remainingMillis()));
+    }
+
+    void recoverTransfer(TransferRecovery.Snapshot s, GenerationStream stream) {
+        guarded(s.job(), stream, () -> {
+            long started = System.nanoTime();
+            BooleanSupplier active = () -> !stream.isFinished() && cancellationRegistry.isCurrent(s.job(), s.user())
+                    && resultStore.ownerOf(s.job()) == null && s.versions().entrySet().stream()
+                    .allMatch(e -> e.getValue().equals(transferReadiness.version(e.getKey())));
+            if (!transferReadiness.recoveredReady(s.versions(), active)) {
+                sendError(stream, ErrorCode.QUALITY_GATE_FAILED.getCode(), "환승 검토가 끝나지 않아 일정을 저장하지 않았어요.");
+                return;
+            }
+            saveHelper.requireCurrentRevision(s.user(), s.revision());
+            if (!active.getAsBoolean()) throw new CancellationException();
+            var req = s.request().fromConsultation(s.revision(), s.consultation());
+            var base = s.skeleton().request();
+            var prepared = new DraftRequestFactory.Prepared(base, base.input(), s.notices());
+            var checked = tripPlanner.recover(s, recoveryRoutes);
+            try {
+                confirm(s.job(), req, s.user(), stream, started, prepared, "", s.draft(), checked, active, true);
+            } catch (QualityGate.Rejected rejected) {
+                reject(s.job(), req, s.user(), stream, started, prepared, "", s.draft(), checked, rejected, true);
+            }
+        });
     }
 
     private void reject(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
@@ -191,6 +241,12 @@ public class TripGenerationExecutor {
     private void confirm(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
                          long started, DraftRequestFactory.Prepared prepared, String prompt, DraftCallGenerator.Drafted drafted,
                          TripPlanner.Planned planned, BooleanSupplier resumeActive) {
+        confirm(jobId, request, userId, emitter, started, prepared, prompt, drafted, planned, resumeActive, false);
+    }
+
+    private void confirm(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
+                         long started, DraftRequestFactory.Prepared prepared, String prompt, DraftCallGenerator.Drafted drafted,
+                         TripPlanner.Planned planned, BooleanSupplier resumeActive, boolean recovered) {
         var base = prepared.request();
         var input = prepared.input();
         if (resumeActive != null && !resumeActive.getAsBoolean()) throw new CancellationException();
@@ -263,6 +319,10 @@ public class TripGenerationExecutor {
                 planned.inputTokens(), planned.outputTokens(), elapsedMs(started));
 
         // expectedTitle은 실제로 저장한 임시 제목이어야 한다. 다르면 0행 업데이트가 되어 제목이 임시값으로 남는다.
+        if (recovered) {
+            emitter.complete();
+            return;
+        }
         storyGenerationService.generateAndAttach(jobId, emitter, itinerary.getId(), steps, draftTitle, input,
                 planned.draft().concept());
     }

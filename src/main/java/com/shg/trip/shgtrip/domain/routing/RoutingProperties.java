@@ -175,6 +175,13 @@ public record RoutingProperties(
 
         public boolean covers(RouteQuery q, AdminAreas areas) {
             if (!modes.contains(q.mode())) return false;
+            // 국가 단위 CLI 등록을 합쳐도 해상 국경을 도로로 건너지 않는다.
+            if ("valhalla-cli".equals(type) && !coverageAreas.isEmpty()) {
+                return coverageAreas.stream().filter(code -> areas.contains(code, q.origin()))
+                        .anyMatch(from -> coverageAreas.stream().anyMatch(to ->
+                                from.split("-", 2)[0].equals(to.split("-", 2)[0])
+                                        && areas.contains(to, q.destination())));
+            }
             if (coverage.stream().anyMatch(a -> a.contains(q.origin()) && a.contains(q.destination()))) return true;
             return inAreas(q.origin(), areas) && inAreas(q.destination(), areas);
         }

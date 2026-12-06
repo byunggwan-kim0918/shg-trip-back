@@ -258,7 +258,7 @@ public record TransportRoute(
                       String agencyUrl, String fromStopId, String toStopId, String fromPlatform, String serviceDate,
                       String trainNumber, Integer distanceMeters, BigDecimal fare, String fareCurrency,
                       String fareBasis, Integer routeType, BoardingConditions conditions, Integer durationSeconds,
-                      Boolean realtime, String toPlatform) {
+                      Boolean realtime, String toPlatform, String polyline6) {
 
         public Leg(String mode, String line, String operator, String from, String to, String departAt,
                       String arriveAt, int minutes, String headsign, String routeId, String tripId, String agencyId,
@@ -267,7 +267,7 @@ public record TransportRoute(
                       String fareBasis, Integer routeType) {
             this(mode, line, operator, from, to, departAt, arriveAt, minutes, headsign, routeId, tripId, agencyId,
                     agencyUrl, fromStopId, toStopId, fromPlatform, serviceDate, trainNumber, distanceMeters, fare,
-                    fareCurrency, fareBasis, routeType, null, null, null, null);
+                    fareCurrency, fareBasis, routeType, null, null, null, null, null);
         }
 
         @JsonIgnore
@@ -294,7 +294,7 @@ public record TransportRoute(
         public Leg movedTo(String newDepartAt, String newArriveAt) {
             return new Leg(mode, line, operator, from, to, newDepartAt, newArriveAt, minutes, headsign, routeId,
                     tripId, agencyId, agencyUrl, fromStopId, toStopId, fromPlatform, serviceDate, trainNumber,
-                    distanceMeters, fare, fareCurrency, fareBasis, routeType, conditions, durationSeconds, realtime, toPlatform);
+                    distanceMeters, fare, fareCurrency, fareBasis, routeType, conditions, durationSeconds, realtime, toPlatform, polyline6);
         }
     }
 

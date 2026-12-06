@@ -28,8 +28,17 @@ public record RouteLeg(
         boolean unverifiedSchedule,
         Boarding boarding,
         Fare fare,
-        BoardingConditions conditions
+        BoardingConditions conditions,
+        String polyline6
 ) {
+    public RouteLeg(LegMode mode, String fromName, String toName, GeoPoint from, GeoPoint to,
+                    OffsetDateTime departure, OffsetDateTime arrival, int durationSeconds, Integer distanceMeters,
+                    String line, String operator, boolean realtime, boolean unverifiedSchedule, Boarding boarding,
+                    Fare fare, BoardingConditions conditions) {
+        this(mode, fromName, toName, from, to, departure, arrival, durationSeconds, distanceMeters, line, operator,
+                realtime, unverifiedSchedule, boarding, fare, conditions, null);
+    }
+
     public RouteLeg(LegMode mode, String fromName, String toName, GeoPoint from, GeoPoint to,
                     OffsetDateTime departure, OffsetDateTime arrival, int durationSeconds, Integer distanceMeters,
                     String line, String operator, boolean realtime, boolean unverifiedSchedule, Boarding boarding, Fare fare) {
@@ -70,17 +79,17 @@ public record RouteLeg(
 
     public RouteLeg shifted(OffsetDateTime newDeparture, OffsetDateTime newArrival) {
         return new RouteLeg(mode, fromName, toName, from, to, newDeparture, newArrival, durationSeconds, distanceMeters,
-                line, operator, false, unverifiedSchedule, boarding, fare, conditions);
+                line, operator, false, unverifiedSchedule, boarding, fare, conditions, polyline6);
     }
 
     public RouteLeg withFare(Fare newFare) {
         return new RouteLeg(mode, fromName, toName, from, to, departure, arrival, durationSeconds, distanceMeters,
-                line, operator, realtime, unverifiedSchedule, boarding, newFare, conditions);
+                line, operator, realtime, unverifiedSchedule, boarding, newFare, conditions, polyline6);
     }
 
     public RouteLeg withBoarding(Boarding newBoarding) {
         return new RouteLeg(mode, fromName, toName, from, to, departure, arrival, durationSeconds, distanceMeters,
-                line, operator, realtime, unverifiedSchedule, newBoarding, fare, conditions);
+                line, operator, realtime, unverifiedSchedule, newBoarding, fare, conditions, polyline6);
     }
 
     public Integer routeType() {
