@@ -15,8 +15,20 @@ variable "releases" {
       try(jsondecode(r.spec_json).country == code &&
         can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).catalog)) &&
         can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).report_run)) &&
-      can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).selection_logic_sha256)), false) && length(setsubtract(["apply", "publish", "confirm", "enrich", "embed"], keys(r.roles))) == 0 &&
-      length(setsubtract(keys(r.roles), ["apply", "publish", "confirm", "enrich", "embed", "reconcile"])) == 0 &&
+        can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).backup)) &&
+        can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).baseline)) &&
+        can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).membership)) &&
+        jsondecode(r.spec_json).changed >= 0 && floor(jsondecode(r.spec_json).changed) == jsondecode(r.spec_json).changed &&
+        try(jsondecode(r.spec_json).previous_pin == null || (
+          can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).previous_pin[1])) &&
+          jsondecode(r.spec_json).previous_pin[1] == jsondecode(r.spec_json).previous
+        ), jsondecode(r.spec_json).previous_pin == null) &&
+        can(regex("^[a-zA-Z0-9._~-]+$", jsondecode(r.spec_json).backup_version)) &&
+        jsondecode(r.spec_json).backup_version != "null" &&
+        can(regex("^[a-zA-Z0-9._~+/=-]+$", jsondecode(r.spec_json).catalog_version)) &&
+        jsondecode(r.spec_json).catalog_version != "null" &&
+      can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).selection_logic_sha256)), false) && length(setsubtract(["apply", "publish", "confirm", "rollback", "reconcile"], keys(r.roles))) == 0 &&
+      length(setsubtract(keys(r.roles), ["apply", "publish", "confirm", "enrich", "embed", "reconcile", "rollback"])) == 0 &&
       alltrue([for step, definition in r.roles :
         definition.timeout >= 60 && definition.timeout <= 43200 && floor(definition.timeout) == definition.timeout &&
         contains(keys(definition.secrets), "PLACE_RELEASE_DSN") &&
@@ -36,6 +48,7 @@ locals {
   release_tasks = merge([for code, r in var.releases : {
     for step, task in r.roles : "${code}-${step}" => merge(task, { code = code, step = step, image = r.image, spec = r.spec_json })
   }]...)
+  undo_objects = { for key, task in local.release_tasks : key => "${local.data_bucket_arn}/phase6/release/${task.code}/undo/${jsondecode(task.spec).backup}.csv" }
   release_flow = { for code, r in var.releases : code => {
     release = sha256(r.spec_json)
     stages = { for step, v in r.roles : step => {
@@ -82,13 +95,17 @@ resource "aws_iam_role_policy" "stage_task" {
     { Effect = "Allow", Action = "s3:ListBucket", Resource = local.data_bucket_arn,
     Condition = { StringEquals = { "s3:prefix" = "phase6/release/${each.value.code}/control.json" } } },
     { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${local.data_bucket_arn}/phase6/release/${each.value.code}/control.json" }
-    ], each.value.step == "apply" ? [
+    ], contains(["apply", "rollback"], each.value.step) && try(jsondecode(each.value.spec).previous_pin != null, false) ? [
+    { Effect = "Allow", Action = ["s3:GetObjectVersion"], Resource = ["${local.data_bucket_arn}/catalog/releases/${each.value.code}/${jsondecode(each.value.spec).previous_pin[1]}/${lower(each.value.code)}.parquet"] }
+    ] : [], each.value.step == "apply" ? [
     { Effect = "Allow", Action = ["s3:GetObjectVersion"], Resource = [
       "${local.data_bucket_arn}/phase6/report/${each.value.code}/results/${jsondecode(each.value.spec).report_run}/manifest.json",
-    "${local.data_bucket_arn}/phase6/release/${each.value.code}/inputs/${jsondecode(each.value.spec).catalog}.parquet"] },
-    { Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], Resource = ["${local.data_bucket_arn}/catalog/releases/${each.value.code}/${jsondecode(each.value.spec).catalog}/${lower(each.value.code)}.parquet"] }
+    "${local.data_bucket_arn}/catalog/releases/${each.value.code}/${jsondecode(each.value.spec).catalog}/${lower(each.value.code)}.parquet"] },
+    { Effect = "Allow", Action = ["s3:GetObjectVersion"], Resource = [local.undo_objects[each.key]] }
+    ] : each.value.step == "rollback" ? [
+    { Effect = "Allow", Action = ["s3:GetObjectVersion"], Resource = [local.undo_objects[each.key]] }
     ] : contains(["confirm", "enrich", "embed", "reconcile"], each.value.step) ? [
-    { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${local.data_bucket_arn}/phase6/release/${each.value.code}/attestation/${sha256(each.value.spec)}.json"] }
+    { Effect = "Allow", Action = ["s3:GetObject"], Resource = ["${local.data_bucket_arn}/phase6/release/${each.value.code}/attestation/${sha256(each.value.spec)}.json", "${local.data_bucket_arn}/phase6/release/${each.value.code}/attestation/${sha256(each.value.spec)}-rollback.json"] }
   ] : []) })
 }
 resource "aws_ecs_task_definition" "release" {
@@ -96,10 +113,14 @@ resource "aws_ecs_task_definition" "release" {
   family                   = "shgtrip-place-${lower(each.key)}"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = 1024
-  memory                   = 4096
-  execution_role_arn       = aws_iam_role.stage_execution[each.key].arn
-  task_role_arn            = aws_iam_role.stage_task[each.key].arn
+  cpu                      = try(var.country_resources[each.value.code].cpu, 1024)
+  memory                   = try(var.country_resources[each.value.code].memory, 4096)
+  dynamic "ephemeral_storage" {
+    for_each = try(var.country_resources[each.value.code].disk, 20) > 20 ? [var.country_resources[each.value.code].disk] : []
+    content { size_in_gib = ephemeral_storage.value }
+  }
+  execution_role_arn = aws_iam_role.stage_execution[each.key].arn
+  task_role_arn      = aws_iam_role.stage_task[each.key].arn
   runtime_platform {
     operating_system_family = "LINUX"
     cpu_architecture        = "ARM64"

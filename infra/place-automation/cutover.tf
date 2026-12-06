@@ -1,6 +1,11 @@
 # 리비전이 명시된 별도 태스크만 호출한다. 수집 예약이 쓰기 워크플로를 시작할 권한은 없다.
 locals {
-  release_steps = ["apply", "publish", "confirm", "enrich", "embed"]
+  release_steps = ["apply", "publish", "confirm"]
+  release_specs = { for code, release in var.releases : code => jsondecode(release.spec_json) }
+  required_catalog_pins = { for code, spec in local.release_specs : code => concat(
+    [{ country = code, sha256 = spec.catalog, version = spec.catalog_version }],
+    spec.previous_pin == null ? [] : [{ country = code, sha256 = spec.previous_pin[1], version = spec.previous_pin[2] }]
+  ) }
 }
 
 resource "aws_iam_role" "release" {
@@ -39,6 +44,12 @@ resource "aws_sfn_state_machine" "release" {
   role_arn   = aws_iam_role.release[each.key].arn
   depends_on = [aws_iam_role_policy.release, aws_iam_role_policy.stage_task, aws_iam_role_policy.stage_execution]
   lifecycle {
+    precondition {
+      condition = alltrue([for pin in local.required_catalog_pins[each.key] :
+        contains(var.catalog_read_pins, pin)
+      ])
+      error_message = "현재판과 복구판 모두 앱의 객체별 읽기 권한이 필요합니다."
+    }
     precondition {
       condition     = contains(keys(var.phase6_runtime), each.key) && try(jsondecode(file("${local.countries}/${each.key}.json")).enabled == true, false)
       error_message = "해당 국가 보고 경로와 활성 국가 설정을 먼저 검증해야 합니다."

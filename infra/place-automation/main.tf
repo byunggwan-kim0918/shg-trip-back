@@ -45,3 +45,21 @@ locals {
   sync_rule_arn   = "arn:aws:events:ap-northeast-2:136497099467:rule/StepFunctionsGetEventsForECSTaskRule"
   countries       = "${path.module}/../../place-pipeline/countries"
 }
+
+variable "country_resources" {
+  description = "국가별 보고와 전환 사양. 원천 구축은 source_jobs의 별도 사양을 사용한다."
+  type = map(object({
+    cpu    = number
+    memory = number
+    disk   = optional(number, 20)
+  }))
+  default = {}
+  validation {
+    condition = alltrue([for code, r in var.country_resources :
+      can(regex("^[A-Z]{2}$", code)) && contains([1024, 2048, 4096], r.cpu) &&
+      r.memory >= 2 * r.cpu && r.memory <= min(8 * r.cpu, 30720) && r.memory % 1024 == 0 &&
+      r.disk >= 20 && r.disk <= 200 && floor(r.disk) == r.disk
+    ])
+    error_message = "국가 코드, Fargate CPU·메모리 조합과 20~200GiB 디스크를 확인하십시오."
+  }
+}

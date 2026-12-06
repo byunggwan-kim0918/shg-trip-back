@@ -99,3 +99,45 @@ def test_reconcile_leaves_unconfirmed_database_change_pending(monkeypatch):
     with pytest.raises(ValueError):
         reconcile_database_stage(store, conn, RELEASE, grant("reconcile"))
     assert store.value["pending"] == "apply"
+
+
+def test_untrusted_response_or_backup_is_rejected():
+    from release_job import verify_object, read_undo
+    sha = worker.digest(b"catalog")
+    for response, body in [(None, b"catalog"), ("v0", b"catalog"), ("v1", b"changed"), ("v1", b"catalog")]:
+        def get(**kwargs):
+            assert kwargs["VersionId"] == "v1"
+            return dict(Body=BytesIO(body), VersionId=response, ContentLength=len(body))
+
+        def verify():
+            verify_object(SimpleNamespace(get_object=get), "bucket", "KR", sha, "v1")
+
+        def backup():
+            return read_undo(SimpleNamespace(get=lambda key, v: get(VersionId=v)),
+                             dict(backup=sha, backup_version="v1"))
+
+        if response == "v1" and body == b"catalog":
+            verify()
+            assert backup() == body
+        else:
+            for check in (verify, backup):
+                with pytest.raises(ValueError):
+                    check()
+
+
+def test_rollback_cannot_be_reported_as_live_before_consumer_check():
+    from test_operations import RELEASE, grant, ready, action
+    from transition import advance, reconcile_pending
+    store = ready()
+    for stage in ("apply", "publish", "confirm"):
+        advance(store, RELEASE, grant(stage), stage, action(stage))
+    assert store.value["phase"] == "live"
+    assert store.value["completed"] == ["apply", "publish", "confirm"]
+    assert advance(store, RELEASE, grant("rollback"), "rollback",
+                   lambda *_: {"awaiting_consumer": True}) == "ROLLBACK_AWAITING_CONSUMER"
+    for step in ("apply", "enrich", "rollback"):
+        with pytest.raises(ValueError):
+            advance(store, RELEASE, grant(step), step, None)
+    assert reconcile_pending(store, RELEASE, grant("reconcile"),
+        lambda stage, key: dict(action(stage)(RELEASE, key), verified=True)) == "rolled_back"
+    assert advance(store, RELEASE, grant("rollback"), "rollback", None) == "UNCHANGED"
