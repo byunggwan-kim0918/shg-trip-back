@@ -66,6 +66,10 @@ public class GenerationEventLog {
         return frames != null ? frames : List.of();
     }
 
+    boolean hasEnded(String jobId) {
+        return END.equals(redisTemplate.opsForList().index(EVENTS_PREFIX + jobId, -1));
+    }
+
     private void push(String jobId, String frame) {
         try {
             redisTemplate.opsForList().rightPush(EVENTS_PREFIX + jobId, frame);

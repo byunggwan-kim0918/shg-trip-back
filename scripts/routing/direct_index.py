@@ -38,6 +38,10 @@ def build(source, manifest, rights, feed, day, pairs):
         targets[origin].add(destination)
     wanted = set(targets).union(*targets.values())
     with ZipFile(source) as gtfs:
+        for edition in records(gtfs, 'feed_info'):
+            if ((edition.get('feed_start_date') and stamp < edition['feed_start_date'])
+                    or (edition.get('feed_end_date') and stamp > edition['feed_end_date'])):
+                raise ValueError('outside GTFS feed edition')
         zones = {r['agency_timezone'] for r in records(gtfs, 'agency')}
         if len(zones) != 1:
             raise ValueError('split feeds by agency timezone')
@@ -48,6 +52,8 @@ def build(source, manifest, rights, feed, day, pairs):
         routes = {r['route_id']: r for r in records(gtfs, 'routes')}
         weekly = {r['service_id']: r for r in records(gtfs, 'calendar')}
         exceptions = {(r['service_id'], r['date']): r['exception_type'] for r in records(gtfs, 'calendar_dates')}
+        if not weekly and not exceptions:
+            raise ValueError('missing GTFS service calendar')
         frequency = {r['trip_id'] for r in records(gtfs, 'frequencies')}
         trips = {r['trip_id']: r for r in records(gtfs, 'trips') if r['trip_id'] not in frequency
                  and active(r['service_id'], day, weekly, exceptions)}

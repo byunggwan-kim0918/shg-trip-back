@@ -107,6 +107,23 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private static final Duration SERVICE_RANGE_RETRY = Duration.ofMinutes(1);
 
     private final FeedCoverage.File feedCoverage;
+    private volatile java.util.function.Supplier<Optional<String>> managedHost;
+
+    public void useManagedHost(java.util.function.Supplier<Optional<String>> managedHost) {
+        this.managedHost = java.util.Objects.requireNonNull(managedHost);
+    }
+
+    private String baseUrl() {
+        var resolver = managedHost;
+        if (resolver == null) return settings.baseUrl();
+        String host = resolver.get().orElseThrow(() -> new RoutingHttp.CallFailed("OTP task address not ready"));
+        var base = java.net.URI.create(settings.baseUrl());
+        try {
+            return new java.net.URI(base.getScheme(), null, host, base.getPort(), base.getPath(), null, null).toString();
+        } catch (java.net.URISyntaxException invalid) {
+            throw new RoutingHttp.CallFailed("invalid OTP task address");
+        }
+    }
 
     public OtpRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper, Clock clock) {
         this(id, settings, http, mapper, clock, null);
@@ -144,7 +161,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         nextReadinessProbe = now.plusSeconds(2);
         lastReadiness = false;
         try {
-            var response = http.postJson(RoutingHttp.uri(settings.baseUrl(), PATH, Map.of()),
+            var response = http.postJson(RoutingHttp.uri(baseUrl(), PATH, Map.of()),
                     mapper.createObjectNode().put("query", SERVICE_RANGE).toString(), Map.of(), Duration.ofSeconds(1));
             Optional<ServiceRange> range = readRange(response);
             range.ifPresent(serviceRange::set);
@@ -182,7 +199,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private RoutingHttp.Response post(ObjectNode body) throws IOException {
         Instant until = deadline.get();
         if (until != null && clock.instant().isAfter(until)) throw new RoutingHttp.CallFailed("call deadline exceeded");
-        return http.postJson(RoutingHttp.uri(settings.baseUrl(), PATH, Map.of()), mapper.writeValueAsString(body),
+        return http.postJson(RoutingHttp.uri(baseUrl(), PATH, Map.of()), mapper.writeValueAsString(body),
                 Map.of(), settings.timeout());
     }
 
