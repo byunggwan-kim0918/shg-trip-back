@@ -554,14 +554,15 @@ def build_locked(name, force=True, promote_graph=True):
     sources.update(dropped_sources)
     # 격리 뒤 실제로 그래프에 든 피드로 비교해야 핵심 피드가 격리된 그래프를 막는다.
     manifest = feed_manifest(graph, report, sources, cfg, origins, duplicate_sources, versions)
-    write_coverage(graph, manifest, cfg, versions)
     regressions = compare_with_current(name, manifest)
     if regressions:
         raise SystemExit(f"{name}: feed regression, current graph kept: {regressions}")
     metrics = {"region": name, "buildSeconds": round(time.monotonic() - started), "peakRssBytes": build_peak,
                "clipPeakRssBytes": CLIP_PEAK[0],
+               "graphSha256": sha256(os.path.join(graph, "graph.obj")),
                "graphBytes": os.path.getsize(os.path.join(graph, "graph.obj")), "feedsUsed": used,
                "feedsSeen": sum(1 for l in report if not l.startswith("warn ")), "builtAt": datetime.datetime.now().isoformat(timespec="seconds")}
+    write_coverage(graph, manifest, cfg, versions, graph_identity=metrics)
     smoke = smoke_test(name, region, graph)
     metrics["smoke"] = smoke
     with open(os.path.join(graph, "build-metrics.json"), "w") as f:
@@ -1224,18 +1225,40 @@ def next_weekday():
     return d.isoformat()
 
 
+def verify_graph(folder):
+    metrics = os.path.join(folder, "build-metrics.json")
+    if os.path.isfile(metrics):
+        with open(metrics, encoding="utf-8") as source:
+            record = json.load(source)
+        digest = record.get("graphSha256")
+        if digest and sha256(os.path.join(folder, "graph.obj")) != digest:
+            raise ValueError("graph digest mismatch")
+        return record
+    return {}
+
+
 def promote(name):
     """staging → graph, 기존 graph → previous. 그 전 previous는 지우지 않고 archive/<시각>으로 옮긴다."""
     base = os.path.join(ROOT, name)
     previous, current, staging = (os.path.join(base, d) for d in ("previous", "graph", "staging"))
+    verify_graph(staging)
+    archive = None
     if os.path.exists(previous):
         archive = os.path.join(base, "archive", datetime.datetime.now().strftime("%Y%m%dT%H%M%S"))
         os.makedirs(os.path.dirname(archive), exist_ok=True)
         os.rename(previous, archive)
+    try:
+        if os.path.exists(current):
+            os.rename(current, previous)
+        os.rename(staging, current)
+    except OSError:
+        if os.path.exists(previous) and not os.path.exists(current):
+            os.rename(previous, current)
+        if archive and not os.path.exists(previous):
+            os.rename(archive, previous)
+        raise
+    if archive:
         prune_archive(os.path.dirname(archive), config().get("archiveKeep"))
-    if os.path.exists(current):
-        os.rename(current, previous)
-    os.rename(staging, current)
     release(name)
     restart_notice(name)
 
@@ -1256,6 +1279,7 @@ def rollback(name):
     previous, current = os.path.join(base, "previous"), os.path.join(base, "graph")
     if not os.path.exists(previous):
         sys.exit(f"{name}: no previous graph")
+    verify_graph(previous)
     # 교체가 중간에 끊겨 graph가 없으면 이전 그래프만 되살린다.
     if not os.path.exists(current):
         os.rename(previous, current)
@@ -1385,7 +1409,7 @@ def route_mode(route_type):
     return ROUTE_TYPE_MODES.get(t) or (ROUTE_TYPE_GROUPS.get(t // 100) if t >= 100 else None) or "OTHER"
 
 
-def write_coverage(graph, manifest, cfg, versions, target=None):
+def write_coverage(graph, manifest, cfg, versions, target=None, graph_identity=None):
     """경로 엔진이 날짜·위치마다 시간표가 있는지 가리는 피드별 범위. 피드가 끝난 날에는 그 지역·수단 신뢰도를 낮춘다.
     대표 시각표·형식상 달력은 운행일을 확정하지 않아 넣지 않는다(미검증으로 따로 표시된다)."""
     groups = {}
@@ -1414,13 +1438,17 @@ def write_coverage(graph, manifest, cfg, versions, target=None):
                                                      max(g["bbox"][2], box[2]), max(g["bbox"][3], box[3])]
         g["periods"].append([start, end])
     feeds = [dict(g, modes=sorted(g["modes"]), periods=sorted(g["periods"])) for g in groups.values() if g["bbox"]]
-    feed_versions.write_json(target or os.path.join(graph, "feeds-coverage.json"),
-                             {"builtAt": datetime.datetime.now().isoformat(timespec="seconds"), "feeds": feeds})
+    identity = graph_identity or {}
+    result = {"builtAt": identity.get("builtAt") or datetime.datetime.now().isoformat(timespec="seconds"),
+              "feeds": feeds}
+    if identity.get("graphSha256"):
+        result["graphSha256"] = identity["graphSha256"]
+    feed_versions.write_json(target or os.path.join(graph, "feeds-coverage.json"), result)
     return feeds
 
 
 # 그래프 결과에 영향을 주는 파이프라인 동작을 바꾸면 올린다. 입력이 같아도 모든 지역을 다시 짓게 한다.
-GRAPH_INPUTS_VERSION = 1
+GRAPH_INPUTS_VERSION = 2
 # 입력이 그대로여도 이보다 오래된 그래프는 다시 지어 싣는 기간(오늘-7일 ~ 1년 뒤)을 앞으로 민다.
 GRAPH_MAX_AGE_DAYS = 30
 
@@ -1432,7 +1460,7 @@ def build_inputs(name, cfg, osm, versions, windows):
     settings = {v["feed"]: cfg["feeds"][v["feed"]] for v in versions.values() if v["feed"] in cfg["feeds"]}
     stat = os.stat(osm) if osm else None
     body = {"format": GRAPH_INPUTS_VERSION, "otp": OTP_VERSION, "region": region, "feedSettings": settings,
-            "osm": {"size": stat.st_size, "mtime": int(stat.st_mtime)} if stat else None,
+            "osm": {"size": stat.st_size, "sha256": sha256(osm)} if stat else None,
             "feeds": feeds, "windows": {k: list(v) for k, v in sorted(windows.items())}}
     body["digest"] = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return body
@@ -1446,8 +1474,25 @@ def rebuild_reason(name, inputs, cfg, today=None):
             old = json.load(f)
     except (OSError, ValueError):
         return "no inputs record for current graph"
+    # 예전 원본에는 내용 해시가 없다. 형식 전환만으로 전 권역을 자동 재구축하지 않는다.
+    if old.get("format") == 1 and inputs.get("format") == 2:
+        if old.get("osm") and all(old.get(k) == inputs.get(k)
+                                  for k in ("otp", "region", "feedSettings", "feeds", "windows")):
+            raise ValueError("legacy OSM digest unavailable: verify baseline or rebuild this region explicitly")
+        if not old.get("osm") and not inputs.get("osm"):
+            legacy = {**inputs, "format": 1}
+            del legacy["digest"]
+            if old.get("digest") == hashlib.sha256(json.dumps(legacy, sort_keys=True, ensure_ascii=False).encode()).hexdigest():
+                old = inputs
     if old.get("digest") == inputs["digest"]:
-        built = datetime.datetime.fromtimestamp(os.path.getmtime(os.path.join(current, "inputs.json"))).date()
+        verify_graph(current)
+        try:
+            with open(os.path.join(current, "build-metrics.json"), encoding="utf-8") as f:
+                built = datetime.datetime.fromisoformat(json.load(f)["builtAt"]).date()
+        except (OSError, ValueError, KeyError, TypeError):
+            return "missing graph build date"
+        if built > (today or datetime.date.today()):
+            return "invalid graph build date"
         age = ((today or datetime.date.today()) - built).days
         limit = cfg.get("graphMaxAgeDays", GRAPH_MAX_AGE_DAYS)
         return f"graph is {age} days old (limit {limit})" if age > limit else None
@@ -1473,8 +1518,13 @@ def baseline(name):
     current = os.path.join(ROOT, name, "graph")
     if not os.path.exists(os.path.join(current, "graph.obj")):
         return {"region": name, "action": "no graph"}
-    if os.path.exists(os.path.join(current, "inputs.json")):
-        return {"region": name, "action": "exists"}
+    record = os.path.join(current, "inputs.json")
+    legacy = None
+    if os.path.exists(record):
+        with open(record, encoding="utf-8") as f:
+            legacy = json.load(f)
+        if legacy.get("format") != 1 or not legacy.get("osm"):
+            return {"region": name, "action": "exists"}
     cfg = config()
     work = os.path.join(ROOT, name, "baseline-check")
     shutil.rmtree(work, ignore_errors=True)
@@ -1491,6 +1541,11 @@ def baseline(name):
         report += duplicates
         report += clip_feeds(work, region, cfg, downloaded, windows, versions)
         problems = baseline_problems(current, report, versions, osm)
+        if legacy:
+            if not osm or legacy["osm"] != {"size": os.stat(osm).st_size, "mtime": int(os.stat(osm).st_mtime)}:
+                problems.append("legacy OSM metadata differs")
+            if any(legacy.get(k) != inputs.get(k) for k in ("otp", "region", "feedSettings", "feeds", "windows")):
+                problems.append("legacy graph inputs differ")
     except (SystemExit, Exception) as e:  # 기준선을 못 만들면 다시 짓게 둔다.
         return {"region": name, "action": "error", "problems": [tail(str(e) or type(e).__name__, 200)]}
     finally:
@@ -1711,6 +1766,7 @@ def serve(name):
     cfg = config()
     region = cfg["regions"][name]
     graph = os.path.join(ROOT, name, "graph")
+    metrics = verify_graph(graph)
     serving = os.path.join(ROOT, name, SERVING)
     os.makedirs(serving, exist_ok=True)
     coverage = os.path.join(graph, "feeds-coverage.json")
@@ -1726,13 +1782,12 @@ def serve(name):
         if os.path.isfile(lifecycle_path):
             with open(lifecycle_path) as f:
                 lifecycle = json.load(f)
-        write_coverage(graph, manifest, cfg, lifecycle.get("versions", {}), target)
+        write_coverage(graph, manifest, cfg, lifecycle.get("versions", {}), target, metrics)
     elif os.path.exists(target):
         os.remove(target)
-    metrics = os.path.join(graph, "build-metrics.json")
-    built = json.load(open(metrics)).get("builtAt") if os.path.exists(metrics) else None
-    feed_versions.write_json(os.path.join(serving, "graph.json"), {"builtAt": built, "startedAt":
-                             datetime.datetime.now().isoformat(timespec="seconds"), "port": region["port"]})
+    feed_versions.write_json(os.path.join(serving, "graph.json"), {
+        "builtAt": metrics.get("builtAt"), "graphSha256": metrics.get("graphSha256"),
+        "startedAt": datetime.datetime.now().isoformat(timespec="seconds"), "port": region["port"]})
     os.execvp("java", ["java", f"-Xmx{region['heap']}", "-jar", OTP_JAR, "--load", "--bindAddress", "127.0.0.1",
                        "--port", str(region["port"]), graph])
 

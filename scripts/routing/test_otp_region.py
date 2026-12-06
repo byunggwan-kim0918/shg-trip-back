@@ -9,8 +9,10 @@ import json
 import re
 import sys
 import os
+import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("otp_region", os.path.join(HERE, "otp_region.py"))
@@ -28,6 +30,26 @@ class FeedLifecycleTest(unittest.TestCase):
         otp_region.ROOT = self.root
         os.makedirs(os.path.join(self.root, "kr", "graph"))
         otp_region.regions = lambda: {"kr": {"feeds": ["kr-ktdb", "kr-korail"]}}
+
+    def test_graph_identity_uses_content_and_original_build_date(self):
+        osm = os.path.join(self.root, "a.pbf")
+        cfg = {"regions": {"kr": {}}, "graphMaxAgeDays": 30}
+        def inputs():
+            return otp_region.build_inputs("kr", cfg, osm, {}, {})
+        with open(osm, "wb") as f:
+            f.write(b"abc")
+        first = inputs()
+        os.utime(osm, (100, 100))
+        self.assertEqual(first, inputs())
+        with open(osm, "wb") as f:
+            f.write(b"xyz")
+        os.utime(osm, (100, 100))
+        self.assertNotEqual(first["digest"], inputs()["digest"])
+        for file, body in [("inputs.json", first), ("build-metrics.json", {"builtAt": "2026-10-01T09:00:00"})]:
+            with open(os.path.join(self.root, "kr", "graph", file), "w") as f:
+                json.dump(body, f)
+        self.assertIsNone(otp_region.rebuild_reason("kr", first, cfg, datetime.date(2026, 10, 5)))
+        self.assertIn("days old", otp_region.rebuild_reason("kr", first, cfg, datetime.date(2026, 12, 3)))
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -255,6 +277,27 @@ class FeedLifecycleTest(unittest.TestCase):
         archived = os.listdir(os.path.join(base, "archive"))
         self.assertEqual(len(archived), 1)
         self.assertEqual(open(os.path.join(base, "archive", archived[0], "marker")).read(), "old")
+
+    def test_그래프_교체가_실패하면_현재판과_이전판이_남는다(self):
+        base = pathlib.Path(self.root) / "kr"
+        for name in ("graph", "previous", "staging"):
+            folder = base / name
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "graph.obj").write_text(name)
+        rename = os.rename
+
+        def fail_staging(source, destination):
+            if source == str(base / "staging"):
+                raise OSError("storage failure")
+            rename(source, destination)
+
+        with mock.patch.object(otp_region.os, "rename", side_effect=fail_staging):
+            with self.assertRaisesRegex(OSError, "storage failure"):
+                otp_region.promote("kr")
+
+        self.assertEqual((base / "graph" / "graph.obj").read_text(), "graph")
+        self.assertEqual((base / "previous" / "graph.obj").read_text(), "previous")
+        self.assertEqual((base / "staging" / "graph.obj").read_text(), "staging")
 
     def test_같은_피드는_카탈로그와_주소_표기가_달라도_원천_주소_하나로_본다(self):
         aliases = {"api-public.odpt.org": "api.odpt.org"}

@@ -31,6 +31,7 @@ import java.util.Set;
  * Valhalla(OSM 도로·보행망) 도보·자전거·자동차·택시 경로. 타일만 바꾸면 지역에서 전 세계로 넓어진다.
  * 차 경로가 배를 타면 그 구간을 FERRY로 나눈다.
  */
+@lombok.extern.slf4j.Slf4j
 public class ValhallaRouteProvider extends AbstractRouteProvider {
 
     private static final DateTimeFormatter LOCAL = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm");
@@ -46,17 +47,72 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
     private static final Set<Integer> NO_PATH_ERRORS = Set.of(170, 442);
 
     private final TaxiFareTable taxiFares;
+    private final String tilesDigest;
+    private final ValhallaCli cli;
 
     public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
                                  Clock clock, TaxiFareTable taxiFares) {
+        this(id, settings, http, mapper, clock, taxiFares, "");
+    }
+
+    public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
+                                 Clock clock, TaxiFareTable taxiFares, String tilesDigest) {
+        this(id, settings, http, mapper, clock, taxiFares, tilesDigest, "", "");
+    }
+
+    public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
+                                 Clock clock, TaxiFareTable taxiFares, String tilesDigest,
+                                 String previousConfig, String previousDigest) {
         super(id, settings, http, mapper, clock);
         this.taxiFares = taxiFares;
+        if (!"valhalla-cli".equals(settings.type())) {
+            this.tilesDigest = digest(tilesDigest);
+            this.cli = null;
+            return;
+        }
+        Snapshot snapshot = prepare(settings.baseUrl(), tilesDigest, previousConfig, previousDigest, mapper);
+        this.cli = snapshot.cli();
+        this.tilesDigest = snapshot.digest();
+    }
+
+    private record Snapshot(ValhallaCli cli, String digest) {}
+
+    private static Snapshot prepare(String config, String checksum, String previousConfig, String previousChecksum,
+                                    ObjectMapper mapper) {
+        try {
+            String version = digest(checksum);
+            return new Snapshot(ValhallaCli.prepare(config, version, mapper), version);
+        } catch (IllegalArgumentException | IllegalStateException invalid) {
+            if (previousConfig.isBlank() || previousChecksum.isBlank()) throw invalid;
+            String version = digest(previousChecksum);
+            try {
+                var previous = ValhallaCli.prepare(previousConfig, version, mapper);
+                log.warn("valhalla snapshot could not be prepared; using previous digest={}", version);
+                return new Snapshot(previous, version);
+            } catch (IllegalArgumentException | IllegalStateException fallbackFailure) {
+                invalid.addSuppressed(fallbackFailure);
+                throw invalid;
+            }
+        }
+    }
+
+    private static String digest(String input) {
+        if (input.isBlank()) return null;
+        if (!input.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("Valhalla 타일 SHA-256 형식 오류");
+        return input;
+    }
+
+    @Override
+    public String dataVersion() {
+        return tilesDigest;
     }
 
     @Override
     protected RouteResult call(RouteQuery q) throws IOException {
-        RoutingHttp.Response r = http.postJson(RoutingHttp.uri(settings.baseUrl(), "/route", Map.of()),
-                mapper.writeValueAsString(requestBody(q)), Map.of(), settings.timeout());
+        String payload = mapper.writeValueAsString(requestBody(q));
+        RoutingHttp.Response r = cli != null ? cli.run(payload, settings.timeout())
+                : http.postJson(RoutingHttp.uri(settings.baseUrl(), "/route", Map.of()),
+                payload, Map.of(), settings.timeout());
         JsonNode body = r.body() == null || r.body().isBlank() ? mapper.createObjectNode() : json(r.body());
         if (r.ok()) return parse(body, q);
         int code = body.path("error_code").asInt(-1);
@@ -103,16 +159,27 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
         OffsetDateTime departure = q.departAt().toOffsetDateTime();
         JsonNode leg0 = trip.path("legs").path(0);
         List<RouteLeg> legs = legs(leg0.path("maneuvers"), decode(leg0.path("shape").asText("")), main, departure, q);
-        int seconds = (int) Math.round(summary.path("time").asDouble());
-        int meters = (int) Math.round(summary.path("length").asDouble() * METERS_PER_KM);
+        double time = summary.path("time").asDouble();
+        double length = summary.path("length").asDouble();
+        if (!(time >= 0 && time <= Integer.MAX_VALUE && length >= 0 && length <= Integer.MAX_VALUE / METERS_PER_KM)
+                || summary.path("has_ferry").asBoolean() && legs.stream().noneMatch(l -> l.mode() == LegMode.FERRY)) {
+            return unavailable("invalid road summary");
+        }
+        int seconds = (int) Math.ceil(time);
+        int meters = (int) Math.round(length * METERS_PER_KM);
         if (legs.isEmpty()) {
             legs = List.of(new RouteLeg(main, null, null, q.origin(), q.destination(), departure,
-                    departure.plusSeconds(seconds), seconds, meters, null, null, false));
+                    q.departAt().plusSeconds(seconds).toOffsetDateTime(), seconds, meters, null, null, false));
+        } else if (legs.size() == 1) {
+            var leg = legs.getFirst();
+            legs = List.of(new RouteLeg(leg.mode(), null, null, leg.from(), leg.to(), departure,
+                    q.departAt().plusSeconds(seconds).toOffsetDateTime(), seconds, meters, null, null, false));
         }
         List<Fare> fares = q.mode() == TravelMode.TAXI
                 ? taxiFares.estimate(q.origin(), meters, q.departAt().toLocalDate()).map(List::of).orElse(List.of())
                 : List.of();
-        return RouteResult.found(id, List.of(new RouteItinerary(departure, departure.plusSeconds(seconds), seconds,
+        var arrival = q.departAt().plusSeconds(seconds).toOffsetDateTime();
+        return RouteResult.found(id, List.of(new RouteItinerary(departure, arrival, seconds,
                 0, legs, fares, source(RouteBasis.ROAD_NETWORK))));
     }
 

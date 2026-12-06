@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.routing.provider;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.routing.Fare;
+import com.shg.trip.shgtrip.domain.routing.BoardingConditions;
 import com.shg.trip.shgtrip.domain.routing.GeoPoint;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
@@ -82,7 +83,8 @@ public class TflRouteProvider extends AbstractRouteProvider {
                         point(dep, q.origin()), point(arr, q.destination()), departure, arrival,
                         l.path("duration").asInt() * 60,
                         l.path("distance").isNumber() ? (int) Math.round(l.path("distance").asDouble()) : null,
-                        line.isBlank() ? null : line, null, realtime));
+                        line.isBlank() ? null : line, null, realtime, false, null, null,
+                        detail(l.path("mode").path("id").asText())));
             }
             List<Fare> fares = j.path("fare").path("totalCost").isNumber()
                     ? List.of(new Fare(BigDecimal.valueOf(j.path("fare").path("totalCost").asLong())
@@ -99,13 +101,26 @@ public class TflRouteProvider extends AbstractRouteProvider {
     }
 
     private static OffsetDateTime local(String isoLocal, ZoneId zone) {
-        return LocalDateTime.parse(isoLocal).atZone(zone).toOffsetDateTime();
+        LocalDateTime local = LocalDateTime.parse(isoLocal);
+        var offsets = zone.getRules().getValidOffsets(local);
+        if (offsets.size() != 1) throw new IllegalArgumentException("ambiguous or missing local time");
+        return local.atOffset(offsets.getFirst());
     }
 
     /** 승하차 지점 좌표가 빠진 구간은 요청 좌표로 채운다. */
     private static GeoPoint point(JsonNode p, GeoPoint fallback) {
         return p.path("lat").isNumber() && p.path("lon").isNumber()
                 ? new GeoPoint(p.path("lat").asDouble(), p.path("lon").asDouble()) : fallback;
+    }
+
+    private static BoardingConditions detail(String mode) {
+        return switch (mode) {
+            case "cycle-hire" -> BoardingConditions.service(BoardingConditions.Service.SHARED_BICYCLE);
+            case "river-bus" -> BoardingConditions.service(BoardingConditions.Service.WATER_BUS);
+            case "international-rail" -> BoardingConditions.service(BoardingConditions.Service.INTERNATIONAL_RAIL);
+            case "coach" -> BoardingConditions.service(BoardingConditions.Service.INTERCITY_BUS);
+            default -> null;
+        };
     }
 
     static LegMode mode(String tfl) {

@@ -16,6 +16,7 @@ import com.shg.trip.shgtrip.domain.routing.RouteResult;
 import com.shg.trip.shgtrip.domain.routing.RouteSource;
 import com.shg.trip.shgtrip.domain.routing.RouteStatus;
 import com.shg.trip.shgtrip.domain.routing.TravelMode;
+import com.shg.trip.shgtrip.global.util.GeoUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +28,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -80,8 +84,53 @@ class TripRoutesTest {
     }
 
     private DayBuilder.Frame frame() {
-        return new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15, hotel, null,
+        return frame(2, WEDNESDAY);
+    }
+
+    private DayBuilder.Frame frame(int day, LocalDate date) {
+        return new DayBuilder.Frame(day, date, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15, hotel, null,
                 null, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE, 1.0, null, "KR", 0);
+    }
+
+    @Test
+    void 환승_재개는_이미_확인된_다른_날을_다시_조회하지_않는다() {
+        var ready = new AtomicBoolean(false);
+        answer = q -> q.departAt().toLocalDate().equals(WEDNESDAY) && !ready.get()
+                ? RouteResult.of(RouteStatus.UNAVAILABLE, "otp-kr", "preparing graph")
+                : bus(q, 2, 20, 3, 1500);
+        var firstFrame = frame(1, WEDNESDAY.minusDays(1));
+        var secondFrame = frame();
+        var firstStop = new DayBuilder.Stop(museum, "sight", "morning", List.of(), true);
+        var secondStop = new DayBuilder.Stop(market, "sight", "morning", List.of(), true);
+        var tripRoutes = new TripRoutes(engine, clock);
+        try {
+            var session = tripRoutes.session("KR", null, 2, 1);
+            var first = session.route(firstFrame, DayBuilder.build(firstFrame, List.of(firstStop)), List.of(firstStop));
+            var second = session.route(secondFrame, DayBuilder.build(secondFrame, List.of(secondStop)), List.of(secondStop));
+            var steps = new ArrayList<>(first.built().steps());
+            steps.addAll(second.built().steps());
+            var prior = new DraftItineraryPlanner.Result(AlternativeBuilder.pruneUsedAndRenumber(steps),
+                    List.of(hotel, museum, market), List.of(),
+                    List.of(first.frame(), second.frame()),
+                    List.of(List.of(new DraftItineraryPlanner.Placed(firstStop, 600)),
+                            List.of(new DraftItineraryPlanner.Placed(secondStop, 600))), Map.of(), List.of(), session);
+            var planner = mock(DraftItineraryPlanner.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+            int receivedBeforeResume = asked.size();
+
+            ready.set(true);
+            var resumed = planner.recheckConnections(prior, Set.of(WEDNESDAY));
+
+            assertThat(resumed.routes()).isSameAs(session);
+            assertThat(resumed.steps().stream().filter(step -> step.dayNumber() == 1).toList())
+                    .isEqualTo(prior.steps().stream().filter(step -> step.dayNumber() == 1).toList());
+            assertThat(resumed.steps().stream().filter(step -> step.dayNumber() == 2)
+                    .map(StepData::transportationRoute).filter(java.util.Objects::nonNull))
+                    .extracting(TransportRoute::status).contains("FOUND");
+            assertThat(asked.subList(receivedBeforeResume, asked.size())).isNotEmpty()
+                    .allSatisfy(q -> assertThat(q.departAt().toLocalDate()).isEqualTo(WEDNESDAY));
+        } finally {
+            tripRoutes.close();
+        }
     }
 
     @Test
@@ -206,7 +255,7 @@ class TripRoutesTest {
                         walkMinutes * 60, 300, null, null, false));
         RouteSource source = new RouteSource("otp-kr", RouteBasis.GTFS_SCHEDULE, true, "TAGO",
                 Instant.parse("2026-11-28T00:00:00Z"), null,
-                new RouteSource.ScheduleValidity(null, Instant.parse("2027-06-30T00:00:00Z"), true, WEDNESDAY));
+                new RouteSource.ScheduleValidity(null, Instant.parse("2027-06-30T00:00:00Z"), true, q.departAt().toLocalDate()));
         List<Fare> fares = fareWon == null ? List.of() : List.of(new Fare(BigDecimal.valueOf(fareWon), "KRW",
                 Fare.Kind.TICKET));
         return RouteResult.found("otp-kr", List.of(new RouteItinerary(q.departAt().toOffsetDateTime(), arrives,
@@ -597,6 +646,10 @@ class TripRoutesTest {
         assertThat(DayBuilder.build(f, stops).placed()).doesNotContain(museum);
         var session = new TripRoutes(engine, clock).session("KR");
         var primed = session.withHubLegs(f, stops);
+        long initialQueries = asked.stream().filter(RouteQuery::arriveBy).count();
+        var repeated = session.withHubLegs(f, stops);
+        assertThat(repeated.deadlineRoutes()).isEqualTo(primed.deadlineRoutes());
+        assertThat(asked.stream().filter(RouteQuery::arriveBy).count()).isEqualTo(initialQueries);
         var built = session.route(primed, DayBuilder.build(primed, stops)).built();
 
         assertThat(built.placed()).containsExactly(museum);
@@ -674,6 +727,80 @@ class TripRoutesTest {
 
         assertThat(asked).hasSize(calls);
         assertThat(stepOf(nextDay, market).transportationRoute().note()).isEqualTo("trip route budget exceeded");
+    }
+
+    @Test
+    void 편집에서_만료된_시간표나_읽을_수_없는_만료_시각은_재조회한다() {
+        var router = new TripRoutes(engine, clock);
+        try {
+            var due = new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND", "otp-kr", null, 1L, 2L,
+                    null, null, null, null, List.of(), null, null, now.get().plusSeconds(30).toString(), null);
+            var invalid = new TransportRoute("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND", "otp-kr", null, 1L, 2L,
+                    null, null, null, null, List.of(), null, null, "invalid", null);
+
+            assertThat(router.isRouteEvidenceOutdated(due)).isFalse();
+            now.set(now.get().plusSeconds(30));
+            assertThat(router.isRouteEvidenceOutdated(due)).isTrue();
+            assertThat(router.isRouteEvidenceOutdated(invalid)).isTrue();
+        } finally {
+            router.close();
+        }
+    }
+
+    @Test
+    void 같은_구간을_다시_물어도_교체한_그래프의_응답만_재사용한다() {
+        var active = new java.util.concurrent.atomic.AtomicReference<>("2026-11-27T18:01:47");
+        when(engine.dataVersion("otp-kr")).thenAnswer(invocation -> active.get());
+        answer = q -> bus(q, 1, 18, 1, 1500).withAttempts(List.of(
+                new com.shg.trip.shgtrip.domain.routing.ProviderAttempt("otp-kr", RouteStatus.FOUND, null, false,
+                        active.get())));
+        var router = new TripRoutes(engine, clock);
+        try {
+            var session = router.session("KR");
+            var estimate = new TransportLeg("BUS", 20, BigDecimal.ONE, null);
+            var need = new TripRoutes.Need("transit", false, false, false);
+            assertThat(session.legAt(WEDNESDAY, hotel, museum, 600, estimate, need).route().dataVersion())
+                    .isEqualTo(active.get());
+            active.set("replacement");
+            assertThat(session.legAt(WEDNESDAY, hotel, museum, 600, estimate, need).route().dataVersion())
+                    .isEqualTo("replacement");
+            assertThat(asked).hasSize(2);
+        } finally {
+            router.close();
+        }
+    }
+
+    @Test
+    void 다일_일정과_다음날_편집이_해당_날의_경로와_필수_장소를_보존한다() {
+        LocalDate next = WEDNESDAY.plusDays(1);
+        PlaceCandidate lunch = place("점심", "Dining and Drinking > Restaurant > Korean Restaurant", "MEAL",
+                35.1710, 129.1150, null);
+        answer = q -> bus(q, 1, q.departAt().toLocalDate().equals(next) ? 18 : 8, 1, 1500);
+        // 실제 TripRoutes의 일정 세션과 편집 세션을 한 여행의 이틀에 적용한다.
+        var router = new TripRoutes(engine, clock);
+        try {
+            var session = router.session("KR", BigDecimal.valueOf(60000), 2, 1);
+            for (LocalDate date : List.of(WEDNESDAY, next)) {
+                int dayNumber = date.equals(next) ? 2 : 1;
+                var frame = new DayBuilder.Frame(dayNumber, date, 9 * 60, 21 * 60, 22 * 60,
+                        19 * 60 + 30, 5 * 60, hotel, null, hotel, false, false, null, false, "transit",
+                        List.of(), List.of(), Integer.MAX_VALUE, 1.0, null, "KR", 0);
+                var stops = List.of(new DayBuilder.Stop(museum, "sight", "morning", List.of(), true),
+                        new DayBuilder.Stop(lunch, "meal", "lunch", List.of(), true));
+                var built = session.route(frame, DayBuilder.build(frame, stops), stops).built();
+
+                assertThat(built.placed()).contains(museum, lunch);
+                assertThat(built.steps().getLast().place().name()).isEqualTo(hotel.name());
+                assertThat(stepOf(built, museum).transportationRoute().departAt()).startsWith(date.toString());
+            }
+            var edited = router.editSession("KR").between(next, "10:00", hotel, museum,
+                    new GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null), "BUS");
+            assertThat(edited.route().departAt()).startsWith(next + "T10:00");
+            assertThat(edited.durationMin()).isEqualTo(20);
+            assertThat(asked.stream().map(q -> q.departAt().toLocalDate())).contains(WEDNESDAY, next);
+        } finally {
+            router.close();
+        }
     }
 
     @Test

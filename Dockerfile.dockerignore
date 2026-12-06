@@ -1,0 +1,11 @@
+**
+!build.gradle
+!settings.gradle
+!gradle/
+!gradle/**
+!gradlew
+!src/
+!src/**
+!docker/
+!docker/routing/
+!docker/routing/**

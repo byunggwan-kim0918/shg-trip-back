@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class OtpRouteProviderTest {
@@ -40,6 +41,23 @@ class OtpRouteProviderTest {
     private OtpRouteProvider provider(int snapMeters) {
         return new OtpRouteProvider("otp-hokkaido",
                 settings("otp", Set.of(TravelMode.TRANSIT), 1, null, snapMeters, "Asia/Tokyo"), http, mapper, clock);
+    }
+
+    @Test
+    void 운행범위_준비_응답을_같은_권역에서_공유한다() {
+        when(http.postJson(any(), any(), anyMap(), any())).thenReturn(
+                new RoutingHttp.Response(200, "{\"data\":{\"serviceTimeRange\":{\"start\":100,\"end\":200}}}"));
+        var otp = provider(0);
+
+        assertThat(otp.graphReady()).isTrue();
+        assertThat(otp.graphReady()).isTrue();
+        verify(http).postJson(any(), argThat(body -> body.contains("serviceTimeRange")), anyMap(), any());
+    }
+
+    @Test
+    void 교통_연결_판정과_별개로_준비_확인에_실패할_수_있다() {
+        when(http.postJson(any(), any(), anyMap(), any())).thenReturn(new RoutingHttp.Response(503, ""));
+        assertThat(provider(0).graphReady()).isFalse();
     }
 
     @Test

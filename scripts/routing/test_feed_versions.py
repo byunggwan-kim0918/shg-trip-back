@@ -627,6 +627,8 @@ class PipelineTest(Base):
         os.makedirs(os.path.join(otp_region.ROOT, "r", "graph"))
         with open(os.path.join(otp_region.ROOT, "r", "graph", "inputs.json"), "w") as f:
             json.dump(inputs, f)
+            with open(os.path.join(otp_region.ROOT, "r", "graph", "build-metrics.json"), "w") as metrics:
+                json.dump({"builtAt": datetime.date.today().isoformat()}, metrics)
         self.assertIsNone(otp_region.rebuild_reason("r", inputs, self.cfg))
         changed = otp_region.build_inputs("r", self.cfg, None, dict(versions, core={"feed": "core", "sha256": "b" * 64}), {})
         self.assertEqual(otp_region.rebuild_reason("r", changed, self.cfg), "new versions 1 (core)")
@@ -645,6 +647,8 @@ class PipelineTest(Base):
             os.makedirs(os.path.join(otp_region.ROOT, "r", "graph"))
             with open(os.path.join(otp_region.ROOT, "r", "graph", "inputs.json"), "w") as f:
                 json.dump(inputs, f)
+                with open(os.path.join(otp_region.ROOT, "r", "graph", "build-metrics.json"), "w") as metrics:
+                    json.dump({"builtAt": datetime.date.today().isoformat()}, metrics)
             result = otp_region.build("r", force=False, promote_graph=False)
         finally:
             otp_region.collect = saved
@@ -657,7 +661,7 @@ class PipelineTest(Base):
         open(os.path.join(graph, "graph.obj"), "w").write("g")
         open(os.path.join(graph, "feeds-report.txt"), "w").write("\n".join(report_lines) + "\n")
         json.dump(manifest, open(os.path.join(graph, "feeds-manifest.json"), "w"))
-        json.dump({"builtAt": "2026-11-27T10:00:00", "smoke": {"failed": []}}, open(os.path.join(graph, "build-metrics.json"), "w"))
+        json.dump({"builtAt": datetime.date.today().isoformat(), "smoke": {"failed": []}}, open(os.path.join(graph, "build-metrics.json"), "w"))
         return graph
 
     def baseline_with(self, feed, clip_summary):
