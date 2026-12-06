@@ -70,10 +70,13 @@ public class TripGenerationExecutor {
     @Async("planningExecutor")
     public void execute(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter) {
         if (!emitter.beginExecution(jobId)) return;
+        guarded(jobId, emitter, () -> run(jobId, request, userId, emitter, System.nanoTime()));
+    }
+
+    private void guarded(String jobId, GenerationStream emitter, Runnable action) {
         MDC.put("jobId", jobId);
-        long started = System.nanoTime();
         try {
-            run(jobId, request, userId, emitter, started);
+            action.run();
         } catch (CancellationException e) {
             emitter.complete();
         } catch (BusinessException e) {
@@ -133,38 +136,56 @@ public class TripGenerationExecutor {
         }
         markCandidateAppearance(planned.built().result().candidates());
         BooleanSupplier active = () -> !emitter.isFinished() && cancellationRegistry.isCurrent(jobId, userId);
-        for (boolean resumed = false; ; resumed = true) {
-            try {
-                confirm(jobId, request, userId, emitter, started, prepared, prompt, drafted, planned, resumed ? active : null);
-                return;
-            } catch (QualityGate.Rejected rejected) {
-                var session = planned.built().result().routes();
-                var pending = resumed || session == null || !session.canRecheck()
-                        ? List.<CriticalConnectionReview>of() : transferReadiness.pending(rejected.review());
-                if (!pending.isEmpty() && active.getAsBoolean()) {
-                    sendTransferReview(emitter, rejected.review());
-                    long waiting = System.nanoTime();
-                    boolean ready = withHeartbeat(emitter, () -> transferReadiness.await(pending, active));
-                    log.info("환승 준비 대기 jobId={} ready={} ms={}", jobId, ready, elapsedMs(waiting));
-                    if (!active.getAsBoolean()) throw new CancellationException();
-                    if (ready && session.canRecheck()) {
-                        saveHelper.requireCurrentRevision(userId, request.revision());
-                        if (!active.getAsBoolean()) throw new CancellationException();
-                        var dates = pending.stream().map(CriticalConnectionReview::date).collect(Collectors.toSet());
-                        var prior = planned;
-                        planned = withHeartbeat(emitter, () -> tripPlanner.resumeTransfers(prior, dates));
-                        continue;
-                    }
-                }
-                var trace = new GenerationTraceRecorder.TripRun(base, prompt, drafted.plan(), planned, elapsedMs(started));
-                traceRecorder.recordTrip(null, userId, jobId, request, input, trace, rejected.verdict(), null);
-                var result = planned.built().result();
-                var rules = planned.built().context();
-                sendError(emitter, rejected.getErrorCode().getCode(), rejectionMessage(rejected, userId, rules, result),
-                        rejected.review());
+        try {
+            confirm(jobId, request, userId, emitter, started, prepared, prompt, drafted, planned, null);
+        } catch (QualityGate.Rejected rejected) {
+            var session = planned.built().result().routes();
+            var pending = session == null || !session.canRecheck()
+                    ? List.<CriticalConnectionReview>of() : transferReadiness.pending(rejected.review());
+            if (pending.isEmpty()) {
+                reject(jobId, request, userId, emitter, started, prepared, prompt, drafted, planned, rejected, false);
                 return;
             }
+            if (!active.getAsBoolean()) throw new CancellationException();
+            sendTransferReview(emitter, rejected.review(), false);
+            Runnable incomplete = () -> reject(jobId, request, userId, emitter, started, prepared, prompt, drafted,
+                    planned, rejected, true);
+            boolean accepted = transferReadiness.submit(() -> guarded(jobId, emitter, () -> {
+                long waiting = System.nanoTime();
+                boolean ready = withHeartbeat(emitter, () -> transferReadiness.await(pending, active,
+                        () -> sendTransferReview(emitter, rejected.review(), true)));
+                log.info("환승 준비 대기 jobId={} ready={} ms={}", jobId, ready, elapsedMs(waiting));
+                if (!active.getAsBoolean()) throw new CancellationException();
+                if (!ready || !session.canRecheck()) {
+                    incomplete.run();
+                    return;
+                }
+                saveHelper.requireCurrentRevision(userId, request.revision());
+                if (!active.getAsBoolean()) throw new CancellationException();
+                var dates = pending.stream().map(CriticalConnectionReview::date).collect(Collectors.toSet());
+                var resumed = withHeartbeat(emitter, () -> tripPlanner.resumeTransfers(planned, dates));
+                try {
+                    confirm(jobId, request, userId, emitter, started, prepared, prompt, drafted, resumed, active);
+                } catch (QualityGate.Rejected stillRejected) {
+                    reject(jobId, request, userId, emitter, started, prepared, prompt, drafted, resumed, stillRejected, false);
+                }
+            }));
+            if (!accepted) {
+                if (!active.getAsBoolean()) throw new CancellationException();
+                incomplete.run();
+            }
         }
+    }
+
+    private void reject(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
+                        long started, DraftRequestFactory.Prepared prepared, String prompt,
+                        DraftCallGenerator.Drafted drafted, TripPlanner.Planned planned, QualityGate.Rejected rejected,
+                        boolean incomplete) {
+        var trace = new GenerationTraceRecorder.TripRun(prepared.request(), prompt, drafted.plan(), planned, elapsedMs(started));
+        traceRecorder.recordTrip(null, userId, jobId, request, prepared.input(), trace, rejected.verdict(), null);
+        sendError(emitter, rejected.getErrorCode().getCode(),
+                rejectionMessage(rejected, userId, planned.built().context(), planned.built().result(), incomplete),
+                rejected.review());
     }
 
     private void confirm(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
@@ -275,9 +296,11 @@ public class TripGenerationExecutor {
 
     /** 이번 거부로 미차감 한도에 닿았으면 다시 만들라는 말 대신 한도 안내를 쓴다. */
     private String rejectionMessage(QualityGate.Rejected e, Long userId, ItineraryRules.Context rules,
-                                    DraftItineraryPlanner.Result result) {
+                                    DraftItineraryPlanner.Result result, boolean incomplete) {
         boolean atLimit = generationPolicyService.recordUnbilled(userId);
-        var reason = e.verdict().hard() ? QualityNotices.rejection(e.verdict(), rules, result) : e.reason();
+        var reason = incomplete ? new QualityNotices.Rejection("환승 확인이 끝나지 않아 일정을 저장하지 않았습니다.",
+                "잠시 후 내 일정을 확인하고 다시 시도해 주세요.")
+                : e.verdict().hard() ? QualityNotices.rejection(e.verdict(), rules, result) : e.reason();
         return QualityGate.rejectionMessage(reason,
                 atLimit ? generationPolicyService.unbilledLimitNotice(userId) : null);
     }
@@ -341,10 +364,13 @@ public class TripGenerationExecutor {
         }
     }
 
-    private void sendTransferReview(GenerationStream emitter, List<CriticalConnectionReview> review) {
+    private void sendTransferReview(GenerationStream emitter, List<CriticalConnectionReview> review, boolean deferred) {
         try {
             emitter.send(SseEmitter.event().name("progress").data(Map.of("stage", "VALIDATING", "percentage", 90,
-                    "message", "환승 교통편을 확인하고 있습니다...", "conditionalConnections", review)));
+                    "transferState", deferred ? "DEFERRED" : "WAITING",
+                    "message", deferred ? "교통편 준비가 늦어져 같은 초안으로 계속 확인하고 있습니다."
+                            : "환승 교통편을 확인하고 있습니다. 연결이 끊기면 먼저 내 일정에서 저장 여부를 확인해 주세요.",
+                    "conditionalConnections", review)));
         } catch (IOException | IllegalStateException e) {
             log.debug("SSE 환승 검토 전송 실패", e);
         }
