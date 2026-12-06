@@ -304,8 +304,10 @@ class TripGenerationExecutorTest {
     void 공급자_준비_후_같은_작업의_초안과_지정_날짜만_이어가고_중복_실행을_막는다() {
         var review = pendingReview();
         var prior = pendingPlan(review);
-        when(transferReadiness.await(eq(List.of(review)), any())).thenAnswer(call -> {
-            assertThat(lastEvent()).contains("conditionalConnections", "LOOKUP_INCOMPLETE");
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenAnswer(call -> {
+            assertThat(lastEvent()).contains("conditionalConnections", "LOOKUP_INCOMPLETE", "WAITING");
+            call.<Runnable>getArgument(2).run();
+            assertThat(lastEvent()).contains("DEFERRED", "같은 초안");
             verifyNoInteractions(resultStore);
             return true;
         });
@@ -331,7 +333,7 @@ class TripGenerationExecutorTest {
         pendingPlan(review);
         var active = new AtomicBoolean(true);
         when(cancellationRegistry.isCurrent("job", 1L)).thenAnswer(call -> active.get());
-        when(transferReadiness.await(eq(List.of(review)), any())).thenAnswer(call -> {
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenAnswer(call -> {
             active.set(false);
             BooleanSupplier guard = call.getArgument(1);
             return guard.getAsBoolean();
@@ -353,7 +355,7 @@ class TripGenerationExecutorTest {
         var revising = mock(ItineraryGenerateRequest.class);
         when(revising.revision()).thenReturn(revision);
         when(saveHelper.save(any(), any(), eq(1L), any(), any(), eq(revision))).thenThrow(rejection(review));
-        when(transferReadiness.await(eq(List.of(review)), any())).thenReturn(true);
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenReturn(true);
         org.mockito.Mockito.doThrow(new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT))
                 .when(saveHelper).requireCurrentRevision(1L, revision);
 
@@ -368,13 +370,40 @@ class TripGenerationExecutorTest {
     void 기한_안에_준비되지_않으면_검토를_유지하고_완료나_차감을_하지_않는다() {
         var review = pendingReview();
         pendingPlan(review);
-        when(transferReadiness.await(eq(List.of(review)), any())).thenReturn(false);
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenReturn(false);
 
         executor.execute("job", request, 1L, stream);
 
         assertThat(lastEvent()).contains("event:error", "conditionalConnections", "LOOKUP_INCOMPLETE");
         verify(tripPlanner, never()).resumeTransfers(any(), any());
         verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 대기_용량이_없으면_검토로_닫고_재시도를_안내한다() {
+        pendingPlan(pendingReview());
+        org.mockito.Mockito.doReturn(false).when(transferReadiness).submit(any());
+        executor.execute("job", request, 1L, stream);
+        assertThat(lastEvent()).contains("LOOKUP_INCOMPLETE", "다시 시도");
+        verify(generationPolicyService).recordUnbilled(1L);
+        verify(traceRecorder).recordTrip(isNull(), eq(1L), eq("job"), eq(request), eq(input), any(), any(), isNull());
+        assertThat(stream.isFinished()).isTrue();
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 작업자_반환_후_취소된_초안은_다시_계산하지_않는다() {
+        pendingPlan(pendingReview());
+        var task = ArgumentCaptor.forClass(Runnable.class);
+        org.mockito.Mockito.doReturn(true).when(transferReadiness).submit(task.capture());
+        executor.execute("job", request, 1L, stream);
+        assertThat(stream.isFinished()).isFalse();
+        when(cancellationRegistry.isCurrent("job", 1L)).thenReturn(false);
+        task.getValue().run();
+        assertThat(stream.isFinished()).isTrue();
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
         verifyNoInteractions(resultStore);
     }
 
@@ -395,6 +424,10 @@ class TripGenerationExecutorTest {
                         b.tripNotes()), 100, 50);
         when(tripPlanner.finish(any(), anyString(), any())).thenReturn(planned);
         when(saveHelper.save(any(), any(), anyLong(), any(), any())).thenThrow(rejection(review));
+        when(transferReadiness.submit(any())).thenAnswer(call -> {
+            call.<Runnable>getArgument(0).run();
+            return true;
+        });
         when(transferReadiness.pending(List.of(review))).thenReturn(List.of(review));
         when(cancellationRegistry.isCurrent("job", 1L)).thenReturn(true);
         return planned;
