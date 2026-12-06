@@ -7,6 +7,7 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -37,14 +38,29 @@ final class PlaceCatalogRelease {
     }
 
     static void download(S3Client s3, String bucket, List<Pin> pins, Path directory) throws IOException {
-        for (Pin pin : pins) {
-            Path file = directory.resolve(pin.filename());
-            var request = GetObjectRequest.builder().bucket(bucket).key(pin.key()).versionId(pin.version()).build();
-            s3.getObject(request, file);
-            if (!pin.sha256().equals(hash(file))) {
-                Files.deleteIfExists(file);
-                throw new IOException("카탈로그 SHA-256 불일치 " + pin.country());
+        Path staged = Files.createTempDirectory(directory, ".release-");
+        try {
+            for (Pin pin : pins) {
+                Path file = staged.resolve(pin.filename());
+                var request = GetObjectRequest.builder().bucket(bucket).key(pin.key()).versionId(pin.version()).build();
+                var response = s3.getObject(request, file);
+                if (!pin.version().equals(response.versionId())) {
+                    throw new IOException("카탈로그 응답 버전 불일치 " + pin.country());
+                }
+                if (!pin.sha256().equals(hash(file))) {
+                    throw new IOException("카탈로그 SHA-256 불일치 " + pin.country());
+                }
             }
+            // 함께 사용하는 판은 모두 검증한 뒤에만 소비 경로에 놓는다.
+            for (Pin pin : pins) {
+                Files.move(staged.resolve(pin.filename()), directory.resolve(pin.filename()),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            for (Pin pin : pins) {
+                Files.deleteIfExists(staged.resolve(pin.filename()));
+            }
+            Files.deleteIfExists(staged);
         }
     }
 

@@ -51,7 +51,7 @@ class PromotedPlaceEnrichHaikuPaidTest {
         AnthropicClient client = AnthropicOkHttpClient.builder().apiKey(key).build();
         PromotedPlaceEnricher enricher = new PromotedPlaceEnricher(mock(PlaceEnrichRequests.class),
                 mock(PlaceEnrichBudget.class), mock(PlaceRepository.class), mock(PlaceEmbedder.class), client,
-                new ObjectMapper(), Runnable::run, true, MODEL);
+                new ObjectMapper(), Runnable::run, true, false, MODEL);
         List<Place> places = List.of(
                 place("大須商店街", null, "日本愛知県名古屋市中区大須2丁目大須商店街", "Retail > Shopping Mall", "Nagoya", "JP", null),
                 place("矢場とん JR名古屋駅店", null, "中村区名駅1-1-4",
