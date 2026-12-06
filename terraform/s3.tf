@@ -49,6 +49,36 @@ resource "aws_s3_bucket_policy" "data" {
             "AWS:SourceArn" = aws_cloudfront_distribution.images.arn
           }
         }
+      },
+      {
+        Sid       = "RoadNoDelete"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = local.road_arn
+      },
+      {
+        Sid       = "RoadPublisherOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = local.road_arn
+        Condition = { ArnNotEquals = { "aws:PrincipalArn" = "arn:aws:iam::136497099467:role/shgtrip-road-publisher" } }
+      },
+      {
+        Sid       = "RoadCreateOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = local.road_arn
+        Condition = { StringNotEquals = { "s3:if-none-match" = "*" } }
+      },
+      {
+        Sid       = "RoadAppNoFloatingReads"
+        Effect    = "Deny"
+        Principal = { AWS = aws_iam_role.app_task.arn }
+        Action    = "s3:GetObject"
+        Resource  = local.road_arn
       }
     ]
   })
