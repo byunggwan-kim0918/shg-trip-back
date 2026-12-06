@@ -242,6 +242,7 @@ class DemandRouteIntegrationTest {
             var road = step.transportationRoute();
             assertThat(road.status()).isEqualTo("FOUND");
             assertThat(road.dataVersion()).isEqualTo(System.getenv("PHASE6_TILES"));
+            assertThat(road.legs().getFirst().polyline6()).isNotBlank();
             assertThat(mapper.readValue(mapper.writeValueAsBytes(road), road.getClass())).isEqualTo(road);
         }
         long editStart = System.nanoTime();
@@ -250,6 +251,7 @@ class DemandRouteIntegrationTest {
         assertThat(changed.route().status()).isEqualTo("FOUND");
         assertThat(changed.route().dataVersion()).isEqualTo(System.getenv("PHASE6_TILES"));
         assertThat(changed.route().legs()).allMatch(l -> "WALK".equals(l.mode()));
+        assertThat(changed.route().legs().getFirst().polyline6()).isNotBlank();
         assertThat(changed.durationMin()).isLessThan(80);
         System.out.printf("%s twoDayMs=%d walkEditMs=%d%n", country, (editStart-start)/1000000,
                 (System.nanoTime()-editStart)/1000000);

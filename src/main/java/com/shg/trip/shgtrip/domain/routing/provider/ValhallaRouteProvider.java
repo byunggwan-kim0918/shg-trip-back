@@ -158,7 +158,9 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
         };
         OffsetDateTime departure = q.departAt().toOffsetDateTime();
         JsonNode leg0 = trip.path("legs").path(0);
-        List<RouteLeg> legs = legs(leg0.path("maneuvers"), decode(leg0.path("shape").asText("")), main, departure, q);
+        String encoded = leg0.path("shape").asText("");
+        var shape = decode(encoded);
+        List<RouteLeg> legs = legs(leg0.path("maneuvers"), shape, main, departure, q);
         double time = summary.path("time").asDouble();
         double length = summary.path("length").asDouble();
         if (!(time >= 0 && time <= Integer.MAX_VALUE && length >= 0 && length <= Integer.MAX_VALUE / METERS_PER_KM)
@@ -174,6 +176,13 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
             var leg = legs.getFirst();
             legs = List.of(new RouteLeg(leg.mode(), null, null, leg.from(), leg.to(), departure,
                     q.departAt().plusSeconds(seconds).toOffsetDateTime(), seconds, meters, null, null, false));
+        }
+        // 페리 혼합 구간의 경로선을 육상 이동으로 표시하지 않는다.
+        if (legs.size() == 1 && legs.getFirst().mode() == main && trip.path("legs").size() == 1
+                && shape.size() >= 2 && encoded.length() <= 131072) {
+            var leg = legs.getFirst();
+            legs = List.of(new RouteLeg(main, null, null, leg.from(), leg.to(), departure, departure.plusSeconds(seconds),
+                    seconds, meters, null, null, false, false, null, null, null, encoded));
         }
         List<Fare> fares = q.mode() == TravelMode.TAXI
                 ? taxiFares.estimate(q.origin(), meters, q.departAt().toLocalDate()).map(List::of).orElse(List.of())
@@ -240,6 +249,7 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
                     int b;
                     do {
                         b = polyline.charAt(index++) - 63;
+                        if (b < 0 || b > 63 || shift > 25) return List.of();
                         result |= (long) (b & 0x1f) << shift;
                         shift += 5;
                     } while (b >= 0x20);
