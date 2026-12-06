@@ -117,6 +117,21 @@ public class TripPlanner {
                 prior.inputTokens(), prior.outputTokens());
     }
 
+    Planned recover(TransferRecovery.Snapshot s, TripRoutes routes) {
+        var prior = s.result();
+        var request = s.skeleton().request();
+        var input = request.input();
+        int count = prior.frames().size();
+        if (count == 0) throw new IllegalArgumentException("missing days");
+        var session = routes.resumeSession(request.country(), input.budget() == null ? null
+                : input.budget().divide(BigDecimal.valueOf(count), java.math.RoundingMode.HALF_UP), count, input.partySize(), s.remainingMs());
+        var restored = new DraftItineraryPlanner.Result(prior.steps(), prior.candidates(), prior.notes(), prior.frames(),
+                prior.placed(), prior.reasons(), prior.omissions(), session);
+        var result = planner.recheckConnections(restored, s.dates());
+        return new Planned(s.draft().plan(), s.problems(), s.edits(), assemble(s.skeleton(), result),
+                s.inputTokens(), s.outputTokens());
+    }
+
     private Built optimize(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result first) {
         Built baseline = assemble(skeleton, first);
         Built optimized = TripPlanOptimizer.improve(baseline, planner, searchLimits,

@@ -21,6 +21,7 @@ public final class TripExclusions {
     private final List<String> ferryTokens;
     private final Set<Long> displacedIds;
 
+    @java.beans.ConstructorProperties({"restrictions", "avoided", "ferryTokens", "displacedIds"})
     TripExclusions(PlaceRestrictions restrictions, AvoidedPlaces avoided, List<String> ferryTokens,
                    Set<Long> displacedIds) {
         this.restrictions = restrictions;

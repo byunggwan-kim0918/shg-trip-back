@@ -76,6 +76,26 @@ class TripRoutesTest {
         });
     }
 
+    @Test void 환승_복구로_외부_호출과_처리시간을_늘리지_않는다() {
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var resumed = routes.resumeSession("KR", null, 2, 1, 8900);
+            assertThat(resumed.remainingMillis()).isEqualTo(8900);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> routes.resumeSession("KR", null, 2, 1, 20001))
+                    .isInstanceOf(IllegalStateException.class);
+            when(engine.route(any(RouteQuery.class), any(CallAllowance.class))).thenAnswer(inv -> {
+                CallAllowance calls = inv.getArgument(1);
+                assertThat(calls.remaining()).isZero();
+                return RouteResult.of(RouteStatus.NOT_COVERED, "test", "offline");
+            });
+            resumed.between(WEDNESDAY, "11:00", hotel, museum,
+                    new GeoUtils.TransportLeg("CAR", 10, BigDecimal.ONE, null), "CAR");
+            verify(engine, org.mockito.Mockito.atLeastOnce()).route(any(RouteQuery.class), any(CallAllowance.class));
+        } finally {
+            routes.close();
+        }
+    }
+
     private static PlaceCandidate place(String name, String category, String role, double lat, double lng,
                                         String hours) {
         return new PlaceCandidate(1, nextId++, name, null, category, List.of(), "Busan", "KR",

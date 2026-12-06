@@ -179,6 +179,15 @@ public class TripRoutes {
                 : estimatesOnly(country);
     }
 
+    /** 재시작은 이미 소비한 시간과 외부 API 한도를 되돌리지 않는다. */
+    Session resumeSession(String country, BigDecimal dayBudgetWon, int dayCount, Integer partySize, long remainingMs) {
+        if (!engine.enabled() || remainingMs <= 0 || remainingMs > TRIP_BUDGET.toMillis() || dayCount <= 0) {
+            throw new IllegalStateException("invalid transfer budget");
+        }
+        return new Session(this, country, Duration.ofMillis(remainingMs), 0, taxiCap(dayBudgetWon),
+                dayBudgetWon, dayCount, partySize);
+    }
+
     public Session session(String country) {
         return session(country, null, 1, null);
     }
@@ -294,6 +303,10 @@ public class TripRoutes {
 
         boolean canRecheck() {
             return enabled() && !remaining().isNegative() && !remaining().isZero();
+        }
+
+        long remainingMillis() {
+            return remaining().toMillis();
         }
 
         private Duration remaining() {

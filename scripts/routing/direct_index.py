@@ -14,6 +14,14 @@ from compare.check_otp_pilot_inputs import check
 
 def build(source, manifest, rights, feed, day, pairs):
     info = manifest[feed]
+    stamp = day.strftime('%Y%m%d')
+    # 적재 창이 원본 유효 기간보다 넓은 경우와 평일 대표 시각표를 확정편에서 제외한다.
+    for start, end in [('feedStart', 'feedEnd'), ('serviceFrom', 'serviceTo'),
+                       ('versionServiceFrom', 'versionServiceTo')]:
+        if (info.get(start) and stamp < info[start]) or (info.get(end) and stamp > info[end]):
+            raise ValueError('outside original service period')
+    if info.get('representativeCalendar') or feed == 'kr-ktdb':
+        raise ValueError('representative day is not a dated service')
     audit = check({feed: info}, rights, day.strftime('%Y%m%d'), [feed])
     if not audit['qualified'] or not rights[feed].get('attribution'):
         raise ValueError('missing timetable coverage or rights')

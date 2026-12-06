@@ -27,6 +27,8 @@ class TransferReadiness {
             new SynchronousQueue<>(), Thread.ofPlatform().daemon().name("transfer-review-", 0).factory());
     private final RouteEngine routes;
     private final boolean enabled;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private OtpTaskStartup startup;
 
     TransferReadiness(RouteEngine routes, @Value("${routing.resume-transfers:false}") boolean enabled) {
         this.routes = routes;
@@ -66,6 +68,14 @@ class TransferReadiness {
         var providers = reviews.stream().map(CriticalConnectionReview::provider).distinct().toList();
         var versions = providers.stream().map(this::version).toList();
         Instant first = Instant.now().plus(initial);
+        if (startup != null) {
+            for (int i = 0; i < providers.size() && active.getAsBoolean() && Instant.now().isBefore(first); i++) {
+                String id = providers.get(i);
+                String pin = versions.get(i);
+                if (!RoutingHttp.within(first, () -> routes.transferReady(id))) startup.ensure(id, pin, () -> active.getAsBoolean()
+                        && !Thread.currentThread().isInterrupted() && Instant.now().isBefore(first) && pin.equals(version(id)));
+            }
+        }
         if (poll(providers, active, first)) return active.getAsBoolean() && unchanged(providers, versions);
         if (Thread.currentThread().isInterrupted() || !active.getAsBoolean()
                 || versions.stream().anyMatch(v -> !v.matches("[a-fA-F0-9]{64}")) || !unchanged(providers, versions)) return false;
@@ -74,7 +84,14 @@ class TransferReadiness {
         return poll(providers, active, first.plus(grace)) && active.getAsBoolean() && unchanged(providers, versions);
     }
 
-    private String version(String id) {
+    boolean recoveredReady(java.util.Map<String,String> pins, BooleanSupplier active) {
+        return enabled && !pins.isEmpty() && pins.entrySet().stream().allMatch(e ->
+                active.getAsBoolean() && e.getValue().matches("[a-fA-F0-9]{64}")
+                        && e.getValue().equals(version(e.getKey())) && routes.transferReady(e.getKey())
+                        && e.getValue().equals(version(e.getKey())));
+    }
+
+    String version(String id) {
         return routes.resumableOtp(id).map(provider -> provider.dataVersion()).orElse("");
     }
 
