@@ -219,6 +219,44 @@ class DemandRouteIntegrationTest {
         assertThat(LocalTime.of(13, 0).plusMinutes(edited.durationMin())).isBefore(reservation.earliestStart());
     }
 
+    @Test
+    @EnabledIfEnvironmentVariable(named = "ROUTING_VALHALLA_COVERAGE_AREAS", matches = "KR,JP")
+    void 양국의_이틀_일정과_도보_편집을_같은_도로판으로_검증한다() throws Exception {
+        var from = kr ? place(1, "부산역", 35.1151, 129.0414) : hotel;
+        var near = kr ? place(3, "초량역", 35.1212, 129.0431) : place(3,"도쿄도청",35.6896,139.6921);
+        var far = kr ? place(4, "해운대", 35.1587, 129.1604) : sight;
+        var session = routes.session(country, null, 2, 1);
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        long start = System.nanoTime();
+        for (int n = 1; n <= 2; n++) {
+            var date = day.plusDays(n-1);
+            var dest = n == 1 ? far : near;
+            var reservation = new VisitReservation(dest.placeId(), dest.name(), date, LocalTime.of(14, 20), null, 60);
+            var frame = new DayBuilder.Frame(n, date, 9*60, 21*60, 22*60, 1140, 360,
+                    from, null, from, false, false, null, false, "car", List.of(), List.of(),
+                    Integer.MAX_VALUE, 1.0, null, country, 0);
+            var stops = List.of(new DayBuilder.Stop(dest, "sight", "afternoon", List.of(), true, null, null, reservation));
+            var built = session.route(frame, DayBuilder.build(frame, stops), stops).built();
+            var step = built.steps().stream().filter(s -> dest.name().equals(s.place().name())).findFirst().orElseThrow();
+            assertThat(reservation.permits(LocalTime.parse(step.startTime()), LocalTime.parse(step.endTime()))).isTrue();
+            var road = step.transportationRoute();
+            assertThat(road.status()).isEqualTo("FOUND");
+            assertThat(road.dataVersion()).isEqualTo(System.getenv("PHASE6_TILES"));
+            assertThat(road.legs().getFirst().polyline6()).isNotBlank();
+            assertThat(mapper.readValue(mapper.writeValueAsBytes(road), road.getClass())).isEqualTo(road);
+        }
+        long editStart = System.nanoTime();
+        var changed = routes.editSession(country).between(day.plusDays(1), "13:00", from, near,
+                new GeoUtils.TransportLeg("WALK", 15, BigDecimal.ZERO, null), "WALK");
+        assertThat(changed.route().status()).isEqualTo("FOUND");
+        assertThat(changed.route().dataVersion()).isEqualTo(System.getenv("PHASE6_TILES"));
+        assertThat(changed.route().legs()).allMatch(l -> "WALK".equals(l.mode()));
+        assertThat(changed.route().legs().getFirst().polyline6()).isNotBlank();
+        assertThat(changed.durationMin()).isLessThan(80);
+        System.out.printf("%s twoDayMs=%d walkEditMs=%d%n", country, (editStart-start)/1000000,
+                (System.nanoTime()-editStart)/1000000);
+    }
+
     private String edit(String mode) {
         long started = System.nanoTime();
         var estimate = new GeoUtils.TransportLeg(mode, 20, BigDecimal.ONE, null);

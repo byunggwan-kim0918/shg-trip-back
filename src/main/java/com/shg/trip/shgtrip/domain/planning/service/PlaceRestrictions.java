@@ -98,6 +98,7 @@ final class PlaceRestrictions {
 
     private final Set<PlaceRestriction> restrictions;
 
+    @java.beans.ConstructorProperties({"restrictions"})
     private PlaceRestrictions(Set<PlaceRestriction> restrictions) {
         this.restrictions = restrictions;
     }

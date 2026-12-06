@@ -492,4 +492,51 @@ class TripGenerationExecutorTest {
     private String lastEvent() {
         return events.isEmpty() ? "" : events.get(events.size() - 1);
     }
+
+    private TransferRecovery.Snapshot checkpoint() {
+        var city = new com.shg.trip.shgtrip.domain.place.destination.Destination(
+                "JP", "Tokyo", "도쿄", 35.68, 139.69, 15, "city", null, List.of(), List.of());
+        var layout = new DraftItineraryPlanner.Layout(List.of(city), Map.of(1,city), Map.of(city,"TRANSIT"));
+        var frame = new DayBuilder.Frame(1,input.startDate(),480,1200,1260,null,null,null,null,null,
+                false,false,null,false,"TRANSIT",List.of(),List.of(),4,1.0,null,"JP",0,layout,Map.of(),Map.of(),null);
+        var r = defaultPlanned.built().result();
+        var frozen = new TransferRecovery.Frozen(r.steps(),r.candidates(),r.notes(),List.of(frame),List.of(List.of()),
+                r.reasons(),r.omissions());
+        return new TransferRecovery.Snapshot("job",1L,java.time.Instant.now(),request,
+                new com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision(42L, 7, List.of(), Map.of(42L,"제외")),
+                null, defaultPlanned.built().skeleton(),frozen,List.of(),drafted,
+                List.of(),List.of(),100,50, Map.of("otp-a","a".repeat(64)), Set.of(input.startDate()), 8900);
+    }
+
+    @Test void 환승_초안의_원본_버전과_사용자_제약을_복구한다() throws Exception {
+        var codec = TransferRecovery.codec(new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules());
+        var prior = checkpoint();
+        var restored = codec.readValue(codec.writeValueAsBytes(prior), TransferRecovery.Snapshot.class);
+        assertThat(restored.revision()).isEqualTo(prior.revision());
+        assertThat(restored.dates()).isEqualTo(prior.dates());
+        assertThat(restored.skeleton().conditions()).isEqualTo(prior.skeleton().conditions());
+        assertThat(restored.result().steps()).isEqualTo(prior.result().steps());
+        assertThat(restored.result().frames()).isEqualTo(prior.result().frames());
+        assertThat(codec.readTree(codec.writeValueAsBytes(restored))).isEqualTo(codec.readTree(codec.writeValueAsBytes(prior)));
+        assertThat(restored.draft()).isEqualTo(prior.draft());
+    }
+
+    @Test void 재시작한_작업은_원본을_대조한_뒤_모델_호출_없이_한번만_저장한다() {
+        var prior = checkpoint();
+        when(resultStore.ownerOf("job")).thenReturn(null);
+        var routes = org.mockito.Mockito.mock(TripRoutes.class);
+        executor.configureRecovery(org.mockito.Mockito.mock(TransferRecovery.class), routes);
+        when(transferReadiness.recoveredReady(any(),any())).thenReturn(true);
+        when(transferReadiness.version("otp-a")).thenReturn("a".repeat(64));
+        when(cancellationRegistry.isCurrent("job",1L)).thenReturn(true);
+        when(tripPlanner.recover(prior,routes)).thenReturn(defaultPlanned);
+        var saved = savedItinerary();
+        when(saveHelper.saveResumed(any(),any(),eq(1L),any(),any(),eq(prior.revision()),any()))
+                .thenReturn(new ItinerarySaveHelper.Saved(saved,null));
+        executor.recoverTransfer(prior,stream);
+        verify(saveHelper).requireCurrentRevision(1L,prior.revision());
+        verify(resultStore).save("job",7L,1L);
+        verify(tripPlanner, never()).draft(any(),any());
+        org.mockito.Mockito.verifyNoInteractions(storyGenerationService, enrichService);
+    }
 }

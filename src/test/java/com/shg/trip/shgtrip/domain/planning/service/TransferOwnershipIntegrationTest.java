@@ -1,0 +1,120 @@
+package com.shg.trip.shgtrip.domain.planning.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import software.amazon.awssdk.services.ecs.EcsClient;
+import software.amazon.awssdk.services.ecs.model.*;
+import software.amazon.awssdk.services.s3.S3Client;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
+
+@Tag("integration")
+@SpringBootTest(properties = {"routing.resume-transfers=true", "routing.recovery-initial-delay-ms=600000"})
+@ActiveProfiles("test")
+class TransferOwnershipIntegrationTest {
+    @MockitoBean S3Client s3;
+    @Autowired StringRedisTemplate redis;
+    @Autowired ObjectMapper mapper;
+
+    @Test void 두_인스턴스가_권역과_그래프_기동을_공유하고_취소와_다른_판을_거부한다() throws Exception {
+        String pin = UUID.randomUUID().toString().replace("-","").repeat(2);
+        var target = new OtpTaskStartup.Target(pin,"test-otp:1");
+        var config = new OtpTaskStartup.Config("test","private","sg",Map.of("otp-a",target,"otp-b",target));
+        var ecs = mock(EcsClient.class);
+        when(ecs.listTasks(org.mockito.ArgumentMatchers.<Consumer<ListTasksRequest.Builder>>any()))
+                .thenReturn(ListTasksResponse.builder().build());
+        when(ecs.runTask(org.mockito.ArgumentMatchers.<Consumer<RunTaskRequest.Builder>>any()))
+                .thenReturn(RunTaskResponse.builder().tasks(Task.builder().build()).build());
+        var one = new OtpTaskStartup(config,redis,ecs);
+        var two = new OtpTaskStartup(config,redis,ecs);
+        one.ensure("otp-a",pin,()->false);
+        one.ensure("otp-a","b".repeat(64),()->true);
+        verifyNoInteractions(ecs);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(()->one.ensure("otp-a",pin,()->true));
+            var b = pool.submit(()->two.ensure("otp-b",pin,()->true));
+            a.get(); b.get();
+        }
+        verify(ecs,times(1)).runTask(org.mockito.ArgumentMatchers.<Consumer<RunTaskRequest.Builder>>any());
+    }
+
+    @Test void 대기중_인스턴스가_사라져도_한_작업자만_같은_내용을_이어받는다() throws Exception {
+        String job=UUID.randomUUID().toString();
+        var old = new TransferRecovery(redis,mapper,null,null,null,null,null,null);
+        var next = new TransferRecovery(redis,mapper,null,null,null,null,null,null);
+        var s=new TransferRecovery.Snapshot(job,1L,java.time.Instant.now(),null,null,null,null,null,List.of(),
+                null,List.of(),List.of(),1,2,Map.of("otp","a".repeat(64)),Set.of(java.time.LocalDate.now()), 8500);
+        assertThat(old.park(s)).isTrue();
+        assertThat(next.park(s)).isFalse();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a=pool.submit(()->next.take(job));
+            var b=pool.submit(()->old.take(job));
+            assertThat(java.util.stream.Stream.of(a.get(),b.get()).filter(Objects::nonNull).count()).isEqualTo(1);
+        }
+        assertThat(next.take(job)).isNull();
+    }
+
+    @Test void 다른_인스턴스가_기록을_인수해_유효한_작업만_재개한다() {
+        var exec = mock(TripGenerationExecutor.class);
+        var beans = new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        beans.registerSingleton("testExecutor", exec);
+        var events = new GenerationEventLog(redis, mapper);
+        var cancelled = new CancellationRegistry(redis);
+        var results = new GenerationResultStore(redis);
+        var admission = mock(GenerationAdmission.class);
+        var first = new TransferRecovery(redis, mapper, null, null, events, admission, cancelled, results);
+        var second = new TransferRecovery(redis, mapper, null, beans.getBeanProvider(TripGenerationExecutor.class),
+                events, admission, cancelled, results);
+        for (String state : List.of("active","cancelled","changed","saved","expired")) {
+            String job = UUID.randomUUID().toString();
+            long user = 90001L;
+            String key = GenerationAdmission.ACTIVE_USER_KEY + user;
+            events.register(job, user);
+            redis.opsForValue().set(key, state.equals("changed") ? "replacement" : job, java.time.Duration.ofMinutes(2));
+            if (state.equals("cancelled")) cancelled.cancel(job);
+            if (state.equals("saved")) results.save(job, 10L, user);
+            var s = new TransferRecovery.Snapshot(job,user,java.time.Instant.now().minusSeconds(state.equals("expired") ? 190 : 81),
+                    null,null,null,null,null,List.of(),null,List.of(),List.of(),1,2,Map.of("otp","a".repeat(64)),
+                    Set.of(java.time.LocalDate.now()), 8500);
+            assertThat(first.park(s)).isTrue();
+            second.recover(job);
+            second.recover(job);
+            if (state.equals("active")) verify(exec).recoverTransfer(eq(s), any());
+            if (state.equals("expired")) assertThat(events.readFrom(job,0)).anyMatch(e -> e.contains("QUALITY_GATE_FAILED"));
+            if (state.equals("changed")) assertThat(redis.opsForValue().get(key)).isEqualTo("replacement");
+            redis.delete(key);
+        }
+        verifyNoMoreInteractions(exec);
+    }
+
+    @Test void 기동_전_취소는_잠금을_돌려주고_응답_유실은_다시_기동하지_않는다() {
+        String pin = UUID.randomUUID().toString().replace("-", "").repeat(2);
+        var target = new OtpTaskStartup.Target(pin, "test-otp:1");
+        var config = new OtpTaskStartup.Config("test", "private", "sg", Map.of("otp", target));
+        var ecs = mock(EcsClient.class);
+        var active = new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(ecs.listTasks(org.mockito.ArgumentMatchers.<Consumer<ListTasksRequest.Builder>>any()))
+                .thenAnswer(inv -> {
+                    active.set(false);
+                    return ListTasksResponse.builder().build();
+                }).thenReturn(ListTasksResponse.builder().build());
+        when(ecs.runTask(org.mockito.ArgumentMatchers.<Consumer<RunTaskRequest.Builder>>any()))
+                .thenThrow(new IllegalStateException("response lost"));
+        var first = new OtpTaskStartup(config, redis, ecs);
+        first.ensure("otp", pin, active::get);
+        verify(ecs, never()).runTask(org.mockito.ArgumentMatchers.<Consumer<RunTaskRequest.Builder>>any());
+        var second = new OtpTaskStartup(config, redis, ecs);
+        second.ensure("otp", pin, () -> true);
+        first.ensure("otp", pin, () -> true);
+        verify(ecs).runTask(org.mockito.ArgumentMatchers.<Consumer<RunTaskRequest.Builder>>any());
+    }
+}

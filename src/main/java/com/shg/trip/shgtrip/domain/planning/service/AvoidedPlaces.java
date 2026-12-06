@@ -20,6 +20,7 @@ final class AvoidedPlaces {
 
     private final List<PlaceCandidate> places;
 
+    @java.beans.ConstructorProperties({"places"})
     private AvoidedPlaces(List<PlaceCandidate> places) {
         this.places = List.copyOf(places);
     }
