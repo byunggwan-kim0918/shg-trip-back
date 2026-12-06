@@ -5,7 +5,8 @@ routing:
   valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:required-for-routing-road}
   providers:
     valhalla:
-      type: valhalla
+      # valhalla-cli는 읽기 전용 설정 파일의 file URI를 사용한다.
+      type: ${ROUTING_VALHALLA_TYPE:valhalla}
       enabled: ${ROUTING_ROAD_ENABLED:false}
       base-url: ${ROUTING_VALHALLA_URL:http://127.0.0.1:8002}
       modes: ${ROUTING_VALHALLA_MODES:CAR,WALK}

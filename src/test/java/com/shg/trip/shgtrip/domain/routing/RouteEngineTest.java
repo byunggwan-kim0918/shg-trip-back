@@ -102,6 +102,34 @@ class RouteEngineTest {
     }
 
     @Test
+    void 준비되지_않은_환승_공급자가_응답하기_시작하면_같은_요청을_검증한다() {
+        var q = query(TravelMode.TRANSIT);
+        Fake direct = new Fake("direct", 1,
+                RouteResult.of(RouteStatus.NOT_COVERED, "direct", "no matching direct service"));
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        Fake otp = new Fake("otp-kr", 2, twoLegs(RouteBasis.GTFS_SCHEDULE, "코레일")) {
+            @Override
+            public RouteResult route(RouteQuery query) {
+                return ready.get() ? super.route(query)
+                        : RouteResult.of(RouteStatus.UNAVAILABLE, id(), "graph is loading");
+            }
+        };
+        RouteEngine routing = engine(true, direct, otp);
+
+        RouteResult pending = routing.route(q);
+        assertThat(pending.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(pending.itineraries()).isEmpty();
+
+        ready.set(true);
+        RouteResult resolved = routing.route(q);
+        assertThat(resolved.status()).isEqualTo(RouteStatus.FOUND);
+        assertThat(resolved.itineraries()).singleElement().satisfies(it -> assertThat(it.legs()).hasSize(2));
+        assertThat(resolved.attempts().getLast().fromCache()).isFalse();
+        assertThat(resolved.attempts()).extracting(ProviderAttempt::status)
+                .containsExactly(RouteStatus.NOT_COVERED, RouteStatus.FOUND);
+    }
+
+    @Test
     void 모두_찾아보고_없으면_연결_없음이다() {
         Fake first = new Fake("a", 1, RouteResult.of(RouteStatus.NO_CONNECTION, "a", "none"));
         Fake second = new Fake("b", 2, RouteResult.of(RouteStatus.NOT_COVERED, "b", "outside"));
@@ -524,6 +552,15 @@ class RouteEngineTest {
     }
 
     @Test
+    void 이미_출발한_편은_한_구간이어도_다음_공급자로_넘긴다() {
+        var q = query(TravelMode.TRANSIT);
+        var late = new RouteQuery(q.origin(), q.destination(), q.departAt().plusSeconds(1), q.mode());
+        var result = engine(true, new Fake("past", 1, found("past")), new Fake("next", 2, found("next", late))).route(late);
+        assertThat(result.providerId()).isEqualTo("next");
+        assertThat(result.attempts().getFirst().status()).isEqualTo(RouteStatus.NOT_COVERED);
+    }
+
+    @Test
     void 동시_질의_상한을_둔_공급자에는_그_수만큼만_동시에_묻는다() throws Exception {
         java.util.concurrent.atomic.AtomicInteger running = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger peak = new java.util.concurrent.atomic.AtomicInteger();
@@ -544,7 +581,8 @@ class RouteEngineTest {
                     Thread.currentThread().interrupt();
                 }
                 running.decrementAndGet();
-                return super.route(q);
+                calls.incrementAndGet();
+                return found(id, q);
             }
         };
         RouteEngine e = engine(true, slow);
@@ -689,7 +727,10 @@ class RouteEngineTest {
     }
 
     static RouteResult found(String id) {
-        RouteQuery q = query(TravelMode.TRANSIT);
+        return found(id, query(TravelMode.TRANSIT));
+    }
+
+    static RouteResult found(String id, RouteQuery q) {
         var dep = q.departAt().toOffsetDateTime();
         RouteLeg leg = new RouteLeg(LegMode.RAIL, "札幌", "小樽", q.origin(), q.destination(), dep, dep.plusMinutes(35),
                 2100, null, "エアポート", null, false);

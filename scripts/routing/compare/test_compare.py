@@ -2,6 +2,7 @@ import unittest
 from datetime import date, datetime, timezone
 import fcntl
 import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
@@ -9,6 +10,44 @@ from zoneinfo import ZoneInfo
 from anchored_arrival import candidate_arrivals, egress_seconds, latest_at_stop
 from check_gtfs import active, at_time
 from stage_data import manifest_entries, stage
+from operating_cost import recorded_otp_demand, shared_backend
+
+
+class BackendCostTest(unittest.TestCase):
+    def test_compute_and_storage_are_separate_from_demand(self):
+        self.assertEqual(shared_backend(1000, otp_share=40 / 96)['starts'], 569)
+        self.assertAlmostEqual(shared_backend(1000, otp_share=40 / 96)['total'], 7.64, places=2)
+        self.assertGreater(shared_backend(1000, otp_share=40 / 96, regions=2)['total'], 10)
+        self.assertEqual(shared_backend(1000, otp_share=0)['otp'], 0)
+        self.assertAlmostEqual(shared_backend(1000, otp_share=40 / 96, provider=1, database=2, cache=3)['total'],
+                               shared_backend(1000, otp_share=40 / 96)['total'] + 6)
+
+    def test_replay_separates_cache_only_direct_and_transfer(self):
+        def trip(identifier, providers, hits, route=None):
+            return {'id': identifier, 'routes': {'providerCalls': providers, 'cacheHits': hits},
+                    'steps': [{'route': route}]}
+
+        def route(modes, basis):
+            return {'provider': 'otp-test', 'status': 'FOUND', 'basis': basis,
+                    'legs': [{'mode': mode} for mode in modes]}
+
+        records = [
+            trip('road', {'valhalla': 1}, {}),
+            trip('lookup', {'otp-test': 1}, {}),
+            trip('direct', {}, {'otp-test': 1}, route(['WALK', 'RAIL'], 'OFFICIAL_SCHEDULE')),
+            trip('transfer', {'otp-test': 2}, {}, route(['RAIL', 'BUS'], 'GTFS_SCHEDULE')),
+        ]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'eval.jsonl'
+            path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+            counts = recorded_otp_demand([path])
+            self.assertEqual(counts['otp_call_trips'], 2)
+            self.assertEqual(counts['otp_cache_only_trips'], 1)
+            self.assertEqual(counts['otp_direct_candidates'], 1)
+            self.assertEqual(counts['official_only_otp_trips'], 1)
+            self.assertEqual(counts['otp_complex_trips'], 1)
+            with self.assertRaisesRegex(ValueError, 'duplicate replay ID'):
+                recorded_otp_demand([path, path])
 
 
 class SourceTimeTest(unittest.TestCase):
@@ -107,6 +146,13 @@ class PreparedDataTest(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError):
                 stage(self.source, self.manifest, self.version, self.cache)
+
+    def test_road_manifest_pins_support_assets_as_well_as_tiles(self):
+        names = ['valhalla.json', 'valhalla_tiles.tar', 'admins.sqlite', 'timezones.sqlite']
+        manifest = ''.join('a' * 64 + '  ' + name + '\n' for name in names).encode()
+        self.assertEqual(len(manifest_entries(manifest, road=True)), 4)
+        with self.assertRaisesRegex(ValueError, 'incomplete road manifest'):
+            manifest_entries(manifest.splitlines()[0], road=True)
 
     def test_rejects_paths_outside_data_directory(self):
         with self.assertRaisesRegex(ValueError, 'invalid data manifest entry'):

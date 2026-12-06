@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.shg.trip.shgtrip.domain.routing.FeedCoverage;
 import com.shg.trip.shgtrip.domain.routing.GeoPoint;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
+import com.shg.trip.shgtrip.domain.routing.BoardingConditions;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
 import com.shg.trip.shgtrip.domain.routing.RouteItinerary;
 import com.shg.trip.shgtrip.domain.routing.RouteLeg;
@@ -588,7 +589,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     route.isMissingNode() || route.isNull() ? null
                             : firstNonBlank(text(route.path("shortName")), text(route.path("longName"))),
                     operator, rt, transitLeg && unverified(route.path("gtfsId").asText(""), operator),
-                    transitLeg ? boarding(l) : null, null));
+                    transitLeg ? boarding(l) : null, null, detail(l.path("mode").asText())));
         }
         legs = withLegFares(legs, n.path("legs"));
         RouteBasis basis = realtime ? RouteBasis.REALTIME : transit ? RouteBasis.GTFS_SCHEDULE : RouteBasis.ROAD_NETWORK;
@@ -677,6 +678,16 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     private static GeoPoint point(JsonNode place) {
         return new GeoPoint(place.path("lat").asDouble(), place.path("lon").asDouble());
+    }
+
+    static BoardingConditions detail(String otp) {
+        return switch (otp) {
+            case "MONORAIL" -> BoardingConditions.service(BoardingConditions.Service.MONORAIL);
+            case "FUNICULAR" -> BoardingConditions.service(BoardingConditions.Service.FUNICULAR);
+            case "GONDOLA", "CABLE_CAR" -> BoardingConditions.service(BoardingConditions.Service.CABLE_CAR);
+            case "COACH" -> BoardingConditions.service(BoardingConditions.Service.INTERCITY_BUS);
+            default -> null;
+        };
     }
 
     static LegMode mode(String otp) {

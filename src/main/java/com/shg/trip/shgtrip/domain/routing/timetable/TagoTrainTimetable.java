@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -31,7 +32,7 @@ public class TagoTrainTimetable {
     private static final String PATH = "/1613000/TrainInfo/GetStrtpntAlocFndTrainInfo";
     private static final ZoneId KOREA = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
-    private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+    private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("uuuuMMddHHmmss").withResolverStyle(java.time.format.ResolverStyle.STRICT);
     /** 서울-부산 하루 운행이 약 80편이라 대부분 한 쪽에 하루치를 받는다. */
     private static final int ROWS = 300;
     /** 한 구간 하루치가 이 쪽 수를 넘는 일은 없다. 응답이 이상해도 호출이 끝없이 늘지 않게 막는다. */
@@ -56,7 +57,7 @@ public class TagoTrainTimetable {
     public record ScheduledTrain(String trainNo, String grade, String fromStation, String toStation,
                                  OffsetDateTime departure, OffsetDateTime arrival, BigDecimal adultFare) {
         public int minutes() {
-            return (int) java.time.Duration.between(departure, arrival).toMinutes();
+            return Math.toIntExact(Duration.between(departure, arrival).plusSeconds(59).toMinutes());
         }
     }
 
@@ -77,6 +78,10 @@ public class TagoTrainTimetable {
                 // 둘째 쪽부터 실패하면 하루치 일부만 남아 공식 시간표에 없는 편으로 잘못 판정된다.
                 return page == 1 ? p.result()
                         : new Result(RouteStatus.UNAVAILABLE, List.of(), "partial timetable " + p.result().reason());
+            }
+            if (p.result().trains().stream().anyMatch(t -> !t.departure().toLocalDate().equals(date)
+                    || !t.arrival().isAfter(t.departure()))) {
+                return new Result(RouteStatus.UNAVAILABLE, List.of(), "invalid service day or times");
             }
             all.addAll(p.result().trains());
             if (all.size() >= p.totalCount()) return new Result(RouteStatus.FOUND, all, null);

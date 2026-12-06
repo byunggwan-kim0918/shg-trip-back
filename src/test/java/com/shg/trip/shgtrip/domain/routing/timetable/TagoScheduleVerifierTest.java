@@ -197,9 +197,11 @@ class TagoScheduleVerifierTest {
                 .thenReturn(ok("{\"depPlandTime\":202611270928,\"arrPlandTime\":202611271040,"
                         + "\"economyCharge\":61900,\"vihicleId\":\"OZ8911\"}"));
 
-        ScheduleVerifier.Check hit = verifier.check(leg(LegMode.AIR, "김포[국제]", "제주[국제]", "김포-제주", "KTDB", 70));
+        ScheduleVerifier.Check hit = verifier.check(leg(LegMode.AIR, "김포[국제]", "제주[국제]", "김포-제주", "KTDB", 72));
         ScheduleVerifier.Check miss = verifier.check(leg(LegMode.AIR, "김포[국제]", "제주[국제]", "김포-제주", "KTDB", 140));
 
+        assertThat(verifier.verify(leg(LegMode.AIR, "김포[국제]", "제주[국제]", "김포-제주", "KTDB", 70)))
+                .isEqualTo(ScheduleVerifier.Verdict.NOT_IN_OFFICIAL);
         assertThat(hit.verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
         assertThat(hit.trainNumber()).isEqualTo("OZ8911");
         assertThat(hit.fare().amount()).isEqualByComparingTo("61900");

@@ -7,7 +7,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -21,7 +25,7 @@ import java.util.Optional;
 @Component
 public class RouteCache {
 
-    private static final String PREFIX = "route:v3:";
+    private static final String PREFIX = "route:v4:";
     /**
      * 요청 시각 칸에 없으면 앞 칸 몇 개도 본다. 일정을 다시 맞추면 출발이 수십 분 늦어지는데, 앞서 물은 시각의 가장 빨리 닿는
      * 편이 요청 시각 뒤에 떠나면 그 시각에 다시 물어도 같은 편이라 그대로 쓸 수 있다({@link #fitTo}).
@@ -50,7 +54,7 @@ public class RouteCache {
     public Optional<RouteResult> get(RouteProvider provider, RouteQuery q, String version) {
         try {
             List<String> keys = new java.util.ArrayList<>();
-            int lookback = q.arriveBy() ? 0 : LOOKBACK_BUCKETS;
+            int lookback = q.arriveBy() || q.stops() != null || q.mode() != TravelMode.TRANSIT ? 0 : LOOKBACK_BUCKETS;
             for (int back = 0; back <= lookback; back++) keys.add(key(provider, q, version, back));
             List<String> found = redis.opsForValue().multiGet(keys);
             if (found == null) return Optional.empty();
@@ -96,7 +100,8 @@ public class RouteCache {
         return result.itineraries().stream().allMatch(it -> it.source() != null
                 && it.source().basis() != RouteBasis.REALTIME
                 && it.source().expiresAt() != null && it.source().expiresAt().isAfter(now)
-                && it.legs().stream().noneMatch(RouteLeg::realtime));
+                && it.legs().stream().noneMatch(l -> l.realtime()
+                        || l.conditions() != null && l.conditions().live()));
     }
 
     static String key(RouteProvider provider, RouteQuery q) {
@@ -111,11 +116,31 @@ public class RouteCache {
     private static String key(RouteProvider provider, RouteQuery q, String version, int back) {
         long bucketSeconds = Math.max(60, provider.settings().cacheBucket().toSeconds());
         long bucket = q.departAt().toEpochSecond() / bucketSeconds - back;
-        return PREFIX + provider.id() + (version == null ? "" : "@" + version) + ":" + q.mode() + ":"
-                + q.origin().lat() + "," + q.origin().lng()
-                + ">" + q.destination().lat() + "," + q.destination().lng() + ":" + bucket
-                + ":" + q.departAt().getZone().getId()
-                + (q.arriveBy() ? ":arrive:" + q.departAt().toEpochSecond() : "");
+        var limits = q.constraints();
+        var parts = new java.util.ArrayList<>(List.of(q.origin().toString(), q.destination().toString(),
+                Long.toString(bucket), q.departAt().getZone().getId(), Boolean.toString(q.arriveBy())));
+        if (q.arriveBy() || q.stops() != null || !limits.equals(JourneyConstraints.DEFAULT)) {
+            parts.add(q.departAt().toInstant().toString());
+            parts.add(limits.excluded().stream().sorted().toList().toString());
+            parts.add(limits.excludedServices().stream().sorted().toList().toString());
+            parts.add(String.valueOf(limits.maxWalkMeters()));
+            parts.add(String.valueOf(limits.maxTransfers()));
+            parts.add(Boolean.toString(limits.accessible()));
+            parts.add(Boolean.toString(limits.baggage()));
+            parts.add(Boolean.toString(limits.vehicle()));
+            parts.add(Boolean.toString(limits.requireBooking()));
+            parts.add(Boolean.toString(limits.requireDispatch()));
+        }
+        var pair = q.stops();
+        if (pair != null) parts.addAll(List.of(pair.feed(), pair.from(), pair.to(), pair.serviceDate().toString()));
+        try {
+            var sha = MessageDigest.getInstance("SHA-256");
+            for (String part : parts) sha.update((part.length() + ":" + part).getBytes(StandardCharsets.UTF_8));
+            return PREFIX + provider.id() + (version == null ? "" : "@" + version) + ":" + q.mode() + ":"
+                    + HexFormat.of().formatHex(sha.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /**
@@ -128,6 +153,8 @@ public class RouteCache {
         }
         if (q.mode() != TravelMode.TRANSIT) {
             if (cached.status() != RouteStatus.FOUND) return Optional.of(cached);
+            if (cached.itineraries().stream().anyMatch(RouteItinerary::usesTransit)
+                    && !queriedAt.isEqual(q.departAt().toOffsetDateTime())) return Optional.empty();
             return Optional.of(new RouteResult(RouteStatus.FOUND,
                     cached.itineraries().stream().map(it -> it.usesTransit() ? it : shift(it, q)).toList(),
                     cached.providerId(), cached.reason(), List.of()));
@@ -177,8 +204,11 @@ public class RouteCache {
     private static RouteItinerary shift(RouteItinerary it, RouteQuery q) {
         Duration d = Duration.between(it.departure().toInstant(), q.departAt().toInstant());
         if (d.isZero()) return it;
-        List<RouteLeg> legs = it.legs().stream().map(l -> l.shifted(l.departure().plus(d), l.arrival().plus(d))).toList();
-        return new RouteItinerary(it.departure().plus(d), it.arrival().plus(d), it.durationSeconds(), it.transfers(),
+        List<RouteLeg> legs = it.legs().stream().map(l -> l.shifted(
+                l.departure().plus(d).atZoneSameInstant(q.departAt().getZone()).toOffsetDateTime(),
+                l.arrival().plus(d).atZoneSameInstant(q.departAt().getZone()).toOffsetDateTime())).toList();
+        return new RouteItinerary(q.departAt().toOffsetDateTime(),
+                it.arrival().plus(d).atZoneSameInstant(q.departAt().getZone()).toOffsetDateTime(), it.durationSeconds(), it.transfers(),
                 legs, it.fares(), it.source(), it.endpointGapMeters());
     }
 }

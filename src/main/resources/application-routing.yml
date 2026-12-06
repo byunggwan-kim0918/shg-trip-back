@@ -15,6 +15,16 @@ routing:
   admin-areas-file: routing/admin-areas.json
   area-buffer-km: 3
   providers:
+    direct-gtfs:
+      type: direct-gtfs
+      enabled: ${ROUTING_DIRECT_ENABLED:false}
+      priority: 1
+      base-url: ${ROUTING_DIRECT_INDEX_URI:}
+      coverage-areas: ${ROUTING_DIRECT_COVERAGE_AREAS:}
+      modes: [TRANSIT]
+      commercial-use: ${ROUTING_DIRECT_COMMERCIAL_USE:false}
+      cache-ttl: 1h
+      no-connection-ttl: 0s
     otp-jp-hokkaido: &otp-jp
       type: otp
       enabled: ${ROUTING_OTP_JP_ENABLED:true}

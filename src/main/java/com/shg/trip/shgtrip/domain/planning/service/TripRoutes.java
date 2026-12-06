@@ -149,7 +149,8 @@ public class TripRoutes {
 
     public boolean isRouteEvidenceOutdated(TransportRoute route) {
         if (route == null) return false;
-        if (isRouteVersionOutdated(route)) return true;
+        if (isRouteVersionOutdated(route) || route.legs().stream().anyMatch(l ->
+                Boolean.TRUE.equals(l.realtime()) || l.conditions() != null && l.conditions().live())) return true;
         if (route.validUntil() == null) return false;
         try {
             return !Instant.parse(route.validUntil()).isAfter(clock.instant());
@@ -818,6 +819,10 @@ public class TripRoutes {
             if (r == null || r.departAt() == null) return leg;
             Duration shift = Duration.between(OffsetDateTime.parse(r.departAt()), departAt.toOffsetDateTime());
             if (shift.isZero()) return leg;
+            if (r.legs().stream().anyMatch(TransportRoute.Leg::requiresBoardingCheck)) {
+                return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(),
+                        r.downgraded("boarding time changed"));
+            }
             String arrive = departAt.plusMinutes(leg.durationMin()).toOffsetDateTime().toString();
             List<TransportRoute.Leg> moved = !legs ? r.legs() : r.legs().stream()
                     .map(l -> l.movedTo(plus(l.departAt(), shift, departAt.getZone()),
@@ -1228,14 +1233,14 @@ public class TripRoutes {
             return new TransportRoute.Leg(l.mode().name(), l.line(), l.operator(), l.fromName(), l.toName(),
                     l.departure() == null ? null : l.departure().toString(),
                     l.arrival() == null ? null : l.arrival().toString(),
-                    (int) Math.round(l.durationSeconds() / 60.0),
+                    (int) Math.ceil(l.durationSeconds() / 60.0),
                     b == null ? null : b.headsign(), b == null ? null : b.routeId(), b == null ? null : b.tripId(),
                     b == null ? null : b.agencyId(), b == null ? null : b.agencyUrl(),
                     b == null ? null : b.fromStopId(), b == null ? null : b.toStopId(),
                     b == null ? null : b.fromPlatform(), b == null ? null : b.serviceDate(),
                     b == null ? null : b.trainNumber(), l.distanceMeters(),
                     f == null ? null : f.amount(), f == null ? null : f.currency(), f == null ? null : basisOf(f.kind()),
-                    l.routeType());
+                    l.routeType(), l.conditions(), l.durationSeconds(), l.realtime(), b == null ? null : b.toPlatform());
         }
 
         /** 승차권 종류를 요금 근거 이름으로. 여러 토막이면 가장 약한 근거가 경로 전체 근거다. */

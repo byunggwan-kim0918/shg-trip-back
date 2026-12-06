@@ -179,6 +179,10 @@ class DemandRouteIntegrationTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "PHASE6_REGION", matches = "kr")
     void 서울_이틀_일정과_둘째_날_편집에_도로망을_적용한다() {
+        verifySeoul(routes);
+    }
+
+    void verifySeoul(TripRoutes routes) {
         var palace = place(3, "경복궁", 37.5796, 126.9770);
         var museum = place(1653209, "국립중앙박물관", 37.5241, 126.9804);
         LocalDate first = LocalDate.of(2027, 5, 13);

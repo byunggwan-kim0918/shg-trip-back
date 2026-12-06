@@ -127,7 +127,23 @@ public class RouteEngine {
                     }
                     if (r.status() != RouteStatus.FOUND) return r.withAttempts(attempts);
                 }
-                return priced(verify(p, r)).withAttempts(attempts);
+                RouteResult verified = verify(p, r);
+                if (q.stops() != null || !q.constraints().equals(JourneyConstraints.DEFAULT)
+                        || verified.itineraries().stream().anyMatch(it -> it.usesTransit()
+                                || it.legs().stream().anyMatch(l -> l.conditions() != null))) {
+                    var now = clock.instant();
+                    var eligible = verified.itineraries().stream().filter(q::matchesStops)
+                            .filter(it -> q.constraints().accepts(it, q.arriveBy()
+                                    ? it.departure().toInstant() : q.departAt().toInstant(), now))
+                            .filter(it -> !q.arriveBy() || !it.arrival().toInstant().isAfter(q.departAt().toInstant())).toList();
+                    if (eligible.isEmpty()) {
+                        attempts.set(attempts.size() - 1, new ProviderAttempt(p.id(), RouteStatus.NOT_COVERED,
+                                "no verified candidate for constraints", fromCache, version));
+                        continue;
+                    }
+                    verified = RouteResult.found(p.id(), eligible).withReason(verified.reason());
+                }
+                return priced(verified).withAttempts(attempts);
             }
         }
         return summarize(attempts);
@@ -271,6 +287,11 @@ public class RouteEngine {
             return RouteResult.of(again.status(), rail.id(), "no train after access arrival: " + again.reason());
         }
         Optional<RouteItinerary> train = again.earliestArrival();
+        if (train.get().departure().toInstant().isBefore(railStart.toInstant())
+                || !firstStop.equals(train.get().legs().getFirst().from())
+                || !lastStop.equals(train.get().legs().getLast().to())) {
+            return RouteResult.of(RouteStatus.NOT_COVERED, rail.id(), "transfer time or station changed");
+        }
         Optional<RouteItinerary> egress = local(new RouteQuery(lastStop, q.destination(),
                 train.get().arrival().atZoneSameInstant(q.departAt().getZone()), TravelMode.TRANSIT), c);
         if (egress.isEmpty()) {

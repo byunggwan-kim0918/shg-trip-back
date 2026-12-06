@@ -1,6 +1,9 @@
 {
   "_comment": "교통 데이터·경로 공급자 전체 목록. role은 CORE(주 공급자)·FALLBACK(주 공급자가 없거나 막힐 때)·VALIDATION(다른 결과를 대조)·DEPRECATED(쓰지 않음). integration은 wired(코드에 연결)·keyOnly(인증정보만 있음)·none. runtimeIds는 application-routing.yml 공급자 id(* 접두사 일치)와 검증기 id다. keyEnv에는 환경변수 이름만 적는다.",
   "providers": [
+    {"id": "direct-gtfs", "name": "검증된 직통 시간표", "kind": "timetable", "role": "CORE", "integration": "wired",
+     "wiredIn": "DirectTimetableProvider, scripts/routing/direct_index.py", "runtimeIds": ["direct-gtfs"], "keyEnv": [],
+     "note": "상업 이용 승인 후 활성화할 수 있는 지정 운행일·승강장 쌍의 무환승 후보."},
     {"id": "otp", "name": "OpenTripPlanner(자체 지역 그래프)", "kind": "engine", "role": "CORE", "integration": "wired",
      "wiredIn": "OtpRouteProvider, scripts/routing/otp_region.py", "runtimeIds": ["otp-*"], "keyEnv": [],
      "note": "GTFS 시간표 대중교통 경로. 비용은 자체 서버뿐이다."},

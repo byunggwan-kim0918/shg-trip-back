@@ -47,6 +47,7 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
 
     private final TaxiFareTable taxiFares;
     private final String tilesDigest;
+    private final ValhallaCli cli;
 
     public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
                                  Clock clock, TaxiFareTable taxiFares) {
@@ -61,6 +62,8 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
         }
         this.tilesDigest = tilesDigest.isBlank() ? null : tilesDigest;
         this.taxiFares = taxiFares;
+        this.cli = "valhalla-cli".equals(settings.type())
+                ? ValhallaCli.prepare(settings.baseUrl(), this.tilesDigest, mapper) : null;
     }
 
     @Override
@@ -70,8 +73,10 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
 
     @Override
     protected RouteResult call(RouteQuery q) throws IOException {
-        RoutingHttp.Response r = http.postJson(RoutingHttp.uri(settings.baseUrl(), "/route", Map.of()),
-                mapper.writeValueAsString(requestBody(q)), Map.of(), settings.timeout());
+        String payload = mapper.writeValueAsString(requestBody(q));
+        RoutingHttp.Response r = cli != null ? cli.run(payload, settings.timeout())
+                : http.postJson(RoutingHttp.uri(settings.baseUrl(), "/route", Map.of()),
+                payload, Map.of(), settings.timeout());
         JsonNode body = r.body() == null || r.body().isBlank() ? mapper.createObjectNode() : json(r.body());
         if (r.ok()) return parse(body, q);
         int code = body.path("error_code").asInt(-1);
@@ -118,16 +123,27 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
         OffsetDateTime departure = q.departAt().toOffsetDateTime();
         JsonNode leg0 = trip.path("legs").path(0);
         List<RouteLeg> legs = legs(leg0.path("maneuvers"), decode(leg0.path("shape").asText("")), main, departure, q);
-        int seconds = (int) Math.round(summary.path("time").asDouble());
-        int meters = (int) Math.round(summary.path("length").asDouble() * METERS_PER_KM);
+        double time = summary.path("time").asDouble();
+        double length = summary.path("length").asDouble();
+        if (!(time >= 0 && time <= Integer.MAX_VALUE && length >= 0 && length <= Integer.MAX_VALUE / METERS_PER_KM)
+                || summary.path("has_ferry").asBoolean() && legs.stream().noneMatch(l -> l.mode() == LegMode.FERRY)) {
+            return unavailable("invalid road summary");
+        }
+        int seconds = (int) Math.ceil(time);
+        int meters = (int) Math.round(length * METERS_PER_KM);
         if (legs.isEmpty()) {
             legs = List.of(new RouteLeg(main, null, null, q.origin(), q.destination(), departure,
-                    departure.plusSeconds(seconds), seconds, meters, null, null, false));
+                    q.departAt().plusSeconds(seconds).toOffsetDateTime(), seconds, meters, null, null, false));
+        } else if (legs.size() == 1) {
+            var leg = legs.getFirst();
+            legs = List.of(new RouteLeg(leg.mode(), null, null, leg.from(), leg.to(), departure,
+                    q.departAt().plusSeconds(seconds).toOffsetDateTime(), seconds, meters, null, null, false));
         }
         List<Fare> fares = q.mode() == TravelMode.TAXI
                 ? taxiFares.estimate(q.origin(), meters, q.departAt().toLocalDate()).map(List::of).orElse(List.of())
                 : List.of();
-        return RouteResult.found(id, List.of(new RouteItinerary(departure, departure.plusSeconds(seconds), seconds,
+        var arrival = q.departAt().plusSeconds(seconds).toOffsetDateTime();
+        return RouteResult.found(id, List.of(new RouteItinerary(departure, arrival, seconds,
                 0, legs, fares, source(RouteBasis.ROAD_NETWORK))));
     }
 

@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.dto;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.shg.trip.shgtrip.domain.routing.BoardingConditions;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -256,7 +257,33 @@ public record TransportRoute(
                       String arriveAt, int minutes, String headsign, String routeId, String tripId, String agencyId,
                       String agencyUrl, String fromStopId, String toStopId, String fromPlatform, String serviceDate,
                       String trainNumber, Integer distanceMeters, BigDecimal fare, String fareCurrency,
+                      String fareBasis, Integer routeType, BoardingConditions conditions, Integer durationSeconds,
+                      Boolean realtime, String toPlatform) {
+
+        public Leg(String mode, String line, String operator, String from, String to, String departAt,
+                      String arriveAt, int minutes, String headsign, String routeId, String tripId, String agencyId,
+                      String agencyUrl, String fromStopId, String toStopId, String fromPlatform, String serviceDate,
+                      String trainNumber, Integer distanceMeters, BigDecimal fare, String fareCurrency,
                       String fareBasis, Integer routeType) {
+            this(mode, line, operator, from, to, departAt, arriveAt, minutes, headsign, routeId, tripId, agencyId,
+                    agencyUrl, fromStopId, toStopId, fromPlatform, serviceDate, trainNumber, distanceMeters, fare,
+                    fareCurrency, fareBasis, routeType, null, null, null, null);
+        }
+
+        @JsonIgnore
+        public boolean requiresBoardingCheck() {
+            return "AIR".equals(mode) || "FERRY".equals(mode);
+        }
+
+        @JsonIgnore
+        public boolean boardingUnverified() {
+            return requiresBoardingCheck() && (conditions == null || !Boolean.TRUE.equals(conditions.operationVerified())
+                    || conditions.boardingClosesAt() == null || conditions.terminalSeconds() == null
+                    || conditions.processingSeconds() == null || conditions.validUntil() == null
+                    || !java.time.Instant.parse(conditions.validUntil()).isAfter(java.time.Instant.now())
+                    || conditions.reservationRequired() == null
+                    || conditions.reservationRequired() && !Boolean.TRUE.equals(conditions.bookable()));
+        }
 
         public Leg(String mode, String line, String operator, String from, String to, String departAt,
                    String arriveAt, int minutes) {
@@ -267,7 +294,7 @@ public record TransportRoute(
         public Leg movedTo(String newDepartAt, String newArriveAt) {
             return new Leg(mode, line, operator, from, to, newDepartAt, newArriveAt, minutes, headsign, routeId,
                     tripId, agencyId, agencyUrl, fromStopId, toStopId, fromPlatform, serviceDate, trainNumber,
-                    distanceMeters, fare, fareCurrency, fareBasis, routeType);
+                    distanceMeters, fare, fareCurrency, fareBasis, routeType, conditions, durationSeconds, realtime, toPlatform);
         }
     }
 

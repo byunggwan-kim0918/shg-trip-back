@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.routing;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.KakaoCarRouteProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.OrsRouteProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider;
@@ -100,13 +101,17 @@ public class RouteProviderRegistry {
 
     public List<RouteProvider> providersFor(RouteQuery q) {
         return providers.stream().filter(p -> !q.arriveBy() || p.supportsArriveBy())
+                .filter(p -> !(p instanceof DirectTimetableProvider) || q.stops() != null
+                        && Integer.valueOf(0).equals(q.constraints().maxTransfers()))
                 .filter(p -> p.settings().covers(q, areas)).toList();
     }
 
     private static RouteProvider create(String id, RoutingProperties.ProviderSettings s, RoutingHttp http,
                                         ObjectMapper mapper, Clock clock, TaxiFareTable taxiFares,
                                         AdminAreas areas, String coverageDir, String tilesDigest) {
-        RoutingHttp.requireSafeBaseUrl(id, s.baseUrl());
+        if (!"valhalla-cli".equals(s.type()) && !"direct-gtfs".equals(s.type())) {
+            RoutingHttp.requireSafeBaseUrl(id, s.baseUrl());
+        }
         if ((s.coverage().isEmpty() && s.coverageAreas().isEmpty()) || s.modes().isEmpty()) {
             throw new IllegalStateException(id + ": coverage 또는 coverage-areas와 modes를 적어야 한다");
         }
@@ -120,9 +125,11 @@ public class RouteProviderRegistry {
             log.warn("route budget monthly limit not set provider={} daily={}", id, s.dailyLimit());
         }
         Map<String, java.util.function.Supplier<RouteProvider>> factories = Map.of(
+                "direct-gtfs", () -> new DirectTimetableProvider(id, s, mapper, clock),
                 "otp", () -> new OtpRouteProvider(id, s, http, mapper, clock, coverageDir),
                 "tfl", () -> new TflRouteProvider(id, s, http, mapper, clock),
                 "kakao-car", () -> new KakaoCarRouteProvider(id, s, http, mapper, clock),
+                "valhalla-cli", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares, tilesDigest),
                 "valhalla", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares, tilesDigest),
                 "ors", () -> new OrsRouteProvider(id, s, http, mapper, clock));
         var factory = factories.get(s.type());

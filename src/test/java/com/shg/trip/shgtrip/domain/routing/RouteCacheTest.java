@@ -302,6 +302,15 @@ class RouteCacheTest {
         assertThat(RouteCache.key(provider, otherZone)).isNotEqualTo(RouteCache.key(provider, local));
     }
 
+    @Test
+    void 이동_제약을_구분하고_캐시_키에_좌표를_노출하지_않는다() {
+        RouteProvider provider = new RouteEngineTest.Fake("otp", 1, null, Set.of(TravelMode.TRANSIT));
+        var limits = new JourneyConstraints(Set.of(LegMode.AIR), Set.of(), 500, 1, false, false, false, false, false);
+        var limited = new RouteQuery(nine.origin(), nine.destination(), nine.departAt(), nine.mode(), false, limits);
+        assertThat(RouteCache.key(provider, limited)).isNotEqualTo(RouteCache.key(provider, nine))
+                .doesNotContain(Double.toString(nine.origin().lat()), Double.toString(nine.destination().lng()));
+    }
+
     private static RouteProvider versioned(RouteProvider p, String version) {
         return new RouteProvider() {
             public String id() { return p.id(); }
