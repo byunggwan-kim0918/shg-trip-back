@@ -175,7 +175,7 @@ class Store:
         """다시 받지 않은 사진도 지금 규칙의 용도·출처·근거로 고친다. 상태와 확인 시각은 그대로 둔다."""
         self.conn.execute("""
             UPDATE place_images SET usage = %s, license = %s, credit = %s, match_basis = %s, score = %s
-            WHERE place_id = %s AND url = %s""", (c.usage, c.license, c.credit, c.match_basis, c.score, place_id, c.url[:2000]))
+            WHERE place_id = %s AND url = %s AND usage <> 'SERVE'""", (c.usage, c.license, c.credit, c.match_basis, c.score, place_id, c.url[:2000]))
 
     def places_of_page(self, page_id):
         return self.conn.execute("""
@@ -283,9 +283,11 @@ class Store:
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s::text IS NULL THEN NULL ELSE now() END)
             ON CONFLICT (place_id, url) DO UPDATE SET status = EXCLUDED.status, checked_at = EXCLUDED.checked_at,
                 usage = EXCLUDED.usage, license = EXCLUDED.license, credit = EXCLUDED.credit,
+                source = EXCLUDED.source, page_url = EXCLUDED.page_url, content_type = EXCLUDED.content_type,
                 match_basis = EXCLUDED.match_basis,
                 width = coalesce(EXCLUDED.width, place_images.width), height = coalesce(EXCLUDED.height, place_images.height),
                 bytes = coalesce(EXCLUDED.bytes, place_images.bytes), score = EXCLUDED.score
+            WHERE place_images.usage <> 'SERVE' OR EXCLUDED.usage = 'SERVE'
             """, (place_id, c.url[:2000], c.source, c.page_url, c.usage, c.license, c.credit, _int4(c.width), _int4(c.height),
                   _int4(size), (content_type or "")[:60] or None, c.match_basis, c.score, status or "UNCHECKED", status))
 
@@ -384,7 +386,7 @@ class Store:
 
     def place_progress(self, place_ids, fields):
         """{place_id: (얻은 필드 집합, 받을 후보 페이지가 남았는지, 연결 페이지가 모두 일시 실패인지)}.
-        image는 보여 줄 수 있는 사진(places.image_url 또는 SERVE·PREVIEW로 확인된 후보)이 있으면 얻은 것으로 본다."""
+        image는 보여 줄 수 있는 사진(places.image_url 또는 SERVE로 확인된 후보)이 있으면 얻은 것으로 본다."""
         rows = self.conn.execute(f"""
             SELECT p.id,
                    array(SELECT DISTINCT c.field FROM place_fact_claims c
@@ -392,8 +394,10 @@ class Store:
                            AND c.source_kind IN ('OFFICIAL', 'TOURISM', 'REFERENCE', 'OPEN_DATA')
                            AND c.value ->> 'stale' IS DISTINCT FROM 'true'
                            AND c.value ->> 'partial' IS DISTINCT FROM 'true'),
-                   pl.image_url IS NOT NULL OR EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = p.id AND i.status = 'OK'
-                                                       AND i.usage IN ('SERVE', 'PREVIEW')),
+                   (pl.image_url IS NOT NULL AND NOT EXISTS (SELECT 1 FROM place_images bad
+                         WHERE bad.place_id = p.id AND bad.url = pl.image_url AND bad.status <> 'OK'))
+                     OR EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = p.id AND i.status = 'OK'
+                                                       AND i.usage = 'SERVE' AND i.license IS NOT NULL),
                    EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
                            WHERE s.place_id = p.id AND s.status = 'CANDIDATE' AND w.status = 'NEW' AND s.kind NOT IN ({NO_FETCH_SQL})),
                    EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id

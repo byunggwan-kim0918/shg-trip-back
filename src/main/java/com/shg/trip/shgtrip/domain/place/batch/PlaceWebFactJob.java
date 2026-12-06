@@ -48,8 +48,8 @@ public class PlaceWebFactJob {
     private final ObjectMapper objectMapper;
 
     /** 공식·관광기관 페이지의 공유용 대표 이미지(PREVIEW)를 사진이 없는 장소에 쓴다. 끄면 공개 라이선스 사진만 쓴다. */
-    @org.springframework.beans.factory.annotation.Value("${batch.web-facts.preview-images:true}")
-    private boolean previewImages = true;
+    @org.springframework.beans.factory.annotation.Value("${batch.web-facts.preview-images:false}")
+    private boolean previewImages;
 
     /**
      * @param officialHours 관광공사 원문으로 다시 만든 영업시간(없으면 null)
@@ -240,7 +240,9 @@ public class PlaceWebFactJob {
 
     /** 보여 줄 수 있는 사진 조건. 여러 장소가 함께 쓰는 이미지와 띠 배너는 그 장소 사진이 아니다. */
     private static final String SHOWABLE_IMAGE = """
-            i.status = 'OK' AND (i.usage = 'SERVE' OR (:preview AND i.usage = 'PREVIEW'))
+            i.status = 'OK' AND i.url LIKE 'https://%'
+            AND ((i.usage = 'SERVE' AND i.license IS NOT NULL) OR (:preview AND i.usage = 'PREVIEW'))
+            AND (i.match_basis !~ '^(depicts|p18):' OR split_part(i.match_basis, ':', 2) = p.wikidata_id)
             AND i.url NOT IN (SELECT url FROM place_images GROUP BY url HAVING count(DISTINCT place_id) >= :sharedPlaces)
             AND (i.width IS NULL OR i.height IS NULL OR i.width <= 3 * i.height)
             """;
@@ -255,11 +257,26 @@ public class PlaceWebFactJob {
         MapSqlParameterSource params = new MapSqlParameterSource("sharedPlaces", SHARED_IMAGE_PLACES)
                 .addValue("preview", previewImages).addValue("shown", SHOWN_IMAGES)
                 .addValue("previewLicense", PREVIEW_LICENSE);
+        // 후보는 남겨 재확인한다. 검증 실패가 현재 대표 주소와 일치할 때만 교체한다.
+        jdbc.update("""
+                UPDATE places p SET image_url=NULL, image_credit=NULL, image_license=NULL,
+                    image_source_url=NULL, image_wikidata_id=NULL, updated_at=now()
+                FROM place_images i WHERE p.active AND p.id=i.place_id AND p.image_url=i.url
+                    AND (i.status IN ('BROKEN','NOT_IMAGE','TOO_SMALL','ROBOTS')
+                      OR (i.source='tourapi' AND i.usage='CANDIDATE')
+                      OR (i.match_basis ~ '^(depicts|p18):' AND split_part(i.match_basis, ':', 2) IS DISTINCT FROM p.wikidata_id))
+                """, params);
+        jdbc.update("""
+                UPDATE places p SET image_credit=left(i.credit,255), image_license=i.license,
+                    image_source_url=coalesce(i.page_url,p.image_source_url), updated_at=now()
+                FROM place_images i WHERE p.active AND p.id=i.place_id AND p.image_url=i.url
+                    AND p.image_license IS NULL AND i.usage='SERVE' AND i.status='OK' AND i.license IS NOT NULL
+                """, params);
         int upgraded = jdbc.update("""
                 WITH best AS (
                     SELECT DISTINCT ON (i.place_id) i.place_id, i.url, i.credit, i.license, i.page_url
                     FROM place_images i JOIN places p ON p.id = i.place_id
-                    WHERE p.image_license = :previewLicense AND i.usage = 'SERVE' AND\s""" + SHOWABLE_IMAGE + """
+                    WHERE p.active AND p.image_license = :previewLicense AND i.usage = 'SERVE' AND\s""" + SHOWABLE_IMAGE + """
                     ORDER BY i.place_id, i.score DESC NULLS LAST, i.width DESC NULLS LAST, i.id
                 )
                 UPDATE places p SET image_url = b.url, image_credit = left(b.credit, 255), image_license = b.license,

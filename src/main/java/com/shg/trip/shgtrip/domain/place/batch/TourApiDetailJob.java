@@ -354,6 +354,7 @@ public class TourApiDetailJob {
                 long id = ((Number) targets.get(i)[0]).longValue();
                 int added = 0;
                 for (JsonNode img : TourApiClient.items(roots.get(i).get())) {
+                    if (!targets.get(i)[1].equals(img.path("contentid").asText())) continue;
                     if (apply) added += addImage(id, img.path("originimgurl").asText(""), img.path("cpyrhtDivCd").asText(""),
                             "tourapi_extra", 0.55);
                 }
@@ -623,7 +624,9 @@ public class TourApiDetailJob {
                     .put("text", overview.length() > 600 ? overview.substring(0, 600) : overview).put("lang", "ko")
                     .toString(), "overview");
         }
-        addImage(id, item.path("firstimage").asText(""), item.path("cpyrhtDivCd").asText(""), "tourapi", 0.7);
+        if (contentId.equals(item.path("contentid").asText())) {
+            addImage(id, item.path("firstimage").asText(""), item.path("cpyrhtDivCd").asText(""), "tourapi", 0.7);
+        }
     }
 
     private void claim(long id, String contentId, String field, String value, String evidence) {
@@ -652,6 +655,7 @@ public class TourApiDetailJob {
     private int addImage(long id, String url, String copyright, String basis, double score) {
         if (url == null || url.isBlank() || !url.startsWith("http")) return 0;
         String secure = TourApiSeeder.secureImageUrl(url);
+        if (!secure.startsWith("https://tong.visitkorea.or.kr/") && !secure.startsWith("https://cdn.visitkorea.or.kr/")) return 0;
         String license = switch (copyright) {
             case "Type1" -> "공공누리 제1유형";
             case "Type3" -> "공공누리 제3유형";
@@ -660,8 +664,12 @@ public class TourApiDetailJob {
         return jdbc.update("""
                 INSERT INTO place_images (place_id, url, source, page_url, usage, license, credit, match_basis, score,
                                           status, checked_at)
-                VALUES (:id, :url, 'tourapi', NULL, :usage, :license, '한국관광공사', :basis, :score, 'OK', now())
-                ON CONFLICT (place_id, url) DO NOTHING
+                VALUES (:id, :url, 'tourapi', NULL, :usage, :license, '한국관광공사', :basis, :score, 'UNCHECKED', NULL)
+                ON CONFLICT (place_id, url) DO UPDATE SET source='tourapi', usage=excluded.usage,
+                    license=excluded.license, credit=excluded.credit, match_basis=excluded.match_basis,
+                    score=excluded.score, status='UNCHECKED', checked_at=NULL, display_rank=NULL
+                WHERE place_images.source IN ('legacy','tourapi') AND (place_images.status='STALE'
+                      OR place_images.license IS DISTINCT FROM excluded.license)
                 """, new MapSqlParameterSource("id", id).addValue("url", secure)
                 .addValue("usage", license == null ? "CANDIDATE" : "SERVE").addValue("license", license)
                 .addValue("basis", basis).addValue("score", score));

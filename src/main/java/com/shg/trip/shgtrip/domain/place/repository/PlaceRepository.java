@@ -386,7 +386,9 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
     /** 보여 줄 사진 [url, credit, license, page_url]. 순서는 웹 사실 배치({@code PlaceWebFactJob})가 정한다. */
     @Query(value = """
             SELECT url, credit, license, page_url FROM place_images
-            WHERE place_id = :placeId AND display_rank IS NOT NULL ORDER BY display_rank
+            WHERE place_id = :placeId AND display_rank IS NOT NULL AND status = 'OK'
+              AND usage = 'SERVE' AND license IS NOT NULL AND url LIKE 'https://%'
+            ORDER BY display_rank, id LIMIT 6
             """, nativeQuery = true)
     List<Object[]> findShownImages(@Param("placeId") Long placeId);
 
@@ -874,6 +876,8 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                SET image_url = :imageUrl, image_credit = :credit, image_license = :license,
                    image_source_url = :sourceUrl, image_wikidata_id = :wikidataId
              WHERE id = :id AND image_url IS NULL AND wikidata_id = :wikidataId
+               AND NOT EXISTS (SELECT 1 FROM place_images i WHERE i.place_id=:id AND i.url=:imageUrl
+                               AND i.status IN ('BROKEN','ROBOTS','NOT_IMAGE','TOO_SMALL','STALE'))
             """, nativeQuery = true)
     int updateAttributedImage(@Param("id") long id, @Param("imageUrl") String imageUrl,
                               @Param("credit") String credit, @Param("license") String license,

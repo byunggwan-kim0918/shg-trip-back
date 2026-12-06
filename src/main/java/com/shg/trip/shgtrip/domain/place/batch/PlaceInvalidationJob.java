@@ -178,7 +178,8 @@ public class PlaceInvalidationJob {
                     WHERE p.id IN (:ids) AND p.image_wikidata_id IS NULL
                       AND EXISTS (SELECT 1 FROM place_images i WHERE i.place_id = p.id AND i.url = p.image_url)
                     """, ids);
-            namedJdbc.update("DELETE FROM place_images WHERE place_id IN (:ids)", ids);
+            namedJdbc.update("UPDATE place_images SET usage='CANDIDATE', status='STALE', display_rank=NULL, "
+                    + "checked_at=NULL WHERE place_id IN (:ids)", ids);
             unmerged = namedJdbc.update("""
                     UPDATE places SET merged_into_id = NULL, merge_relation = NULL
                     WHERE merged_into_id IS NOT NULL AND (id IN (:ids) OR merged_into_id IN (:ids))

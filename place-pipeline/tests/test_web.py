@@ -1026,3 +1026,32 @@ def test_robots_that_could_not_be_read_blocks_instead_of_allowing_everything():
 def test_visit_duration_and_check_in_are_role_and_scope_specific(role, country, line, field, value):
     got = {fact.field:fact.value for fact in facts.extract(parse(f"<p>{line}</p>"), country, role)}
     assert got.get(field) == value
+
+
+def test_depicted_photos_require_license_and_name_and_dedupe_bursts():
+    def photo(stem, license_name="CC BY 4.0"):
+        return {"title": f"File:{stem}.jpg", "imageinfo": [{
+            "thumburl": f"https://upload.wikimedia.org/{stem}.jpg", "thumbwidth": 960,
+            "descriptionurl": f"https://commons.wikimedia.org/wiki/File:{stem}.jpg",
+            "extmetadata": {"LicenseShortName": {"value": license_name}, "Artist": {"value": "author"}}}]}
+
+    def api(params):
+        assert params["gsrsearch"] == "haswbstatement:P180=Q42"
+        return {"query": {"pages": [photo("Market-12345"), photo("Market-12346"), photo("Other"),
+                                     photo("Market night", "CC BY-NC 4.0"), photo("Market_logo")]}}
+    result = images.commons_depicts("Q42", ["Market"], api)
+    assert [(c.match_basis, c.credit) for c in result] == [("depicts:Q42", "author")]
+    assert not images.commons_depicts("Q42 OR Q5", ["Market"], api)
+    assert images.photo_key("https://upload.wikimedia.org/wikipedia/commons/a/ab/A.jpg") == images.photo_key(
+        "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/A.jpg/960px-A.jpg")
+
+
+def test_probe_requires_valid_raster_and_no_credentials():
+    class Fake:
+        def open(self, *args, **kwargs):
+            res = io.BytesIO(b"<html>not a photo</html>")
+            res.headers = {"Content-Type": "image/jpeg"}
+            return res
+
+    assert images.probe("https://x.invalid/a", Fake(), lambda _: None)[0] == "NOT_IMAGE"
+    assert images.probe("https://user@x.invalid/a", Fake(), lambda _: None)[0] == "BROKEN"
