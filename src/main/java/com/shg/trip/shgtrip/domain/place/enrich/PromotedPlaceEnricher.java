@@ -45,7 +45,7 @@ import java.util.stream.Collectors;
 
 /**
  * 생성 중 카탈로그에서 승격한 장소를 월간 배치와 같은 v1 규칙({@link PlaceEnrichment})으로 바로 보강한다.
- * 승격 트랜잭션이 커밋되면 곧바로 시작하고, 재시작·실패로 남은 요청은 주기 작업이 다시 맡는다. 요청은 보강되거나, 장소 탓
+ * 승격 트랜잭션이 커밋되면 곧바로 시작하고, 남은 요청은 주기 처리를 켰을 때 다시 맡는다. 요청은 보강되거나, 장소 탓
  * 실패가 배치와 같은 상한(enrich_attempts)에 닿거나, 장소가 꺼질 때만 지운다.
  */
 @Slf4j
@@ -75,6 +75,7 @@ public class PromotedPlaceEnricher {
     private final ObjectMapper objectMapper;
     private final Executor executor;
     private final boolean enabled;
+    private final boolean sweepEnabled;
     private final String model;
     /** 이 인스턴스에서 시작했거나 기다리는 보강. 이야기 단계가 끝나기를 기다린다. */
     private final Map<Long, CompletableFuture<Outcome>> inFlight = new ConcurrentHashMap<>();
@@ -83,6 +84,7 @@ public class PromotedPlaceEnricher {
                                  PlaceEmbedder embedder, AnthropicClient client, ObjectMapper objectMapper,
                                  @Qualifier("placeEnrichExecutor") Executor executor,
                                  @Value("${place.promote-enrich.enabled:false}") boolean enabled,
+                                 @Value("${place.promote-enrich.sweep-enabled:false}") boolean sweepEnabled,
                                  @Value("${anthropic.batch.model:claude-haiku-5-5}") String model) {
         this.requests = requests;
         this.budget = budget;
@@ -92,6 +94,7 @@ public class PromotedPlaceEnricher {
         this.objectMapper = objectMapper;
         this.executor = executor;
         this.enabled = enabled;
+        this.sweepEnabled = sweepEnabled;
         this.model = model;
     }
 
@@ -113,11 +116,11 @@ public class PromotedPlaceEnricher {
         }
     }
 
-    /** 재시작·실패·상한으로 남은 요청을 다시 맡는다. 즉시 보강이 놓친 요청도 늦어도 이 주기 안에 시작한다. */
+    /** 재기동은 대기열 처리를 승인하지 않는다. */
     @Scheduled(fixedDelayString = "${place.promote-enrich.sweep-interval:PT1M}",
             initialDelayString = "${place.promote-enrich.sweep-initial-delay:PT30S}")
     public void sweep() {
-        if (!enabled) return;
+        if (!enabled || !sweepEnabled) return;
         try {
             requests.due(SWEEP_LIMIT).forEach(this::start);
         } catch (RuntimeException e) {

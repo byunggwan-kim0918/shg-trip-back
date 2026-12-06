@@ -445,6 +445,10 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                                              Pageable pageable);
 
 
+    @Query("SELECT p FROM Place p WHERE p.embedding IS NULL AND p.active = true AND p.country = :country"
+            + NO_PENDING_PROVIDER + " AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE') ORDER BY p.id")
+    Page<Place> findEmbeddingTargetsByCountry(@Param("country") String country, Pageable pageable);
+
     /** 벡터 검색 후보로 등장한 장소들의 last_candidate_at을 생성당 1회 벌크로 갱신한다. */
     @Modifying
     @Transactional

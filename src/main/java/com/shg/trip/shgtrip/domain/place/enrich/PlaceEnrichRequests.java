@@ -76,6 +76,7 @@ public class PlaceEnrichRequests {
                        next_attempt_at = now() + make_interval(secs => (CAST(:delays AS int[]))[least(attempts + 1, :steps)])
                  WHERE place_id = :id AND (provider_stage IS NULL OR provider_stage = 'answered') AND next_attempt_at <= now()
                    AND (claimed_until IS NULL OR claimed_until < now())
+                   AND pg_try_advisory_xact_lock_shared(6001124977930228803::bigint)
                 RETURNING attempts
                 """, new MapSqlParameterSource("id", placeId).addValue("lease", lease.toSeconds())
                 .addValue("delays", delays).addValue("steps", backoff.size()), Integer.class);
@@ -96,6 +97,7 @@ public class PlaceEnrichRequests {
         return jdbc.update("""
                 UPDATE place_enrich_requests SET provider_stage = 'enrichment'
                 WHERE place_id = :id AND attempts = :attempt AND claimed_until > now() AND provider_stage IS NULL
+                    AND pg_try_advisory_xact_lock_shared(6001124977930228803::bigint)
                 """, new MapSqlParameterSource("id", placeId).addValue("attempt", attempt)) == 1;
     }
 
@@ -104,6 +106,7 @@ public class PlaceEnrichRequests {
         int changed = jdbc.update("""
                 UPDATE place_enrich_requests SET provider_stage = 'embedding'
                 WHERE place_id = :id AND attempts = :attempt AND provider_stage = 'answered'
+                    AND pg_try_advisory_xact_lock_shared(6001124977930228803::bigint)
                 """, new MapSqlParameterSource("id", place.getId()).addValue("attempt", attempt));
         if (changed != 1) throw new IllegalStateException("보강 응답 소유권 없음");
         return places.writeEnrichment(place);

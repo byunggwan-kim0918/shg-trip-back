@@ -59,6 +59,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -67,6 +69,7 @@ import static org.mockito.Mockito.when;
  */
 @SpringBootTest(properties = {
         "place.promote-enrich.enabled=true",
+        "place.promote-enrich.sweep-enabled=true",
         "place.promote-enrich.sweep-initial-delay=PT1H",
         "place.promote-enrich.max-per-hour=60",
         "place.promote-enrich.max-per-day=300"})
@@ -462,6 +465,28 @@ class PromotedPlaceEnrichIntegrationTest {
     }
 
     @Test
+    void restartingWithTheBackgroundSweepPausedPreservesExistingRequests() {
+        long id = jdbc.queryForObject("""
+                INSERT INTO places (name, address, latitude, longitude, category, region, country, source, active)
+                VALUES ('再起動試験', '名古屋市中区', 35.1595, 136.9030, 'Landmarks and Outdoors', 'Nagoya', 'JP', ?, true)
+                RETURNING id""", Long.class, SOURCE);
+        jdbc.update("""
+                INSERT INTO place_enrich_requests (place_id, attempts, next_attempt_at, claimed_until)
+                VALUES (?, 1, now() - interval '1 minute', now() - interval '1 minute')""", id);
+        Map<String, Object> before = request(id);
+
+        for (int restart = 0; restart < 2; restart++) {
+            var deployed = new PromotedPlaceEnricher(requests, budget, placeRepository, embedder,
+                    anthropicClient, objectMapper, Runnable::run, true, false, "claude-haiku-5-5");
+            deployed.sweep();
+        }
+
+        assertThat(haikuCalls.get()).isZero();
+        verify(embeddingService, never()).embedBatch(anyList());
+        assertThat(request(id)).isEqualTo(before);
+    }
+
+    @Test
     @DisplayName("4-1. 두 인스턴스가 같은 요청을 동시에 맡으려 하면 한쪽만 맡아 Haiku를 한 번만 부른다")
     void twoInstancesClaimOnce() throws Exception {
         long id = jdbc.queryForObject("""
@@ -470,7 +495,7 @@ class PromotedPlaceEnrichIntegrationTest {
                 RETURNING id""", Long.class, SOURCE);
         jdbc.update("INSERT INTO place_enrich_requests (place_id) VALUES (?)", id);
         PromotedPlaceEnricher other = new PromotedPlaceEnricher(requests, budget, placeRepository, embedder,
-                anthropicClient, objectMapper, Runnable::run, true, "claude-haiku-5-5");
+                anthropicClient, objectMapper, Runnable::run, true, true, "claude-haiku-5-5");
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         CountDownLatch go = new CountDownLatch(1);

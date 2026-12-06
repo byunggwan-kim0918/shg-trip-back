@@ -69,8 +69,12 @@ class PromotedPlaceEnricherTest {
     }
 
     private PromotedPlaceEnricher enricher(boolean enabled, Executor executor) {
+        return enricher(enabled, true, executor);
+    }
+
+    private PromotedPlaceEnricher enricher(boolean enabled, boolean sweepEnabled, Executor executor) {
         return new PromotedPlaceEnricher(requests, budget, placeRepository, embedder, client, new ObjectMapper(),
-                executor, enabled, "claude-haiku-5-5");
+                executor, enabled, sweepEnabled, "claude-haiku-5-5");
     }
 
     private static Place osu() {
@@ -288,6 +292,18 @@ class PromotedPlaceEnricherTest {
         enricher.sweep();
 
         assertThat(queued).hasSize(3);
+    }
+
+    @Test
+    void pausedBackgroundSweepLeavesUserTriggeredEnrichmentAvailable() {
+        PromotedPlaceEnricher paused = enricher(true, false, manualExecutor);
+
+        paused.sweep();
+        assertThat(queued).isEmpty();
+        verify(requests, never()).due(anyInt());
+
+        paused.request(ID);
+        assertThat(queued).hasSize(1);
     }
 
     @Test

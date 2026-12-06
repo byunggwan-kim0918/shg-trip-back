@@ -6,6 +6,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 
@@ -26,8 +27,28 @@ public class PlaceCatalogConfig {
     @Bean
     public PlaceCatalog placeCatalog(@Value("${place.catalog.path:}") String path,
                                      @Value("${place.catalog.s3-keys:}") String s3Keys,
-                                     ObjectProvider<S3Client> s3, ObjectProvider<S3Properties> s3Properties) {
+                                     @Value("${place.catalog.require-release:false}") boolean requireRelease,
+                                     ObjectProvider<S3Client> s3, ObjectProvider<S3Properties> s3Properties,
+                                     ObjectProvider<JdbcTemplate> jdbc) {
         List<String> keys = Arrays.stream(s3Keys.split(",")).map(String::trim).filter(k -> !k.isEmpty()).toList();
+        if (requireRelease) {
+            try {
+                var db = jdbc.getObject();
+                var pins = PlaceCatalogRelease.pins(db);
+                if (pins.isEmpty()) throw new IllegalStateException("승인된 카탈로그 판 없음");
+                var managed = pins.stream().map(PlaceCatalogRelease.Pin::filename).toList();
+                var remaining = keys.stream().filter(key -> !managed.contains(Path.of(key).getFileName().toString())).toList();
+                var client = s3.getObject();
+                var bucket = s3Properties.getObject().bucket();
+                var directory = download(client, bucket, remaining);
+                PlaceCatalogRelease.download(client, bucket, pins, directory);
+                if (!pins.equals(PlaceCatalogRelease.pins(db))) throw new IllegalStateException("카탈로그 판 변경 중");
+                log.info("장소 카탈로그 적용 세대 {}", pins.stream().map(pin -> pin.country() + "/" + pin.generation()).toList());
+                return new PlaceCatalog(directory.toString());
+            } catch (IOException e) {
+                throw new IllegalStateException("승인된 카탈로그 검증 실패", e);
+            }
+        }
         if (keys.isEmpty()) return new PlaceCatalog(path);
         // 카탈로그는 DB에 없는 장소를 보충할 뿐이라, 받지 못하면 꺼진 채로 띄우고 생성은 DB 장소로 계속한다.
         try {

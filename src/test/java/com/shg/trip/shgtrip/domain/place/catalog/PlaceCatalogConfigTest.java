@@ -33,8 +33,8 @@ class PlaceCatalogConfigTest {
     }
 
     private PlaceCatalog build(String path, String keys) {
-        return config.placeCatalog(path, keys, provider(s3),
-                provider(new S3Properties("ap-northeast-2", "bucket", null, null, null)));
+        return config.placeCatalog(path, keys, false, provider(s3),
+                provider(new S3Properties("ap-northeast-2", "bucket", null, null, null)), provider(null));
     }
 
     @Test

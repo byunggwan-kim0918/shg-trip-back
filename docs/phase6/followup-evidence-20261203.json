@@ -1,0 +1,447 @@
+{
+  "verified_date_kst": "2026-12-03",
+  "middle_commit": "140ec7b",
+  "base_main": "ad2e082542bedd9c276ffc0e3c4e36fcaf02c690",
+  "core_base": "8f9e243",
+  "reference_checks": {
+    "KR": {
+      "itinerary_steps": {
+        "references": 3998,
+        "orphans": 1837,
+        "new_orphans": 0
+      },
+      "alternative_options": {
+        "references": 8468,
+        "orphans": 4117,
+        "new_orphans": 0
+      },
+      "itineraries": {
+        "references": 188,
+        "orphans": 99,
+        "new_orphans": 0
+      }
+    },
+    "JP": {
+      "itinerary_steps": {
+        "references": 0,
+        "orphans": 0,
+        "new_orphans": 0
+      },
+      "alternative_options": {
+        "references": 0,
+        "orphans": 0,
+        "new_orphans": 0
+      },
+      "itineraries": {
+        "references": 0,
+        "orphans": 0,
+        "new_orphans": 0
+      }
+    }
+  },
+  "historic_production_reference_checks_1454_kst": {
+    "itinerary_steps": {
+      "references": 1914,
+      "orphans": 0
+    },
+    "alternative_options": {
+      "references": 3331,
+      "orphans": 0
+    }
+  },
+  "legacy_datasets": {
+    "CN": {
+      "production_20261203": {
+        "places": 51595,
+        "enriched": 51403,
+        "embedded": 51387
+      },
+      "isolated": {
+        "places": 50311,
+        "enriched": 0,
+        "embedded": 0
+      }
+    },
+    "TW": {
+      "production_20261203": {
+        "places": 25140,
+        "enriched": 25093,
+        "embedded": 25096
+      },
+      "isolated": {
+        "places": 24734,
+        "enriched": 0,
+        "embedded": 0
+      }
+    },
+    "VN": {
+      "production_20261203": {
+        "places": 19741,
+        "enriched": 19580,
+        "embedded": 19580
+      },
+      "isolated": {
+        "places": 19207,
+        "enriched": 0,
+        "embedded": 0
+      }
+    }
+  },
+  "japan_contract": {
+    "isolated_catalog_sha256": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+    "read_only_catalog_sha256": "b4e03bb5a38b41b8c4033e3f0c1c76d70dc77a275375e9e3dad69e6effbdd887",
+    "selection_sha256": "9911cda98eae75dc4d3ad390379e1a9f28f06566f7f4449c195a8fef2389e32e",
+    "rows": 1155179,
+    "verified": "common_columns, timestamps, retained_db, db_selected, no_conflicting_source_refs",
+    "bundle_sha256": "de25e5464c120be101a270e1ba7952d1c5dc41f276bd49efb59c3350ddce5f32",
+    "policy_manifest_sha256": "3e36ff2d88969a7e4300b1fb79bd738387773768e6f54f12b141bef4055cf326",
+    "production": false,
+    "full_report_completion_verified": true,
+    "optimization": "required Parquet columns, set-based DB comparisons with geographically bounded alias candidates, batched existing name normalization",
+    "local_benchmark": {
+      "duckdb_threads": 1,
+      "nice": 15,
+      "threshold_note": "historical cutoff only; AWS not measured",
+      "catalog_samples": [
+        {
+          "snapshot_seconds": 0.5834,
+          "wall": 25.0773,
+          "cpu": 24.8039,
+          "rss": 328663040,
+          "pool_rows": 79915,
+          "catalog_rows": 11426,
+          "db_rows": 51253,
+          "report_sha256": "43a16da0b4e82a2ee946b2d649d1a02dc6b84592a64031127ca59bff40e63b21",
+          "holds_sha256": "273df3494848b3ff93fdf6d65540351273e0f3226d5b33015e5903a4a6032720"
+        },
+        {
+          "snapshot_seconds": 0.5485,
+          "wall": 26.5541,
+          "cpu": 26.1742,
+          "rss": 558841856,
+          "pool_rows": 401532,
+          "catalog_rows": 57803,
+          "db_rows": 51253,
+          "report_sha256": "c8b9eca96ef5be5984ab22326b0ffe486bf16f1362672d240c3329b6680e054a",
+          "holds_sha256": "cc87283ed929c15c38d57c9347245415a03d650b7cffe6519f7cc45b60e1aa3c"
+        },
+        {
+          "snapshot_seconds": 0.7644,
+          "wall": 30.0898,
+          "cpu": 29.4983,
+          "rss": 1235369984,
+          "pool_rows": 1608622,
+          "catalog_rows": 230939,
+          "db_rows": 51253,
+          "report_sha256": "0e172bd9ecec445b75c9e604ce4f54023d82ea5bf8a416c07da89b0f13e0dc53",
+          "holds_sha256": "b40f9d3cdaf001b6315acec8ae7e3f04e74a55fbbbb1bfe231002be5a27482f6"
+        }
+      ],
+      "pre_optimization_same_sample": {
+        "snapshot_seconds": 0.545,
+        "wall": 86.2923,
+        "cpu": 82.4616,
+        "rss": 300744704,
+        "pool_rows": 79915,
+        "catalog_rows": 11426,
+        "db_rows": 51253,
+        "report_sha256": "43a16da0b4e82a2ee946b2d649d1a02dc6b84592a64031127ca59bff40e63b21",
+        "holds_sha256": "273df3494848b3ff93fdf6d65540351273e0f3226d5b33015e5903a4a6032720"
+      },
+      "pre_post_sample_artifacts_identical": true
+    },
+    "full_read_only_report": {
+      "before": {
+        "before": {
+          "elapsed_seconds": 932,
+          "status": "STOPPED_WITHOUT_RESULT"
+        },
+        "first_optimization": {
+          "elapsed_seconds": 931,
+          "status": "STOPPED_WITHOUT_RESULT"
+        }
+      },
+      "after": [
+        {
+          "elapsed_seconds": 77.9405,
+          "cpu_seconds": 73.8576,
+          "rss_bytes": 1839415296,
+          "spill_peak_sampled_bytes": 2790162432,
+          "db_snapshot_seconds": 0.4889,
+          "db_copy_bytes": 12092402,
+          "exit": 0
+        },
+        {
+          "elapsed_seconds": 76.4584,
+          "cpu_seconds": 73.0818,
+          "rss_bytes": 2102771712,
+          "spill_peak_sampled_bytes": 2827845632,
+          "db_snapshot_seconds": 0.4467,
+          "db_copy_bytes": 12092402,
+          "exit": 0
+        }
+      ],
+      "candidate_pool_rows": 8044518,
+      "counts": {
+        "catalog": 1155179,
+        "catalog_linked": 50574,
+        "db_places": 51253,
+        "db_places_with_ref": 51249
+      },
+      "run_id": "ab156e46bde43f5240d31bf2c59180b501ae7b078d7231e6084103f0a533eaa3",
+      "artifacts": {
+        "report.json": "f7bb2cba474e2c7bd3671c9b020e142d9fd690605e3c7b667baeef317e6e2c7c",
+        "manifest.json": "c852038ce8ba7b0079b978d48d41b36858295855939151e4d27ca7b224eecdf1",
+        "holds.parquet": "8d0e7aee2eb1d2a6cc3778726647d9fb48b0536521db90e0d84756d97d797bb1"
+      },
+      "byte_identical": true,
+      "db_writes": 0,
+      "external_calls": 0
+    }
+  },
+  "isolated_db_apply": {
+    "result": {
+      "changed": 1147,
+      "current": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+      "status": "APPLIED"
+    },
+    "repeat": {
+      "changed": 0,
+      "current": "0b342563e9da9ff21dc6dd7dd59fd616930a3bf7b9ce9135acc7f82873d6381d",
+      "status": "UNCHANGED"
+    },
+    "wrong_hash_rejected": true,
+    "apply_seconds": 6.678430792002473,
+    "invalid_seconds": 0.7106505000265315,
+    "active": 49296
+  },
+  "local_tests": {
+    "python": 61,
+    "java_unit": 40,
+    "java_integration": 55,
+    "terraform_mock": 3,
+    "flyway_version": 96,
+    "flyway_applied": 94,
+    "flyway_failed": 0,
+    "identity_and_report_regression": 17,
+    "arm64_offline_imports": [
+      "report_worker",
+      "source_job",
+      "release_job"
+    ],
+    "remaining_report_processes": 0
+  },
+  "cost_scenarios_usd": [
+    {
+      "country": "KR",
+      "scenario": "low",
+      "assumptions": {
+        "report": 0.155,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 4,
+        "build_hours": 0.5,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 8,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 0,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 0,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 4.478888888888889,
+        "external_usd": 0,
+        "build_vcpus": 2
+      },
+      "cost": {
+        "report": 0.155,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 0.21952,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.006,
+        "derived_catalog_and_source_cache": 0.2,
+        "backup_increment": 0.0,
+        "network": 0.0,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 0.24011323333333334,
+        "external_paid": 0
+      },
+      "subtotal": 1.3031509000000001
+    },
+    {
+      "country": "KR",
+      "scenario": "upper_scenario",
+      "assumptions": {
+        "report": 0.155,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 8,
+        "build_hours": 0.5,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 8,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 10,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 20,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 33.59166666666667,
+        "external_usd": 0,
+        "build_vcpus": 2
+      },
+      "cost": {
+        "report": 0.155,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 0.43904,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.009000000000000001,
+        "derived_catalog_and_source_cache": 0.2,
+        "backup_increment": 1.0,
+        "network": 0.2,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 1.80084925,
+        "external_paid": 0
+      },
+      "subtotal": 4.2864069166666665
+    },
+    {
+      "country": "JP",
+      "scenario": "low",
+      "assumptions": {
+        "report": 0.21808005333333333,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 4,
+        "build_hours": 1,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 14,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 0,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 0,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 0.15666666666666668,
+        "external_usd": 0,
+        "build_vcpus": 2
+      },
+      "cost": {
+        "report": 0.21808005333333333,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 0.43904,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.006,
+        "derived_catalog_and_source_cache": 0.35000000000000003,
+        "backup_increment": 0.0,
+        "network": 0.0,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 0.0083989,
+        "external_paid": 0
+      },
+      "subtotal": 1.50403662
+    },
+    {
+      "country": "JP",
+      "scenario": "upper_scenario",
+      "assumptions": {
+        "report": 0.21808005333333333,
+        "checks": 30,
+        "probe_minutes": 2,
+        "builds": 8,
+        "build_hours": 1,
+        "apply_hours": 0.5,
+        "paid_hours": 2,
+        "retained_gb": 14,
+        "logs_gb": 0.05,
+        "extra_backup_gb": 10,
+        "backup_unit_price": 0.1,
+        "chargeable_network_gb": 20,
+        "transfer_unit_price": 0.01,
+        "legacy_collection_hours": 1.175,
+        "external_usd": 0,
+        "build_vcpus": 4
+      },
+      "cost": {
+        "report": 0.21808005333333333,
+        "source_checks": 0.10976,
+        "catalog_build_and_core_plan": 1.7358399999999998,
+        "apply_and_verification": 0.026805,
+        "paid_stage_compute": 0.10722,
+        "source_and_release_workflow": 0.009000000000000001,
+        "derived_catalog_and_source_cache": 0.35000000000000003,
+        "backup_increment": 1.0,
+        "network": 0.2,
+        "observability": 0.23873266666666668,
+        "legacy_collection_compute": 0.06299175,
+        "external_paid": 0
+      },
+      "subtotal": 4.05842947
+    }
+  ],
+  "aws_read_only_metadata": {
+    "rds_retention_days": 7,
+    "rds_latest_seen_automated_snapshot_kst": "2026-12-03T03:04:22+09:00",
+    "rds_latest_seen_restorable_kst": "2026-12-03T18:11:19+09:00",
+    "legacy_scheduler": "DISABLED",
+    "valkey_cluster_mode": false
+  },
+  "japan_cost_report_runtime_assumption_seconds": 900,
+  "japan_cost_report_runtime_assumption_note": "prior planning scenario; kept for comparison with local measured update",
+  "japan_measured_cost_update": {
+    "conservative_elapsed_seconds": 77.94,
+    "billable_input_bytes": 1121728800,
+    "monthly_report_kr_jp": 0.32411268,
+    "monthly_without_paid_ai_range": [
+      2.75822015,
+      8.29586901
+    ],
+    "monthly_with_paid_ai_full_cap_range": [
+      8.75822015,
+      14.29586901
+    ]
+  },
+  "latest_japan_producer_integration": {
+    "producer_revision": "5161bb3",
+    "selection_logic_sha256": "4d0cec349e6b66466a1fb51696e28959022a5708c0a42e783443fb1c96926b57",
+    "selection_sha256": "a25b952292a099d79fa773cdacce23f025e37077970e29c4192a274f946b1858",
+    "policy_manifest_sha256": "b0ba2d0b46da9fbe469ad532212c87e632b220d180e1d165394131d3d5c84954",
+    "bundle_sha256": "f2143563390482e50db401411eba1ed6fae0eb2ce1d88cfe76796b146a93cff3",
+    "bundle_bytes": 1020794880,
+    "published_catalog_bytes": 100918258,
+    "catalog": 1155179,
+    "active_selection": 49296,
+    "isolated_apply_updated": 1147,
+    "isolated_apply_removed": 0,
+    "existing_refs_unchanged": true,
+    "id_allocator_needs_alignment": false,
+    "readonly_report_run_id": "09a4298278162ead0e42fa271bde0d42e4e167deee8db41f9f3810c0f50b08e3",
+    "report_artifacts": {
+      "report.json": "c22f3eda20f38f7a6c372a27aef7b28661e81a259f877fd61affce63c5714807",
+      "manifest.json": "2e08f78c06de0f9402f03a31ae3688b46d764042107cb306dd799579d367562c",
+      "holds.parquet": "70a0d2e114f9d050af2bfb1571bb783411c2cc8a8fa8a533002eb0a71eb0699a"
+    },
+    "counts": {
+      "catalog": 1155179,
+      "catalog_linked": 50574,
+      "db_places": 51253,
+      "db_places_with_ref": 51249
+    },
+    "policy_status": "PASS",
+    "db_writes": 0,
+    "provider_calls": 0,
+    "incorrect_selection_logic_rejected": true,
+    "report_log_elapsed_seconds_approx": 68.2,
+    "aws_verification": false
+  },
+  "post_commit_validation": {
+    "python_targeted_passed": 67,
+    "terraform_validate": true,
+    "terraform_mock_passed": 3,
+    "terraform_mock_failed": 0,
+    "live_aws_run": false,
+    "verified_before_followup_commit": true
+  }
+}
