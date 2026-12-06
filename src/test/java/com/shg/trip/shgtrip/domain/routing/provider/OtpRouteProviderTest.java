@@ -5,6 +5,7 @@ import com.shg.trip.shgtrip.domain.routing.GeoPoint;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
 import com.shg.trip.shgtrip.domain.routing.RouteItinerary;
+import com.shg.trip.shgtrip.domain.routing.RouteLeg;
 import com.shg.trip.shgtrip.domain.routing.RouteQuery;
 import com.shg.trip.shgtrip.domain.routing.RouteResult;
 import com.shg.trip.shgtrip.domain.routing.RouteStatus;
@@ -72,6 +73,24 @@ class OtpRouteProviderTest {
         assertThat(it.source().officialData()).isFalse();
         assertThat(it.departure().getOffset()).isEqualTo(ZoneOffset.ofHours(9));
         assertThat(it.transfers()).isZero();
+    }
+
+    @Test
+    void 복합_경로의_도보와_철도_형상을_일정_저장_형식으로_변환한다() throws IOException {
+        var root = mapper.readTree(fixture("otp-sapporo-otaru.json"));
+        var raw = root.path("data").path("planConnection").path("edges").get(0).path("node").path("legs");
+        for (var leg : raw) ((com.fasterxml.jackson.databind.node.ObjectNode) leg)
+                .putObject("legGeometry").put("points", "??SS").put("length", 2);
+        var result = provider(0).parse(root, query(TravelMode.TRANSIT));
+        var legs = result.earliestArrival().orElseThrow().legs();
+        assertThat(legs).extracting(RouteLeg::mode).containsExactly(LegMode.WALK, LegMode.RAIL, LegMode.WALK);
+        assertThat(legs).allSatisfy(leg -> {
+            assertThat(ValhallaRouteProvider.decode(leg.polyline6()))
+                    .containsExactly(new GeoPoint(0, 0), new GeoPoint(.0001, .0001));
+            assertThat(leg.withFare(null).polyline6()).isEqualTo(leg.polyline6());
+        });
+        assertThat(OtpRouteProvider.polyline6(mapper.createObjectNode().put("points", "??S").put("length", 2))).isNull();
+        assertThat(OtpRouteProvider.polyline6(mapper.createObjectNode().put("points", "??SS").put("length", 99))).isNull();
     }
 
     @Test

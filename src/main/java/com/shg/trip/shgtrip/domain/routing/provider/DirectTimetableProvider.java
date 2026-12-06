@@ -25,6 +25,8 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +42,7 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
     private final String version;
     private final Index index;
     private final Map<RouteQuery.StopPair, List<Service>> byStop;
+    private final Map<GeoPoint, String> uniqueStops;
     private final Instant expires;
 
     public DirectTimetableProvider(String id, RoutingProperties.ProviderSettings settings, ObjectMapper mapper, Clock clock) {
@@ -59,6 +62,14 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
             }
             byStop = index.services().stream().collect(Collectors.groupingBy(s ->
                     new RouteQuery.StopPair(index.feed(), s.origin(), s.destination(), index.serviceDate())));
+            var unique = new HashMap<GeoPoint, String>();
+            var ambiguous = new HashSet<GeoPoint>();
+            index.stops().forEach((stopId, actual) -> {
+                GeoPoint point = actual.snapped(4);
+                if (unique.putIfAbsent(point, stopId) != null) ambiguous.add(point);
+            });
+            ambiguous.forEach(unique::remove);
+            uniqueStops = Map.copyOf(unique);
             expires = Instant.ofEpochSecond(index.services().stream().mapToLong(Service::end).max().orElseThrow());
         } catch (IOException | NoSuchAlgorithmException e) {
             throw new IllegalArgumentException("invalid direct timetable", e);
@@ -68,12 +79,29 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
     @Override public String dataVersion() { return version; }
     @Override public boolean supportsArriveBy() { return true; }
 
+    /** 승강장 식별자가 없는 일정 요청은 좌표가 유일하게 일치하는 당일 직통편만 쓴다. */
+    public boolean matchesQuery(RouteQuery q) {
+        var pair = pairFor(q);
+        return pair != null && byStop.containsKey(pair);
+    }
+
+    private RouteQuery.StopPair pairFor(RouteQuery q) {
+        if (q.mode() != TravelMode.TRANSIT) return null;
+        if (q.stops() != null) {
+            return Integer.valueOf(0).equals(q.constraints().maxTransfers()) ? q.stops() : null;
+        }
+        if (!index.serviceDate().equals(q.departAt().withZoneSameInstant(index.zone()).toLocalDate())) return null;
+        String from = uniqueStops.get(q.origin().snapped(4));
+        String to = uniqueStops.get(q.destination().snapped(4));
+        return from == null || to == null || from.equals(to) ? null
+                : new RouteQuery.StopPair(index.feed(), from, to, index.serviceDate());
+    }
+
     @Override
     protected RouteResult call(RouteQuery q) {
-        var pair = q.stops();
+        var pair = pairFor(q);
         Instant now = clock.instant();
-        if (pair == null || !Integer.valueOf(0).equals(q.constraints().maxTransfers())
-                || !byStop.containsKey(pair) || !expires.isAfter(now)
+        if (pair == null || !byStop.containsKey(pair) || !expires.isAfter(now)
                 || !index.stops().get(pair.from()).snapped(4).equals(q.origin().snapped(4))
                 || !index.stops().get(pair.to()).snapped(4).equals(q.destination().snapped(4))) {
             return status(RouteStatus.NOT_COVERED, "outside direct index");
@@ -82,6 +110,10 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
         var requested = q.departAt().toInstant();
         return byStop.get(pair).stream()
                 .filter(s -> mode(s.type()) != null && s.end() > s.start() && Instant.ofEpochSecond(s.start()).isAfter(now))
+                .filter(s -> q.stops() != null || switch (mode(s.type())) {
+                    case RAIL, BUS, SUBWAY, TRAM -> true;
+                    default -> false;
+                })
                 .filter(s -> q.arriveBy() ? !Instant.ofEpochSecond(s.end()).isAfter(requested)
                         : !Instant.ofEpochSecond(s.start()).isBefore(requested))
                 .sorted(order).map(s -> itinerary(s, now))

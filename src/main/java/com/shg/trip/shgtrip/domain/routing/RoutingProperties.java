@@ -200,7 +200,7 @@ public record RoutingProperties(
 
     /** 한국 TAGO 열차 시간표. 좌표가 아니라 역 id로 묻는다. */
     public record TagoSettings(boolean enabled, String baseUrl, String serviceKey, Duration timeout,
-                               int dailyLimit) {
+                               int dailyLimit, boolean shipEnabled) {
         public TagoSettings {
             if (timeout == null) timeout = Duration.ofSeconds(8);
         }
