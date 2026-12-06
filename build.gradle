@@ -76,6 +76,13 @@ tasks.register('integrationTest', Test) {
     shouldRunAfter tasks.named('test')
 }
 
+tasks.register('placeDerivedTransfer', JavaExec) {
+    description = 'Checks or transfers verified place derivations between local DB copies'
+    group = 'verification'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.shg.trip.shgtrip.domain.place.integrity.PlaceDerivedTransfer'
+}
+
 jacoco {
     toolVersion = "0.8.12"
 }

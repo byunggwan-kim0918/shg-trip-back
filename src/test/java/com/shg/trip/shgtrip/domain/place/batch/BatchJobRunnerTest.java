@@ -61,13 +61,39 @@ class BatchJobRunnerTest {
 
     @BeforeEach
     void enableFoursquareStage() throws Exception {
-        // @Value("${batch.foursquare.enabled:true}")는 단위 테스트에서 주입되지 않아 boolean 기본값
-        // false가 된다. 운영 기본값(true)과 같은 조건에서 검증하도록 명시적으로 켠다.
+        // 별도 승인된 레거시 배치가 주입된 상황에서 기존 단계 순서를 검증한다.
         ReflectionTestUtils.setField(batchJobRunner, "foursquareEnabled", true);
+        ReflectionTestUtils.setField(batchJobRunner, "legacyPlaceWritesEnabled", true);
         org.mockito.Mockito.lenient().when(batchRunLock.tryAcquire()).thenReturn(true);
         org.mockito.Mockito.lenient().when(placeReferenceGuard.compare(org.mockito.ArgumentMatchers.any()))
                 .thenReturn(new PlaceReferenceGuard.Report(0, java.util.List.of(), java.util.List.of(),
                         java.util.List.of(), java.util.List.of()));
+    }
+
+    @Test
+    void run_legacyFoursquareFlagAloneCannotStartAnyStage() throws Exception {
+        ReflectionTestUtils.setField(batchJobRunner, "legacyPlaceWritesEnabled", false);
+
+        batchJobRunner.run();
+
+        verify(batchRunLock, org.mockito.Mockito.never()).tryAcquire();
+        verify(foursquareSeeder, org.mockito.Mockito.never()).seed();
+        verify(embeddingBatchJob, org.mockito.Mockito.never()).execute();
+        assertThat(batchJobRunner.getExitCode()).isEqualTo(1);
+    }
+
+    @Test
+    void run_legacyTourApiApplyFlagCannotStartProviderOrWriteStages() throws Exception {
+        ReflectionTestUtils.setField(batchJobRunner, "legacyPlaceWritesEnabled", false);
+        ReflectionTestUtils.setField(batchJobRunner, "foursquareEnabled", false);
+        ReflectionTestUtils.setField(batchJobRunner, "tourApiEnabled", true);
+        ReflectionTestUtils.setField(batchJobRunner, "tourApiMode", "apply");
+
+        batchJobRunner.run();
+
+        verify(batchRunLock, org.mockito.Mockito.never()).tryAcquire();
+        org.mockito.Mockito.verifyNoInteractions(tourApiClient, tourApiDetailJob, placeInvalidationJob);
+        assertThat(batchJobRunner.getExitCode()).isEqualTo(1);
     }
 
     @Test

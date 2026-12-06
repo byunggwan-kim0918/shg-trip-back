@@ -102,6 +102,17 @@ class PlaceCatalogPromoterIntegrationTest {
     }
 
     @Test
+    @DisplayName("카탈로그로 옮긴 장소는 필요한 요청에 같은 ID로 한 번만 승격한다")
+    void catalogOnlyRowIsReactivated() {
+        long id = existing("円山公園", "fsq-it-core-tail", false, "catalog");
+
+        assertThat(promoter.promote(catalog("円山公園", "fsq-it-core-tail"))).get().extracting(Place::getId).isEqualTo(id);
+        assertThat(promoter.promote(catalog("円山公園", "fsq-it-core-tail"))).get().extracting(Place::getId).isEqualTo(id);
+        assertThat(rows()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT active FROM places WHERE id = ?", Boolean.class, id)).isTrue();
+    }
+
+    @Test
     @DisplayName("이름이 바뀌었거나 합쳐진 행과 fsq id가 같으면 새로 넣지 않고 그 행(대표 행)을 쓴다")
     void sameFsqIdReusesRowOrRepresentative() {
         long renamed = existing("円山公園 (旧)", "fsq-it-1", true, null);
@@ -213,6 +224,30 @@ class PlaceCatalogPromoterIntegrationTest {
         assertThat(promoter.promote(catalog("Arashiyama", 35.0094, "overture:rep", "fsq:fsq-core")))
                 .get().extracting(Place::getId).isEqualTo(core);
         assertThat(rows()).isEqualTo(1);
+    }
+
+    @Test
+    void sharedSourceMemberReusesSamePlaceAcrossCatalogVersions() throws Exception {
+        long seed = existing("関係のない別の場所", null, true, null);
+        ref("overture:member-lock-seed", seed);
+        CatalogPlace first = catalog("새 산책로", 35.02, "overture:member-lock-a", "overture:member-lock-common");
+        CatalogPlace second = catalog("新しい散歩道", 35.021, "overture:member-lock-b", "overture:member-lock-common");
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            CountDownLatch start = new CountDownLatch(1);
+            Callable<Long> insertFirst = () -> {
+                start.await();
+                return promoter.promote(first).orElseThrow().getId();
+            };
+            Callable<Long> insertSecond = () -> {
+                start.await();
+                return promoter.promote(second).orElseThrow().getId();
+            };
+            Future<Long> a = executor.submit(insertFirst);
+            Future<Long> b = executor.submit(insertSecond);
+            start.countDown();
+            assertThat(a.get()).isEqualTo(b.get()).isEqualTo(refPlace("overture:member-lock-common"));
+        }
+        assertThat(rows()).isEqualTo(2);
     }
 
     @Test

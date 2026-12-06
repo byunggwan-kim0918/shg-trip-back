@@ -121,6 +121,20 @@ def test_new_place_is_loaded_once_including_english_names_and_others_stay_in_the
                         (CODE,)).fetchone()[0] == 2
 
 
+def test_apply_can_enqueue_new_places_once_without_enqueuing_in_report(conn, tmp_path, monkeypatch):
+    place(conn, "기존 지역 한식당", 37.60, 127.10)
+    config = SimpleNamespace(code=CODE, raw={"build": {
+        "max_new_per_run": 10, "db_outcomes": ["recommend"], "enqueue_promoted": True}})
+    version(tmp_path, monkeypatch, [row("overture:enrich-queue", "새 보강 대기 식당", 37.601, 127.101)])
+    assert sync.run(conn, config, dry_run=True)["new"]["inserted"] == 0
+    assert sync.run(conn, config, dry_run=False)["new"]["inserted"] == 1
+    assert sync.run(conn, config, dry_run=False)["new"]["inserted"] == 0
+    assert conn.execute("""
+        SELECT count(*) FROM place_enrich_requests e JOIN places p ON p.id=e.place_id
+        WHERE p.country=%s AND p.name='새 보강 대기 식당'
+    """, (CODE,)).fetchone()[0] == 1
+
+
 def test_db_names_with_quotes_and_commas_are_read_intact(conn, tmp_path, monkeypatch):
     toys = place(conn, 'Toys"R"Us 첨단, 롯데마트점', 35.2167, 126.8517)
     version(tmp_path, monkeypatch, [row("overture:t", 'Toys"R"Us 첨단, 롯데마트점', 35.21671, 126.85171)])
