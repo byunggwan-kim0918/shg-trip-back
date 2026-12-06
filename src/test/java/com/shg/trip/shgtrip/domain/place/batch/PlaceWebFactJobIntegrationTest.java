@@ -139,6 +139,13 @@ class PlaceWebFactJobIntegrationTest {
         entityManager.clear();
         assertThat(placeService.getPlace(p.getId()).images()).extracting(PlaceResponse.Image::url)
                 .containsExactly("https://img/second.jpg");
+
+        jdbc.update("UPDATE place_images SET status='BROKEN' WHERE place_id=? AND url='https://img/main.jpg'", p.getId());
+        job().run();
+        entityManager.clear();
+        assertThat(placeService.getPlace(p.getId()).imageUrl()).isEqualTo("https://img/second.jpg");
+        assertThat(placeService.getPlace(p.getId()).images()).isEmpty();
+        assertThat(job().run().images()).isZero();
     }
 
     @Test

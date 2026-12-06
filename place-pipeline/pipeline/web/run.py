@@ -36,7 +36,7 @@ from .hosts import NO_FETCH_KINDS, HostKinds, canonical, host_of
 from ..names import bare_key
 from .parse import looks_script_rendered, parse
 
-SEARCHABLE_ROLES = ("SIGHT", "ACTIVITY", "MARKET", "SHOPPING", "MEAL", "CAFE", "BAR", "LODGING")
+SEARCHABLE_ROLES = ("SIGHT", "ACTIVITY", "MARKET", "SHOPPING", "MEAL", "CAFE", "BAR", "LODGING", "TRANSIT")
 TRUSTED_DISCOVERY = ("db", "overture", "fsq", "wikidata", "osm", "claim", "wikivoyage")
 # 같은 호스트를 이만큼 많은 장소가 쓰면 체인 본사 사이트다(pipeline/evidence.py SHARED_HOST_MIN_PLACES와 같다).
 CHAIN_HOST_PLACES = 5
@@ -297,10 +297,11 @@ def run(args, store, log=print):
         stats.update({f"search.router.{k}": v for k, v in router.stats.items()})
         stats["search.live_queries"] = router.live_queries
 
-    if args.images:
-        _commons(store, targets, stats)
+    if args.images and not getattr(args, "offline", False):
+        _refresh_images(store, targets, fetcher, stats)
+        _commons(store, targets, stats, fetcher)
         lap("images.commons")
-        _wikipedia_images(store, targets, config, stats)
+        _wikipedia_images(store, targets, config, stats, fetcher)
         lap("images.wikipedia")
         if config and "naver_image" in config.public_apis:
             _naver_images(store, targets, config.public_apis["naver_image"], args.country, stats, fetcher)
@@ -1051,33 +1052,111 @@ def distinctive_name(names):
 COMMONS_CACHE = "commons_geo"
 
 
-def _commons(store, targets, stats):
-    for t in targets:
-        if t.get("image_url") or t.get("place_role") not in ("SIGHT", "ACTIVITY", "MARKET", "SHOPPING", "LODGING"):
+def _refresh_images(store, targets, fetcher, stats):
+    """이번 증분 대상의 대표·상세 사진만 제한적으로 재확인한다. 일시적인 네트워크 장애는 만료 근거가 아니다."""
+    ids = [t["id"] for t in targets]
+    # 대표 URL만 있었던 이전 데이터도 같은 검증 주기에 넣는다. 출처가 없는 URL은 재사용 후보로 승격하지 않는다.
+    store.conn.execute("""
+        INSERT INTO place_images(place_id,url,source,usage,license,credit,page_url,match_basis,status)
+        SELECT id,image_url,'legacy','CANDIDATE',left(image_license,64),image_credit,image_source_url,
+               'legacy_cover','UNCHECKED' FROM places
+        WHERE id=ANY(%s) AND image_url LIKE 'https://%%' AND image_url <> ''
+        ON CONFLICT(place_id,url) DO NOTHING""", (ids,))
+    rows = store.conn.execute("""
+        SELECT i.id, i.url FROM place_images i JOIN places p ON p.id = i.place_id
+        WHERE i.place_id = ANY(%s) AND (i.usage IN ('SERVE', 'PREVIEW') OR i.url=p.image_url)
+          AND (i.checked_at IS NULL OR i.checked_at < now() - %s)
+        ORDER BY (i.url IS NOT DISTINCT FROM p.image_url) DESC, i.checked_at NULLS FIRST, i.id LIMIT 20
+        """, (ids, IMAGE_RECHECK)).fetchall()
+    for image_id, url in rows:
+        status, mime, w, h, size, error = images.probe(url, fetcher=fetcher)
+        if images.transient(status, error):
+            stats["image.retry"] += 1
+            continue
+        store.conn.execute("""
+            UPDATE place_images SET status=%s, checked_at=now(), content_type=%s, width=coalesce(%s,width),
+                height=coalesce(%s,height), bytes=coalesce(%s,bytes)
+            WHERE id=%s AND url=%s""", (status, (mime or "")[:60], w, h,
+                                        size if size and size < 2**31 else None, image_id, url))
+        stats["image.rechecked." + status] += 1
+    counts = store.conn.execute("""
+        SELECT p.id, count(i.id) FILTER (WHERE i.status='OK' AND i.usage='SERVE'
+                       AND i.url IS DISTINCT FROM p.image_url),
+               bool_or(i.url=p.image_url AND i.status <> 'OK')
+        FROM places p LEFT JOIN place_images i ON i.place_id=p.id
+        WHERE p.id=ANY(%s) GROUP BY p.id""", (ids,)).fetchall()
+    by_id = {t["id"]: t for t in targets}
+    for pid, extra, bad in counts:
+        t = by_id[pid]
+        if bad:
+            t["image_url"] = None
+        t["photo_count"] = extra + int(bool(t.get("image_url")))
+
+
+def _save_photo(store, pid, c, fetcher, stats):
+    status, mime, w, h, size, error = images.probe(c.url, fetcher=fetcher)
+    if images.transient(status, error):
+        stats["image.retry"] += 1
+        return False
+    c.width, c.height = w, h
+    store.add_image(pid, c, status, mime, size)
+    return status == "OK" and c.usage == "SERVE"
+
+
+def _commons(store, targets, stats, fetcher):
+    # 대표 누락을 먼저 찾고 추가 사진은 청크당 최대 열 곳만 조회한다.
+    supplements = 0
+    attempts = 0
+    for t in sorted(targets, key=lambda t: t.get("photo_count", 0)):
+        count = t.get("photo_count", 0)
+        if count >= 3 or (count and supplements >= 10):
+            continue
+        if t.get("place_role") in ("MEAL", "CAFE", "BAR", "LODGING", "TRANSIT") and not t.get("wikidata_id"):
             continue
         # 사진을 못 찾은 장소를 실행마다 다시 묻지 않는다. 검색 결과와 같은 기간(SEARCH_AGAIN_AFTER) 동안 답을 쓴다.
-        key = f"place:{t['id']}"
+        qid = t.get("wikidata_id")
+        key = f"place:{t['id']}:{qid or 'geo'}:{bare_key(t['name'])[:80]}"
         if store.cached_search(COMMONS_CACHE, key):
             stats["image.commons.cached"] += 1
             continue
+        if attempts >= 40:
+            break
+        attempts += 1
+        supplements += int(count > 0)
         try:
-            found = images.commons_nearby(float(t["latitude"]), float(t["longitude"]), place_names(t))
+            found = images.commons_depicts(qid, place_names(t)) if qid else images.commons_nearby(
+                float(t["latitude"]), float(t["longitude"]), place_names(t))
         except Exception:  # noqa: BLE001 - 공용 API 오류는 다음 실행이 다시 묻는다
             stats["image.commons.error"] += 1
+            if stats["image.commons.error"] >= 3:
+                break
+            time.sleep(1)
             continue
-        store.save_search(COMMONS_CACHE, key, [c.url for c in found], "OK" if found else "EMPTY")
+        seen = {images.photo_key(t["image_url"])} if t.get("image_url") else set()
+        if found:
+            seen.update(images.photo_key(url) for url, in store.conn.execute(
+                "SELECT url FROM place_images WHERE place_id=%s AND status='OK'", (t["id"],)).fetchall())
+        retries = stats["image.retry"]
         for c in found:
-            store.add_image(t["id"], c, "OK", "image/jpeg", None)
-            stats[f"image.commons.{c.usage}"] += 1
+            photo = images.photo_key(c.url)
+            if photo in seen or count >= 5 or c.usage != "SERVE":
+                continue
+            seen.add(photo)
+            if _save_photo(store, t["id"], c, fetcher, stats):
+                count += 1
+                stats["image.commons.SERVE"] += 1
+        t["photo_count"] = count
+        if retries == stats["image.retry"]:
+            store.save_search(COMMONS_CACHE, key, [c.url for c in found], "OK" if found else "EMPTY")
         if found:
             stats["image.commons.places"] += 1
         time.sleep(0.5)
 
 
-def _wikipedia_images(store, targets, config, stats):
+def _wikipedia_images(store, targets, config, stats, fetcher):
     """Wikidata 항목은 있는데 사진이 없는 장소에 현지어 위키백과 문서의 자유 라이선스 대표 그림을 붙인다."""
     lang = config.languages[0].split("-")[0] if config and config.languages else None
-    wanted = [t for t in targets if t.get("wikidata_id") and not t.get("image_url")]
+    wanted = [t for t in targets if t.get("wikidata_id") and not t.get("image_url") and not t.get("photo_count")][:50]
     if not lang or not wanted:
         return
     try:
@@ -1086,7 +1165,7 @@ def _wikipedia_images(store, targets, config, stats):
         stats["image.wikipedia.error"] += 1
         return
     for place_id, c in found.items():
-        store.add_image(place_id, c, "OK", "image/jpeg", None)
+        _save_photo(store, place_id, c, fetcher, stats)
     stats["image.wikipedia.places"] += len(found)
 
 
