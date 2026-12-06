@@ -45,10 +45,15 @@ run "country" {
     source_jobs = { KR = { image = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("image")}",
       reader = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-kr-123456",
     spec_json = jsonencode({ country = "KR", timeout = 900, legacy_drained = true }), schedule = "rate(1 day)", timeout = 900 } }
+    catalog_read_pins = [
+      { country = "KR", sha256 = sha256("catalog"), version = "catalog-v1" },
+      { country = "KR", sha256 = sha256("previous"), version = "old" }
+    ]
+    country_resources = { KR = { cpu = 2048, memory = 8192, disk = 40 } }
     releases = { KR = {
       image     = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("release")}"
-      spec_json = jsonencode({ country = "KR", catalog = sha256("catalog"), report_run = sha256("report"), selection_logic_sha256 = sha256("logic"), generation = 1 })
-      roles = { for stage in ["apply", "publish", "confirm", "enrich", "embed", "reconcile"] : stage => {
+      spec_json = jsonencode({ country = "KR", baseline = sha256("baseline"), membership = sha256("membership"), changed = 1, previous_pin = [1, sha256("previous"), "old"], previous = sha256("previous"), backup = sha256("undo"), backup_version = "backup-v1", catalog_version = "catalog-v1", catalog = sha256("catalog"), report_run = sha256("report"), selection_logic_sha256 = sha256("logic"), generation = 2 })
+      roles = { for stage in ["apply", "publish", "confirm", "enrich", "embed", "reconcile", "rollback"] : stage => {
         timeout = 900, secrets = { PLACE_RELEASE_DSN = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/place/kr/${stage}/dsn-123456" }
       } }
     } }
@@ -66,8 +71,13 @@ run "country" {
   }
 
   assert {
-    condition = (aws_scheduler_schedule.source["KR"].state == "DISABLED" && length(aws_ecs_task_definition.release) == 6 &&
-      !contains(keys(jsondecode(aws_sfn_state_machine.release["KR"].definition).States), "reconcile") &&
+    condition = (aws_scheduler_schedule.source["KR"].state == "DISABLED" && length(aws_ecs_task_definition.release) == 7 &&
+      length(setintersection(keys(jsondecode(aws_sfn_state_machine.release["KR"].definition).States), ["enrich", "embed", "rollback", "reconcile"])) == 0 &&
+      jsondecode(aws_sfn_state_machine.release["KR"].definition).States["confirm-result"].Choices[0].Next == "Done" &&
+      length(local.release_flow["KR"].stages) == 3 &&
+      aws_ecs_task_definition.report["KR"].cpu == "2048" && aws_ecs_task_definition.release["KR-apply"].memory == "8192" &&
+      one(aws_ecs_task_definition.report["KR"].ephemeral_storage).size_in_gib == 40 &&
+      strcontains(aws_iam_role_policy.stage_task["KR-rollback"].policy, sha256("previous")) &&
       jsondecode(aws_sfn_state_machine.release["KR"].definition).States["publish-result"].Choices[0].Next == "Attestation" &&
     jsondecode(aws_sfn_state_machine.release["KR"].definition).States.AttestationReady.Choices[0].Next == "confirm")
     error_message = "스케줄 비활성과 배포 확인 경계가 필요합니다."
@@ -95,4 +105,19 @@ run "disabled_country" {
     } }
   }
   expect_failures = [aws_scheduler_schedule.phase6_report["TW"]]
+}
+
+run "only_approved_versions" {
+  command = plan
+  variables {
+    catalog_read_pins = [for v in ["current", "previous"] : { country = "KR", sha256 = sha256(v), version = v }]
+  }
+  assert {
+    condition = alltrue([for s in jsondecode(aws_iam_role_policy.catalog_consumption[0].policy).Statement :
+      s.Effect == "Deny" ? contains(s.Action, "s3:DeleteObjectVersion") : (
+        s.Action == "s3:GetObjectVersion" && endswith(s.Resource, "/KR/${sha256(s.Condition.StringEquals["s3:VersionId"])}/kr.parquet")
+      )
+    ])
+    error_message = "객체와 버전은 한 쌍으로 제한합니다."
+  }
 }

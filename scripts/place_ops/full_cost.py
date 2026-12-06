@@ -47,6 +47,21 @@ def estimate(w: Workload):
     return dict(assumptions=asdict(w),cost=cost,subtotal=sum(cost.values()))
 
 
+def cutover_cost(*, build_hours, vcpus, task_hours, backup_gib=0, backup_days=7,
+                 image_transfer_gb=0, charged_gb_rate=.01, logs_gb=.01,
+                 request_reserve=.005, cleanup_reserve=.025):
+    """한 국가의 일회성 증분 견적. 과금되는 추가 백업과 전송량만 지정한다."""
+    if min(build_hours, vcpus, task_hours, backup_gib, backup_days, image_transfer_gb,
+           charged_gb_rate, logs_gb, request_reserve, cleanup_reserve) < 0:
+        raise ValueError("음수 비용 또는 자원")
+    task = .03725 + 4 * .00409
+    costs = dict(build=build_hours * (vcpus * task + 20 * .000127),
+                 tasks=task_hours * task, backup=backup_gib * backup_days / 30 * .095,
+                 transfer=image_transfer_gb * charged_gb_rate, logs=logs_gb * (.76 + .0314 * 14 / 30),
+                 requests_and_transitions=request_reserve, failure_and_cleanup=cleanup_reserve)
+    return dict(costs=costs, subtotal=sum(costs.values()))
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--jp-report-seconds", type=float)

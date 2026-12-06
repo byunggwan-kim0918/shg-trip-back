@@ -1,6 +1,6 @@
 """ECS 작업 정의에 고정된 국가·판·역할로 전환 한 단계를 수행한다."""
 
-from pathlib import Path
+import hashlib
 import json
 import os
 import signal
@@ -9,7 +9,7 @@ import tempfile
 
 import report_worker as worker
 from transition import advance, approved, paid_action, reconcile_pending
-from apply_release import apply_release, digest_records, stage_catalog
+from apply_release import apply_release, digest_records, membership, restore_release, version_key
 
 
 class ReleaseStore(worker.Store):
@@ -45,13 +45,41 @@ def receipt(client, bucket, prefix, release, spec, version):
     return observed
 
 
+def read_undo(store, spec):
+    version = spec["backup_version"]
+    worker.require(version and version != "null")
+    obj = store.get("undo/" + spec["backup"] + ".csv", version)
+    with obj["Body"] as body:
+        worker.require(obj.get("VersionId") == version and 0 <= obj["ContentLength"] <= 64 * 1024**2)
+        raw = body.read()
+    worker.require(worker.digest(raw) == spec["backup"])
+    return raw
+
+
+def verify_object(client, bucket, code, sha, version, *, expected_membership=None):
+    worker.require(version and version != "null")
+    obj = client.get_object(Bucket=bucket, Key=version_key(code, sha), VersionId=version)
+    with obj["Body"] as body:
+        worker.require(obj.get("VersionId") == version)
+        digest = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(suffix=".parquet") as file:
+            for block in iter(lambda: body.read(1024 * 1024), b""):
+                digest.update(block)
+                if expected_membership is not None:
+                    file.write(block)
+            worker.require(digest.hexdigest() == sha)
+            if expected_membership is not None:
+                file.flush()
+                worker.require(membership(file.name, code, parquet=True) == expected_membership)
+
+
 def apply_action(client, store, conn):
     def run(spec, release):
         bucket, code, sha = store.bucket, spec["country"], spec["catalog"]
         path = f"phase6/report/{code}/results/{spec['report_run']}/manifest.json"
         worker.require(worker.re.fullmatch(worker.SHA, spec["report_run"]))
         obj = client.get_object(Bucket=bucket, Key=path, VersionId=spec["report_version"])
-        worker.require(0 < obj["ContentLength"] < 262144)
+        worker.require(obj.get("VersionId") == spec["report_version"] and 0 < obj["ContentLength"] < 262144)
         with obj["Body"] as body:
             raw = body.read()
         signed = json.loads(raw)
@@ -67,19 +95,13 @@ def apply_action(client, store, conn):
                                             ("result_catalog_sha256", "catalog"),
                                             ("selection_logic_sha256", "selection_logic_sha256")):
             worker.require(approved_plan.get(report_field) == spec[release_field])
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "catalog.parquet"
-            obj = client.get_object(
-                Bucket=bucket,
-                Key=f"{store.prefix}inputs/{sha}.parquet",
-                VersionId=spec["catalog_input_version"],
-            )
-            worker.require(0 < obj["ContentLength"] < 2**31)
-            import shutil
-
-            with target.open("xb") as output, obj["Body"] as body:
-                shutil.copyfileobj(body, output)
-            version = stage_catalog(client, bucket, spec, target)
+        version = spec["catalog_version"]
+        verify_object(client, bucket, code, sha, version, expected_membership=spec["membership"])
+        read_undo(store, spec)
+        if spec["previous_pin"] is not None:
+            _, previous, previous_version = spec["previous_pin"]
+            worker.require(previous == spec["previous"])
+            verify_object(client, bucket, code, previous, previous_version)
         result = apply_release(conn, spec, version)
         return dict(
             ok=True, stage="apply", release=release, db=result["current"], references=spec["references"]
@@ -90,7 +112,7 @@ def apply_action(client, store, conn):
 
 def verify_consumed(store, conn, spec, release):
     current = read_pin(conn, spec["country"])
-    worker.require(current is not None and current[:2] == (spec["generation"], spec["catalog"]))
+    worker.require(current == (spec["generation"], spec["catalog"], spec["catalog_version"]))
     return receipt(store.client, store.bucket, store.prefix, release, spec, current[2])
 
 
@@ -99,6 +121,17 @@ def reconcile_database_stage(store, conn, spec, grant):
     from pipeline import core_rebuild
 
     def inspect(stage, release):
+        if stage == "rollback":
+            prior = spec["previous_pin"]
+            worker.require(read_pin(conn, spec["country"]) == (tuple(prior) if prior else None))
+            obj = store.get(f"attestation/{release}-rollback.json")
+            with obj["Body"] as body:
+                worker.require(0 < obj["ContentLength"] <= 32768)
+                result = json.load(body)
+            worker.require(result["release"] == release and result["pin"] == prior
+                           and result["catalog"] == spec["previous"] and result["references_preserved"] is True)
+            return dict(result, verified=True, ok=True, stage=stage, db=spec["previous"],
+                        references=spec["references"])
         worker.require(stage in ("apply", "publish", "confirm"))
         with conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -107,7 +140,7 @@ def reconcile_database_stage(store, conn, spec, grant):
                 "SELECT generation,sha256,object_version FROM place_catalog_releases WHERE country=%s",
                 (spec["country"],),
             ).fetchone()
-            worker.require(current is not None and current[:2] == (spec["generation"], spec["catalog"]))
+            worker.require(current == (spec["generation"], spec["catalog"], spec["catalog_version"]))
             count = conn.execute(
                 "SELECT count(*) FROM places WHERE country=%s AND active AND merged_into_id IS NULL",
                 (spec["country"],),
@@ -149,12 +182,19 @@ def main():
             return
         if stage == "apply":
             action = apply_action(client, store, conn)
+        elif stage == "rollback":
+            def action(spec, release):
+                if spec["previous_pin"] is not None:
+                    _, sha, version = spec["previous_pin"]
+                    verify_object(client, store.bucket, spec["country"], sha, version)
+                restore_release(conn, spec, read_undo(store, spec))
+                return {"stage": "rollback", "release": release, "awaiting_consumer": True}
         elif stage == "publish":
 
             def action(spec, release):
                 # 게시 효과는 apply와 같은 DB 트랜잭션에서 발생한다. 이 단계는 판을 확인한다.
                 current = read_pin(conn, spec["country"])
-                worker.require(current is not None and current[:2] == (spec["generation"], spec["catalog"]))
+                worker.require(current == (spec["generation"], spec["catalog"], spec["catalog_version"]))
                 return dict(
                     ok=True,
                     stage="publish",

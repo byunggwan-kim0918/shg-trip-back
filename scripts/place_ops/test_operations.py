@@ -30,6 +30,7 @@ SPEC = dict(
     policy_sha256="b" * 64,
 )
 RELEASE = dict(
+    catalog_version="approved-v1",
     country="KR",
     generation=1,
     previous="0" * 64,
@@ -38,7 +39,7 @@ RELEASE = dict(
     quality_pass=True,
     new_orphans=0,
     duplicate_excess=0,
-    **{k: "c" * 64 for k in ("backup", "report", "catalog", "selection", "policy", "references")},
+    **{k: "c" * 64 for k in ("backup", "report", "catalog", "selection", "policy", "references", "membership", "baseline")},
 )
 
 
