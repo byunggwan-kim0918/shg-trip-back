@@ -292,6 +292,10 @@ public class TripRoutes {
             return now;
         }
 
+        boolean canRecheck() {
+            return enabled() && !remaining().isNegative() && !remaining().isZero();
+        }
+
         private Duration remaining() {
             return budget.minusMillis(spentMillis.get());
         }

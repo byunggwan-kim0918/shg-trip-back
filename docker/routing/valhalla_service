@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/valhalla/lib/ld-linux-aarch64.so.1 --library-path /opt/valhalla/lib /opt/valhalla/service "$@"

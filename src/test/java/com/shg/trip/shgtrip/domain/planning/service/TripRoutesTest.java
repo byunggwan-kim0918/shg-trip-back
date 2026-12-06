@@ -28,6 +28,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -81,8 +84,53 @@ class TripRoutesTest {
     }
 
     private DayBuilder.Frame frame() {
-        return new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15, hotel, null,
+        return frame(2, WEDNESDAY);
+    }
+
+    private DayBuilder.Frame frame(int day, LocalDate date) {
+        return new DayBuilder.Frame(day, date, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15, hotel, null,
                 null, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE, 1.0, null, "KR", 0);
+    }
+
+    @Test
+    void 환승_재개는_이미_확인된_다른_날을_다시_조회하지_않는다() {
+        var ready = new AtomicBoolean(false);
+        answer = q -> q.departAt().toLocalDate().equals(WEDNESDAY) && !ready.get()
+                ? RouteResult.of(RouteStatus.UNAVAILABLE, "otp-kr", "preparing graph")
+                : bus(q, 2, 20, 3, 1500);
+        var firstFrame = frame(1, WEDNESDAY.minusDays(1));
+        var secondFrame = frame();
+        var firstStop = new DayBuilder.Stop(museum, "sight", "morning", List.of(), true);
+        var secondStop = new DayBuilder.Stop(market, "sight", "morning", List.of(), true);
+        var tripRoutes = new TripRoutes(engine, clock);
+        try {
+            var session = tripRoutes.session("KR", null, 2, 1);
+            var first = session.route(firstFrame, DayBuilder.build(firstFrame, List.of(firstStop)), List.of(firstStop));
+            var second = session.route(secondFrame, DayBuilder.build(secondFrame, List.of(secondStop)), List.of(secondStop));
+            var steps = new ArrayList<>(first.built().steps());
+            steps.addAll(second.built().steps());
+            var prior = new DraftItineraryPlanner.Result(AlternativeBuilder.pruneUsedAndRenumber(steps),
+                    List.of(hotel, museum, market), List.of(),
+                    List.of(first.frame(), second.frame()),
+                    List.of(List.of(new DraftItineraryPlanner.Placed(firstStop, 600)),
+                            List.of(new DraftItineraryPlanner.Placed(secondStop, 600))), Map.of(), List.of(), session);
+            var planner = mock(DraftItineraryPlanner.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+            int receivedBeforeResume = asked.size();
+
+            ready.set(true);
+            var resumed = planner.recheckConnections(prior, Set.of(WEDNESDAY));
+
+            assertThat(resumed.routes()).isSameAs(session);
+            assertThat(resumed.steps().stream().filter(step -> step.dayNumber() == 1).toList())
+                    .isEqualTo(prior.steps().stream().filter(step -> step.dayNumber() == 1).toList());
+            assertThat(resumed.steps().stream().filter(step -> step.dayNumber() == 2)
+                    .map(StepData::transportationRoute).filter(java.util.Objects::nonNull))
+                    .extracting(TransportRoute::status).contains("FOUND");
+            assertThat(asked.subList(receivedBeforeResume, asked.size())).isNotEmpty()
+                    .allSatisfy(q -> assertThat(q.departAt().toLocalDate()).isEqualTo(WEDNESDAY));
+        } finally {
+            tripRoutes.close();
+        }
     }
 
     @Test

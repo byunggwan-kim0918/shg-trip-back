@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from anchored_arrival import candidate_arrivals, egress_seconds, latest_at_stop
 from check_gtfs import active, at_time
 from stage_data import manifest_entries, stage
-from operating_cost import recorded_otp_demand, shared_backend
+from operating_cost import recorded_backend, recorded_otp_demand, shared_backend
 
 
 class BackendCostTest(unittest.TestCase):
@@ -46,6 +46,9 @@ class BackendCostTest(unittest.TestCase):
             self.assertEqual(counts['otp_direct_candidates'], 1)
             self.assertEqual(counts['official_only_otp_trips'], 1)
             self.assertEqual(counts['otp_complex_trips'], 1)
+            self.assertEqual(counts['by_provider'], {'otp-test': {'trips': 2, 'calls': 3, 'cache_hits': 1}})
+            self.assertEqual(recorded_backend(4, counts, edits=0, retry=0)['starts'], 2)
+            self.assertEqual(recorded_backend(4, counts, edits=0, retry=0)['calls'], 3)
             with self.assertRaisesRegex(ValueError, 'duplicate replay ID'):
                 recorded_otp_demand([path, path])
 

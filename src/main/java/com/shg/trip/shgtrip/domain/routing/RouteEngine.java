@@ -1,5 +1,7 @@
 package com.shg.trip.shgtrip.domain.routing;
 
+import com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider;
+
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -85,6 +87,28 @@ public class RouteEngine {
     /** 꺼져 있으면 모든 조회가 NOT_COVERED다. 호출부는 이때 추정만 쓴다. */
     public boolean enabled() {
         return enabled;
+    }
+
+    /** 준비 확인으로 되돌릴 수 있는 자체 OTP 공급자만 반환한다. */
+    public Optional<OtpRouteProvider> resumableOtp(String id) {
+        if (!enabled || id == null) return Optional.empty();
+        var state = health.snapshot(id);
+        var failure = state.lastFailure();
+        if (state.state() != ProviderHealth.State.OK
+                && (failure == ProviderHealth.FailureKind.AUTH || failure == ProviderHealth.FailureKind.RATE_LIMITED)) {
+            return Optional.empty();
+        }
+        return registry.providers().stream().filter(p -> id.equals(p.id()) && !p.settings().external())
+                .filter(OtpRouteProvider.class::isInstance)
+                .map(OtpRouteProvider.class::cast).findFirst();
+    }
+
+    public boolean transferReady(String id) {
+        return resumableOtp(id).filter(OtpRouteProvider::graphReady)
+                .map(provider -> {
+                    health.reopenAfterReadiness(provider.id());
+                    return resumableOtp(id).isPresent();
+                }).orElse(false);
     }
 
     public RouteResult route(RouteQuery query) {

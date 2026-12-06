@@ -130,6 +130,19 @@ class RouteEngineTest {
     }
 
     @Test
+    void 공급자_준비는_일시_차단만_해제하고_경로_성공으로_집계하지_않는다() {
+        var health = new ProviderHealth(1, Duration.ofMinutes(2), java.time.Clock.systemUTC());
+        health.record("otp-kr", RouteStatus.UNAVAILABLE, "http 503");
+        health.reopenAfterReadiness("otp-kr");
+        assertThat(health.allows("otp-kr")).isTrue();
+        assertThat(health.snapshot("otp-kr").successes()).isZero();
+
+        health.record("otp-kr", RouteStatus.UNAVAILABLE, "http 429");
+        health.reopenAfterReadiness("otp-kr");
+        assertThat(health.allows("otp-kr")).isFalse();
+    }
+
+    @Test
     void 모두_찾아보고_없으면_연결_없음이다() {
         Fake first = new Fake("a", 1, RouteResult.of(RouteStatus.NO_CONNECTION, "a", "none"));
         Fake second = new Fake("b", 2, RouteResult.of(RouteStatus.NOT_COVERED, "b", "outside"));

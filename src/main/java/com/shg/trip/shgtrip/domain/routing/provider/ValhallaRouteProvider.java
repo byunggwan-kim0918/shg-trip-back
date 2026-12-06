@@ -31,6 +31,7 @@ import java.util.Set;
  * Valhalla(OSM 도로·보행망) 도보·자전거·자동차·택시 경로. 타일만 바꾸면 지역에서 전 세계로 넓어진다.
  * 차 경로가 배를 타면 그 구간을 FERRY로 나눈다.
  */
+@lombok.extern.slf4j.Slf4j
 public class ValhallaRouteProvider extends AbstractRouteProvider {
 
     private static final DateTimeFormatter LOCAL = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm");
@@ -56,14 +57,49 @@ public class ValhallaRouteProvider extends AbstractRouteProvider {
 
     public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
                                  Clock clock, TaxiFareTable taxiFares, String tilesDigest) {
+        this(id, settings, http, mapper, clock, taxiFares, tilesDigest, "", "");
+    }
+
+    public ValhallaRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper,
+                                 Clock clock, TaxiFareTable taxiFares, String tilesDigest,
+                                 String previousConfig, String previousDigest) {
         super(id, settings, http, mapper, clock);
-        if (!tilesDigest.isBlank() && !tilesDigest.matches("[a-f0-9]{64}")) {
-            throw new IllegalArgumentException("Valhalla 타일 SHA-256 형식 오류");
-        }
-        this.tilesDigest = tilesDigest.isBlank() ? null : tilesDigest;
         this.taxiFares = taxiFares;
-        this.cli = "valhalla-cli".equals(settings.type())
-                ? ValhallaCli.prepare(settings.baseUrl(), this.tilesDigest, mapper) : null;
+        if (!"valhalla-cli".equals(settings.type())) {
+            this.tilesDigest = digest(tilesDigest);
+            this.cli = null;
+            return;
+        }
+        Snapshot snapshot = prepare(settings.baseUrl(), tilesDigest, previousConfig, previousDigest, mapper);
+        this.cli = snapshot.cli();
+        this.tilesDigest = snapshot.digest();
+    }
+
+    private record Snapshot(ValhallaCli cli, String digest) {}
+
+    private static Snapshot prepare(String config, String checksum, String previousConfig, String previousChecksum,
+                                    ObjectMapper mapper) {
+        try {
+            String version = digest(checksum);
+            return new Snapshot(ValhallaCli.prepare(config, version, mapper), version);
+        } catch (IllegalArgumentException | IllegalStateException invalid) {
+            if (previousConfig.isBlank() || previousChecksum.isBlank()) throw invalid;
+            String version = digest(previousChecksum);
+            try {
+                var previous = ValhallaCli.prepare(previousConfig, version, mapper);
+                log.warn("valhalla snapshot could not be prepared; using previous digest={}", version);
+                return new Snapshot(previous, version);
+            } catch (IllegalArgumentException | IllegalStateException fallbackFailure) {
+                invalid.addSuppressed(fallbackFailure);
+                throw invalid;
+            }
+        }
+    }
+
+    private static String digest(String input) {
+        if (input.isBlank()) return null;
+        if (!input.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("Valhalla 타일 SHA-256 형식 오류");
+        return input;
     }
 
     @Override

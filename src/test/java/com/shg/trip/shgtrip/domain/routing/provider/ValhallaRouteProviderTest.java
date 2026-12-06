@@ -14,6 +14,11 @@ import com.shg.trip.shgtrip.domain.routing.TravelMode;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import org.junit.jupiter.api.io.TempDir;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -56,6 +61,21 @@ class ValhallaRouteProviderTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ValhallaRouteProvider("valhalla",
                 provider.settings(), http, mapper, Clock.systemUTC(), fares, "latest"))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void 교체판_검증에_실패하면_정상판의_다이제스트를_유지한다(@TempDir Path directory) throws Exception {
+        Path tiles = Files.writeString(directory.resolve("tiles"), "previous verified graph");
+        Path config = Files.writeString(directory.resolve("config"), """
+                {"mjolnir":{"tile_extract":"%s","use_lru_mem_cache":true,
+                "lru_mem_cache_hard_control":true,"max_cache_size":1000}}
+                """.formatted(tiles));
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(tiles)));
+        var cli = new ValhallaRouteProvider("valhalla", settings("valhalla-cli", Set.of(TravelMode.CAR), 1, null, 0,
+                "Asia/Seoul"), http, mapper, Clock.systemUTC(), fares, "0".repeat(64),
+                config.toUri().toString(), digest);
+
+        assertThat(cli.dataVersion()).isEqualTo(digest);
     }
 
     private RouteQuery query(TravelMode mode) {

@@ -3,6 +3,8 @@ routing:
   enabled: ${ROUTING_ROAD_ENABLED:false}
   admin-areas-file: routing/admin-areas.json
   valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:required-for-routing-road}
+  valhalla-previous-config: ${ROUTING_VALHALLA_PREVIOUS_CONFIG:}
+  valhalla-previous-sha256: ${ROUTING_VALHALLA_PREVIOUS_SHA256:}
   providers:
     valhalla:
       # valhalla-cli는 읽기 전용 설정 파일의 file URI를 사용한다.

@@ -14,8 +14,13 @@ import java.util.Set;
 /** 실행 가능성을 확인할 때 필요한 공항·예약 이동과 탑승 확인 구간. */
 public record CriticalConnectionReview(
         Evidence evidence, LocalDate date, String from, String to, String proposedArrival, String latestArrival,
-        boolean departure
+        boolean departure, @com.fasterxml.jackson.annotation.JsonIgnore String provider
 ) {
+    public CriticalConnectionReview(Evidence evidence, LocalDate date, String from, String to,
+                                    String proposedArrival, String latestArrival, boolean departure) {
+        this(evidence, date, from, to, proposedArrival, latestArrival, departure, null);
+    }
+
     public enum Evidence { TIMETABLE_UNVERIFIED, LOOKUP_INCOMPLETE, NOT_COVERED, NO_EVIDENCE, CONFIRMED_NO_CONNECTION }
 
     private static final Set<String> SCHEDULED = Set.of("BUS", "TRAIN", "SUBWAY", "TRAM", "FERRY", "FLIGHT",
@@ -47,7 +52,7 @@ public record CriticalConnectionReview(
             String latest = departure ? ScheduleTimes.formatMinutes(context.lastDayHubDeadline())
                     : reservation == null ? step.getStartTime() : reservation.lastStart().toString();
             reviews.add(new CriticalConnectionReview(evidence, date, previous == null ? null : previous.getName(),
-                    step.getPlace().getName(), step.getStartTime(), latest, departure));
+                    step.getPlace().getName(), step.getStartTime(), latest, departure, route == null ? null : route.provider()));
         }
         return List.copyOf(reviews);
     }

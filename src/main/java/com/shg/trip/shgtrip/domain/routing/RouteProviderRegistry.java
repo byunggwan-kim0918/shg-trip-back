@@ -34,16 +34,25 @@ public class RouteProviderRegistry {
         this(properties, http, mapper, clock, "");
     }
 
+    public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock,
+                                 String tilesDigest) {
+        this(properties, http, mapper, clock, tilesDigest, "", "");
+    }
+
     @Autowired
     public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock,
-            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-tiles-sha256:}") String tilesDigest) {
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-tiles-sha256:}") String tilesDigest,
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-previous-config:}") String previousConfig,
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-previous-sha256:}") String previousDigest) {
         TaxiFareTable taxiFares = taxiFares(properties);
         this.areas = adminAreas(properties, mapper);
         this.transitFares = transitFares(areas);
         this.providers = properties.providers().entrySet().stream()
                 .filter(e -> e.getValue().enabled())
+                .filter(e -> properties.enabled() || !"valhalla-cli".equals(e.getValue().type()))
                 .filter(e -> e.getValue().commercialUse() || properties.allowNonCommercial())
-                .map(e -> create(e.getKey(), e.getValue(), http, mapper, clock, taxiFares, areas, properties.otpCoverageDir(), tilesDigest))
+                .map(e -> create(e.getKey(), e.getValue(), http, mapper, clock, taxiFares, areas,
+                        properties.otpCoverageDir(), tilesDigest, previousConfig, previousDigest))
                 .sorted(Comparator.comparingInt((RouteProvider p) -> p.settings().priority()).thenComparing(RouteProvider::id))
                 .toList();
     }
@@ -108,7 +117,8 @@ public class RouteProviderRegistry {
 
     private static RouteProvider create(String id, RoutingProperties.ProviderSettings s, RoutingHttp http,
                                         ObjectMapper mapper, Clock clock, TaxiFareTable taxiFares,
-                                        AdminAreas areas, String coverageDir, String tilesDigest) {
+                                        AdminAreas areas, String coverageDir, String tilesDigest,
+                                        String previousConfig, String previousDigest) {
         if (!"valhalla-cli".equals(s.type()) && !"direct-gtfs".equals(s.type())) {
             RoutingHttp.requireSafeBaseUrl(id, s.baseUrl());
         }
@@ -129,7 +139,8 @@ public class RouteProviderRegistry {
                 "otp", () -> new OtpRouteProvider(id, s, http, mapper, clock, coverageDir),
                 "tfl", () -> new TflRouteProvider(id, s, http, mapper, clock),
                 "kakao-car", () -> new KakaoCarRouteProvider(id, s, http, mapper, clock),
-                "valhalla-cli", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares, tilesDigest),
+                "valhalla-cli", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares,
+                        tilesDigest, previousConfig, previousDigest),
                 "valhalla", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares, tilesDigest),
                 "ors", () -> new OrsRouteProvider(id, s, http, mapper, clock));
         var factory = factories.get(s.type());

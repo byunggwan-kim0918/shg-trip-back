@@ -31,7 +31,9 @@ final class ValhallaCli {
     static ValhallaCli prepare(String configUri, String digest, ObjectMapper mapper) {
         try {
             if (digest == null) throw new IllegalArgumentException("Valhalla 타일 SHA-256 필요");
-            Path config = Path.of(URI.create(configUri)).toRealPath();
+            URI uri = URI.create(configUri);
+            if (!"file".equals(uri.getScheme())) throw new IllegalArgumentException("Valhalla 로컬 설정 file URI 필요");
+            Path config = Path.of(uri).toRealPath();
             var graph = mapper.readTree(config.toFile()).path("mjolnir");
             Path tiles = Path.of(graph.path("tile_extract").asText());
             if (!tiles.isAbsolute() || !Files.isRegularFile(tiles) || Files.size(tiles) == 0

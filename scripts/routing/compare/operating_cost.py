@@ -80,6 +80,7 @@ def limit(road, transit, options):
 def recorded_otp_demand(files):
     """Recount existing DraftEvalRunner results without making provider calls."""
     counts = Counter()
+    provider_jobs, provider_calls, provider_hits = Counter(), Counter(), Counter()
     seen = set()
 
     def is_otp(provider):
@@ -96,8 +97,12 @@ def recorded_otp_demand(files):
                     raise ValueError(f"duplicate replay ID: {trip['id']}")
                 seen.add(trip['id'])
                 metrics = trip['routes']
-                calls = sum(n for p, n in metrics['providerCalls'].items() if is_otp(p))
-                hits = sum(n for p, n in metrics['cacheHits'].items() if is_otp(p))
+                trip_calls = {p: n for p, n in metrics['providerCalls'].items() if is_otp(p) and n > 0}
+                trip_hits = {p: n for p, n in metrics['cacheHits'].items() if is_otp(p) and n > 0}
+                provider_jobs.update(trip_calls.keys())
+                provider_calls.update(trip_calls)
+                provider_hits.update(trip_hits)
+                calls, hits = sum(trip_calls.values()), sum(trip_hits.values())
                 selected = [step['route'] for step in trip['steps']
                             if step.get('route') and is_otp(step['route'].get('provider'))]
                 scheduled = [route for route in selected if route['status'] == 'FOUND'
@@ -115,7 +120,30 @@ def recorded_otp_demand(files):
                 })
     if not seen:
         raise ValueError('evaluation records are empty')
-    return dict(counts)
+    return dict(counts, by_provider={
+        p: dict(trips=provider_jobs[p], calls=provider_calls[p], cache_hits=provider_hits[p])
+        for p in sorted(provider_jobs.keys() | provider_hits.keys())
+    })
+
+
+def recorded_backend(trips, records, *, otp_bundles=None, memory_gib=1, edits=.30, retry=.05):
+    """One start per itinerary/provider. Berlin timings are a small-graph pricing proxy."""
+    base = shared_backend(trips, otp_share=0, memory_gib=memory_gib, edits=edits, retry=retry)
+    factor = trips / records['trips'] * (1 + edits) * (1 + retry)
+    providers = {p: stats for p, stats in records['by_provider'].items() if stats['trips']}
+    bundles = len(providers) if otp_bundles is None else otp_bundles
+    fixed = bundles * (2.1616 + 2 * .483 * .025 + .30)
+    cost = fixed
+    starts = calls = 0
+    for stats in providers.values():
+        runs = ceil(stats['trips'] * factor)
+        queries = ceil(stats['calls'] * factor)
+        seconds = 88 + (stats['calls'] / stats['trips'] - 1) * .894
+        cost += runs * (fargate(2, 4, seconds) + 2 * GET) + queries * LOGS
+        starts += runs
+        calls += queries
+    return dict(trips=trips, road=base['road'], otp=cost, starts=starts, calls=calls,
+                otp_bundles=bundles, total=base['total'] + cost)
 
 
 def shared_backend(trips, *, otp_share, regions=1, deploys=4, edits=.30, retry=.05,
@@ -155,6 +183,10 @@ if __name__ == '__main__':
     if args.replay:
         counts = recorded_otp_demand(args.replay)
         print(json.dumps({'replay': counts}))
+        for bundles in (1, None):
+            print(json.dumps({'scenario': 'recorded_provider_calls',
+                              'costs': [recorded_backend(n, counts, otp_bundles=bundles)
+                                        for n in (100, 1000, 10000)]}))
         for key in ('otp_complex_trips', 'otp_call_trips'):
             share = counts[key] / counts['trips']
             print(json.dumps({'demand': key, 'share': share,

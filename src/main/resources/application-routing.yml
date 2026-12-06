@@ -6,6 +6,7 @@ routing:
   # 같은 배포에서 검증한 도로 타일 묶음의 해시를 캐시와 저장 경로의 판으로 쓴다.
   valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:}
   enabled: true
+  resume-transfers: ${ROUTING_RESUME_TRANSFERS:false}
   # 상업 이용이 안 되는 무료 플랜(commercial-use: false)은 평가·비교 실행에서만 켠다.
   allow-non-commercial: ${ROUTING_ALLOW_NON_COMMERCIAL:false}
   breaker-failures: 5

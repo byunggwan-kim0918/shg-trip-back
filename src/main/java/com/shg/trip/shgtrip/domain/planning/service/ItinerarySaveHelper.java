@@ -20,7 +20,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import java.util.stream.Collectors;
 
 /**
@@ -58,8 +62,7 @@ public class ItinerarySaveHelper {
         if (revision != null) {
             var source = itineraryRepository.findByIdForUpdate(revision.itineraryId())
                     .filter(it -> ownerId.equals(it.getUserId()) && it.getVersion() == revision.version());
-            if (source.isEmpty()) throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
-                    "생성 중 원본 일정이 바뀌었어요. 최신 일정에서 다시 상담해 주세요.");
+            if (source.isEmpty()) throw revisionChanged();
         }
         Itinerary itinerary = itineraryDataMapper.toEntity(data, input, ownerId, referenceCenters);
         // 매퍼는 DB에서 못 찾은 장소의 스텝을 버린다. 전부 버려지면 제목만 있는 빈 일정이 저장되고
@@ -79,6 +82,36 @@ public class ItinerarySaveHelper {
         }
         itinerary.recalculateEstimatedCost();
         return new Saved(itineraryRepository.save(itinerary), verdict);
+    }
+
+    @Transactional(readOnly = true)
+    public void requireCurrentRevision(Long userId, SavedTripRevision revision) {
+        if (revision == null) return;
+        var source = itineraryRepository.findById(revision.itineraryId())
+                .filter(it -> it.getVersion() == revision.version() && activeUserGuard.sameOwner(userId, it.getUserId()));
+        if (source.isEmpty()) throw revisionChanged();
+    }
+
+    @Transactional
+    public Saved saveResumed(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
+                             QualityGate.PlanContext planContext, SavedTripRevision revision, BooleanSupplier active) {
+        requireActiveJob(active);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void beforeCommit(boolean readOnly) {
+                requireActiveJob(active);
+            }
+        });
+        return save(data, input, userId, referenceCenters, planContext, revision);
+    }
+
+    private static void requireActiveJob(BooleanSupplier active) {
+        if (!active.getAsBoolean()) throw new CancellationException("generation superseded");
+    }
+
+    private static BusinessException revisionChanged() {
+        return new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
+                "생성 중 원본 일정이 바뀌었어요. 최신 일정에서 다시 상담해 주세요.");
     }
 
     /** 스텝 장소가 가장 많이 속한 지역. */

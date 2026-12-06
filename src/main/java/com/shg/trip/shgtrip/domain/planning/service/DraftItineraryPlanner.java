@@ -976,6 +976,20 @@ public class DraftItineraryPlanner {
                 placed, prior.reasons(), omissions, routes);
     }
 
+    Result recheckConnections(Result prior, Set<LocalDate> dates) {
+        Map<Integer, List<DayBuilder.Stop>> changed = new LinkedHashMap<>();
+        Map<Integer, DayBuilder.Frame> anchors = new LinkedHashMap<>();
+        for (int i = 0; i < prior.frames().size(); i++) {
+            var frame = prior.frames().get(i);
+            if (!dates.contains(frame.date())) continue;
+            var known = new HashMap<>(frame.routes());
+            known.values().removeIf(leg -> leg.route() != null && "UNAVAILABLE".equals(leg.route().status()));
+            anchors.put(i, frame.withRoutes(known));
+            changed.put(i, prior.placed().get(i).stream().map(Placed::stop).toList());
+        }
+        return rebuildWindow(prior, changed, anchors, true);
+    }
+
     private static List<StepData> withExistingLodgingOptions(List<StepData> steps, Result prior, DayBuilder.Frame frame) {
         if (frame.endIsHub() || frame.endAt() == null || steps.isEmpty()) return steps;
         Long id = frame.endAt().placeId();
