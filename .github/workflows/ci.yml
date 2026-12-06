@@ -156,6 +156,7 @@ jobs:
           DB_NAME: shgtrip
           REDIS_HOST: localhost
           REDIS_PORT: 6379
+          PLACE_TEST_VALKEY_PORT: ${{ job.services.redis.ports[6379] }}
 
       - name: Build check
         run: ./gradlew build -x test --no-daemon
