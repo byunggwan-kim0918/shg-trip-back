@@ -89,7 +89,9 @@ def plan_query(conn):
                         ELSE 'eligible' END AS reason,
                    coalesce(nullif(p.place_role,''), 'OTHER') AS role,
                    CASE
-                       WHEN p.place_role='TRANSIT' AND p.category ~* '> (Airport|Airport Terminal)$' THEN 'airport'
+                       -- 공항 내부 탑승구가 터미널로 분류돼도 지역의 공항 대표를 대신하지 않는다.
+                       WHEN p.place_role='TRANSIT'
+                           AND p.category ~* '> ((International|Domestic|Regional) )?Airport$' THEN 'airport'
                        WHEN p.place_role='TRANSIT' AND p.category ~* '> (Train Station|Railway Station|Rail Station)$'
                             THEN 'rail'
                        WHEN p.place_role='TRANSIT' AND p.category ~* '> (Port|Passenger Port|Ferry Terminal)$' THEN 'ferry'
