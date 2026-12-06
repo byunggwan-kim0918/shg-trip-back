@@ -53,12 +53,12 @@ _RULE_FILES = ("name_rules.tsv", "item_kinds.tsv", "overture_categories.csv", "r
                "policy.py", "rules.py", "categories.py", "names.py", "geonames.py", "metrics.py", "snapshot.py")
 
 
-def version(config):
+def version(config, *, source_digest=None):
     """원천 판 + Wikidata 연결 판정 목록 + 구축 규칙·코드 + 나라 build 설정의 지문."""
     import hashlib
     from .cycle import source_fingerprint
     from .releases import wikidata_list
-    digest = hashlib.sha256(source_fingerprint(config).encode())
+    digest = hashlib.sha256((source_digest if source_digest is not None else source_fingerprint(config)).encode())
     here = os.path.dirname(os.path.abspath(__file__))
     paths = [os.path.join(here, f) for f in _RULE_FILES]
     if config.sources.get("wikidata"):

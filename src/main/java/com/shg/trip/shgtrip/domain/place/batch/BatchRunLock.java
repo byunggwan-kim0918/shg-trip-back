@@ -47,6 +47,16 @@ class BatchRunLock implements AutoCloseable {
         return false;
     }
 
+    synchronized boolean hasPendingProviderCalls() throws SQLException {
+        try (PreparedStatement ps = held.prepareStatement("""
+                SELECT EXISTS (SELECT 1 FROM place_enrich_requests
+                    WHERE claimed_until > now() OR provider_stage IN ('enrichment', 'embedding'))
+                """);
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() && rs.getBoolean(1);
+        }
+    }
+
     @Override
     public synchronized void close() {
         if (held == null) return;

@@ -1,0 +1,5 @@
+# 기존 terraform/s3.tf의 foursquare-retention rule에 통합한다.
+# 공급자 기한 확인 뒤 승인된 plan에서 대상이 foursquare/에 한정되는지 확인한다.
+noncurrent_version_expiration {
+  noncurrent_days = 1
+}

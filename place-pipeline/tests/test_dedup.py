@@ -163,3 +163,35 @@ def test_rest_area_named_by_an_alias_of_the_building_above_it_is_not_merged_into
     links = dict(con.execute("SELECT source_id, qid FROM wikidata_links").fetchall())
     assert links == {"place": "Q1177386"}
     assert kept >= {"place", "pa"}
+
+
+def test_partitioned_comparison_preserves_cross_partition_pairs(con):
+    ov(con, "a", "櫛田神社", hierarchy=("religious_organization", "shinto_shrine"), coord=near(0))
+    ov(con, "b", "櫛田神社", hierarchy=("religious_organization", "shinto_shrine"), coord=near(10))
+    ov(con, "c", "櫛田神社 中神門", hierarchy=("religious_organization", "shinto_shrine"), coord=near(15))
+    ov(con, "d", "櫛田神社", hierarchy=("religious_organization", "shinto_shrine"), coord=near(30))
+    run(con)
+    split_at = con.execute("SELECT rid FROM dd_rows ORDER BY rid LIMIT 1 OFFSET 2").fetchone()[0]
+    original = con.execute(
+        "SELECT * FROM dedup_pairs WHERE a_rid < ? AND b_rid >= ? ORDER BY a_rid, b_rid",
+        (split_at, split_at),
+    ).fetchall()
+    assert original
+    dedup.judge(con, split_at=split_at)
+    assert con.execute("SELECT * FROM dedup_pairs ORDER BY a_rid, b_rid").fetchall() == original
+
+
+def test_spelling_key_stream_preserves_raw_values_and_empty_result(con):
+    from pipeline.names import exact_key
+
+    con.execute("CREATE TEMP TABLE dd_spellings (value VARCHAR)")
+    values = ['Ａ，"南"\n駅', 'Ａ，"南"\n駅', "11,22", "・"]
+    con.executemany("INSERT INTO dd_spellings VALUES (?)", [(v,) for v in values])
+    dedup._stream_spelling_keys(con)
+    assert dict(con.execute("SELECT value, k FROM dd_spelling_keys").fetchall()) == {
+        v: exact_key(v) for v in values if len(exact_key(v)) >= 2
+    }
+    con.execute("DROP TABLE dd_spelling_keys")
+    con.execute("DELETE FROM dd_spellings")
+    dedup._stream_spelling_keys(con)
+    assert con.execute("SELECT count(*) FROM dd_spelling_keys").fetchone() == (0,)
