@@ -1,0 +1,170 @@
+package com.shg.trip.shgtrip.domain.planning.service;
+
+import com.fasterxml.jackson.annotation.JsonAutoDetect;
+import com.fasterxml.jackson.annotation.PropertyAccessor;
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
+import com.shg.trip.shgtrip.domain.place.destination.Destination;
+import com.shg.trip.shgtrip.domain.planning.dto.DraftEdit;
+import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
+import com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/** 환승 대기만 복구한다. 실행 세션·인증 정보·외부 호출 객체는 저장하지 않는다. */
+@Slf4j
+@Component
+@ConditionalOnProperty(name = "routing.resume-transfers", havingValue = "true")
+final class TransferRecovery {
+    private static final String DUE = "gen:transfer:v1:due";
+    private static final String PREFIX = "gen:transfer:v1:";
+    private static final int MAX_BYTES = 2 * 1024 * 1024;
+    private static final DefaultRedisScript<Long> PARK = new DefaultRedisScript<>("""
+            if redis.call('zcard',KEYS[1]) >= 16 then return 0 end
+            if not redis.call('set',KEYS[2],ARGV[1],'EX',240,'NX') then return 0 end
+            redis.call('zadd',KEYS[1],ARGV[2],ARGV[3])
+            return 1
+            """, Long.class);
+    // 원래 실행기와 대체 실행기는 같은 일회용 권한을 소비한다. 결과 저장 뒤 재실행하지 않는다.
+    private static final DefaultRedisScript<String> TAKE = new DefaultRedisScript<>("""
+            local data=redis.call('get',KEYS[2])
+            redis.call('zrem',KEYS[1],ARGV[1])
+            redis.call('del',KEYS[2])
+            return data
+            """, String.class);
+    private final StringRedisTemplate redis;
+    private final ObjectMapper codec;
+    private final TransferReadiness readiness;
+    private final ObjectProvider<TripGenerationExecutor> executor;
+    private final GenerationEventLog events;
+    private final GenerationAdmission admission;
+    private final CancellationRegistry cancellation;
+    private final GenerationResultStore results;
+
+    record Frozen(List<com.shg.trip.shgtrip.domain.planning.dto.StepData> steps,
+                  List<com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate> candidates,
+                  List<String> notes, List<DayBuilder.Frame> frames, List<List<DraftItineraryPlanner.Placed>> placed,
+                  Map<Long,String> reasons, List<DraftItineraryPlanner.Omission> omissions) {
+        Frozen(DraftItineraryPlanner.Result r) {
+            this(r.steps(), r.candidates(), r.notes(), r.frames(), r.placed(), r.reasons(), r.omissions());
+        }
+    }
+
+    record Snapshot(String job, Long user, Instant parked, ItineraryGenerateRequest request,
+                    SavedTripRevision revision, SavedConsultation consultation,
+                    TripSkeletonPlanner.Skeleton skeleton, Frozen result,
+                    List<String> notices, DraftCallGenerator.Drafted draft, List<DraftEdit> edits,
+                    List<String> problems, long inputTokens, long outputTokens,
+                    Map<String,String> versions, Set<LocalDate> dates, long remainingMs) {}
+
+    TransferRecovery(StringRedisTemplate redis, ObjectMapper mapper, TransferReadiness readiness,
+                     ObjectProvider<TripGenerationExecutor> executor, GenerationEventLog events,
+                     GenerationAdmission admission, CancellationRegistry cancellation, GenerationResultStore results) {
+        this.redis = redis;
+        this.codec = codec(mapper);
+        this.readiness = readiness;
+        this.executor = executor;
+        this.events = events;
+        this.admission = admission;
+        this.cancellation = cancellation;
+        this.results = results;
+    }
+
+    static ObjectMapper codec(ObjectMapper source) {
+        var mapper = source.copy().setVisibility(PropertyAccessor.ALL, JsonAutoDetect.Visibility.NONE)
+                .setVisibility(PropertyAccessor.FIELD, JsonAutoDetect.Visibility.ANY)
+                .setVisibility(PropertyAccessor.CREATOR, JsonAutoDetect.Visibility.ANY)
+                .disable(DeserializationFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE)
+                .enable(SerializationFeature.WRITE_DATES_WITH_ZONE_ID);
+        // 외부 입력의 READ_ONLY 계약은 유지하고 내부 복구본에서만 검증된 장소 ID를 읽는다.
+        mapper.setAnnotationIntrospector(new com.fasterxml.jackson.databind.introspect.JacksonAnnotationIntrospector() {
+            @Override public com.fasterxml.jackson.annotation.JsonProperty.Access findPropertyAccess(
+                    com.fasterxml.jackson.databind.introspect.Annotated item) {
+                return com.fasterxml.jackson.annotation.JsonProperty.Access.AUTO;
+            }
+        });
+        var module = new SimpleModule("transfer-checkpoint");
+        module.addKeySerializer(Destination.class, new JsonSerializer<>() {
+            public void serialize(Destination value, JsonGenerator gen, SerializerProvider provider) throws IOException {
+                gen.writeFieldName(mapper.writeValueAsString(value));
+            }
+        });
+        module.addKeyDeserializer(Destination.class, new KeyDeserializer() {
+            public Object deserializeKey(String key, DeserializationContext ctx) throws IOException {
+                return mapper.readValue(key, Destination.class);
+            }
+        });
+        return mapper.registerModule(module);
+    }
+
+    boolean park(Snapshot s) {
+        try {
+            String json = codec.writeValueAsString(s);
+            if (json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_BYTES) return false;
+            var check = codec.readValue(json, Snapshot.class);
+            if (!codec.readTree(json).equals(codec.readTree(codec.writeValueAsString(check)))
+                    || !check.versions().equals(s.versions()) || !check.dates().equals(s.dates())
+                    || !java.util.Objects.equals(s.revision(), check.revision())) return false;
+            return Long.valueOf(1).equals(redis.execute(PARK, List.of(DUE, PREFIX+s.job()), json,
+                    Long.toString(s.parked().plusSeconds(80).toEpochMilli()), s.job()));
+        } catch (Exception e) {
+            log.warn("환승 대기 기록 실패 cause={}", e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    String take(String job) {
+        return redis.execute(TAKE, List.of(DUE, PREFIX+job), job);
+    }
+
+    @Scheduled(fixedDelay = 5000, initialDelayString = "${routing.recovery-initial-delay-ms:5000}")
+    void recover() {
+        var jobs = redis.opsForZSet().rangeByScore(DUE, 0, System.currentTimeMillis(), 0, 4);
+        if (jobs == null) return;
+        for (String job : jobs) if (!readiness.submit(() -> recover(job))) break;
+    }
+
+    void recover(String job) {
+        String raw = take(job);
+        if (raw == null) return;
+        Long user = events.ownerOf(job);
+        if (user == null || !cancellation.isCurrent(job,user) || results.ownerOf(job) != null) return;
+        var stream = new GenerationStream(job, () -> {
+            redis.execute(new DefaultRedisScript<>("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end", Long.class),
+                    List.of(GenerationAdmission.ACTIVE_USER_KEY + user),job);
+            admission.settle(job, false);
+        }, events.mirrorFor(job));
+        try {
+            var s = codec.readValue(raw, Snapshot.class);
+            if (!job.equals(s.job()) || !user.equals(s.user()) || Instant.now().isAfter(s.parked().plusSeconds(180))) {
+                throw new IllegalStateException("expired transfer");
+            }
+            executor.getObject().recoverTransfer(s,stream);
+        } catch (Exception e) {
+            log.warn("환승 복구 불가 cause={}", e.getClass().getSimpleName());
+            try {
+                stream.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().name("error")
+                        .data(Map.of("status","error","errorCode","QUALITY_GATE_FAILED","message","환승을 확인하지 못해 저장하지 않았어요. 기존 일정을 확인해 주세요.")));
+            } catch (IOException ignored) {
+                // 재접속은 기존 이벤트 기록을 사용한다.
+            } finally {
+                stream.complete();
+            }
+        }
+    }
+}

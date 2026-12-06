@@ -113,6 +113,7 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
             case 2, 100, 101, 102, 103, 106, 109 -> LegMode.RAIL;
             case 3, 11, 200, 700, 701, 702, 704, 715, 800 -> LegMode.BUS;
             case 4, 1000 -> LegMode.FERRY;
+            case 1100 -> LegMode.AIR;
             case 5, 6, 7, 1300, 1400 -> LegMode.CABLE;
             default -> null;
         };

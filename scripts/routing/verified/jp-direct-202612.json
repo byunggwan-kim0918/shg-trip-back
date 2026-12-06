@@ -1,0 +1,62 @@
+{
+  "jbda-aketetsu-akechirailway": {
+    "sha256": "8eb76aa42a3e241eb67cf9be28db16d0f15af49c9bfe66760a9cdb813797d803",
+    "license": "https://creativecommons.org/licenses/by/4.0/deed.ja",
+    "evidence": "https://api.gtfs-data.jp/v2/organizations/aketetsu/feeds/akechirailway/files/feed.zip?rid=current",
+    "attribution": "明知鉄道株式会社 / GTFS (CC BY 4.0), adapted for SHG-TRIP",
+    "uses": [
+      "fetch",
+      "store",
+      "derive",
+      "serve"
+    ]
+  },
+  "jbda-anjocity-AnkuruBus": {
+    "sha256": "13e78b21c63ff9fc25c4a16f0caea2dd051fc3c0c0f4085591f7699f0b1b3482",
+    "license": "https://creativecommons.org/licenses/by/4.0/deed.ja",
+    "evidence": "https://api.gtfs-data.jp/v2/organizations/anjocity/feeds/AnkuruBus/files/feed.zip?rid=current",
+    "attribution": "安城市 / GTFS (CC BY 4.0), adapted for SHG-TRIP",
+    "uses": [
+      "fetch",
+      "store",
+      "derive",
+      "serve"
+    ]
+  },
+  "mdb-3176": {
+    "sha256": "5edcd252f2380c68ce22683bf52d4f78479d5e514303a15f4487dcf295aa55bd",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "evidence": "https://api-public.odpt.org/api/v4/files/Toei/data/Toei-Train-GTFS.zip",
+    "attribution": "東京都交通局 / GTFS (CC BY 4.0), adapted for SHG-TRIP",
+    "uses": [
+      "fetch",
+      "store",
+      "derive",
+      "serve"
+    ]
+  },
+  "jbda-kochi-suzakicity-GTFS-Susakicity_Ferry": {
+    "sha256": "8e02c763ca48d480e35bcc9acc5bc9583b5e6a789f3c467867e1e82e104ec8c5",
+    "license": "https://creativecommons.org/licenses/by/4.0/deed.ja",
+    "evidence": "https://api.gtfs-data.jp/v2/organizations/kochi-suzakicity/feeds/GTFS-Susakicity_Ferry/files/feed.zip?rid=current",
+    "attribution": "須崎市 / GTFS (CC BY 4.0), adapted for SHG-TRIP",
+    "uses": [
+      "fetch",
+      "store",
+      "derive",
+      "serve"
+    ]
+  },
+  "jbda-kochi_pref-GTFS-Kochipref_Ferry": {
+    "sha256": "deabba836aea6da09dee828ad24acf1b64c0f012daae1fb1f982dfb33b64d155",
+    "license": "https://creativecommons.org/licenses/by/4.0/deed.ja",
+    "evidence": "https://api.gtfs-data.jp/v2/organizations/kochi_pref/feeds/GTFS-Kochipref_Ferry/files/feed.zip?rid=current",
+    "attribution": "高知県 / GTFS (CC BY 4.0), adapted for SHG-TRIP",
+    "uses": [
+      "fetch",
+      "store",
+      "derive",
+      "serve"
+    ]
+  }
+}
