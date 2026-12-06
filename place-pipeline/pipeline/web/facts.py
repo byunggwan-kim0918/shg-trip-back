@@ -102,7 +102,7 @@ CURRENCIES = {
 def currency_of(country):
     """나라 설정의 통화 코드. 설정이 없는 나라는 None이라 금액 사실을 만들지 않는다."""
     config = countries.get(country)
-    return config.currency if config else None
+    return config.currency if config and config.currency in CURRENCIES else None
 _DAY_ANY = re.compile(rf"{_JA_DAY}|{_KO_DAY}|\b{_EN_DAY}", re.I)
 _PRICE_ONLY = re.compile(r"^(?:¥|￥|₩)?\s*(\d[\d,]{2,6})\s*(?:円|원)?\s*(?:[（(]\s*税(?:込|別|抜)\s*[)）])?$")
 _MENU_LINE = re.compile(r"^(?P<name>[^\d|:：¥￥]{2,24}?)\s*[|:：…\.\s]\s*(?:¥|￥)?\s*(?P<price>\d[\d,]{2,5})\s*(?:円|원)?(?:\s*[（(]税込[)）])?$")

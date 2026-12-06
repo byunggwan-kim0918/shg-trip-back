@@ -2,6 +2,8 @@ package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
@@ -57,6 +59,8 @@ public class DraftRequestFactory {
     private final TripHubs hubs;
     private final DestinationCatalog destinationCatalog;
     private final TownResolver towns;
+    private final PlaceCatalog placeCatalog;
+    private final PlaceCatalogPromoter catalogPromoter;
 
     /**
      * @param input   사용자가 고른 값을 반영한 입력
@@ -84,7 +88,7 @@ public class DraftRequestFactory {
         requirePlaceData(listed, cities);
         VectorEnrichedInput input = withTownRegions(listed, cities, areas);
 
-        List<Place> selected = selectedPlaces(request);
+        List<Place> selected = selectedPlaces(request, input);
         List<String> unresolved = new ArrayList<>();
         selected.addAll(customPlaces(request, cities, unresolved));
         selected = representativePlaces(selected);
@@ -488,12 +492,8 @@ public class DraftRequestFactory {
                                                                    VectorEnrichedInput input) {
         var specs = nz(request.reservations());
         List<Long> ids = specs.stream().map(r -> r.placeId()).filter(Objects::nonNull).distinct().toList();
-        Map<Long, Place> places = new LinkedHashMap<>();
-        if (!ids.isEmpty()) {
-            List<Place> found = placeRepository.findAllById(ids);
-            placeRegionValidator.validate(found, input);
-            found.forEach(p -> places.put(p.getId(), p));
-        }
+        Map<Long, Place> places = placesByRequestedId(ids, input);
+        placeRegionValidator.validate(List.copyOf(places.values()), input);
         return specs.stream().map(spec -> {
             Place place = places.get(spec.placeId());
             PlaceCandidate candidate = place == null ? null : PlaceCandidates.of(place, 0).asUserSelected();
@@ -502,14 +502,27 @@ public class DraftRequestFactory {
     }
 
     /** 검색 뒤 삭제된 장소는 이름을 알 수 없어 개수로 알린다. 화면의 임시 장소(음수 id)는 고른 장소가 아니다. */
-    private List<Place> selectedPlaces(ItineraryGenerateRequest request) {
+    private List<Place> selectedPlaces(ItineraryGenerateRequest request, VectorEnrichedInput input) {
         List<Long> ids = nz(request.selectedPlaceIds()).stream().filter(id -> id != null && id > 0).distinct().toList();
-        if (ids.isEmpty()) return new ArrayList<>();
-        List<Place> found = new ArrayList<>(placeRepository.findAllById(ids));
+        Map<Long, Place> found = placesByRequestedId(ids, input);
         if (found.size() < ids.size()) {
-            Set<Long> foundIds = found.stream().map(Place::getId).collect(Collectors.toSet());
             throw new BusinessException(ErrorCode.INVALID_INPUT, "선택한 장소 " + ids.stream()
-                    .filter(id -> !foundIds.contains(id)).toList() + "을(를) 찾을 수 없어요. 장소를 확인하고 다시 선택해 주세요.");
+                    .filter(id -> !found.containsKey(id)).toList() + "을(를) 찾을 수 없어요. 장소를 확인하고 다시 선택해 주세요.");
+        }
+        return new ArrayList<>(found.values());
+    }
+
+    private Map<Long, Place> placesByRequestedId(List<Long> ids, VectorEnrichedInput input) {
+        Map<Long, Place> found = new LinkedHashMap<>();
+        if (ids.isEmpty()) return found;
+        placeRepository.findAllById(ids).forEach(p -> found.put(p.getId(), p));
+        for (long id : ids) {
+            Place current = found.get(id);
+            if (current != null && !"catalog".equals(current.getDeactivatedReason())) continue;
+            placeCatalog.findArchived(id, input.country()).flatMap(candidate -> {
+                placeRegionValidator.validate(List.of(Place.builder().name(candidate.name()).region(candidate.region()).build()), input);
+                return catalogPromoter.promote(candidate);
+            }).ifPresent(place -> found.put(id, place));
         }
         return found;
     }
