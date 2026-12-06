@@ -58,5 +58,17 @@
       "derive",
       "serve"
     ]
+  },
+  "jp-fukuoka-municipal-ferry": {
+    "sha256": "f86901536657b9d831a5b858631ec8df10d7ad3d01678a29f36b7f59151b0806",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "evidence": "https://www.city.fukuoka.lg.jp/kowan/kyakusen/shisei/shieitosen_opendata.html",
+    "attribution": "福岡市営渡船 / GTFS (CC BY 4.0), adapted for SHG-TRIP",
+    "uses": [
+      "fetch",
+      "store",
+      "derive",
+      "serve"
+    ]
   }
 }

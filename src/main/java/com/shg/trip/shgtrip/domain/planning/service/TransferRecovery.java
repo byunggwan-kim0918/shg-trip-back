@@ -33,6 +33,8 @@ import java.util.Set;
 final class TransferRecovery {
     private static final String DUE = "gen:transfer:v1:due";
     private static final String PREFIX = "gen:transfer:v1:";
+    private static final String CLAIMED = PREFIX + "claimed";
+    private static final long CLAIM_TIMEOUT_SECONDS = 120;
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final DefaultRedisScript<Long> PARK = new DefaultRedisScript<>("""
             if redis.call('zcard',KEYS[1]) >= 16 then return 0 end
@@ -45,8 +47,15 @@ final class TransferRecovery {
             local data=redis.call('get',KEYS[2])
             redis.call('zrem',KEYS[1],ARGV[1])
             redis.call('del',KEYS[2])
+            if data then redis.call('zadd',KEYS[3],ARGV[2],ARGV[1]) end
             return data
             """, String.class);
+    private static final DefaultRedisScript<Long> EXPIRE_CLAIM = new DefaultRedisScript<>("""
+            if redis.call('zrem',KEYS[1],ARGV[1]) == 0 then return 0 end
+            if redis.call('get',KEYS[2]) ~= ARGV[1] then return 0 end
+            redis.call('del',KEYS[2])
+            return 1
+            """, Long.class);
     private final StringRedisTemplate redis;
     private final ObjectMapper codec;
     private final TransferReadiness readiness;
@@ -129,14 +138,39 @@ final class TransferRecovery {
     }
 
     String take(String job) {
-        return redis.execute(TAKE, List.of(DUE, PREFIX+job), job);
+        return redis.execute(TAKE, List.of(DUE, PREFIX + job, CLAIMED), job,
+                Long.toString(Instant.now().plusSeconds(CLAIM_TIMEOUT_SECONDS).toEpochMilli()));
     }
 
     @Scheduled(fixedDelay = 5000, initialDelayString = "${routing.recovery-initial-delay-ms:5000}")
     void recover() {
-        var jobs = redis.opsForZSet().rangeByScore(DUE, 0, System.currentTimeMillis(), 0, 4);
-        if (jobs == null) return;
-        for (String job : jobs) if (!readiness.submit(() -> recover(job))) break;
+        long now = System.currentTimeMillis();
+        var jobs = redis.opsForZSet().rangeByScore(DUE, 0, now, 0, 4);
+        if (jobs != null) for (String job : jobs) if (!readiness.submit(() -> recover(job))) break;
+        var expired = redis.opsForZSet().rangeByScore(CLAIMED, 0, now, 0, 4);
+        if (expired != null) expired.forEach(this::expireClaim);
+    }
+
+    private void expireClaim(String job) {
+        Long user = events.ownerOf(job);
+        if (user == null || !cancellation.isCurrent(job, user) || results.ownerOf(job) != null
+                || events.hasEnded(job)) {
+            redis.opsForZSet().remove(CLAIMED, job);
+            return;
+        }
+        Long released = redis.execute(EXPIRE_CLAIM, List.of(CLAIMED, GenerationAdmission.ACTIVE_USER_KEY + user), job);
+        if (!Long.valueOf(1).equals(released)) return;
+
+        var stream = new GenerationStream(job, () -> admission.settle(job, false), events.mirrorFor(job));
+        try {
+            stream.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().name("error")
+                    .data(Map.of("status", "error", "errorCode", "QUALITY_GATE_FAILED",
+                            "message", "환승 확인 작업이 중단됐어요. 여행함을 확인한 뒤 다시 시도해 주세요.")));
+        } catch (IOException ignored) {
+            // 마지막 이벤트를 저장해 두므로 현재 연결이 없어도 재접속에서 확인할 수 있다.
+        } finally {
+            stream.complete();
+        }
     }
 
     void recover(String job) {

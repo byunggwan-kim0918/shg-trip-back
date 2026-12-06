@@ -897,6 +897,18 @@ public class TripRoutes {
                 if (mode != TravelMode.TRANSIT) return leg;
                 return chosen(leg, a, b, fromId, toId, departAt, estimate, need, taxiInCity, issued);
             }
+            if (r.status() == RouteStatus.NOT_COVERED && mode == TravelMode.TRANSIT && "BUS".equals(estimate.mode())
+                    && !intercity && need.walkAllowed() && !need.burdened() && !need.timeCritical()
+                    && GeoUtils.haversine(a.lat(), a.lng(), b.lat(), b.lng()) <= WALK_CANDIDATE_KM) {
+                TransportLeg walk = onFoot(a, b, fromId, toId, departAt, estimate, issued);
+                if (walk != null && RouteBasis.ROAD_NETWORK.name().equals(walk.route().basis())
+                        && walk.durationMin() <= Math.min(25, estimate.durationMin() + ModeChooser.MIN_ADVANTAGE_MINUTES)) {
+                    stats.walkAlternatives.incrementAndGet();
+                    List<String> reasons = List.of("TRANSIT_TIMETABLE_UNVERIFIED");
+                    return new TransportLeg(walk.mode(), walk.durationMin(), walk.distanceKm(), walk.cost(),
+                            walk.route().withChoice(new TransportRoute.Choice(reasons, List.of())));
+                }
+            }
             if (r.status() == RouteStatus.NO_CONNECTION && mode == TravelMode.TRANSIT) {
                 return noTransit(a, b, fromId, toId, departAt, estimate, where, r.providerId(),
                         "no transit connection: " + Objects.toString(r.reason(), ""), taxiInCity, issued);
@@ -1130,11 +1142,13 @@ public class TripRoutes {
         private TransportLeg unconfirmed(TransportLeg estimate, RouteStatus status, String provider, String reason,
                                          Long fromId, Long toId, ZonedDateTime departAt) {
             String checkedAt = owner.clock.instant().toString();
+            TransportRoute.Fare fare = "BUS".equals(estimate.mode())
+                    ? TransportRoute.Fare.unknown(TransportRoute.Fare.PERSON, provider, checkedAt)
+                    : estimatedFare(estimate, checkedAt);
             TransportRoute route = new TransportRoute(RouteConfidence.UNAVAILABLE.name(), null, status.name(), provider,
                     null, fromId, toId, departAt.toOffsetDateTime().toString(), null, null, null, List.of(),
-                    estimatedFare(estimate, checkedAt), checkedAt, null, clip(reason));
-            return new TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(), estimate.cost(),
-                    route);
+                    fare, checkedAt, null, clip(reason));
+            return new TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(), fare.totalWon(), route);
         }
 
         /**
