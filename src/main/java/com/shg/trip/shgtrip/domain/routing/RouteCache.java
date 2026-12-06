@@ -131,7 +131,8 @@ public class RouteCache {
             parts.add(Boolean.toString(limits.requireBooking()));
             parts.add(Boolean.toString(limits.requireDispatch()));
         }
-        if ("valhalla-cli".equals(provider.settings().type())) parts.add("polyline6");
+        String type = provider.settings().type();
+        if ("valhalla-cli".equals(type) || "otp".equals(type)) parts.add("polyline6");
         var pair = q.stops();
         if (pair != null) parts.addAll(List.of(pair.feed(), pair.from(), pair.to(), pair.serviceDate().toString()));
         try {

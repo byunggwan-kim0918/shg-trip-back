@@ -58,6 +58,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                   start end duration numberOfTransfers
                   legs {
                     mode duration distance realTime transitLeg headsign serviceDate
+                    legGeometry { points length }
                     start { scheduledTime estimated { time } }
                     end { scheduledTime estimated { time } }
                     from { name lat lon stop { gtfsId platformCode } }
@@ -608,7 +609,12 @@ public class OtpRouteProvider extends AbstractRouteProvider {
             transit |= transitLeg;
             JsonNode route = l.path("route");
             String operator = route.isMissingNode() || route.isNull() ? null : text(route.path("agency").path("name"));
-            legs.add(new RouteLeg(mode(l.path("mode").asText()),
+            LegMode mode = mode(l.path("mode").asText());
+            String geometry = switch (mode) {
+                case WALK, BICYCLE, BUS, RAIL, TRAM, SUBWAY, CABLE -> polyline6(l.path("legGeometry"));
+                default -> null;
+            };
+            legs.add(new RouteLeg(mode,
                     text(l.path("from").path("name")), text(l.path("to").path("name")),
                     point(l.path("from")), point(l.path("to")),
                     time(l.path("start")), time(l.path("end")),
@@ -617,7 +623,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     route.isMissingNode() || route.isNull() ? null
                             : firstNonBlank(text(route.path("shortName")), text(route.path("longName"))),
                     operator, rt, transitLeg && unverified(route.path("gtfsId").asText(""), operator),
-                    transitLeg ? boarding(l) : null, null, detail(l.path("mode").asText())));
+                    transitLeg ? boarding(l) : null, null, detail(l.path("mode").asText()), geometry));
         }
         legs = withLegFares(legs, n.path("legs"));
         RouteBasis basis = realtime ? RouteBasis.REALTIME : transit ? RouteBasis.GTFS_SCHEDULE : RouteBasis.ROAD_NETWORK;
@@ -625,6 +631,42 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         return new RouteItinerary(OffsetDateTime.parse(n.path("start").asText()),
                 OffsetDateTime.parse(n.path("end").asText()), n.path("duration").asInt(),
                 n.path("numberOfTransfers").asInt(0), legs, List.of(), source(basis));
+    }
+
+    /**
+     * OTP의 Google polyline5 델타를 저장 계약의 polyline6으로 바꾼다.
+     * 큰 응답과 범위를 벗어난 좌표는 경로선을 저장하지 않는다.
+     */
+    static String polyline6(JsonNode geometry) {
+        String points = geometry.path("points").asText(null);
+        int coordinates = geometry.path("length").asInt(0);
+        if (points == null || points.length() > 24_000 || coordinates < 2 || coordinates > 6000) return null;
+        var encoded = new StringBuilder(points.length());
+        int cursor = 0;
+        long latitude = 0;
+        long longitude = 0;
+        for (int component = 0; component < coordinates * 2; component++) {
+            int shift = 0;
+            long value = 0;
+            int v;
+            do {
+                if (shift > 25 || cursor == points.length()) return null;
+                v = points.charAt(cursor++) - 63;
+                if (v < 0 || v > 63) return null;
+                value |= (long) (v & 31) << shift;
+                shift += 5;
+            } while (v >= 32);
+            long delta = (value & 1) == 0 ? value >> 1 : ~(value >> 1);
+            if (component % 2 == 0) latitude += delta; else longitude += delta;
+            if (Math.abs(latitude) > 9_000_000 || Math.abs(longitude) > 18_000_000) return null;
+            value = delta < 0 ? ~(delta * 20) : delta * 20;
+            while (value >= 32) {
+                encoded.append((char) ((value & 31) + 95));
+                value >>= 5;
+            }
+            encoded.append((char) (value + 63));
+        }
+        return cursor == points.length() && encoded.length() <= 32_000 ? encoded.toString() : null;
     }
 
     static RouteLeg.Boarding boarding(JsonNode l) {
