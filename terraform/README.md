@@ -48,10 +48,9 @@ terraform/scripts/set-secret.sh app DB_PASSWORD      # shg-trip/prod 키마다 (
 ```
 
 ### 설정을 바꾼 뒤 반영하기
-- **태스크 정의(환경변수·시크릿 참조)를 바꾼 apply**: 실행 중인 서비스는 CI가 등록한 리비전을 계속 쓴다(Terraform은
-  서비스의 `task_definition`을 무시한다 — `ecs-service.tf`). GitHub Actions에서 **Deploy Backend / Deploy Frontend를
-  수동 실행(Run workflow)** 한다 — 방금 apply한 태스크 정의에 현재 커밋 SHA 이미지를 얹어 다시 배포한다.
-  `--force-new-deployment`는 쓰지 말 것: 서비스가 쓰던 옛 리비전 그대로 재시작해서 바뀐 설정이 안 들어간다.
+- 앱의 Terraform 태스크 정의를 바꿔 적용한 경우에는 **Deploy Backend** 수동 실행에서 `app_task_definition`에 승인한 리비전을 지정한다. 일반 코드 배포는 운영 서비스의 태스크 정의를 Git의 전국 운영 기준과 먼저 비교한다. 컨테이너 설정과 역할·리소스가 일치할 때만 앱 이미지를 교체한다. 차이가 있으면 이미지 게시 전 중단한다. 수동 실행에서 지정한 리비전에도 같은 검사를 적용한다.
+- 웹 정의를 바꿔 적용한 경우에는 **Deploy Frontend**를 수동 실행한다. 기존 서비스의 `--force-new-deployment`는 현재 리비전을 다시 시작한다.
+- 도로 운영 기준은 `road-containers.json`의 한국·일본 자동차·도보 설정이다. 서울 자동차 복구 설정은 `rollback/road-seoul-containers.json`에 보존한다. 등록된 서울 기준 `shgtrip-app:27`로의 운영 복구는 승인 후 ECS 서비스에 정확한 리비전을 지정해 적용한다. 서울 복구 중 일반 배포는 전국 기준 검사에서 중단된다. 전국 복원을 승인받으면 수동 배포에서 Git과 일치하는 전국 리비전을 명시한다.
 - **시크릿 값만 바꾼 경우**(`set-secret.sh`): 태스크 정의는 그대로이고 컨테이너가 시작할 때 값을 읽으므로 재시작만 하면 된다.
   ```bash
   aws ecs update-service --cluster shgtrip-cluster --service shgtrip-app --force-new-deployment
