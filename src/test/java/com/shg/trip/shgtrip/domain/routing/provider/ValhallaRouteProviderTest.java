@@ -140,6 +140,18 @@ class ValhallaRouteProviderTest {
         assertThat(ValhallaRouteProvider.decode("@@@")).isEmpty();
     }
 
+    @Test
+    void 도로_형상을_시간_변경과_캐시_직렬화_뒤에도_보존한다() throws IOException {
+        String shape = encode(List.of(new GeoPoint(35.1009,129.0323), new GeoPoint(35.1013,129.0349),
+                new GeoPoint(35.105,129.035)));
+        var body = mapper.readTree("{\"trip\":{\"summary\":{\"time\":900,\"length\":0.65},\"legs\":[{\"shape\":"
+                + mapper.writeValueAsString(shape) + "}]}}");
+        var leg = provider.parse(body, query(TravelMode.WALK)).earliestArrival().orElseThrow().legs().getFirst();
+        assertThat(leg.polyline6()).isEqualTo(shape);
+        var shifted = leg.shifted(leg.departure().plusMinutes(5), leg.arrival().plusMinutes(5));
+        assertThat(mapper.readValue(mapper.writeValueAsBytes(shifted), shifted.getClass()).polyline6()).isEqualTo(shape);
+    }
+
     private static String encode(List<GeoPoint> points) {
         StringBuilder sb = new StringBuilder();
         long lat = 0;

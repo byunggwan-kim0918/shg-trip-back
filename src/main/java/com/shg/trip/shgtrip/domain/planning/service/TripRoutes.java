@@ -1257,7 +1257,7 @@ public class TripRoutes {
                     b == null ? null : b.fromPlatform(), b == null ? null : b.serviceDate(),
                     b == null ? null : b.trainNumber(), l.distanceMeters(),
                     f == null ? null : f.amount(), f == null ? null : f.currency(), f == null ? null : basisOf(f.kind()),
-                    l.routeType(), l.conditions(), l.durationSeconds(), l.realtime(), b == null ? null : b.toPlatform());
+                    l.routeType(), l.conditions(), l.durationSeconds(), l.realtime(), b == null ? null : b.toPlatform(), l.polyline6());
         }
 
         /** 승차권 종류를 요금 근거 이름으로. 여러 토막이면 가장 약한 근거가 경로 전체 근거다. */
