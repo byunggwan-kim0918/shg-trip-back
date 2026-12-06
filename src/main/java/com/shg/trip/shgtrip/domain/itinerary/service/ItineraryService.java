@@ -926,8 +926,10 @@ public class ItineraryService {
             if (yesterday.isEmpty()) return false;
             ItineraryStep lodging = yesterday.getLast();
             if (!SavedDayEdits.isLodging(lodging.getPlace())) return false;
+            TransportRoute route = TransportRoute.fromJson(first.getTransportationRoute());
             if (Objects.equals(placeIdOf(first), morning.firstPlace())
-                    && Objects.equals(placeIdOf(lodging), morning.lodging()) && first.getTransportationDuration() != null) {
+                    && Objects.equals(placeIdOf(lodging), morning.lodging()) && first.getTransportationDuration() != null
+                    && !tripRoutes.isRouteEvidenceOutdated(route)) {
                 return true;
             }
             GeoUtils.TransportLeg leg = remember(lodging, lodging.getPlace(), first.getPlace(), first, morning.departure());
@@ -945,6 +947,7 @@ public class ItineraryService {
         private boolean unchanged(ItineraryStep from, ItineraryStep to, String departure) {
             TransportRoute r = TransportRoute.fromJson(to.getTransportationRoute());
             return sameEnds(r, from.getPlace(), to.getPlace())
+                    && !tripRoutes.isRouteEvidenceOutdated(r)
                     && r.departAt() != null && r.departAt().length() >= 16
                     && itinerary.getStartDate() != null && r.departAt().startsWith(
                             itinerary.getStartDate().plusDays(to.getDayNumber() - 1L) + "T" + departure);
@@ -1014,7 +1017,7 @@ public class ItineraryService {
                                       TransportLeg routed) {
             GeoUtils.TransportLeg estimate = remember(departing, from, to, arriving);
             if (routed == null || estimate == null || !sameEnds(routed.route(), from, to)
-                    || routed.unreachable()) return estimate;
+                    || routed.unreachable() || tripRoutes.isRouteEvidenceOutdated(routed.route())) return estimate;
             TransportLeg priced = priced(routed);
             return new GeoUtils.TransportLeg(priced.mode(), priced.durationMin(), priced.distanceKm(), priced.cost());
         }
@@ -1100,7 +1103,8 @@ public class ItineraryService {
                 ItineraryStep from = steps.get(i - 1);
                 if (to.getTransportationRoute() == null || unchanged(from, to)) continue;
                 TransportRoute route = TransportRoute.fromJson(to.getTransportationRoute());
-                if ("WALK".equals(to.getTransportationMode()) && sameEnds(route, from.getPlace(), to.getPlace())) {
+                if ("WALK".equals(to.getTransportationMode()) && sameEnds(route, from.getPlace(), to.getPlace())
+                        && !tripRoutes.isRouteEvidenceOutdated(route)) {
                     TransportRoute shifted = TripRoutes.reuseWalkingRoute(route, date, from.getEndTime(), from.getPlace().getCountry());
                     if (shifted != null) {
                         to.updateTransportation(to.getTransportationMode(), to.getTransportationDuration(),
@@ -1165,7 +1169,7 @@ public class ItineraryService {
                         && ScheduledLeg.of(step).equals(scheduledLegs.get(step.getId()))
                         && (recovering ? "FOUND".equals(leg.route().status()) && !leg.unreachable()
                                 : step.getTransportationRoute() == null);
-                if (!same) continue;
+                if (!same || tripRoutes.isRouteEvidenceOutdated(leg.route())) continue;
                 if (leg.unreachable()) unreachable.put(step.getId(), p);
                 TransportLeg priced = priced(leg);
                 step.updateTransportation(priced.mode(), priced.durationMin(), priced.distanceKm(), priced.cost(),

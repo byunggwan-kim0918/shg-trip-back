@@ -1,5 +1,7 @@
 package com.shg.trip.shgtrip.domain.routing;
 
+import com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider;
+
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -43,6 +45,7 @@ public class RouteEngine {
      * 시간이라 정상 서버는 이 안에 답한다.
      */
     private static final Duration FAILURE_MIN_WAIT = Duration.ofSeconds(3);
+    private static final String VERSION_CHANGED = "routing data version changed";
 
     /** 조회 한 번 동안 공유하는 외부 호출 수와 기한. */
     private record Call(CallAllowance allowance, java.time.Instant deadline) {}
@@ -86,6 +89,28 @@ public class RouteEngine {
         return enabled;
     }
 
+    /** 준비 확인으로 되돌릴 수 있는 자체 OTP 공급자만 반환한다. */
+    public Optional<OtpRouteProvider> resumableOtp(String id) {
+        if (!enabled || id == null) return Optional.empty();
+        var state = health.snapshot(id);
+        var failure = state.lastFailure();
+        if (state.state() != ProviderHealth.State.OK
+                && (failure == ProviderHealth.FailureKind.AUTH || failure == ProviderHealth.FailureKind.RATE_LIMITED)) {
+            return Optional.empty();
+        }
+        return registry.providers().stream().filter(p -> id.equals(p.id()) && !p.settings().external())
+                .filter(OtpRouteProvider.class::isInstance)
+                .map(OtpRouteProvider.class::cast).findFirst();
+    }
+
+    public boolean transferReady(String id) {
+        return resumableOtp(id).filter(OtpRouteProvider::graphReady)
+                .map(provider -> {
+                    health.reopenAfterReadiness(provider.id());
+                    return resumableOtp(id).isPresent();
+                }).orElse(false);
+    }
+
     public RouteResult route(RouteQuery query) {
         return route(query, CallAllowance.unlimited());
     }
@@ -109,17 +134,40 @@ public class RouteEngine {
             String version = p.dataVersion();
             Optional<RouteResult> cached = cache.get(p, q, version);
             boolean fromCache = cached.isPresent();
-            RouteResult r = fromCache ? cached.get() : call(p, q, c);
-            // 조회하는 동안 그래프가 바뀌면 어느 판의 답인지 몰라 판을 남기지 않는다.
-            String answeredBy = fromCache || java.util.Objects.equals(version, p.dataVersion()) ? version : null;
-            attempts.add(new ProviderAttempt(p.id(), r.status(), r.reason(), fromCache, answeredBy));
+            RouteResult r = cached.orElseGet(() -> call(p, q, c, version));
+            if (!java.util.Objects.equals(version, p.dataVersion())) {
+                attempts.add(new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE, VERSION_CHANGED, false, null));
+                continue;
+            }
+            attempts.add(new ProviderAttempt(p.id(), r.status(), r.reason(), fromCache, version));
             if (r.status() == RouteStatus.FOUND) {
                 fallbackFrom(attempts).ifPresent(a -> fallback(a, p));
                 if (connectStops && p.settings().stopToStop() && q.mode() == TravelMode.TRANSIT) {
                     r = connect(q, p, r, c);
+                    if (!java.util.Objects.equals(version, p.dataVersion())) {
+                        attempts.set(attempts.size() - 1, new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE,
+                                VERSION_CHANGED, false, null));
+                        continue;
+                    }
                     if (r.status() != RouteStatus.FOUND) return r.withAttempts(attempts);
                 }
-                return priced(verify(p, r)).withAttempts(attempts);
+                RouteResult verified = verify(p, r);
+                if (q.stops() != null || !q.constraints().equals(JourneyConstraints.DEFAULT)
+                        || verified.itineraries().stream().anyMatch(it -> it.usesTransit()
+                                || it.legs().stream().anyMatch(l -> l.conditions() != null))) {
+                    var now = clock.instant();
+                    var eligible = verified.itineraries().stream().filter(q::matchesStops)
+                            .filter(it -> q.constraints().accepts(it, q.arriveBy()
+                                    ? it.departure().toInstant() : q.departAt().toInstant(), now))
+                            .filter(it -> !q.arriveBy() || !it.arrival().toInstant().isAfter(q.departAt().toInstant())).toList();
+                    if (eligible.isEmpty()) {
+                        attempts.set(attempts.size() - 1, new ProviderAttempt(p.id(), RouteStatus.NOT_COVERED,
+                                "no verified candidate for constraints", fromCache, version));
+                        continue;
+                    }
+                    verified = RouteResult.found(p.id(), eligible).withReason(verified.reason());
+                }
+                return priced(verified).withAttempts(attempts);
             }
         }
         return summarize(attempts);
@@ -148,16 +196,19 @@ public class RouteEngine {
     }
 
     private RouteResult cachedOrCall(RouteProvider p, RouteQuery q, Call c) {
-        return cache.get(p, q, p.dataVersion()).orElseGet(() -> call(p, q, c));
+        String version = p.dataVersion();
+        RouteResult result = cache.get(p, q, version).orElseGet(() -> call(p, q, c, version));
+        return java.util.Objects.equals(version, p.dataVersion()) ? result
+                : RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
     }
 
-    /** 같은 공급자·같은 캐시 칸 요청이 동시에 오면 한 번만 부르고 결과를 나눈다. */
-    private RouteResult call(RouteProvider p, RouteQuery q, Call c) {
+    /** 같은 공급자와 현지 시각의 동시 요청을 합친다. */
+    private RouteResult call(RouteProvider p, RouteQuery q, Call c, String version) {
         if (clock.instant().isAfter(c.deadline())) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
         }
         if (!health.allows(p.id())) return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "circuit open");
-        String key = RouteCache.key(p, q) + "@" + q.departAt().toEpochSecond();
+        String key = RouteCache.key(p, q, version) + "@" + q.departAt();
         CompletableFuture<RouteResult> mine = new CompletableFuture<>();
         CompletableFuture<RouteResult> running = inFlight.putIfAbsent(key, mine);
         if (running != null) {
@@ -175,7 +226,7 @@ public class RouteEngine {
             }
         }
         try {
-            RouteResult r = callInSlot(p, q, c);
+            RouteResult r = callInSlot(p, q, c, version);
             mine.complete(r);
             return r;
         } catch (RuntimeException e) {
@@ -187,7 +238,7 @@ public class RouteEngine {
     }
 
     /** 공급자 자리를 기한까지 기다린다. 기한 안에 자리가 나지 않으면 부르지 않는다. */
-    private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c) {
+    private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c, String version) {
         int max = p.settings().maxConcurrent();
         java.util.concurrent.Semaphore slot = max <= 0 ? null
                 : slots.computeIfAbsent(p.id(), k -> new java.util.concurrent.Semaphore(max, true));
@@ -206,16 +257,20 @@ public class RouteEngine {
             if (clock.instant().isAfter(c.deadline())) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
             }
+            if (!java.util.Objects.equals(version, p.dataVersion())) {
+                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
+            }
             // 엔진 시계는 시험에서 고정될 수 있어 HTTP 기한은 남은 시간으로 넘긴다.
             java.time.Instant httpDeadline = java.time.Instant.now().plus(Duration.between(clock.instant(), c.deadline()));
-            return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline()));
+            return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline(), version));
         } finally {
             if (slot != null) slot.release();
         }
     }
 
     /** @param deadline 이 조회의 기한. 기한에 걸려 끊겼는데 공급자에 준 시간이 짧으면 공급자 장애로 세지 않는다 */
-    private RouteResult callOnce(RouteProvider p, RouteQuery q, CallAllowance allowance, java.time.Instant deadline) {
+    private RouteResult callOnce(RouteProvider p, RouteQuery q, CallAllowance allowance, java.time.Instant deadline,
+                                 String version) {
         RoutingProperties.ProviderSettings s = p.settings();
         if (s.external() && !allowance.take()) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "trip call allowance exhausted");
@@ -224,7 +279,6 @@ public class RouteEngine {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "call budget exhausted");
         }
         long started = System.nanoTime();
-        String version = p.dataVersion();
         RouteResult r = callSafely(p, q);
         Timer.builder("routing.provider.call").tag("provider", p.id()).tag("status", r.status().name())
                 .register(meters).record(Duration.ofNanos(System.nanoTime() - started));
@@ -257,6 +311,11 @@ public class RouteEngine {
             return RouteResult.of(again.status(), rail.id(), "no train after access arrival: " + again.reason());
         }
         Optional<RouteItinerary> train = again.earliestArrival();
+        if (train.get().departure().toInstant().isBefore(railStart.toInstant())
+                || !firstStop.equals(train.get().legs().getFirst().from())
+                || !lastStop.equals(train.get().legs().getLast().to())) {
+            return RouteResult.of(RouteStatus.NOT_COVERED, rail.id(), "transfer time or station changed");
+        }
         Optional<RouteItinerary> egress = local(new RouteQuery(lastStop, q.destination(),
                 train.get().arrival().atZoneSameInstant(q.departAt().getZone()), TravelMode.TRANSIT), c);
         if (egress.isEmpty()) {

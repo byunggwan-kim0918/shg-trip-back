@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.shg.trip.shgtrip.domain.routing.FeedCoverage;
 import com.shg.trip.shgtrip.domain.routing.GeoPoint;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
+import com.shg.trip.shgtrip.domain.routing.BoardingConditions;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
 import com.shg.trip.shgtrip.domain.routing.RouteItinerary;
 import com.shg.trip.shgtrip.domain.routing.RouteLeg;
@@ -132,6 +133,26 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private final AtomicReference<ServiceRange> serviceRange = new AtomicReference<>();
     private final AtomicReference<Instant> serviceRangeFailedAt = new AtomicReference<>();
     private final ThreadLocal<Instant> deadline = new ThreadLocal<>();
+    private Instant nextReadinessProbe = Instant.MIN;
+    private boolean lastReadiness;
+
+    /** 같은 권역이 준비되기를 기다리는 생성들이 짧은 확인 응답을 공유한다. */
+    public synchronized boolean graphReady() {
+        Instant now = clock.instant();
+        if (now.isBefore(nextReadinessProbe)) return lastReadiness;
+        nextReadinessProbe = now.plusSeconds(2);
+        lastReadiness = false;
+        try {
+            var response = http.postJson(RoutingHttp.uri(settings.baseUrl(), PATH, Map.of()),
+                    mapper.createObjectNode().put("query", SERVICE_RANGE).toString(), Map.of(), Duration.ofSeconds(1));
+            Optional<ServiceRange> range = readRange(response);
+            range.ifPresent(serviceRange::set);
+            lastReadiness = range.isPresent();
+            return lastReadiness;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
 
     @Override
     public boolean supportsArriveBy() {
@@ -256,19 +277,27 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         if (failed != null && failed.plus(SERVICE_RANGE_RETRY).isAfter(now)) return Optional.ofNullable(cached);
         try {
             RoutingHttp.Response r = post(mapper.createObjectNode().put("query", SERVICE_RANGE));
-            JsonNode range = r.ok() ? json(r.body()).path("data").path("serviceTimeRange") : null;
-            if (range == null || !range.path("end").isNumber()) {
+            var fresh = readRange(r);
+            if (fresh.isEmpty()) {
                 serviceRangeFailedAt.set(now);
                 return Optional.ofNullable(cached);
             }
-            ServiceRange fresh = new ServiceRange(Instant.ofEpochSecond(range.path("start").asLong()),
-                    Instant.ofEpochSecond(range.path("end").asLong()), clock.instant());
-            serviceRange.set(fresh);
-            return Optional.of(fresh);
+            fresh.ifPresent(serviceRange::set);
+            return fresh;
         } catch (IOException | RuntimeException e) {
             serviceRangeFailedAt.set(now);
             return Optional.ofNullable(cached);
         }
+    }
+
+    private Optional<ServiceRange> readRange(RoutingHttp.Response response) throws IOException {
+        JsonNode range = response.ok() ? json(response.body()).path("data").path("serviceTimeRange") : null;
+        if (range == null || !range.path("start").isIntegralNumber() || !range.path("end").isIntegralNumber()) {
+            return Optional.empty();
+        }
+        Instant start = Instant.ofEpochSecond(range.path("start").asLong());
+        Instant end = Instant.ofEpochSecond(range.path("end").asLong());
+        return start.isBefore(end) ? Optional.of(new ServiceRange(start, end, clock.instant())) : Optional.empty();
     }
 
     /** 시간표만 넣은 그래프는 좌표를 길에 붙일 수 없어 양 끝을 가까운 정류장으로 바꿔 묻는다. */
@@ -588,7 +617,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     route.isMissingNode() || route.isNull() ? null
                             : firstNonBlank(text(route.path("shortName")), text(route.path("longName"))),
                     operator, rt, transitLeg && unverified(route.path("gtfsId").asText(""), operator),
-                    transitLeg ? boarding(l) : null, null));
+                    transitLeg ? boarding(l) : null, null, detail(l.path("mode").asText())));
         }
         legs = withLegFares(legs, n.path("legs"));
         RouteBasis basis = realtime ? RouteBasis.REALTIME : transit ? RouteBasis.GTFS_SCHEDULE : RouteBasis.ROAD_NETWORK;
@@ -677,6 +706,16 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     private static GeoPoint point(JsonNode place) {
         return new GeoPoint(place.path("lat").asDouble(), place.path("lon").asDouble());
+    }
+
+    static BoardingConditions detail(String otp) {
+        return switch (otp) {
+            case "MONORAIL" -> BoardingConditions.service(BoardingConditions.Service.MONORAIL);
+            case "FUNICULAR" -> BoardingConditions.service(BoardingConditions.Service.FUNICULAR);
+            case "GONDOLA", "CABLE_CAR" -> BoardingConditions.service(BoardingConditions.Service.CABLE_CAR);
+            case "COACH" -> BoardingConditions.service(BoardingConditions.Service.INTERCITY_BUS);
+            default -> null;
+        };
     }
 
     static LegMode mode(String otp) {

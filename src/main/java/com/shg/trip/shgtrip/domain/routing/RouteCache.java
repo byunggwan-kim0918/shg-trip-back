@@ -7,7 +7,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -20,7 +25,7 @@ import java.util.Optional;
 @Component
 public class RouteCache {
 
-    private static final String PREFIX = "route:v3:";
+    private static final String PREFIX = "route:v4:";
     /**
      * 요청 시각 칸에 없으면 앞 칸 몇 개도 본다. 일정을 다시 맞추면 출발이 수십 분 늦어지는데, 앞서 물은 시각의 가장 빨리 닿는
      * 편이 요청 시각 뒤에 떠나면 그 시각에 다시 물어도 같은 편이라 그대로 쓸 수 있다({@link #fitTo}).
@@ -49,14 +54,16 @@ public class RouteCache {
     public Optional<RouteResult> get(RouteProvider provider, RouteQuery q, String version) {
         try {
             List<String> keys = new java.util.ArrayList<>();
-            int lookback = q.arriveBy() ? 0 : LOOKBACK_BUCKETS;
+            int lookback = q.arriveBy() || q.stops() != null || q.mode() != TravelMode.TRANSIT ? 0 : LOOKBACK_BUCKETS;
             for (int back = 0; back <= lookback; back++) keys.add(key(provider, q, version, back));
             List<String> found = redis.opsForValue().multiGet(keys);
             if (found == null) return Optional.empty();
+            Instant now = Instant.now();
             for (int back = 0; back < found.size(); back++) {
                 String json = found.get(back);
                 if (json == null) continue;
                 Entry e = mapper.readValue(json, Entry.class);
+                if (!cacheable(e.result(), now)) continue;
                 Optional<RouteResult> fitted = fitTo(e.result(), e.queriedAt(), q);
                 if (fitted.isPresent()) return fitted;
             }
@@ -79,12 +86,22 @@ public class RouteCache {
             case UNAVAILABLE -> null;
         };
         if (ttl == null || ttl.isZero() || ttl.isNegative()) return;
+        if (!cacheable(result, Instant.now())) return;
         try {
             Entry e = new Entry(q.departAt().toOffsetDateTime(), result.withAttempts(List.of()));
             redis.opsForValue().set(key(provider, q, version), mapper.writeValueAsString(e), ttl);
         } catch (RuntimeException | JsonProcessingException e) {
             log.warn("route cache write failed provider={} cause={}", provider.id(), e.getClass().getSimpleName());
         }
+    }
+
+    private static boolean cacheable(RouteResult result, Instant now) {
+        // 그래프 판은 실시간 갱신을 구분하지 못한다. 실시간 경로는 공급자에 다시 묻는다.
+        return result.itineraries().stream().allMatch(it -> it.source() != null
+                && it.source().basis() != RouteBasis.REALTIME
+                && it.source().expiresAt() != null && it.source().expiresAt().isAfter(now)
+                && it.legs().stream().noneMatch(l -> l.realtime()
+                        || l.conditions() != null && l.conditions().live()));
     }
 
     static String key(RouteProvider provider, RouteQuery q) {
@@ -99,10 +116,31 @@ public class RouteCache {
     private static String key(RouteProvider provider, RouteQuery q, String version, int back) {
         long bucketSeconds = Math.max(60, provider.settings().cacheBucket().toSeconds());
         long bucket = q.departAt().toEpochSecond() / bucketSeconds - back;
-        return PREFIX + provider.id() + (version == null ? "" : "@" + version) + ":" + q.mode() + ":"
-                + q.origin().lat() + "," + q.origin().lng()
-                + ">" + q.destination().lat() + "," + q.destination().lng() + ":" + bucket
-                + (q.arriveBy() ? ":arrive:" + q.departAt().toEpochSecond() : "");
+        var limits = q.constraints();
+        var parts = new java.util.ArrayList<>(List.of(q.origin().toString(), q.destination().toString(),
+                Long.toString(bucket), q.departAt().getZone().getId(), Boolean.toString(q.arriveBy())));
+        if (q.arriveBy() || q.stops() != null || !limits.equals(JourneyConstraints.DEFAULT)) {
+            parts.add(q.departAt().toInstant().toString());
+            parts.add(limits.excluded().stream().sorted().toList().toString());
+            parts.add(limits.excludedServices().stream().sorted().toList().toString());
+            parts.add(String.valueOf(limits.maxWalkMeters()));
+            parts.add(String.valueOf(limits.maxTransfers()));
+            parts.add(Boolean.toString(limits.accessible()));
+            parts.add(Boolean.toString(limits.baggage()));
+            parts.add(Boolean.toString(limits.vehicle()));
+            parts.add(Boolean.toString(limits.requireBooking()));
+            parts.add(Boolean.toString(limits.requireDispatch()));
+        }
+        var pair = q.stops();
+        if (pair != null) parts.addAll(List.of(pair.feed(), pair.from(), pair.to(), pair.serviceDate().toString()));
+        try {
+            var sha = MessageDigest.getInstance("SHA-256");
+            for (String part : parts) sha.update((part.length() + ":" + part).getBytes(StandardCharsets.UTF_8));
+            return PREFIX + provider.id() + (version == null ? "" : "@" + version) + ":" + q.mode() + ":"
+                    + HexFormat.of().formatHex(sha.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /**
@@ -115,6 +153,8 @@ public class RouteCache {
         }
         if (q.mode() != TravelMode.TRANSIT) {
             if (cached.status() != RouteStatus.FOUND) return Optional.of(cached);
+            if (cached.itineraries().stream().anyMatch(RouteItinerary::usesTransit)
+                    && !queriedAt.isEqual(q.departAt().toOffsetDateTime())) return Optional.empty();
             return Optional.of(new RouteResult(RouteStatus.FOUND,
                     cached.itineraries().stream().map(it -> it.usesTransit() ? it : shift(it, q)).toList(),
                     cached.providerId(), cached.reason(), List.of()));
@@ -124,7 +164,8 @@ public class RouteCache {
         if (q.departAt().toInstant().isBefore(queriedAt.toInstant())) return Optional.empty();
         // 연결 없음·데이터 밖(운행 기간 밖 날짜를 빌린 시각의 답 포함)은 물은 시각에 따라 달라 그 시각에만 쓴다.
         if (cached.status() != RouteStatus.FOUND || !provenFor(cached, queriedAt, q)) return Optional.empty();
-        List<RouteItinerary> fitted = cached.itineraries().stream().filter(it -> catchable(it, q)).toList();
+        List<RouteItinerary> fitted = cached.itineraries().stream()
+                .filter(it -> onRequestedTimetable(it, q) && catchable(it, q)).toList();
         return Optional.of(new RouteResult(RouteStatus.FOUND, fitted, cached.providerId(), cached.reason(), List.of()));
     }
 
@@ -137,7 +178,18 @@ public class RouteCache {
         java.time.ZoneId zone = q.departAt().getZone();
         if (!queriedAt.atZoneSameInstant(zone).toLocalDate().equals(q.departAt().toLocalDate())) return false;
         RouteItinerary best = cached.earliestArrival().orElse(null);
-        return best != null && catchable(best, q);
+        return best != null && onRequestedTimetable(best, q) && catchable(best, q);
+    }
+
+    private static boolean onRequestedTimetable(RouteItinerary itinerary, RouteQuery query) {
+        if (itinerary.source() == null) return false;
+        RouteBasis basis = itinerary.source().basis();
+        RouteSource.ScheduleValidity validity = itinerary.source().validity();
+        return (basis == RouteBasis.GTFS_SCHEDULE || basis == RouteBasis.OFFICIAL_SCHEDULE)
+                && (validity == null || (validity.requestedDateCovered()
+                        && query.departAt().toLocalDate().equals(validity.timetableDate())))
+                && itinerary.usesTransit()
+                && itinerary.legs().stream().noneMatch(leg -> leg.realtime() || leg.unverifiedSchedule());
     }
 
     /**
@@ -152,8 +204,11 @@ public class RouteCache {
     private static RouteItinerary shift(RouteItinerary it, RouteQuery q) {
         Duration d = Duration.between(it.departure().toInstant(), q.departAt().toInstant());
         if (d.isZero()) return it;
-        List<RouteLeg> legs = it.legs().stream().map(l -> l.shifted(l.departure().plus(d), l.arrival().plus(d))).toList();
-        return new RouteItinerary(it.departure().plus(d), it.arrival().plus(d), it.durationSeconds(), it.transfers(),
+        List<RouteLeg> legs = it.legs().stream().map(l -> l.shifted(
+                l.departure().plus(d).atZoneSameInstant(q.departAt().getZone()).toOffsetDateTime(),
+                l.arrival().plus(d).atZoneSameInstant(q.departAt().getZone()).toOffsetDateTime())).toList();
+        return new RouteItinerary(q.departAt().toOffsetDateTime(),
+                it.arrival().plus(d).atZoneSameInstant(q.departAt().getZone()).toOffsetDateTime(), it.durationSeconds(), it.transfers(),
                 legs, it.fares(), it.source(), it.endpointGapMeters());
     }
 }

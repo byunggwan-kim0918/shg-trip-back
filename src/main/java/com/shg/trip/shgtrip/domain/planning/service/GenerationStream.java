@@ -26,6 +26,7 @@ public class GenerationStream {
     private final List<Set<DataWithMediaType>> history = new ArrayList<>();
     private SseEmitter current;
     private boolean finished;
+    private boolean started;
 
     public GenerationStream(String jobId) {
         this(jobId, () -> { });
@@ -110,6 +111,12 @@ public class GenerationStream {
             }
         }
         onFinished.run();
+    }
+
+    synchronized boolean beginExecution(String id) {
+        if (started || finished || !jobId.equals(id)) return false;
+        started = true;
+        return true;
     }
 
     public synchronized boolean isFinished() {

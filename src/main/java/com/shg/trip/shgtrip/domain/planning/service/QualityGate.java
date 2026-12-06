@@ -241,7 +241,7 @@ public class QualityGate {
         }
         if (!review.isEmpty()) {
             throw new Rejected(verdict, new QualityNotices.Rejection(
-                    "출발편이나 예약에 필요한 교통편을 확인하지 못해 일정을 저장하지 않았어요.",
+                    "운행이나 탑승 조건을 확인하지 못한 구간이 있어 일정을 저장하지 않았어요.",
                     "여행일 운행과 탑승 조건을 확인하거나 숙소·출발 시각·이동수단을 조정해 주세요."), review);
         }
         itinerary.applyQuality(notices, write(ctx));

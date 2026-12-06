@@ -17,6 +17,9 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -74,6 +77,31 @@ class ItinerarySaveHelperTest {
         Itinerary saved = saveHelper.save(null, null, 1L, null, null).itinerary();
 
         assertThat(saved.getCoverPlaceId()).isEqualTo(77L);
+    }
+
+    @Test
+    void 이미_취소된_재개는_저장_트랜잭션에서_거부한다() {
+        assertThatThrownBy(() -> saveHelper.saveResumed(null, null, 1L, null, null, null, () -> false))
+                .isInstanceOf(CancellationException.class);
+        verifyNoInteractions(itineraryRepository);
+    }
+
+    @Test
+    void 재개_저장_뒤_커밋_전에_취소되면_트랜잭션을_중단한다() {
+        Itinerary itinerary = Itinerary.builder().userId(1L).title("나고야").destination("나고야")
+                .steps(new ArrayList<>(List.of(step(1, "Nagoya")))).build();
+        when(itineraryDataMapper.toEntity(any(), any(), anyLong(), any())).thenReturn(itinerary);
+        when(itineraryRepository.save(any())).thenReturn(itinerary);
+        var active = new AtomicBoolean(true);
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            saveHelper.saveResumed(null, null, 1L, null, null, null, active::get);
+            active.set(false);
+            var guard = TransactionSynchronizationManager.getSynchronizations().getFirst();
+            assertThatThrownBy(() -> guard.beforeCommit(false)).isInstanceOf(CancellationException.class);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     private static ItineraryStep step(long id, String region) {

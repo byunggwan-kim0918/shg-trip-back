@@ -52,6 +52,21 @@ class FeedCoverageTest {
     }
 
     @Test
+    void 빌드_시각이_같아도_그래프_SHA256이_바뀌면_다른_판이다(@TempDir Path dir) throws IOException {
+        Path path = dir.resolve("feeds-coverage.json");
+        String record = "{\"builtAt\":\"2026-11-27T18:01:47\",\"graphSha256\":\"%s\",\"feeds\":[]}";
+        FeedCoverage.File coverage = new FeedCoverage.File(path, mapper, clock);
+
+        Files.writeString(path, record.formatted("a".repeat(64)));
+        assertThat(coverage.version()).isEqualTo("a".repeat(64));
+
+        Files.writeString(path, record.formatted("b".repeat(64)));
+        Files.setLastModifiedTime(path, FileTime.from(Instant.parse("2026-11-27T18:01:48Z")));
+        now.set(now.get().plusSeconds(120));
+        assertThat(coverage.version()).isEqualTo("b".repeat(64));
+    }
+
+    @Test
     void 이어_실은_판의_기간이면_운행_중이고_마지막_판이_끝나면_만료다() throws IOException {
         FeedCoverage c = FeedCoverage.read(mapper.readTree(SENDAI_TWO_EDITIONS));
 

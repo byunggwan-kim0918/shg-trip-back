@@ -1,0 +1,21 @@
+# 이 프로필은 routing과 별도로 사용한다. 적재해 검증한 타일의 영역만 등록한다.
+routing:
+  enabled: ${ROUTING_ROAD_ENABLED:false}
+  admin-areas-file: routing/admin-areas.json
+  valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:required-for-routing-road}
+  valhalla-previous-config: ${ROUTING_VALHALLA_PREVIOUS_CONFIG:}
+  valhalla-previous-sha256: ${ROUTING_VALHALLA_PREVIOUS_SHA256:}
+  providers:
+    valhalla:
+      # valhalla-cli는 읽기 전용 설정 파일의 file URI를 사용한다.
+      type: ${ROUTING_VALHALLA_TYPE:valhalla}
+      enabled: ${ROUTING_ROAD_ENABLED:false}
+      base-url: ${ROUTING_VALHALLA_URL:http://127.0.0.1:8002}
+      modes: ${ROUTING_VALHALLA_MODES:CAR,WALK}
+      coverage-areas: ${ROUTING_VALHALLA_COVERAGE_AREAS:}
+      timeout: 4s
+      max-concurrent: ${ROUTING_VALHALLA_MAX_CONCURRENT:2}
+      cache-ttl: 24h
+      no-connection-ttl: 24h
+      cache-bucket: 60m
+      attribution: "© OpenStreetMap contributors"

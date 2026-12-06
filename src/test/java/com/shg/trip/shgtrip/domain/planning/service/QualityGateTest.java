@@ -180,6 +180,20 @@ class QualityGateTest {
                 });
         assertThat(itinerary.getPlanContext()).isNull();
 
+        for (var pending : List.of("NOT_COVERED", "UNAVAILABLE")) {
+            meal.updateTransportation("BUS", 15, BigDecimal.ONE, null,
+                    route("UNAVAILABLE", null, pending).toJson());
+            assertThatThrownBy(() -> gate.admit(itinerary, context))
+                    .isInstanceOfSatisfying(QualityGate.Rejected.class, rejection ->
+                            assertThat(rejection.review()).singleElement().satisfies(review -> {
+                                assertThat(review.evidence()).isEqualTo(pending.equals("UNAVAILABLE")
+                                        ? CriticalConnectionReview.Evidence.LOOKUP_INCOMPLETE
+                                        : CriticalConnectionReview.Evidence.NOT_COVERED);
+                                assertThat(review.confirmedConflict()).isFalse();
+                            }));
+            assertThat(itinerary.getPlanContext()).isNull();
+        }
+
         meal.updateTransportation("BUS", 15, BigDecimal.ONE, null,
                 route("UNAVAILABLE", null, "NO_CONNECTION").markedUnreachable().toJson());
         assertThatThrownBy(() -> gate.admit(itinerary, context))
@@ -191,6 +205,18 @@ class QualityGateTest {
         meal.updateTransportation("BUS", 15, BigDecimal.ONE, null, route("GTFS_SCHEDULE", "GTFS_SCHEDULE", "FOUND").toJson());
         gate.admit(itinerary, context);
         assertThat(gate.criticalConnections(itinerary)).isEmpty();
+    }
+
+    @Test
+    void 도로망에_포함된_배와_시간표만_있는_항공은_확정_저장을_막는다() {
+        for (String mode : List.of("FERRY", "AIR")) {
+            var trip = itinerary(legged(fullDay()), null);
+            var leg = new TransportRoute.Leg(mode, null, null, "a", "b", null, null, 15);
+            var route = route("OFFICIAL_SCHEDULE", "OFFICIAL_SCHEDULE", "FOUND").movedTo(null, null, List.of(leg));
+            trip.getSteps().get(1).updateTransportation("CAR", 15, BigDecimal.ONE, null, route.toJson());
+            assertThatThrownBy(() -> gate.admit(trip, context(1))).isInstanceOfSatisfying(QualityGate.Rejected.class,
+                    error -> assertThat(error.review()).hasSize(1));
+        }
     }
 
     private static TransportRoute route(String confidence, String basis, String status) {

@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
@@ -35,6 +36,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -64,6 +67,7 @@ class TripGenerationExecutorTest {
     @Mock private PlaceRepository placeRepository;
     @Mock private GenerationTraceRecorder traceRecorder;
     @Mock private PlanningCountries planningCountries;
+    @Mock private TransferReadiness transferReadiness;
 
     @InjectMocks
     private TripGenerationExecutor executor;
@@ -294,6 +298,111 @@ class TripGenerationExecutorTest {
 
         assertThat(lastEvent()).contains(ErrorCode.PLACE_REGION_MISMATCH.getCode());
         verifyNoInteractions(tripPlanner);
+    }
+
+    @Test
+    void 공급자_준비_후_같은_작업의_초안과_지정_날짜만_이어가고_중복_실행을_막는다() {
+        var review = pendingReview();
+        var prior = pendingPlan(review);
+        when(transferReadiness.await(eq(List.of(review)), any())).thenAnswer(call -> {
+            assertThat(lastEvent()).contains("conditionalConnections", "LOOKUP_INCOMPLETE");
+            verifyNoInteractions(resultStore);
+            return true;
+        });
+        when(tripPlanner.resumeTransfers(prior, Set.of(review.date()))).thenReturn(defaultPlanned);
+        var saved = savedItinerary();
+        when(saveHelper.saveResumed(any(), any(), eq(1L), any(), any(), isNull(), any()))
+                .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
+
+        executor.execute("job", request, 1L, stream);
+        executor.execute("job", request, 1L, stream);
+
+        verify(tripPlanner).draft(eq(base), anyString());
+        verify(tripPlanner).finish(eq(base), anyString(), eq(drafted));
+        verify(tripPlanner).resumeTransfers(prior, Set.of(review.date()));
+        verify(saveHelper).saveResumed(any(), any(), eq(1L), any(), any(), isNull(), any());
+        verify(resultStore).save("job", 7L, 1L);
+        assertThat(lastEvent()).contains("event:complete");
+    }
+
+    @Test
+    void 준비를_기다리는_동안_교체된_작업은_재조회와_저장을_하지_않는다() {
+        var review = pendingReview();
+        pendingPlan(review);
+        var active = new AtomicBoolean(true);
+        when(cancellationRegistry.isCurrent("job", 1L)).thenAnswer(call -> active.get());
+        when(transferReadiness.await(eq(List.of(review)), any())).thenAnswer(call -> {
+            active.set(false);
+            BooleanSupplier guard = call.getArgument(1);
+            return guard.getAsBoolean();
+        });
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(stream.isFinished()).isTrue();
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verify(saveHelper, never()).saveResumed(any(), any(), anyLong(), any(), any(), any(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 최신_일정_버전이_달라지면_준비가_끝나도_재개하지_않는다() {
+        var review = pendingReview();
+        pendingPlan(review);
+        var revision = new SavedTripRevision(7L, 2, List.of(), Map.of());
+        var revising = mock(ItineraryGenerateRequest.class);
+        when(revising.revision()).thenReturn(revision);
+        when(saveHelper.save(any(), any(), eq(1L), any(), any(), eq(revision))).thenThrow(rejection(review));
+        when(transferReadiness.await(eq(List.of(review)), any())).thenReturn(true);
+        org.mockito.Mockito.doThrow(new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT))
+                .when(saveHelper).requireCurrentRevision(1L, revision);
+
+        executor.execute("job", revising, 1L, stream);
+
+        assertThat(lastEvent()).contains(ErrorCode.TRIP_CHAT_CONFLICT.getCode());
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 기한_안에_준비되지_않으면_검토를_유지하고_완료나_차감을_하지_않는다() {
+        var review = pendingReview();
+        pendingPlan(review);
+        when(transferReadiness.await(eq(List.of(review)), any())).thenReturn(false);
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(lastEvent()).contains("event:error", "conditionalConnections", "LOOKUP_INCOMPLETE");
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
+        verifyNoInteractions(resultStore);
+    }
+
+    private CriticalConnectionReview pendingReview() {
+        return new CriticalConnectionReview(CriticalConnectionReview.Evidence.LOOKUP_INCOMPLETE,
+                request.endDate(), "해운대", "부산역", "14:20", "14:40", true, "otp-kr");
+    }
+
+    private TripPlanner.Planned pendingPlan(CriticalConnectionReview review) {
+        var b = defaultPlanned.built();
+        var r = b.result();
+        var routes = mock(TripRoutes.Session.class);
+        when(routes.canRecheck()).thenReturn(true);
+        var result = new DraftItineraryPlanner.Result(r.steps(), r.candidates(), r.notes(), r.frames(), r.placed(),
+                r.reasons(), r.omissions(), routes);
+        var planned = new TripPlanner.Planned(drafted.plan(), List.of(), List.of(),
+                new TripPlanner.Built(b.skeleton(), result, b.context(), b.facts(), b.violations(), b.dayNotes(),
+                        b.tripNotes()), 100, 50);
+        when(tripPlanner.finish(any(), anyString(), any())).thenReturn(planned);
+        when(saveHelper.save(any(), any(), anyLong(), any(), any())).thenThrow(rejection(review));
+        when(transferReadiness.pending(List.of(review))).thenReturn(List.of(review));
+        when(cancellationRegistry.isCurrent("job", 1L)).thenReturn(true);
+        return planned;
+    }
+
+    private static QualityGate.Rejected rejection(CriticalConnectionReview review) {
+        return new QualityGate.Rejected(new ItineraryRules.Verdict(ItineraryRules.VERSION, List.of(), 0, 0),
+                new QualityNotices.Rejection("교통편을 확인하지 못했어요.", "교통편을 확인해 주세요."), List.of(review));
     }
 
     private TripPlanner.Planned planned(List<StepData> steps) {

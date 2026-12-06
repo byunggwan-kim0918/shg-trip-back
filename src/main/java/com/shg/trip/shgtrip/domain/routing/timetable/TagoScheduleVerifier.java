@@ -48,12 +48,8 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
     private static final Pattern CITY_TAG = Pattern.compile("\\[[^\\]]*\\]|<[^>]*>");
     /** 공항 이름은 TAGO가 "김포국제공항", KTDB가 "김포[국제]"·"포항.경주"로 적는다. */
     private static final Pattern AIRPORT_WORDS = Pattern.compile("국제공항|공항|국제|[.·]");
-    /** 국내선 도착 시각은 시간표 판마다 몇 분씩 다르다. */
-    private static final long FLIGHT_ARRIVAL_TOLERANCE_MINUTES = 15;
     /** 시외버스 시각표를 오늘부터 이 날수만큼 본다. 그 뒤는 운임만 쓴다. */
     private static final int SUBURB_HORIZON_DAYS = 2;
-    /** 열차 도착 시각은 시간표 반올림 차이로 1분 어긋날 수 있다. */
-    private static final long ARRIVAL_TOLERANCE_MINUTES = 2;
     private static final Duration CACHE_TTL = Duration.ofHours(6);
     /** 역·터미널 목록을 다 받지 못했을 때 다시 받기까지의 시간. TAGO 장애 중 구간마다 목록을 다시 부르지 않게 한다. */
     private static final Duration LIST_RETRY = Duration.ofMinutes(10);
@@ -126,14 +122,24 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         TagoTrainTimetable.Result r = trains(from.get(), to.get(), day);
         // 두 역 사이 운행이 아예 없으면 다른 운영사 노선이거나 역 이름이 어긋난 것이라 확인하지 못한 것으로 둔다.
         if (r.status() != RouteStatus.FOUND) return UNKNOWN;
-        return r.trains().stream().filter(t -> sameMinute(t.departure(), leg.departure())
-                        && Math.abs(Duration.between(t.arrival(), leg.arrival()).toMinutes()) <= ARRIVAL_TOLERANCE_MINUTES)
+        return r.trains().stream().filter(t -> t.departure().isEqual(leg.departure())
+                        && t.arrival().isEqual(leg.arrival()))
                 .findFirst()
                 .map(t -> new Check(Verdict.CONFIRMED, won(t.adultFare())))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
     }
 
-    /** 고속버스 도착 시각은 TAGO도 예정값이라 출발 시각만 맞춘다. 고속버스 노선이 아니면(시외버스) 확인하지 못한다. */
+    private static boolean sameSchedule(String[] row, RouteLeg leg) {
+        return matches(row[0], leg.departure()) && matches(row[1], leg.arrival());
+    }
+
+    private static boolean matches(String stamp, OffsetDateTime time) {
+        var local = time.atZoneSameInstant(KOREA);
+        String minute = local.format(MINUTE);
+        return local.getNano() == 0 && (local.getSecond() == 0 && stamp.equals(minute)
+                || stamp.equals(minute + String.format(java.util.Locale.ROOT, "%02d", local.getSecond())));
+    }
+
     private Check verifyExpressBus(RouteLeg leg) {
         Optional<String> from = id("express", normalize(leg.fromName()));
         Optional<String> to = id("express", normalize(leg.toName()));
@@ -141,8 +147,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         String day = leg.departure().atZoneSameInstant(KOREA).format(DAY);
         Optional<List<String[]>> rows = expressRows(from.get(), to.get(), day);
         if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
-        String dep = leg.departure().atZoneSameInstant(KOREA).format(MINUTE);
-        return rows.get().stream().filter(r -> r[0].equals(dep)).findFirst()
+        return rows.get().stream().filter(r -> sameSchedule(r, leg)).findFirst()
                 .map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
     }
@@ -175,7 +180,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         Optional<String[]> same = rows.get().stream().filter(r -> r[0].length() >= 12 && r[0].substring(8, 12)
                 .equals(minute)).findFirst();
         if (inHorizon) {
-            return same.map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
+            return rows.get().stream().filter(r -> sameSchedule(r, leg)).findFirst().map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
                     .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
         }
         if (same.isPresent()) {
@@ -196,23 +201,11 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         String day = leg.departure().atZoneSameInstant(KOREA).format(DAY);
         Optional<List<String[]>> rows = flightRows(from.get(), to.get(), day);
         if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
-        String dep = leg.departure().atZoneSameInstant(KOREA).format(MINUTE);
-        String arr = leg.arrival().atZoneSameInstant(KOREA).format(MINUTE);
-        return rows.get().stream().filter(r -> r[0].equals(dep) && minutesApart(r[1], arr) <= FLIGHT_ARRIVAL_TOLERANCE_MINUTES)
+        return rows.get().stream().filter(r -> sameSchedule(r, leg))
                 .findFirst()
                 .map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]),
                         com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE), r[3].isBlank() ? null : r[3]))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
-    }
-
-    private static long minutesApart(String a, String b) {
-        try {
-            var x = java.time.LocalDateTime.parse(a, MINUTE);
-            var y = java.time.LocalDateTime.parse(b, MINUTE);
-            return Math.abs(Duration.between(x, y).toMinutes());
-        } catch (java.time.format.DateTimeParseException e) {
-            return Long.MAX_VALUE;
-        }
     }
 
     private static java.math.BigDecimal decimal(String s) {
@@ -232,10 +225,6 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
     static String normalize(String stopName) {
         if (stopName == null) return "";
         return CITY_TAG.matcher(stopName).replaceAll("").replaceAll("역$", "").trim();
-    }
-
-    private static boolean sameMinute(OffsetDateTime a, OffsetDateTime b) {
-        return a.toInstant().getEpochSecond() / 60 == b.toInstant().getEpochSecond() / 60;
     }
 
     /** 동시에 처음 쓰여도 목록은 한 번만 받는다. */
