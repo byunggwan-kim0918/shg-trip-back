@@ -18,6 +18,13 @@ SOURCES = {
     'air': ('15098526', 1100, 'DOMESTIC_FLIGHT', None, None, 'vihicleId'),
     'ship': ('15098523', 1000, 'PASSENGER_BOAT', 'depPlaceNm', 'arrPlaceNm', 'vihicleNm'),
 }
+SEARCH_OPERATIONS = {
+    'rail': ('TrainInfo/GetStrtpntAlocFndTrainInfo', 'depPlaceId', 'arrPlaceId'),
+    'express': ('ExpBusInfo/GetStrtpntAlocFndExpbusInfo', 'depTerminalId', 'arrTerminalId'),
+    'intercity': ('SuburbsBusInfo/GetStrtpntAlocFndSuberbsBusInfo', 'depTerminalId', 'arrTerminalId'),
+    'air': ('DmstcFlightNvgInfo/GetFlightOpratInfoList', 'depAirportId', 'arrAirportId'),
+    'ship': ('DmstcShipNvgInfo/GetShipOpratInfoList', 'depNodeId', None),
+}
 
 
 def as_time(value):

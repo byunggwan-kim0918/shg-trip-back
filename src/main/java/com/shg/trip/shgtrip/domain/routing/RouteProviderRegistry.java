@@ -112,10 +112,12 @@ public class RouteProviderRegistry {
         return providers.stream().filter(p -> !q.arriveBy() || p.supportsArriveBy())
                 .filter(p -> !(p instanceof DirectTimetableProvider direct) || direct.matchesQuery(q))
                 .filter(p -> p.settings().covers(q, areas))
-                // 승강장을 지정하지 않은 일정에서는 정상 복합 경로를 먼저 찾는다.
-                .sorted(Comparator.comparing(p -> q.stops() == null && !Integer.valueOf(0).equals(q.constraints().maxTransfers())
-                        && p instanceof DirectTimetableProvider))
                 .toList();
+    }
+
+    List<DirectTimetableProvider> directProvidersCovering(RouteQuery q) {
+        return providers.stream().filter(DirectTimetableProvider.class::isInstance).map(DirectTimetableProvider.class::cast)
+                .filter(p -> p.settings().covers(q, areas)).toList();
     }
 
     private static RouteProvider create(String id, RoutingProperties.ProviderSettings s, RoutingHttp http,
