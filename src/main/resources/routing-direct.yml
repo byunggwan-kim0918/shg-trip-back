@@ -1,0 +1,17 @@
+routing:
+  direct-refresh:
+    enabled: ${ROUTING_DIRECT_REFRESH_ENABLED:false}
+    bucket: ${ROUTING_DIRECT_REFRESH_BUCKET:}
+  providers:
+    direct-gtfs:
+      type: direct-gtfs
+      enabled: ${ROUTING_DIRECT_ENABLED:false}
+      priority: 1
+      base-url: ${ROUTING_DIRECT_INDEX_URI:}
+      coverage-areas: ${ROUTING_DIRECT_COVERAGE_AREAS:}
+      modes: [TRANSIT]
+      commercial-use: ${ROUTING_DIRECT_COMMERCIAL_USE:false}
+      transfer-minutes: 3
+      initial-departure-window: 20m
+      cache-ttl: 1h
+      no-connection-ttl: 0s
