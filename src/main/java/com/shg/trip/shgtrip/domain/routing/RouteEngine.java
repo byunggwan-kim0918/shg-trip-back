@@ -103,6 +103,13 @@ public class RouteEngine {
                 .map(OtpRouteProvider.class::cast).findFirst();
     }
 
+    public void configureManagedOtp(java.util.function.Predicate<String> managed,
+                                    java.util.function.BiFunction<String, String, Optional<String>> address) {
+        registry.providers().stream().filter(p -> !p.settings().external() && managed.test(p.id()))
+                .filter(OtpRouteProvider.class::isInstance).map(OtpRouteProvider.class::cast)
+                .forEach(p -> p.useManagedHost(() -> address.apply(p.id(), p.dataVersion())));
+    }
+
     public boolean transferReady(String id) {
         return resumableOtp(id).filter(OtpRouteProvider::graphReady)
                 .map(provider -> {
@@ -281,6 +288,7 @@ public class RouteEngine {
         long started = System.nanoTime();
         RouteResult r = callSafely(p, q);
         Timer.builder("routing.provider.call").tag("provider", p.id()).tag("status", r.status().name())
+                .tag("mode", q.mode().name())
                 .register(meters).record(Duration.ofNanos(System.nanoTime() - started));
         // 일정의 조회 기한에 걸려 끊긴 질의는 공급자 장애가 아니라 차단기를 열지 않는다.
         boolean cutByDeadline = r.status() == RouteStatus.UNAVAILABLE && !clock.instant().isBefore(deadline)

@@ -237,6 +237,7 @@ routing:
   taxi-anchor-max-km: 40
   tago:
     enabled: ${ROUTING_TAGO_ENABLED:true}
+    ship-enabled: ${ROUTING_TAGO_SHIP_ENABLED:false}
     base-url: https://apis.data.go.kr
     service-key: ${TAGO_SERVICE_KEY:${TOUR_API_SERVICE_KEY:}}
     timeout: 8s
