@@ -163,12 +163,27 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
     return bundle(editions, work)
 
 
-def usable(data, now):
+def active_departures(data, now):
     index = json.loads(data)
     if not isinstance(index, list):
         raise ValueError('invalid index bundle')
-    return any((not edition.get('validUntil') or datetime.fromisoformat(edition['validUntil']) > now)
-               and any(service['start'] > now.timestamp() for service in edition['services']) for edition in index)
+    return (service['start'] for edition in index
+            if not edition.get('validUntil') or datetime.fromisoformat(edition['validUntil']) > now
+            for service in edition['services'])
+
+
+def usable(data, now):
+    return any(start > now.timestamp() for start in active_departures(data, now))
+
+
+def verified_bundle(bucket, scope, work, digest):
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('invalid bundle digest')
+    path = download(bucket, f'{ROOT}/{scope}/bundles/{digest}.json', work / 'verify.json', INDEX_MAX)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError('unexpected bundle digest')
+    return data
 
 
 def publish(bucket, scope, work, current, artifact=None, restore=None, resume=False):
@@ -184,23 +199,33 @@ def publish(bucket, scope, work, current, artifact=None, restore=None, resume=Fa
             raise ValueError('automatic refresh is paused')
         if state.get('digest') == digest and not state.get('paused'):
             return
-        if not usable(artifact.read_bytes(), datetime.now(SEOUL)):
+        now = datetime.now(SEOUL)
+        last_start = max(active_departures(artifact.read_bytes(), now), default=None)
+        if last_start is None:
             raise ValueError('no usable future departures')
-        payload = f'{ROOT}/{scope}/bundles/{digest}.json'
-        try:
-            aws('put-object', '--bucket', bucket, '--key', payload, '--if-none-match', '*',
-                '--body', str(artifact), '--content-type', 'application/json')
-        except ValueError as error:
-            if str(error) not in {'PreconditionFailed', '412'}:
-                raise
+        if last_start <= now.timestamp():
+            if resume:
+                raise ValueError('no usable future departures')
+            previous = state.get('digest')
+            if previous is None or not usable(verified_bundle(bucket, scope, work, previous), now):
+                print(f'{scope} refresh checked the source; no departures remain; retained the current pointer')
+                return
+            # The new source has no future service. Stop serving the outdated departures and keep refresh enabled.
+            digest = None
+            print(f'{scope} refresh checked the source; no departures remain; cleared outdated departures')
+        else:
+            payload = f'{ROOT}/{scope}/bundles/{digest}.json'
+            try:
+                aws('put-object', '--bucket', bucket, '--key', payload, '--if-none-match', '*',
+                    '--body', str(artifact), '--content-type', 'application/json')
+            except ValueError as error:
+                if str(error) not in {'PreconditionFailed', '412'}:
+                    raise
     if digest is not None:
-        restored = download(bucket, f'{ROOT}/{scope}/bundles/{digest}.json', work / 'verify.json', INDEX_MAX)
-        if hashlib.sha256(restored.read_bytes()).hexdigest() != digest:
-            raise ValueError('unexpected bundle digest')
-        if not usable(restored.read_bytes(), datetime.now(SEOUL)):
+        if not usable(verified_bundle(bucket, scope, work, digest), datetime.now(SEOUL)):
             raise ValueError('cannot restore an expired index bundle')
     pointer = work / 'current.json'
-    pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': digest is None}) + '\n')
+    pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': artifact is None and digest is None}) + '\n')
     aws('put-object', '--bucket', bucket, '--key', key, '--if-match', current['ETag'],
         '--body', str(pointer), '--content-type', 'application/json')
 
