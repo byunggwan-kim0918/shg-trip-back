@@ -178,6 +178,10 @@
       {
         "name": "ROUTING_DIRECT_REFRESH_BUCKET",
         "value": "shgtrip-data-136497099467"
+      },
+      {
+        "name": "SPRING_APPLICATION_JSON",
+        "value": "{\"routing\":{\"providers\":{\"direct-gtfs\":{\"enabled\":false},\"kr-tago-rail\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-rail/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-express\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-express/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-intercity\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-intercity/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"}}}}"
       }
     ],
     "mountPoints": [

@@ -7,7 +7,7 @@ variable "routing_direct_aws_enabled" {
 variable "routing_direct_scopes" {
   type        = set(string)
   description = "운영 검증을 마친 직통 시간표 게시 권역"
-  default     = ["kr-tago-land"]
+  default     = ["kr-tago-land", "kr-tago-rail", "kr-tago-express", "kr-tago-intercity"]
   validation {
     condition     = length(var.routing_direct_scopes) > 0 && alltrue([for scope in var.routing_direct_scopes : can(regex("^[a-z0-9]+(-[a-z0-9]+)*$", scope))])
     error_message = "직통 시간표 권역에는 영문 소문자, 숫자와 하이픈만 사용할 수 있습니다."
