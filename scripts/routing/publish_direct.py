@@ -108,14 +108,31 @@ def approved_catalog(review, scope):
     return review
 
 
+def gtfs_period(feed):
+    manifest = feed['manifest']
+    if not manifest.get('official') or manifest.get('license') != feed['rights'].get('license'):
+        raise ValueError('unreviewed GTFS source edition')
+    start, end = (manifest[key] for key in ('serviceFrom', 'serviceTo'))
+    if not all(re.fullmatch(r'[0-9]{8}', stamp) for stamp in (start, end)):
+        raise ValueError('invalid GTFS service period')
+    start, end = (datetime.strptime(stamp, '%Y%m%d').date() for stamp in (start, end))
+    if end < start:
+        raise ValueError('invalid GTFS service period')
+    return ZoneInfo(feed['zone']), start, end
+
+
+def gtfs_catalog_expired(review, now):
+    feeds = review.get('gtfs', [])
+    return bool(feeds) and not review.get('tago') and all(
+        end < now.astimezone(zone).date() for zone, _, end in map(gtfs_period, feeds))
+
+
 def compile_scope(scope, work, now, load_gtfs, load_tago):
     editions = []
     for feed in scope.get('gtfs', []):
         feed_id = feed['feed']
-        if not feed['manifest'].get('official') or feed['manifest'].get('license') != feed['rights'].get('license'):
-            raise ValueError('unreviewed GTFS source edition')
-        valid_days = [day for day in dates(now, ZoneInfo(feed['zone']), feed['days'])
-                      if feed['manifest']['serviceFrom'] <= day.strftime('%Y%m%d') <= feed['manifest']['serviceTo']]
+        zone, start, end = gtfs_period(feed)
+        valid_days = [day for day in dates(now, zone, feed['days']) if start <= day <= end]
         if not valid_days:
             continue
         source = load_gtfs(feed['rights']['sha256'])
@@ -186,6 +203,24 @@ def verified_bundle(bucket, scope, work, digest):
     return data
 
 
+def write_pointer(bucket, scope, work, current, digest, paused):
+    pointer = work / 'current.json'
+    pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': paused}) + '\n')
+    aws('put-object', '--bucket', bucket, '--key', f'{ROOT}/{scope}/current.json',
+        '--if-match', current['ETag'], '--body', str(pointer), '--content-type', 'application/json')
+
+
+def withdraw_expired_gtfs(bucket, scope, work, current, state, now):
+    digest = state['digest']
+    if digest is None or state['paused']:
+        return
+    if current is None:
+        raise ValueError('approved scope pointer is missing')
+    # 운행일이 끝나도 24시 이후 출발편은 남아 있을 수 있다.
+    if not usable(verified_bundle(bucket, scope, work, digest), now):
+        write_pointer(bucket, scope, work, current, None, False)
+
+
 def publish(bucket, scope, work, current, artifact=None, restore=None, resume=False):
     if current is None:
         raise ValueError('approved scope pointer is missing')
@@ -224,10 +259,7 @@ def publish(bucket, scope, work, current, artifact=None, restore=None, resume=Fa
     if digest is not None:
         if not usable(verified_bundle(bucket, scope, work, digest), datetime.now(SEOUL)):
             raise ValueError('cannot restore an expired index bundle')
-    pointer = work / 'current.json'
-    pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': artifact is None and digest is None}) + '\n')
-    aws('put-object', '--bucket', bucket, '--key', key, '--if-match', current['ETag'],
-        '--body', str(pointer), '--content-type', 'application/json')
+    write_pointer(bucket, scope, work, current, digest, artifact is None and digest is None)
 
 
 def main():
@@ -247,12 +279,18 @@ def main():
         current = object_meta(args.bucket, f'{ROOT}/{args.scope}/current.json')
         artifact = None
         if args.command in {'refresh', 'resume'}:
-            state = download(args.bucket, f'{ROOT}/{args.scope}/current.json', work / 'before.json', 1024)
-            if args.command == 'refresh' and json.loads(state.read_bytes()).get('paused'):
+            before = download(args.bucket, f'{ROOT}/{args.scope}/current.json', work / 'before.json', 1024)
+            state = json.loads(before.read_bytes())
+            if args.command == 'refresh' and state.get('paused'):
                 print(f'{args.scope} publication is paused')
                 return
             config = download(args.bucket, f'{ROOT}/catalog/{args.scope}.json', work / 'catalog.json', 256 << 10)
             review = approved_catalog(json.loads(config.read_bytes()), args.scope)
+            now = datetime.now(SEOUL)
+            if args.command == 'refresh' and gtfs_catalog_expired(review, now):
+                withdraw_expired_gtfs(args.bucket, args.scope, work, current, state, now)
+                print(f'{args.scope} refresh completed; approved GTFS service period expired')
+                return
 
             def load_gtfs(digest):
                 if not re.fullmatch(r'[a-f0-9]{64}', digest):
@@ -262,7 +300,7 @@ def main():
             def load_tago(kind, origin, destination, day):
                 return direct_rows(kind, origin, destination, day, os.environ['TAGO_SERVICE_KEY'])
 
-            artifact = compile_scope(review, work, datetime.now(SEOUL), load_gtfs, load_tago)
+            artifact = compile_scope(review, work, now, load_gtfs, load_tago)
         publish(args.bucket, args.scope, work, current, artifact, args.digest, args.command == 'resume')
     print(f'{args.scope} {args.command} completed')
 
