@@ -932,8 +932,13 @@ public class ItineraryService {
                     && !tripRoutes.isRouteEvidenceOutdated(route)) {
                 return true;
             }
+            int beforeLookup = pending.size();
             GeoUtils.TransportLeg leg = remember(lodging, lodging.getPlace(), first.getPlace(), first, morning.departure());
-            if (leg == null) return false;
+            if (leg == null) {
+                if (pending.size() == beforeLookup) return false;
+                first.updateTransportation(null, null, null, null);
+                return true;
+            }
             first.updateTransportation(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost());
             changedFirstArrivals.put(first.getDayNumber(), SavedDayEdits.plusMinutes(morning.departure(), leg.durationMin()));
             return true;
@@ -991,7 +996,7 @@ public class ItineraryService {
             return true;
         }
 
-        /** 거리 추정을 내고 잠금 밖에서 물을 구간으로 기억한다. 잴 수 없으면 null이다. */
+        /** 추정을 내거나, 공식 직통 조회가 가능한 구간을 잠금 밖에서 물을 대상으로 남긴다. */
         private GeoUtils.TransportLeg remember(ItineraryStep departing, Place from, Place to, ItineraryStep arriving) {
             return remember(departing, from, to, arriving, departing.getEndTime());
         }
@@ -999,13 +1004,19 @@ public class ItineraryService {
         private GeoUtils.TransportLeg remember(ItineraryStep departing, Place from, Place to, ItineraryStep arriving,
                                                 String departTime) {
             GeoUtils.TransportLeg estimate = SavedItineraryFacts.legBetween(from, to, preference);
-            if (estimate == null) return null;
+            if (from == null || to == null) return null;
             LocalDate date = itinerary.getStartDate() == null ? null
                     : itinerary.getStartDate().plusDays(arriving.getDayNumber() - 1L);
+            PlaceCandidate origin = SavedItineraryFacts.candidate(from);
+            PlaceCandidate destination = SavedItineraryFacts.candidate(to);
+            String hint = modeHint(arriving, from, to);
+            if (estimate == null && !tripRoutes.canQueryOfficialRailOrBus(date, origin, destination, preference, hint)) {
+                return null;
+            }
             pending.add(new Pending(arriving.getId(), departing.getId(), from.getId(), to.getId(),
-                    departTime, date, to.getCountry(), SavedItineraryFacts.candidate(from),
-                    SavedItineraryFacts.candidate(to), estimate, modeHint(arriving, from, to),
+                    departTime, date, to.getCountry(), origin, destination, estimate, hint,
                     !departing.getDayNumber().equals(arriving.getDayNumber())));
+            if (estimate == null) return null;
             return new GeoUtils.TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(),
                     PartyCosts.estimatedTotal(estimate.mode(), estimate.cost(), qualityGate.partySize(itinerary)));
         }
@@ -1016,7 +1027,7 @@ public class ItineraryService {
         GeoUtils.TransportLeg preview(ItineraryStep departing, Place from, Place to, ItineraryStep arriving,
                                       TransportLeg routed) {
             GeoUtils.TransportLeg estimate = remember(departing, from, to, arriving);
-            if (routed == null || estimate == null || !sameEnds(routed.route(), from, to)
+            if (routed == null || !sameEnds(routed.route(), from, to)
                     || routed.unreachable() || tripRoutes.isRouteEvidenceOutdated(routed.route())) return estimate;
             TransportLeg priced = priced(routed);
             return new GeoUtils.TransportLeg(priced.mode(), priced.durationMin(), priced.distanceKm(), priced.cost());
@@ -1050,7 +1061,7 @@ public class ItineraryService {
             Map<Long, TransportLeg> out = new LinkedHashMap<>();
             for (int i = 0; i < ordered.size(); i++) {
                 TransportLeg leg = answers.get(i);
-                if (leg.route() != null) out.put(ordered.get(i).stepId(), leg);
+                if (leg != null && leg.route() != null) out.put(ordered.get(i).stepId(), leg);
             }
             return out;
         }
@@ -1114,14 +1125,12 @@ public class ItineraryService {
                 }
                 // 출발이 바뀐 편의 승차시각을 보여주지 않는다. 다시 묻는 동안에는 직전 소요시간만 사용한다.
                 if (to.getTransportationDuration() != null && from.getPlace() != null && to.getPlace() != null) {
-                    GeoUtils.TransportLeg estimate = SavedItineraryFacts.legBetween(from.getPlace(), to.getPlace(), preference);
-                    if (estimate == null) {
-                        dropRoute(to);
+                    int beforeLookup = pending.size();
+                    GeoUtils.TransportLeg estimate = remember(from, from.getPlace(), to.getPlace(), to);
+                    if (estimate == null && pending.size() != beforeLookup) {
+                        to.updateTransportation(null, null, null, null);
                         continue;
                     }
-                    pending.add(new Pending(to.getId(), from.getId(), placeIdOf(from), placeIdOf(to), from.getEndTime(),
-                            date, to.getPlace().getCountry(), SavedItineraryFacts.candidate(from.getPlace()),
-                            SavedItineraryFacts.candidate(to.getPlace()), estimate, modeHint(to, from.getPlace(), to.getPlace()), false));
                 }
                 dropRoute(to);
             }
