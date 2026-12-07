@@ -816,6 +816,9 @@ public class TripRoutes {
             Long toId = to.placeId();
             String where = (dayNumber > 0 ? dayNumber + "일차 " : "") + from.name() + " → " + to.name();
             Batch issued = batch;
+            if (!owner.clock.instant().isBefore(issued.until())) {
+                return CompletableFuture.completedFuture(skippedForBudget(base, fromId, toId, departAt));
+            }
             CompletableFuture<TransportLeg> asked = memo.computeIfAbsent(memoKey, k -> CompletableFuture.supplyAsync(
                     () -> ask(a, b, fromId, toId, departAt, mode, base, where, need, issued), owner.executor));
             // 다음 묶음에서 조회 상한과 공급자 교체 이전의 응답을 다시 확인한다.
@@ -823,6 +826,11 @@ public class TripRoutes {
                 if (discardMemo(l)) memo.remove(memoKey, asked);
             });
             return mode == TravelMode.TRANSIT ? asked : asked.thenApply(l -> restamped(l, departAt, true));
+        }
+
+        private TransportLeg skippedForBudget(TransportLeg estimate, Long fromId, Long toId, ZonedDateTime departAt) {
+            stats.budgetSkips.incrementAndGet();
+            return unconfirmed(estimate, RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED, fromId, toId, departAt);
         }
 
         /**
@@ -863,10 +871,7 @@ public class TripRoutes {
         private TransportLeg ask(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
                                  TravelMode mode, TransportLeg estimate, String where, Need need,
                                  Batch issued) {
-            if (owner.clock.instant().isAfter(issued.until())) {
-                stats.budgetSkips.incrementAndGet();
-                return unconfirmed(estimate, RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED, fromId, toId, departAt);
-            }
+            if (!owner.clock.instant().isBefore(issued.until())) return skippedForBudget(estimate, fromId, toId, departAt);
             RouteResult r = call(new RouteQuery(a, b, departAt, mode), issued);
             boolean intercity = ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode());
             boolean taxiInCity = need.taxiAllowed() && mode == TravelMode.TRANSIT && !intercity;
