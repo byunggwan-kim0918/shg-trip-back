@@ -1,0 +1,208 @@
+"""Refresh reviewed timetables and publish a versioned S3 pointer."""
+import argparse
+from datetime import datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+from urllib.parse import urlencode
+from urllib.request import urlopen
+from zoneinfo import ZoneInfo
+
+from direct_index import build as build_gtfs, bundle, write_index
+from tago_direct_index import build as build_tago, SEARCH_OPERATIONS
+
+SEOUL = ZoneInfo('Asia/Seoul')
+ROOT = 'routing/direct'
+INDEX_MAX = 8 << 20
+
+
+def aws(*args):
+    call = subprocess.run(['aws', '--no-cli-pager', 's3api', *args, '--output', 'json'],
+                          capture_output=True, text=True, timeout=25)
+    if call.returncode:
+        status = re.search(r'\(([A-Za-z0-9]+)\) when calling', call.stderr)
+        raise ValueError(status[1] if status else 'S3 operation failed')
+    return json.loads(call.stdout) if call.stdout.strip() else {}
+
+
+def object_meta(bucket, key):
+    try:
+        return aws('head-object', '--bucket', bucket, '--key', key)
+    except ValueError as error:
+        if str(error) in {'404', 'NotFound', 'NoSuchKey'}:
+            return None
+        raise
+
+
+def download(bucket, key, out, maximum):
+    meta = object_meta(bucket, key)
+    if not meta or not 0 < meta['ContentLength'] <= maximum:
+        raise ValueError('missing or oversized input')
+    aws('get-object', '--bucket', bucket, '--key', key, '--if-match', meta['ETag'], str(out))
+    return out
+
+
+def direct_rows(kind, a, b, day, token):
+    path, origin_arg, destination_arg = SEARCH_OPERATIONS[kind]
+    values = {'depPlandTime': day, origin_arg: a}
+    if destination_arg:
+        values[destination_arg] = b
+    rows = []
+    for page in range(1, 5):
+        params = urlencode(dict(values, serviceKey=token, pageNo=page, numOfRows=1000, _type='json'))
+        try:
+            with urlopen(f'https://apis.data.go.kr/1613000/{path}?{params}', timeout=8) as response:
+                data = json.loads(response.read(2 << 20))['response']
+        except (OSError, ValueError, KeyError):
+            raise ValueError('TAGO request failed') from None
+        if str(data['header']['resultCode']) not in {'0', '00'}:
+            raise ValueError('TAGO rejected the request')
+        body = data['body']
+        total = int(body['totalCount'])
+        items = body.get('items')
+        page_rows = items.get('item', []) if isinstance(items, dict) else []
+        rows.extend([page_rows] if isinstance(page_rows, dict) else page_rows)
+        if len(rows) == total:
+            return {'date': day, 'total': total, 'rows': rows}
+        if not page_rows or len(rows) > total:
+            break
+    raise ValueError('incomplete TAGO pagination')
+
+
+def dates(now, zone, days):
+    if not 1 <= days <= 14:
+        raise ValueError('invalid service day horizon')
+    start = now.astimezone(zone).date()
+    return [start + timedelta(days=offset) for offset in range(days)]
+
+
+def walk_stops(index, evidence):
+    return sorted(stop for stop, url in evidence.items()
+                  if stop in index['stops'] and isinstance(url, str) and url.startswith('https://'))
+
+
+def compile_scope(scope, work, now, load_gtfs, load_tago):
+    editions = []
+    for feed in scope.get('gtfs', []):
+        feed_id = feed['feed']
+        if not feed['manifest'].get('official') or feed['manifest'].get('license') != feed['rights'].get('license'):
+            raise ValueError('unreviewed GTFS source edition')
+        source = load_gtfs(feed['rights']['sha256'])
+        for day in dates(now, ZoneInfo(feed['zone']), feed['days']):
+            stamp = day.strftime('%Y%m%d')
+            if not feed['manifest']['serviceFrom'] <= stamp <= feed['manifest']['serviceTo']:
+                continue
+            index = build_gtfs(source, {feed_id: feed['manifest']}, {feed_id: feed['rights']},
+                               feed_id, day, feed['pairs'])
+            if index['zone'] != feed['zone']:
+                raise ValueError('GTFS agency timezone differs from the reviewed catalog')
+            if index['services']:
+                index['walkStops'] = walk_stops(index, feed.get('walkEvidence', {}))
+                editions.append(write_index(index, work))
+    for spec in scope.get('tago', []):
+        if spec['mode'] == 'intercity' and spec['days'] != 1:
+            raise ValueError('TAGO intercity is a same-day source')
+        for service_date in dates(now, SEOUL, spec['days']):
+            day = service_date.strftime('%Y%m%d')
+            raw = load_tago(spec['mode'], spec['origin']['id'], spec['destination']['id'], day)
+            if not raw['rows']:
+                continue
+            capture = work / 'capture.json'
+            data = json.dumps(raw, ensure_ascii=False, separators=(',', ':')).encode()
+            capture.write_bytes(data)
+            approval = dict(spec, serviceDate=day, capturedAt=now.isoformat(),
+                            validUntil=(now + timedelta(days=1)).isoformat(),
+                            rights=dict(spec['rights'], sha256=hashlib.sha256(data).hexdigest()))
+            index = build_tago(capture, approval)
+            index['walkStops'] = walk_stops(index, spec.get('walkEvidence', {}))
+            editions.append(write_index(index, work))
+    return bundle(editions, work)
+
+
+def usable(data, now):
+    index = json.loads(data)
+    if not isinstance(index, list):
+        raise ValueError('invalid index bundle')
+    return any((not edition.get('validUntil') or datetime.fromisoformat(edition['validUntil']) > now)
+               and any(service['start'] > now.timestamp() for service in edition['services']) for edition in index)
+
+
+def publish(bucket, scope, work, current, artifact=None, restore=None, resume=False):
+    if current is None:
+        raise ValueError('approved scope pointer is missing')
+    key = f'{ROOT}/{scope}/current.json'
+    digest = restore
+    if artifact is not None:
+        digest = artifact.stem
+        active = download(bucket, key, work / 'active.json', 1024)
+        state = json.loads(active.read_bytes())
+        if state.get('paused') and not resume:
+            raise ValueError('automatic refresh is paused')
+        if state.get('digest') == digest and not state.get('paused'):
+            return
+        if not usable(artifact.read_bytes(), datetime.now(SEOUL)):
+            raise ValueError('no usable future departures')
+        payload = f'{ROOT}/{scope}/bundles/{digest}.json'
+        try:
+            aws('put-object', '--bucket', bucket, '--key', payload, '--if-none-match', '*',
+                '--body', str(artifact), '--content-type', 'application/json')
+        except ValueError as error:
+            if str(error) not in {'PreconditionFailed', '412'}:
+                raise
+    if digest is not None:
+        restored = download(bucket, f'{ROOT}/{scope}/bundles/{digest}.json', work / 'verify.json', INDEX_MAX)
+        if hashlib.sha256(restored.read_bytes()).hexdigest() != digest:
+            raise ValueError('unexpected bundle digest')
+        if not usable(restored.read_bytes(), datetime.now(SEOUL)):
+            raise ValueError('cannot restore an expired index bundle')
+    pointer = work / 'current.json'
+    pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': digest is None}) + '\n')
+    aws('put-object', '--bucket', bucket, '--key', key, '--if-match', current['ETag'],
+        '--body', str(pointer), '--content-type', 'application/json')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('refresh', 'resume', 'rollback', 'disable'))
+    parser.add_argument('--bucket', required=True)
+    parser.add_argument('--scope', required=True)
+    parser.add_argument('--digest')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', args.scope):
+        parser.error('invalid scope')
+    if (args.command == 'rollback') != bool(args.digest) or (args.digest and
+            not re.fullmatch(r'[a-f0-9]{64}', args.digest)):
+        parser.error('rollback requires a known bundle digest')
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        current = object_meta(args.bucket, f'{ROOT}/{args.scope}/current.json')
+        artifact = None
+        if args.command in {'refresh', 'resume'}:
+            state = download(args.bucket, f'{ROOT}/{args.scope}/current.json', work / 'before.json', 1024)
+            if args.command == 'refresh' and json.loads(state.read_bytes()).get('paused'):
+                print(f'{args.scope} publication is paused')
+                return
+            config = download(args.bucket, f'{ROOT}/catalog/{args.scope}.json', work / 'catalog.json', 256 << 10)
+            review = json.loads(config.read_bytes())
+            if review.get('schema') != 1 or review.get('scope') != args.scope:
+                raise ValueError('unapproved scope catalog')
+
+            def load_gtfs(digest):
+                if not re.fullmatch(r'[a-f0-9]{64}', digest):
+                    raise ValueError('invalid source digest')
+                return download(args.bucket, f'{ROOT}/sources/{digest}.zip', work / (digest + '.zip'), 64 << 20)
+
+            def load_tago(kind, origin, destination, day):
+                return direct_rows(kind, origin, destination, day, os.environ['TAGO_SERVICE_KEY'])
+
+            artifact = compile_scope(review, work, datetime.now(SEOUL), load_gtfs, load_tago)
+        publish(args.bucket, args.scope, work, current, artifact, args.digest, args.command == 'resume')
+    print(f'{args.scope} {args.command} completed')
+
+
+if __name__ == '__main__':
+    main()

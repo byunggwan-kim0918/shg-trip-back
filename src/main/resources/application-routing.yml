@@ -7,6 +7,9 @@ routing:
   valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:}
   enabled: true
   resume-transfers: ${ROUTING_RESUME_TRANSFERS:false}
+  direct-refresh:
+    enabled: ${ROUTING_DIRECT_REFRESH_ENABLED:false}
+    bucket: ${ROUTING_DIRECT_REFRESH_BUCKET:}
   # 상업 이용이 안 되는 무료 플랜(commercial-use: false)은 평가·비교 실행에서만 켠다.
   allow-non-commercial: ${ROUTING_ALLOW_NON_COMMERCIAL:false}
   breaker-failures: 5
@@ -24,6 +27,8 @@ routing:
       coverage-areas: ${ROUTING_DIRECT_COVERAGE_AREAS:}
       modes: [TRANSIT]
       commercial-use: ${ROUTING_DIRECT_COMMERCIAL_USE:false}
+      transfer-minutes: 3
+      initial-departure-window: 20m
       cache-ttl: 1h
       no-connection-ttl: 0s
     otp-jp-hokkaido: &otp-jp
