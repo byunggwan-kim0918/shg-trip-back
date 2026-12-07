@@ -76,6 +76,47 @@ class TripRoutesTest {
         });
     }
 
+    @Test
+    void 시간표가_없으면_가까운_검증된_도보를_선택하고_같은_이동을_다시_묻지_않는다() {
+        var nearby = place("인접한 방문지", "Arts and Entertainment > Museum", "SIGHT", 35.1677, 129.1604, null);
+        var estimate = new TransportLeg("BUS", 17, BigDecimal.valueOf(1.4), BigDecimal.valueOf(1500));
+        answer = q -> q.mode() == TravelMode.WALK ? walk(q, 19)
+                : RouteResult.of(RouteStatus.NOT_COVERED, null, "no timetable");
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var session = routes.session("JP");
+            var need = new TripRoutes.Need("transit", false, false, true);
+            TransportLeg first = session.legAt(WEDNESDAY, hotel, nearby, 600, estimate, need);
+            var again = session.legAt(WEDNESDAY, hotel, nearby, 600, estimate, need);
+            assertThat(first.mode()).isEqualTo("WALK");
+            assertThat(first.durationMin()).isEqualTo(19);
+            assertThat(first.cost()).isEqualByComparingTo(BigDecimal.ZERO);
+            assertThat(first.route().choice().reason()).containsExactly("TRANSIT_TIMETABLE_UNVERIFIED");
+            assertThat(again).isEqualTo(first);
+            assertThat(asked).extracting(RouteQuery::mode).containsExactly(TravelMode.TRANSIT, TravelMode.WALK);
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
+    void 짐이_있으면_도보로_바꾸지_않고_미확인_시내_버스_운임을_합계에서_뺀다() {
+        var nearby = place("인접한 방문지", "Arts and Entertainment > Museum", "SIGHT", 35.1677, 129.1604, null);
+        var estimate = new TransportLeg("BUS", 17, BigDecimal.valueOf(1.4), BigDecimal.valueOf(1500));
+        answer = q -> RouteResult.of(RouteStatus.NOT_COVERED, null, "no timetable");
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var leg = routes.session("JP").legAt(WEDNESDAY, hotel, nearby, 600, estimate,
+                    new TripRoutes.Need("transit", true, false, true));
+            assertThat(leg.mode()).isEqualTo("BUS");
+            assertThat(leg.cost()).isNull();
+            assertThat(leg.route().fare().basis()).isEqualTo(TransportRoute.Fare.UNKNOWN);
+            assertThat(asked).extracting(RouteQuery::mode).containsExactly(TravelMode.TRANSIT);
+        } finally {
+            routes.close();
+        }
+    }
+
     @Test void 환승_복구로_외부_호출과_처리시간을_늘리지_않는다() {
         var routes = new TripRoutes(engine, clock);
         try {

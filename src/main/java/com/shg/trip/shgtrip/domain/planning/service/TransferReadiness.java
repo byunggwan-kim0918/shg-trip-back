@@ -27,8 +27,13 @@ class TransferReadiness {
             new SynchronousQueue<>(), Thread.ofPlatform().daemon().name("transfer-review-", 0).factory());
     private final RouteEngine routes;
     private final boolean enabled;
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OtpTaskStartup startup;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureStartup(OtpTaskStartup startup) {
+        this.startup = startup;
+        routes.configureManagedOtp(startup::managed, startup::privateAddress);
+    }
 
     TransferReadiness(RouteEngine routes, @Value("${routing.resume-transfers:false}") boolean enabled) {
         this.routes = routes;

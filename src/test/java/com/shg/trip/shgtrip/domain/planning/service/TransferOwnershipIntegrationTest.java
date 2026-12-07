@@ -96,6 +96,36 @@ class TransferOwnershipIntegrationTest {
         verifyNoMoreInteractions(exec);
     }
 
+    @Test void 인수한_작업자가_종료되면_다시_처리하지_않고_만료_안내를_한_번_기록한다() {
+        String job = UUID.randomUUID().toString();
+        long user = 90002L;
+        var events = new GenerationEventLog(redis, mapper);
+        var admission = mock(GenerationAdmission.class);
+        var cancelled = new CancellationRegistry(redis);
+        var results = new GenerationResultStore(redis);
+        var readiness = mock(TransferReadiness.class);
+        var worker = new TransferRecovery(redis, mapper, readiness, null, events, admission, cancelled, results);
+        var replacement = new TransferRecovery(redis, mapper, readiness, null, events, admission, cancelled, results);
+        events.register(job, user);
+        String activeKey = GenerationAdmission.ACTIVE_USER_KEY + user;
+        redis.opsForValue().set(activeKey, job, java.time.Duration.ofMinutes(4));
+        var snapshot = new TransferRecovery.Snapshot(job, user, java.time.Instant.now(), null, null, null, null,
+                null, List.of(), null, List.of(), List.of(), 0, 0, Map.of("otp", "a".repeat(64)),
+                Set.of(java.time.LocalDate.now()), 8500);
+
+        assertThat(worker.park(snapshot)).isTrue();
+        assertThat(worker.take(job)).isNotNull();
+        redis.opsForZSet().add("gen:transfer:v1:claimed", job, System.currentTimeMillis() - 1);
+        replacement.recover();
+        replacement.recover();
+
+        assertThat(replacement.take(job)).isNull();
+        assertThat(redis.opsForValue().get(activeKey)).isNull();
+        assertThat(events.readFrom(job, 0)).filteredOn(e -> e.contains("환승 확인 작업이 중단")).hasSize(1);
+        assertThat(events.hasEnded(job)).isTrue();
+        verify(admission).settle(job, false);
+    }
+
     @Test void 기동_전_취소는_잠금을_돌려주고_응답_유실은_다시_기동하지_않는다() {
         String pin = UUID.randomUUID().toString().replace("-", "").repeat(2);
         var target = new OtpTaskStartup.Target(pin, "test-otp:1");
