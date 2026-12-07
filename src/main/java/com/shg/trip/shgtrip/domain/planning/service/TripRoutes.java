@@ -49,6 +49,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * 일정에 들어간 이동만 경로 엔진에 묻고, 받은 이동 시간으로 그날 시각을 다시 맞춘다. 후보를 고르는 단계는 거리 추정을
@@ -414,7 +415,7 @@ public class TripRoutes {
             if (estimate == null) return;
             int departure = TripHubs.latestLeaveOn(f.hubDeadline(), estimate);
             Need need = new Need(f.modeFrom(from), true, true, true);
-            if (travelMode(estimate.mode()) == TravelMode.TRANSIT) {
+            if (travelMode(estimate.mode()) == TravelMode.TRANSIT && boardingMode(estimate.mode()) == null) {
                 estimates.putIfAbsent(key, estimate);
                 Batch issued = batch;
                 arrivals.put(key, CompletableFuture.supplyAsync(() -> arriveBy(f, from, to, estimate, issued), owner.executor)
@@ -786,7 +787,7 @@ public class TripRoutes {
          * @param estimate    거리 추정. 경로를 받지 못하면 이것을 근거와 함께 돌려준다. null이면 앞서 본 추정을 쓴다
          * @param askAs       물을 수단. null이면 거리 추정의 수단이다
          * @param need        수단을 견줄지와 그 조건
-         * @return 묻지 않는 구간(좌표 없음·비행기)이면 null
+         * @return 좌표나 교통수단이 없는 구간이면 null
          */
         private CompletableFuture<TransportLeg> leg(int dayNumber, LocalDate date, PlaceCandidate from,
                                                     PlaceCandidate to, int departMin, TransportLeg estimate,
@@ -872,6 +873,13 @@ public class TripRoutes {
                                  TravelMode mode, TransportLeg estimate, String where, Need need,
                                  Batch issued) {
             if (!owner.clock.instant().isBefore(issued.until())) return skippedForBudget(estimate, fromId, toId, departAt);
+            LegMode boarding = mode == TravelMode.TRANSIT ? boardingMode(estimate.mode()) : null;
+            if (boarding != null) {
+                RouteResult route = call(issued,
+                        () -> owner.engine.boardingRoute(a, b, fromId, toId, departAt, boarding, issued.calls()));
+                return route.status() == RouteStatus.FOUND ? found(route, estimate, mode, fromId, toId, departAt)
+                        : unconfirmed(estimate, route.status(), route.providerId(), route.reason(), fromId, toId, departAt);
+            }
             RouteResult r = call(new RouteQuery(a, b, departAt, mode), issued);
             boolean intercity = ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode());
             boolean taxiInCity = need.taxiAllowed() && mode == TravelMode.TRANSIT && !intercity;
@@ -1082,6 +1090,10 @@ public class TripRoutes {
 
         /** 차례를 기다리는 동안 그 조회를 낸 묶음의 기한이 지나면 묻지 않는다. 버려진 조회가 다음 날 몫을 쓰지 않게 한다. */
         private RouteResult call(RouteQuery q, Batch issued) {
+            return call(issued, () -> owner.engine.route(q, issued.calls()));
+        }
+
+        private RouteResult call(Batch issued, Supplier<RouteResult> lookup) {
             long waitMs = Duration.between(owner.clock.instant(), issued.until()).toMillis();
             try {
                 if (waitMs <= 0 || !owner.parallel.tryAcquire(waitMs, TimeUnit.MILLISECONDS)) {
@@ -1097,7 +1109,7 @@ public class TripRoutes {
                     stats.budgetSkips.incrementAndGet();
                     return RouteResult.of(RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED);
                 }
-                RouteResult r = owner.engine.route(q, issued.calls());
+                RouteResult r = lookup.get();
                 stats.record(r);
                 return r;
             } catch (RuntimeException e) {
@@ -1147,7 +1159,7 @@ public class TripRoutes {
         private TransportLeg unconfirmed(TransportLeg estimate, RouteStatus status, String provider, String reason,
                                          Long fromId, Long toId, ZonedDateTime departAt) {
             String checkedAt = owner.clock.instant().toString();
-            TransportRoute.Fare fare = "BUS".equals(estimate.mode())
+            TransportRoute.Fare fare = "BUS".equals(estimate.mode()) || boardingMode(estimate.mode()) != null
                     ? TransportRoute.Fare.unknown(TransportRoute.Fare.PERSON, provider, checkedAt)
                     : estimatedFare(estimate, checkedAt);
             TransportRoute route = new TransportRoute(RouteConfidence.UNAVAILABLE.name(), null, status.name(), provider,
@@ -1193,7 +1205,8 @@ public class TripRoutes {
                 TransportRoute.Fare rides = rideFares(best, provider, checkedAt, validUntil);
                 if (rides != null) return rides;
                 // 도시 간 이동은 대표 요금표 추정(IntercityLegs)이 있어 그 근거로 남긴다.
-                if (ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode()) && estimate.cost() != null) {
+                if (ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode()) && boardingMode(estimate.mode()) == null
+                        && estimate.cost() != null) {
                     return estimatedFare(estimate, checkedAt);
                 }
                 return TransportRoute.Fare.unknown(TransportRoute.Fare.PERSON, provider, checkedAt);
@@ -1306,8 +1319,14 @@ public class TripRoutes {
         }
     }
 
+    private static LegMode boardingMode(String plannerMode) {
+        if ("FLIGHT".equals(plannerMode)) return LegMode.AIR;
+        if ("FERRY".equals(plannerMode)) return LegMode.FERRY;
+        return null;
+    }
+
     /**
-     * 플래너 수단 이름을 경로 엔진 수단으로 바꾼다. 비행기는 묻지 않는다(항공 공급자가 없다).
+     * 플래너 수단 이름을 경로 엔진 수단으로 바꾼다.
      *
      * @return 묻지 않는 수단이면 null
      */
@@ -1318,7 +1337,6 @@ public class TripRoutes {
             case "CAR", "DRIVE" -> TravelMode.CAR;
             case "TAXI" -> TravelMode.TAXI;
             case "BIKE" -> TravelMode.BICYCLE;
-            case "FLIGHT" -> null;
             default -> TravelMode.TRANSIT;
         };
     }
