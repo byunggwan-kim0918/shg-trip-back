@@ -38,7 +38,7 @@ def as_time(value):
     return parsed + timedelta(days=1) if midnight else parsed
 
 
-def build(source, approval):
+def build(source, approval, *, allow_no_sailings=False):
     kind = approval['mode']
     item, route_type, service, dep_name, arr_name, number_key = SOURCES[kind]
     feed = approval['feed']
@@ -73,8 +73,9 @@ def build(source, approval):
     for row in rows:
         if dep_name and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
             raise ValueError('TAGO origin differs from reviewed boarding point')
-        if arr_name and row.get(arr_name, row.get('arrTerminalNm')) != destination['name']:
-            if kind == 'ship':
+        actual_destination = row.get(arr_name, row.get('arrTerminalNm'))
+        if arr_name and actual_destination != destination['name']:
+            if kind == 'ship' and actual_destination:
                 continue  # 선박은 출발항으로 조회하므로 서로 다른 도착항이 섞인다.
             raise ValueError('TAGO destination differs from reviewed boarding point')
         departure_stamp = row.get('depPlandTime', row.get('depplandtime'))
@@ -101,6 +102,8 @@ def build(source, approval):
             raise ValueError('conflicting duplicate TAGO service')
         services[trip] = record
     if not services:
+        if kind == 'ship' and allow_no_sailings:
+            return None
         raise ValueError('no TAGO service for reviewed boarding points')
     return dict(feed=feed, sha256=digest, attribution=evidence['attribution'], serviceDate=service_day.isoformat(),
                 zone=SEOUL.key, stops=stops, stopNames=names, basis='OFFICIAL_SCHEDULE',

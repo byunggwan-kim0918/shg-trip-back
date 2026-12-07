@@ -101,17 +101,25 @@ def boarding_places(index, spec):
     return result
 
 
+def approved_catalog(review, scope):
+    if (review.get('schema') != 1 or review.get('scope') != scope
+            or review.get('productionApproved', True) is not True):
+        raise ValueError('unapproved scope catalog')
+    return review
+
+
 def compile_scope(scope, work, now, load_gtfs, load_tago):
     editions = []
     for feed in scope.get('gtfs', []):
         feed_id = feed['feed']
         if not feed['manifest'].get('official') or feed['manifest'].get('license') != feed['rights'].get('license'):
             raise ValueError('unreviewed GTFS source edition')
+        valid_days = [day for day in dates(now, ZoneInfo(feed['zone']), feed['days'])
+                      if feed['manifest']['serviceFrom'] <= day.strftime('%Y%m%d') <= feed['manifest']['serviceTo']]
+        if not valid_days:
+            continue
         source = load_gtfs(feed['rights']['sha256'])
-        for day in dates(now, ZoneInfo(feed['zone']), feed['days']):
-            stamp = day.strftime('%Y%m%d')
-            if not feed['manifest']['serviceFrom'] <= stamp <= feed['manifest']['serviceTo']:
-                continue
+        for day in valid_days:
             index = build_gtfs(source, {feed_id: feed['manifest']}, {feed_id: feed['rights']},
                                feed_id, day, feed['pairs'])
             if index['zone'] != feed['zone']:
@@ -122,12 +130,20 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
                 if places:
                     index['boardingPlaces'] = places
                 editions.append(write_index(index, work))
+    departure_captures = {}
     for spec in scope.get('tago', []):
         if spec['mode'] == 'intercity' and spec['days'] != 1:
             raise ValueError('TAGO intercity is a same-day source')
         for service_date in dates(now, SEOUL, spec['days']):
             day = service_date.strftime('%Y%m%d')
-            raw = load_tago(spec['mode'], spec['origin']['id'], spec['destination']['id'], day)
+            mode, origin, destination = spec['mode'], spec['origin']['id'], spec['destination']['id']
+            if SEARCH_OPERATIONS[mode][2] is None:
+                key = (mode, origin, day)
+                if key not in departure_captures:
+                    departure_captures[key] = load_tago(mode, origin, destination, day)
+                raw = departure_captures[key]
+            else:
+                raw = load_tago(mode, origin, destination, day)
             if not raw['rows']:
                 continue
             capture = work / 'capture.json'
@@ -136,7 +152,9 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
             approval = dict(spec, serviceDate=day, capturedAt=now.isoformat(),
                             validUntil=(now + timedelta(days=1)).isoformat(),
                             rights=dict(spec['rights'], sha256=hashlib.sha256(data).hexdigest()))
-            index = build_tago(capture, approval)
+            index = build_tago(capture, approval, allow_no_sailings=mode == 'ship')
+            if index is None:
+                continue
             index['walkStops'] = walk_stops(index, spec.get('walkEvidence', {}))
             places = boarding_places(index, spec)
             if places:
@@ -209,9 +227,7 @@ def main():
                 print(f'{args.scope} publication is paused')
                 return
             config = download(args.bucket, f'{ROOT}/catalog/{args.scope}.json', work / 'catalog.json', 256 << 10)
-            review = json.loads(config.read_bytes())
-            if review.get('schema') != 1 or review.get('scope') != args.scope:
-                raise ValueError('unapproved scope catalog')
+            review = approved_catalog(json.loads(config.read_bytes()), args.scope)
 
             def load_gtfs(digest):
                 if not re.fullmatch(r'[a-f0-9]{64}', digest):

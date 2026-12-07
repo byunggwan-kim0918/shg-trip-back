@@ -25,6 +25,7 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /** 환승 대기만 복구한다. 실행 세션·인증 정보·외부 호출 객체는 저장하지 않는다. */
 @Slf4j
@@ -34,6 +35,7 @@ final class TransferRecovery {
     private static final String DUE = "gen:transfer:v1:due";
     private static final String PREFIX = "gen:transfer:v1:";
     private static final String CLAIMED = PREFIX + "claimed";
+    private static final String RESERVED = PREFIX + "reserved:";
     private static final long CLAIM_TIMEOUT_SECONDS = 120;
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final DefaultRedisScript<Long> PARK = new DefaultRedisScript<>("""
@@ -42,11 +44,21 @@ final class TransferRecovery {
             redis.call('zadd',KEYS[1],ARGV[2],ARGV[3])
             return 1
             """, Long.class);
-    // 원래 실행기와 대체 실행기는 같은 일회용 권한을 소비한다. 결과 저장 뒤 재실행하지 않는다.
+    private static final DefaultRedisScript<String> RESERVE = new DefaultRedisScript<>("""
+            local data=redis.call('get',KEYS[2])
+            if not data then
+                redis.call('zrem',KEYS[1],ARGV[1])
+                return false
+            end
+            if not redis.call('set',KEYS[3],ARGV[2],'EX',20,'NX') then return false end
+            return data
+            """, String.class);
+    // 원래 실행기와 대체 실행기는 실제 경로 계산 전에 같은 일회용 권한을 소비한다.
     private static final DefaultRedisScript<String> TAKE = new DefaultRedisScript<>("""
+            if ARGV[3] ~= '' and redis.call('get',KEYS[4]) ~= ARGV[3] then return false end
             local data=redis.call('get',KEYS[2])
             redis.call('zrem',KEYS[1],ARGV[1])
-            redis.call('del',KEYS[2])
+            redis.call('del',KEYS[2],KEYS[4])
             if data then redis.call('zadd',KEYS[3],ARGV[2],ARGV[1]) end
             return data
             """, String.class);
@@ -138,8 +150,20 @@ final class TransferRecovery {
     }
 
     String take(String job) {
-        return redis.execute(TAKE, List.of(DUE, PREFIX + job, CLAIMED), job,
-                Long.toString(Instant.now().plusSeconds(CLAIM_TIMEOUT_SECONDS).toEpochMilli()));
+        return take(job, "");
+    }
+
+    boolean beginReserved(String job, String token) {
+        return take(job, token) != null;
+    }
+
+    String reserve(String job, String token) {
+        return redis.execute(RESERVE, List.of(DUE, PREFIX + job, RESERVED + job), job, token);
+    }
+
+    private String take(String job, String token) {
+        return redis.execute(TAKE, List.of(DUE, PREFIX + job, CLAIMED, RESERVED + job), job,
+                Long.toString(Instant.now().plusSeconds(CLAIM_TIMEOUT_SECONDS).toEpochMilli()), token);
     }
 
     @Scheduled(fixedDelay = 5000, initialDelayString = "${routing.recovery-initial-delay-ms:5000}")
@@ -174,10 +198,14 @@ final class TransferRecovery {
     }
 
     void recover(String job) {
-        String raw = take(job);
+        String token = UUID.randomUUID().toString();
+        String raw = reserve(job, token);
         if (raw == null) return;
         Long user = events.ownerOf(job);
-        if (user == null || !cancellation.isCurrent(job,user) || results.ownerOf(job) != null) return;
+        if (user == null || !cancellation.isCurrent(job,user) || results.ownerOf(job) != null || events.hasEnded(job)) {
+            beginReserved(job, token);
+            return;
+        }
         var stream = new GenerationStream(job, () -> {
             redis.execute(new DefaultRedisScript<>("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end", Long.class),
                     List.of(GenerationAdmission.ACTIVE_USER_KEY + user),job);
@@ -188,8 +216,11 @@ final class TransferRecovery {
             if (!job.equals(s.job()) || !user.equals(s.user()) || Instant.now().isAfter(s.parked().plusSeconds(180))) {
                 throw new IllegalStateException("expired transfer");
             }
-            executor.getObject().recoverTransfer(s,stream);
+            executor.getObject().recoverTransfer(s, stream, () -> !Thread.currentThread().isInterrupted()
+                    && cancellation.isCurrent(job, user) && beginReserved(job, token));
         } catch (Exception e) {
+            if (Thread.currentThread().isInterrupted() || !cancellation.isCurrent(job, user)
+                    || !beginReserved(job, token)) return;
             log.warn("환승 복구 불가 cause={}", e.getClass().getSimpleName());
             try {
                 stream.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().name("error")
