@@ -85,6 +85,22 @@ def walk_stops(index, evidence):
                   if stop in index['stops'] and isinstance(url, str) and url.startswith('https://'))
 
 
+def boarding_places(index, spec):
+    result = {}
+    for stop, binding in spec.get('boardingPlaces', {}).items():
+        if stop not in index['stops']:
+            raise ValueError('boarding place is not in the approved stop pair')
+        place_id = binding['placeId']
+        evidence = binding.get('evidence')
+        if (type(place_id) is not int or place_id <= 0 or not isinstance(evidence, str)
+                or not evidence.startswith('https://')):
+            raise ValueError('unreviewed boarding place')
+        result[stop] = place_id
+    if len(set(result.values())) != len(result):
+        raise ValueError('boarding place resolves to multiple stops')
+    return result
+
+
 def compile_scope(scope, work, now, load_gtfs, load_tago):
     editions = []
     for feed in scope.get('gtfs', []):
@@ -102,6 +118,9 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
                 raise ValueError('GTFS agency timezone differs from the reviewed catalog')
             if index['services']:
                 index['walkStops'] = walk_stops(index, feed.get('walkEvidence', {}))
+                places = boarding_places(index, feed)
+                if places:
+                    index['boardingPlaces'] = places
                 editions.append(write_index(index, work))
     for spec in scope.get('tago', []):
         if spec['mode'] == 'intercity' and spec['days'] != 1:
@@ -119,6 +138,9 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
                             rights=dict(spec['rights'], sha256=hashlib.sha256(data).hexdigest()))
             index = build_tago(capture, approval)
             index['walkStops'] = walk_stops(index, spec.get('walkEvidence', {}))
+            places = boarding_places(index, spec)
+            if places:
+                index['boardingPlaces'] = places
             editions.append(write_index(index, work))
     return bundle(editions, work)
 

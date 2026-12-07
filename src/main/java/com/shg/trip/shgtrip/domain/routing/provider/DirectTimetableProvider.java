@@ -45,7 +45,8 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
                            BoardingConditions.Service service, Fare fare) {}
     private record Index(String feed, String sha256, String attribution, LocalDate serviceDate, ZoneId zone,
                          Map<String, GeoPoint> stops, List<Service> services, Map<String, String> stopNames,
-                         RouteBasis basis, Instant capturedAt, Instant validUntil, Set<String> walkStops) {}
+                         RouteBasis basis, Instant capturedAt, Instant validUntil, Set<String> walkStops,
+                         Map<String, Long> boardingPlaces) {}
     private record Edition(Index index, Map<RouteQuery.StopPair, List<Service>> byStop,
                            Map<GeoPoint, String> uniqueStops, Instant expires) {}
     private record Match(Edition edition, RouteQuery.StopPair pair) {}
@@ -141,17 +142,38 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
 
     public Optional<WalkAccess> walkAccess(RouteQuery q) {
         if (q.mode() != TravelMode.TRANSIT || q.arriveBy() || q.stops() != null || q.constraints().accessible()
-                || q.constraints().excluded().contains(LegMode.WALK)
-                || !Integer.valueOf(0).equals(q.constraints().maxTransfers())) return Optional.empty();
+                || q.constraints().excluded().contains(LegMode.WALK)) return Optional.empty();
         var now = clock.instant();
-        var nearby = activeEditions(now).filter(e -> e.index().walkStops() != null
-                        && e.index().serviceDate().equals(q.departAt().withZoneSameInstant(e.index().zone()).toLocalDate()))
+        var nearby = activeEditions(now).filter(e -> onQueryDay(e, q) && e.index().walkStops() != null)
                 .flatMap(e -> e.byStop().entrySet().stream().filter(row -> row.getValue().stream().anyMatch(s -> land(s.type())))
                         .filter(row -> e.index().walkStops().containsAll(List.of(row.getKey().from(), row.getKey().to())))
-                        .map(row -> new WalkAccess(row.getKey(), e.index().stops().get(row.getKey().from()),
-                                e.index().stops().get(row.getKey().to()))))
-                .filter(p -> close(q.origin(), p.from()) && close(q.destination(), p.to()))
-                .limit(2).toList();
+                        .map(row -> access(e, row.getKey())));
+        return uniqueAccess(q, nearby);
+    }
+
+    public Optional<WalkAccess> boardingAccess(RouteQuery q, long originPlace, long destinationPlace, LegMode mode) {
+        if ((mode != LegMode.AIR && mode != LegMode.FERRY) || originPlace == destinationPlace) return Optional.empty();
+        var candidates = activeEditions(clock.instant()).filter(e -> onQueryDay(e, q) && e.index().boardingPlaces() != null)
+                .flatMap(e -> e.byStop().entrySet().stream()
+                        .filter(row -> row.getValue().stream().anyMatch(s -> mode(s.type()) == mode))
+                        .filter(row -> java.util.Objects.equals(e.index().boardingPlaces().get(row.getKey().from()), originPlace)
+                                && java.util.Objects.equals(e.index().boardingPlaces().get(row.getKey().to()), destinationPlace))
+                        .map(row -> access(e, row.getKey())));
+        return uniqueAccess(q, candidates);
+    }
+
+    private static boolean onQueryDay(Edition edition, RouteQuery query) {
+        var index = edition.index();
+        return index.serviceDate().equals(query.departAt().withZoneSameInstant(index.zone()).toLocalDate());
+    }
+
+    private static WalkAccess access(Edition edition, RouteQuery.StopPair pair) {
+        var stops = edition.index().stops();
+        return new WalkAccess(pair, stops.get(pair.from()), stops.get(pair.to()));
+    }
+
+    private static Optional<WalkAccess> uniqueAccess(RouteQuery q, Stream<WalkAccess> candidates) {
+        var nearby = candidates.filter(p -> close(q.origin(), p.from()) && close(q.destination(), p.to())).limit(2).toList();
         return nearby.size() == 1 ? Optional.of(nearby.getFirst()) : Optional.empty();
     }
 

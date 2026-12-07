@@ -49,11 +49,17 @@ class RouteEngineTest {
         byte[] payload = """
                 {"feed":"rail","sha256":"%s","attribution":"fixture","serviceDate":"%s","zone":"Asia/Tokyo",
                 "stops":{"from":{"lat":43.0687,"lng":141.3508},"to":{"lat":43.1990,"lng":141.0020}},
-                "walkStops":["from","to"],
+                "walkStops":["from","to"],"boardingPlaces":{"from":101,"to":102},
                 "services":[{"origin":"from","destination":"to","trip":"trip","route":"line","type":2,
+                "start":%d,"end":%d},
+                {"origin":"from","destination":"to","trip":"boat","route":"ferry","type":4,"service":"PASSENGER_BOAT",
+                "start":%d,"end":%d},
+                {"origin":"from","destination":"to","trip":"flight","route":"air","type":1100,"service":"DOMESTIC_FLIGHT",
                 "start":%d,"end":%d}]}
                 """.formatted("b".repeat(64), dep.toLocalDate(), dep.toEpochSecond(),
-                dep.plusMinutes(35).toEpochSecond()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                dep.plusMinutes(35).toEpochSecond(), dep.plusHours(2).toEpochSecond(),
+                dep.plusHours(3).toEpochSecond(), dep.plusHours(4).toEpochSecond(),
+                dep.plusHours(5).toEpochSecond()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(payload));
         var path = java.nio.file.Files.write(folder.resolve(digest + ".json"), payload);
         var settings = new RoutingProperties.ProviderSettings("direct-gtfs", true, 1, path.toUri().toString(), null,
@@ -107,8 +113,29 @@ class RouteEngineTest {
         var connected = withWalk.route(withAccess);
         assertThat(connected.earliestArrival().orElseThrow().legs()).extracting(RouteLeg::mode)
                 .containsExactly(LegMode.WALK, LegMode.RAIL, LegMode.WALK);
+        var planning = new RouteQuery(nearby.origin(), endNear, q.departAt(), q.mode());
+        assertThat(withWalk.route(planning).earliestArrival().orElseThrow().legs()).extracting(RouteLeg::mode)
+                .containsExactly(LegMode.WALK, LegMode.RAIL, LegMode.WALK);
         assertThat(connected.attempts()).extracting(ProviderAttempt::dataVersion).containsExactly(digest);
+        for (LegMode mode : List.of(LegMode.AIR, LegMode.FERRY)) {
+            var scheduled = withWalk.boardingRoute(nearby.origin(), endNear, 101L, 102L, q.departAt(), mode,
+                    CallAllowance.unlimited());
+            var legs = scheduled.earliestArrival().orElseThrow().legs();
+            assertThat(legs).extracting(RouteLeg::mode).containsExactly(LegMode.WALK, mode, LegMode.WALK);
+            assertThat(legs.get(1).conditions().operationVerified()).isNull();
+            assertThat(legs.get(1).conditions().bookable()).isNull();
+            assertThat(scheduled.attempts()).extracting(ProviderAttempt::dataVersion).containsExactly(digest);
+            assertThat(withWalk.boardingRoute(nearby.origin(), endNear, 101L, 999L, q.departAt(), mode,
+                    CallAllowance.unlimited()).status()).isEqualTo(RouteStatus.NOT_COVERED);
+            assertThat(withWalk.boardingRoute(nearby.origin(), endNear, 101L, 102L, q.departAt().plusDays(1), mode,
+                    CallAllowance.unlimited()).status()).isEqualTo(RouteStatus.NOT_COVERED);
+        }
         assertThat(ready.calls.get()).isZero();
+
+        var restrictWalk = new JourneyConstraints(Set.of(), Set.of(), 200, null, false, false, false, false, false);
+        var restricted = new RouteQuery(nearby.origin(), endNear, q.departAt(), q.mode(), false, restrictWalk);
+        assertThat(withWalk.route(restricted).providerId()).isEqualTo("otp");
+        assertThat(ready.calls.get()).isOne();
     }
 
     @Test
