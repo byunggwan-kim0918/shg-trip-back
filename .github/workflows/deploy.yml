@@ -9,6 +9,8 @@ on:
       - '*.md'
       - '.github/workflows/deploy.yml'
       - '.github/workflows/terraform.yml'
+      - 'scripts/routing/publish_direct.py'
+      - 'scripts/routing/test_publish_direct.py'
       - 'place-pipeline/pipeline/dedup.py'
       - 'place-pipeline/tests/test_dedup.py'
   workflow_dispatch:

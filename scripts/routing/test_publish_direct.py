@@ -1,4 +1,5 @@
 import json
+import hashlib
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -116,3 +117,57 @@ class DirectPublishTest(TestCase):
             self.assertEqual(aws.call_count, 1)
             with self.assertRaisesRegex(ValueError, 'pointer is missing'):
                 publish('private', 'kr-jp', Path(tmp), None)
+
+    def test_after_last_departure_refresh_retains_pointer_without_hiding_expiry(self):
+        now = datetime(2026, 12, 7, 18, 23, tzinfo=ZoneInfo('Asia/Seoul'))
+        timetable = {'validUntil': (now + timedelta(hours=1)).isoformat(),
+                     'services': [{'start': int((now - timedelta(minutes=13)).timestamp())}]}
+        with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws, \
+                patch('publish_direct.download') as download, patch('publish_direct.datetime') as clock:
+            clock.now.return_value = now
+            clock.fromisoformat.side_effect = datetime.fromisoformat
+            work = Path(tmp)
+            pointer = work / 'before.json'
+            artifact = work / (('b' * 64) + '.json')
+            artifact.write_text(json.dumps([timetable]))
+            previous = work / 'previous.json'
+            previous.write_text(json.dumps([timetable]))
+            digest = hashlib.sha256(previous.read_bytes()).hexdigest()
+            pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': False}))
+            download.side_effect = lambda bucket, key, out, size: pointer if key.endswith('current.json') else previous
+            current = {'ETag': '"active"'}
+            publish('private', 'kr-tago-intercity', work, current, artifact)
+            aws.assert_not_called()
+
+            with self.assertRaisesRegex(ValueError, 'no usable future departures'):
+                publish('private', 'kr-tago-intercity', work, current, artifact, resume=True)
+            timetable['validUntil'] = now.isoformat()
+            artifact.write_text(json.dumps([timetable]))
+            with self.assertRaisesRegex(ValueError, 'no usable future departures'):
+                publish('private', 'kr-tago-intercity', work, current, artifact)
+            aws.assert_not_called()
+
+    def test_afterhours_authoritative_refresh_withdraws_outdated_future_departure(self):
+        now = datetime(2026, 12, 7, 18, 23, tzinfo=ZoneInfo('Asia/Seoul'))
+        with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws, \
+                patch('publish_direct.download') as download, patch('publish_direct.datetime') as clock:
+            clock.now.return_value = now
+            clock.fromisoformat.side_effect = datetime.fromisoformat
+            work = Path(tmp)
+            draft = work / (('b' * 64) + '.json')
+            draft.write_text(json.dumps([{'services': [{'start': int(now.timestamp()) - 780}]}]))
+            previous = work / 'previous.json'
+            previous.write_text(json.dumps([{'services': [{'start': int(now.timestamp()) + 3600}]}]))
+            pointer = work / 'before.json'
+            digest = hashlib.sha256(previous.read_bytes()).hexdigest()
+            pointer.write_text(json.dumps({'schema': 1, 'digest': digest, 'paused': False}))
+            download.side_effect = lambda bucket, key, out, size: pointer if key.endswith('current.json') else previous
+
+            publish('private', 'kr-tago-intercity', work, {'ETag': '"active"'}, draft)
+
+            args = aws.call_args.args
+            self.assertEqual(args[0], 'put-object')
+            self.assertIn('"active"', args)
+            self.assertEqual(json.loads(Path(args[args.index('--body') + 1]).read_text()),
+                             {'schema': 1, 'digest': None, 'paused': False})
+            self.assertEqual(aws.call_count, 1)
