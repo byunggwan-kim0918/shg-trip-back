@@ -113,7 +113,8 @@ public class RouteProviderRegistry {
                 .filter(p -> !(p instanceof DirectTimetableProvider direct) || direct.matchesQuery(q))
                 .filter(p -> p.settings().covers(q, areas))
                 // 승강장을 지정하지 않은 일정에서는 정상 복합 경로를 먼저 찾는다.
-                .sorted(Comparator.comparing(p -> q.stops() == null && p instanceof DirectTimetableProvider))
+                .sorted(Comparator.comparing(p -> q.stops() == null && !Integer.valueOf(0).equals(q.constraints().maxTransfers())
+                        && p instanceof DirectTimetableProvider))
                 .toList();
     }
 
