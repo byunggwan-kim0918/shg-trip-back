@@ -297,6 +297,49 @@ class ItineraryEditIntegrationTest {
         assertThat(events()).containsExactly("DELETE_STEP");
     }
 
+    @Test
+    void 환승_편집_후_도보와_전철_형상이_같은_순서로_저장된다() {
+        Long destination = stepIdOf("edit-it-b");
+        Long from = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-a'", Long.class);
+        Long to = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-b'", Long.class);
+        var failed = new TransportRoute("ESTIMATED", null, "UNAVAILABLE", "otp-kr", null,
+                from, to, "2027-03-02T11:00+09:00", null, null, null, List.of(), null, null, null, "timeout");
+        jdbc.update("UPDATE itinerary_steps SET transportation_mode = 'SUBWAY', transportation_duration = 15,"
+                + " transportation_route = CAST(? AS jsonb) WHERE id = ?", failed.toJson(), destination);
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.route(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var arrive = depart.plusMinutes(7);
+            var p = new com.shg.trip.shgtrip.domain.routing.GeoPoint(35.102, 129.033);
+            var q = new com.shg.trip.shgtrip.domain.routing.GeoPoint(35.104, 129.034);
+            var shape = "??gEgE";
+            var access = new RouteLeg(LegMode.WALK, "출발", "역 A", query.origin(), p, depart, depart.plusMinutes(1),
+                    60, 120, null, null, false, false, null, null, null, shape);
+            var line = new RouteLeg(LegMode.SUBWAY, "역 A", "역 B", p, q, depart.plusMinutes(2), depart.plusMinutes(6),
+                    240, 450, "1호선", "운영기관", false, false, null, null, null, shape);
+            var egress = new RouteLeg(LegMode.WALK, "역 B", "도착", q, query.destination(), depart.plusMinutes(6), arrive,
+                    60, 80, null, null, false, false, null, null, null, shape);
+            var source = new RouteSource("otp-kr", RouteBasis.GTFS_SCHEDULE, true, "fixture", null, null);
+            return RouteResult.found("otp-kr", List.of(new RouteItinerary(depart, arrive, 420, 0,
+                    List.of(access, line, egress), List.of(), source)));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(new TripRoutes(engine, Clock.systemUTC()).editSession("KR")).when(tripRoutes).editSession("KR");
+        itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-c"));
+        var reloaded = itineraryService.getItinerary(itineraryId, userId).steps().stream()
+                .filter(step -> destination.equals(step.id())).findFirst().orElseThrow();
+        assertThat(reloaded.transportationRoute().basis()).isEqualTo("GTFS_SCHEDULE");
+        assertThat(reloaded.transportationRoute().legs()).extracting(TransportRoute.Leg::mode)
+                .containsExactly("WALK", "SUBWAY", "WALK");
+        assertThat(reloaded.transportationRoute().legs()).extracting(TransportRoute.Leg::polyline6)
+                .containsOnly("??gEgE");
+        assertThat(reloaded.transportationDuration()).isEqualTo(7);
+        assertThat(reloaded.transportationDistance()).isEqualByComparingTo("0.65");
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void 앞_구간을_유지하는_편집은_만료된_근거만_다시_조회한다(boolean expired) {

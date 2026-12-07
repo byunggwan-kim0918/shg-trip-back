@@ -29,7 +29,7 @@ class RoutingStatusEndpointTest {
         when(budget.usage(eq("tago-train"), any())).thenReturn(new ProviderCallBudget.Usage(0, 8000, 0));
         when(budget.lastEvent(any())).thenReturn(java.util.Optional.empty());
         RoutingProperties props = new RoutingProperties(true, 4, Map.of(),
-                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "tago-secret", Duration.ofSeconds(5), 9000),
+                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "tago-secret", Duration.ofSeconds(5), 9000, false),
                 null, null, null, null, false, null, null, null);
         RouteEngine engine = new RouteEngine(registry, mock(RouteCache.class), budget, props);
 

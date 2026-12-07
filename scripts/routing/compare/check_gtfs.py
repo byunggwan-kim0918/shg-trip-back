@@ -17,8 +17,15 @@ WEEKDAY = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', '
 
 
 def records(feed, filename):
-    if filename + '.txt' in feed.namelist():
-        with feed.open(filename + '.txt') as raw:
+    candidates = {filename + '.txt'}
+    # Some operators publish the standard calendar columns with a CSV suffix.
+    if filename in ('calendar', 'calendar_dates'):
+        candidates.add(filename + '.csv')
+    entries = [name for name in feed.namelist() if name in candidates]
+    if len(entries) > 1:
+        raise ValueError(f'ambiguous GTFS table: {filename}')
+    if entries:
+        with feed.open(entries[0]) as raw:
             yield from csv.DictReader(io.TextIOWrapper(raw, encoding='utf-8-sig', newline=''))
 
 
