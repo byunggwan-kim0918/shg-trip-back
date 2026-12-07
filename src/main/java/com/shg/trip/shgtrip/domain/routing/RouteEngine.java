@@ -1,17 +1,16 @@
 package com.shg.trip.shgtrip.domain.routing;
 
+import com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider;
-
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.stereotype.Service;
-
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -129,10 +128,65 @@ public class RouteEngine {
         if (!enabled) return RouteResult.of(RouteStatus.NOT_COVERED, null, "routing disabled");
         RouteQuery q = query.snapped(coordinateDecimals);
         List<RouteProvider> candidates = registry.providersFor(q);
-        if (candidates.isEmpty()) return RouteResult.of(RouteStatus.NOT_COVERED, null, "no provider for area and mode");
         java.time.Instant own = clock.instant().plus(ROUTE_DEADLINE);
         java.time.Instant until = allowance.deadline().isBefore(own) ? allowance.deadline() : own;
-        return routeVia(q, candidates, true, new Call(allowance, until));
+        var call = new Call(allowance, until);
+        if (q.mode() == TravelMode.TRANSIT && Integer.valueOf(0).equals(q.constraints().maxTransfers())
+                && !q.arriveBy() && q.stops() == null && candidates.stream().noneMatch(DirectTimetableProvider.class::isInstance)) {
+            var walked = walkToDirectDeparture(q, call);
+            if (walked.isPresent()) return walked.get();
+        }
+        if (candidates.isEmpty()) return RouteResult.of(RouteStatus.NOT_COVERED, null, "no provider for area and mode");
+        return routeVia(q, candidates, true, call);
+    }
+
+    private Optional<RouteResult> walkToDirectDeparture(RouteQuery q, Call call) {
+        var options = registry.directProvidersCovering(q).stream()
+                .flatMap(p -> p.walkAccess(q).stream().map(access -> java.util.Map.entry(p, access))).limit(2).toList();
+        if (options.size() != 1) return Optional.empty();
+        var option = options.getFirst();
+        var provider = option.getKey();
+        var access = option.getValue();
+        String version = provider.dataVersion();
+        if (version == null) return Optional.empty();
+        var deadline = clock.instant().plusSeconds(2);
+        var walkCall = new Call(call.allowance(), deadline.isBefore(call.deadline()) ? deadline : call.deadline());
+        var inbound = exactWalk(q.origin(), access.from(), q.departAt(), walkCall);
+        if (inbound.isEmpty()) return Optional.empty();
+        var ready = inbound.get().arrival().plusMinutes(provider.settings().transferMinutes())
+                .atZoneSameInstant(q.departAt().getZone());
+        var pinned = new RouteQuery(access.from(), access.to(), ready, TravelMode.TRANSIT, false, q.constraints(),
+                access.pair());
+        var cached = cache.get(provider, pinned, version);
+        var result = cached.orElseGet(() -> call(provider, pinned, walkCall, version));
+        var train = result.earliestArrival();
+        if (train.isEmpty()) return Optional.empty();
+        var window = provider.settings().initialDepartureWindow();
+        if (!window.isZero() && train.get().departure().toInstant().isAfter(ready.toInstant().plus(window))) {
+            return Optional.empty();
+        }
+        var outbound = exactWalk(access.to(), q.destination(),
+                train.get().arrival().atZoneSameInstant(q.departAt().getZone()), walkCall);
+        return outbound.map(walk -> join(inbound.get(), train.get(), walk))
+                .filter(it -> version.equals(provider.dataVersion())
+                        && q.constraints().accepts(it, q.departAt().toInstant(), clock.instant()))
+                .map(it -> priced(RouteResult.found(provider.id(), List.of(it))).withAttempts(List.of(
+                        new ProviderAttempt(provider.id(), RouteStatus.FOUND, result.reason(), cached.isPresent(), version))));
+    }
+
+    private Optional<RouteItinerary> exactWalk(GeoPoint from, GeoPoint to, ZonedDateTime at, Call call) {
+        if (from.equals(to)) {
+            var time = at.toOffsetDateTime();
+            return Optional.of(new RouteItinerary(time, time, 0, 0, List.of(), List.of(),
+                    new RouteSource("none", RouteBasis.ROAD_NETWORK, true, null, null, null)));
+        }
+        var walk = new RouteQuery(from, to, at, TravelMode.WALK).snapped(coordinateDecimals);
+        var roads = registry.providersFor(walk).stream().filter(p -> !p.settings().stopToStop()).toList();
+        return routeVia(walk, roads, false, call).earliestArrival()
+                .filter(it -> it.source().basis() == RouteBasis.ROAD_NETWORK && it.endpointGapMeters() == 0
+                        && !it.legs().isEmpty() && it.legs().stream().allMatch(l ->
+                        l.mode() == LegMode.WALK && l.distanceMeters() != null && l.distanceMeters() >= 0)
+                        && it.legs().stream().mapToInt(RouteLeg::distanceMeters).sum() <= 900);
     }
 
     private RouteResult routeVia(RouteQuery q, List<RouteProvider> candidates, boolean connectStops, Call c) {

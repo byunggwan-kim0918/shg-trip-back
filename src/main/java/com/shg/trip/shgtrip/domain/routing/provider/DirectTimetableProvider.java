@@ -14,6 +14,7 @@ import com.shg.trip.shgtrip.domain.routing.RouteSource;
 import com.shg.trip.shgtrip.domain.routing.RouteStatus;
 import com.shg.trip.shgtrip.domain.routing.RoutingProperties;
 import com.shg.trip.shgtrip.domain.routing.TravelMode;
+import com.shg.trip.shgtrip.global.util.GeoUtils;
 
 import java.io.IOException;
 import java.net.URI;
@@ -31,46 +32,82 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /** 기간·판·승강장 쌍을 고정한 직통 후보. 목록 밖의 편이나 다른 역으로의 환승은 판정하지 않는다. */
 public final class DirectTimetableProvider extends AbstractRouteProvider {
+    public static final int INDEX_LIMIT_BYTES = 8 << 20;
     private record Service(String origin, String destination, String trip, String route, int type,
                            long start, long end, Boolean accessible, String serviceNumber,
                            BoardingConditions.Service service, Fare fare) {}
     private record Index(String feed, String sha256, String attribution, LocalDate serviceDate, ZoneId zone,
                          Map<String, GeoPoint> stops, List<Service> services, Map<String, String> stopNames,
-                         RouteBasis basis, Instant capturedAt, Instant validUntil) {}
+                         RouteBasis basis, Instant capturedAt, Instant validUntil, Set<String> walkStops) {}
     private record Edition(Index index, Map<RouteQuery.StopPair, List<Service>> byStop,
                            Map<GeoPoint, String> uniqueStops, Instant expires) {}
     private record Match(Edition edition, RouteQuery.StopPair pair) {}
+    private record Publication(String version, List<Edition> editions) {}
+    public record WalkAccess(RouteQuery.StopPair pair, GeoPoint from, GeoPoint to) {}
 
-    private final String version;
-    private final List<Edition> editions;
+    private final URI objectPointer;
+    private volatile Publication publication = new Publication(null, List.of());
 
     public DirectTimetableProvider(String id, RoutingProperties.ProviderSettings settings, ObjectMapper mapper, Clock clock) {
         super(id, settings, null, mapper, clock);
+        var uri = URI.create(settings.baseUrl());
+        if (!settings.commercialUse() || settings.stopToStop()
+                || !settings.modes().equals(java.util.Set.of(TravelMode.TRANSIT))) {
+            throw new IllegalArgumentException("invalid direct timetable configuration");
+        }
+        if ("s3".equals(uri.getScheme())) {
+            if (uri.getHost() == null || uri.getPort() != -1 || uri.getUserInfo() != null
+                    || uri.getQuery() != null || uri.getFragment() != null
+                    || !uri.getRawPath().matches("/routing/direct/[a-z0-9]+(?:-[a-z0-9]+)*/current\\.json")) {
+                throw new IllegalArgumentException("invalid direct timetable pointer");
+            }
+            objectPointer = uri;
+            return;
+        }
+        objectPointer = null;
         try {
-            Path file = Path.of(URI.create(settings.baseUrl()));
-            if (Files.size(file) > (8 << 20) || !settings.commercialUse() || settings.stopToStop()
-                    || !settings.modes().equals(java.util.Set.of(TravelMode.TRANSIT))) {
+            Path file = Path.of(uri);
+            if (Files.size(file) > INDEX_LIMIT_BYTES) {
                 throw new IllegalArgumentException("invalid direct timetable configuration");
             }
-            byte[] bytes = Files.readAllBytes(file);
-            version = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-            if (!file.getFileName().toString().equals(version + ".json")) throw new IllegalArgumentException("invalid index digest");
-            var root = mapper.readTree(bytes);
-            List<Index> index = root.isArray()
-                    ? mapper.readerForListOf(Index.class).readValue(root.traverse(mapper))
-                    : List.of(mapper.treeToValue(root, Index.class));
-            if (index.isEmpty() || index.stream().map(i -> Map.entry(i.feed(), i.serviceDate())).distinct().count() != index.size()) {
-                throw new IllegalArgumentException("empty or duplicate direct timetable editions");
-            }
-            editions = index.stream().map(DirectTimetableProvider::edition).toList();
-        } catch (IOException | NoSuchAlgorithmException e) {
+            String name = file.getFileName().toString();
+            if (!name.matches("[a-f0-9]{64}\\.json")) throw new IllegalArgumentException("invalid index digest");
+            install(name.substring(0, 64), Files.readAllBytes(file));
+        } catch (IOException e) {
             throw new IllegalArgumentException("invalid direct timetable", e);
         }
+    }
+
+    public URI objectPointer() { return objectPointer; }
+
+    public void suspendPublication() {
+        if (objectPointer != null) publication = new Publication("disabled", List.of());
+    }
+
+    public void install(String digest, byte[] bytes) throws IOException {
+        try {
+            if (bytes.length > INDEX_LIMIT_BYTES
+                    || !digest.equals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)))) {
+                throw new IllegalArgumentException("invalid index digest or size");
+            }
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        var root = mapper.readTree(bytes);
+        List<Index> index = root.isArray()
+                ? mapper.readerForListOf(Index.class).readValue(root.traverse(mapper))
+                : List.of(mapper.treeToValue(root, Index.class));
+        if (index.isEmpty() || index.stream().map(i -> Map.entry(i.feed(), i.serviceDate())).distinct().count() != index.size()) {
+            throw new IllegalArgumentException("empty or duplicate direct timetable editions");
+        }
+        publication = new Publication(digest, index.stream().map(DirectTimetableProvider::edition).toList());
     }
 
     private static Edition edition(Index index) {
@@ -94,7 +131,7 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
         return new Edition(index, byStop, Map.copyOf(unique), expires);
     }
 
-    @Override public String dataVersion() { return version; }
+    @Override public String dataVersion() { return publication.version(); }
     @Override public boolean supportsArriveBy() { return true; }
 
     /** 승강장 식별자가 없는 일정 요청은 좌표가 유일하게 일치하는 당일 직통편만 쓴다. */
@@ -102,9 +139,33 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
         return matches(q, clock.instant()).findAny().isPresent();
     }
 
+    public Optional<WalkAccess> walkAccess(RouteQuery q) {
+        if (q.mode() != TravelMode.TRANSIT || q.arriveBy() || q.stops() != null || q.constraints().accessible()
+                || q.constraints().excluded().contains(LegMode.WALK)
+                || !Integer.valueOf(0).equals(q.constraints().maxTransfers())) return Optional.empty();
+        var now = clock.instant();
+        var nearby = activeEditions(now).filter(e -> e.index().walkStops() != null
+                        && e.index().serviceDate().equals(q.departAt().withZoneSameInstant(e.index().zone()).toLocalDate()))
+                .flatMap(e -> e.byStop().entrySet().stream().filter(row -> row.getValue().stream().anyMatch(s -> land(s.type())))
+                        .filter(row -> e.index().walkStops().containsAll(List.of(row.getKey().from(), row.getKey().to())))
+                        .map(row -> new WalkAccess(row.getKey(), e.index().stops().get(row.getKey().from()),
+                                e.index().stops().get(row.getKey().to()))))
+                .filter(p -> close(q.origin(), p.from()) && close(q.destination(), p.to()))
+                .limit(2).toList();
+        return nearby.size() == 1 ? Optional.of(nearby.getFirst()) : Optional.empty();
+    }
+
+    private static boolean close(GeoPoint a, GeoPoint b) {
+        return b != null && GeoUtils.haversine(a.lat(), a.lng(), b.lat(), b.lng()) <= 0.5;
+    }
+
+    private Stream<Edition> activeEditions(Instant now) {
+        return publication.editions().stream().filter(e -> e.expires().isAfter(now))
+                .filter(e -> e.index().capturedAt() == null || !e.index().capturedAt().isAfter(now));
+    }
+
     private Stream<Match> matches(RouteQuery q, Instant now) {
-        return editions.stream().filter(e -> e.expires().isAfter(now))
-                .filter(e -> e.index().capturedAt() == null || !e.index().capturedAt().isAfter(now))
+        return activeEditions(now)
                 .flatMap(e -> {
                     var pair = pairFor(q, e);
                     if (pair == null || !e.byStop().containsKey(pair)) return Stream.empty();
@@ -136,16 +197,20 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
         var requested = q.departAt().toInstant();
         return matches(q, now).flatMap(m -> m.edition().byStop().get(m.pair()).stream()
                 .filter(s -> mode(s.type()) != null && s.end() > s.start() && Instant.ofEpochSecond(s.start()).isAfter(now))
-                .filter(s -> q.stops() != null || switch (mode(s.type())) {
-                    case RAIL, BUS, SUBWAY, TRAM -> true;
-                    default -> false;
-                })
+                .filter(s -> q.stops() != null || land(s.type()))
                 .filter(s -> q.arriveBy() ? !Instant.ofEpochSecond(s.end()).isAfter(requested)
                         : !Instant.ofEpochSecond(s.start()).isBefore(requested))
+                .filter(s -> q.stops() != null || q.arriveBy() || withinDepartureWindow(requested, s))
                 .map(s -> itinerary(m.edition(), s, now)))
                 .filter(it -> q.constraints().accepts(it, q.arriveBy() ? it.departure().toInstant() : requested, now))
                 .min(order).map(it -> RouteResult.found(id, List.of(it)))
                 .orElseGet(() -> status(RouteStatus.NOT_COVERED, "no matching indexed service"));
+    }
+
+    private boolean withinDepartureWindow(Instant requested, Service service) {
+        var window = settings.initialDepartureWindow();
+        return window == null || window.isZero()
+                || !Instant.ofEpochSecond(service.start()).isAfter(requested.plus(window));
     }
 
     private RouteItinerary itinerary(Edition edition, Service s, Instant now) {
@@ -182,5 +247,10 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
             case 5, 6, 7, 1300, 1400 -> LegMode.CABLE;
             default -> null;
         };
+    }
+
+    private static boolean land(int type) {
+        var mode = mode(type);
+        return mode == LegMode.RAIL || mode == LegMode.BUS || mode == LegMode.SUBWAY || mode == LegMode.TRAM;
     }
 }
