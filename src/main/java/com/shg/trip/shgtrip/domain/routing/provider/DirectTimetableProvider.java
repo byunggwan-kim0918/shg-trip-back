@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -141,14 +142,36 @@ public final class DirectTimetableProvider extends AbstractRouteProvider {
     }
 
     public Optional<WalkAccess> walkAccess(RouteQuery q) {
+        return walkAccess(q, (edition, service) -> land(service.type()));
+    }
+
+    /** 거리 추정이 없는 편집에서 이용할 수 있는 공식 철도·버스 승하차 쌍. */
+    public Optional<WalkAccess> officialRailOrBusAccess(RouteQuery q) {
+        Instant now = clock.instant();
+        Instant departure = q.departAt().toInstant();
+        return walkAccess(q, (edition, service) -> {
+            var mode = mode(service.type());
+            Instant start = Instant.ofEpochSecond(service.start());
+            return (settings.officialData() || edition.index().basis() == RouteBasis.OFFICIAL_SCHEDULE)
+                    && (mode == LegMode.RAIL || mode == LegMode.BUS) && !q.constraints().excluded().contains(mode)
+                    && service.end() > service.start() && start.isAfter(now) && !start.isBefore(departure);
+        });
+    }
+
+    private Optional<WalkAccess> walkAccess(RouteQuery q, BiPredicate<Edition, Service> accepts) {
         if (q.mode() != TravelMode.TRANSIT || q.arriveBy() || q.stops() != null || q.constraints().accessible()
                 || q.constraints().excluded().contains(LegMode.WALK)) return Optional.empty();
         var now = clock.instant();
         var nearby = activeEditions(now).filter(e -> onQueryDay(e, q) && e.index().walkStops() != null)
-                .flatMap(e -> e.byStop().entrySet().stream().filter(row -> row.getValue().stream().anyMatch(s -> land(s.type())))
-                        .filter(row -> e.index().walkStops().containsAll(List.of(row.getKey().from(), row.getKey().to())))
-                        .map(row -> access(e, row.getKey())));
-        return uniqueAccess(q, nearby);
+                .flatMap(e -> e.byStop().entrySet().stream()
+                        .filter(row -> e.index().walkStops().contains(row.getKey().from())
+                                && e.index().walkStops().contains(row.getKey().to()))
+                        .map(row -> Map.entry(access(e, row.getKey()), row.getValue()))
+                        .filter(row -> close(q.origin(), row.getKey().from()) && close(q.destination(), row.getKey().to()))
+                        .filter(row -> row.getValue().stream().anyMatch(service -> accepts.test(e, service)))
+                        .map(Map.Entry::getKey));
+        var matches = nearby.limit(2).toList();
+        return matches.size() == 1 ? Optional.of(matches.getFirst()) : Optional.empty();
     }
 
     public Optional<WalkAccess> boardingAccess(RouteQuery q, long originPlace, long destinationPlace, LegMode mode) {

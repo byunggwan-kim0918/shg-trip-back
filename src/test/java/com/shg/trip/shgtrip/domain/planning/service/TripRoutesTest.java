@@ -214,6 +214,44 @@ class TripRoutesTest {
     }
 
     @Test
+    void 장거리_직통_편집은_출발지_시간대를_쓰고_미지원_시각을_추정이나_OTP로_채우지_않는다() {
+        var from = SavedItineraryFacts.candidate(com.shg.trip.shgtrip.domain.place.entity.Place.builder()
+                .id(3001L).name("London").country("GB").latitude(new BigDecimal("51.532"))
+                .longitude(new BigDecimal("-0.127")).build());
+        var to = SavedItineraryFacts.candidate(com.shg.trip.shgtrip.domain.place.entity.Place.builder()
+                .id(3002L).name("Paris").country("FR").latitude(new BigDecimal("48.880"))
+                .longitude(new BigDecimal("2.356")).build());
+        when(engine.hasOfficialRailOrBusAccess(any())).thenReturn(true);
+        when(engine.officialRailOrBus(any(), any())).thenAnswer(inv -> {
+            RouteQuery q = inv.getArgument(0);
+            assertThat(q.departAt().getZone().getId()).isEqualTo("Europe/London");
+            return q.departAt().getHour() == 9 ? bus(q, 15, 220, 2, null)
+                    : RouteResult.of(RouteStatus.NOT_COVERED, null, "no verified service");
+        });
+        var routes = new TripRoutes(engine, clock);
+        try {
+            assertThat(routes.canQueryOfficialRailOrBus(WEDNESDAY, from, to, "transit", null)).isTrue();
+            for (String mode : List.of("car", "walk", "taxi", "bike")) {
+                assertThat(routes.canQueryOfficialRailOrBus(WEDNESDAY, from, to, mode, null)).isFalse();
+            }
+            assertThat(routes.canQueryOfficialRailOrBus(WEDNESDAY, from, to, "transit", "FLIGHT")).isFalse();
+            var session = routes.editSession("FR");
+            var scheduled = new TripRoutes.Session.EditLeg(WEDNESDAY, "09:15", from, to, null, null, false);
+            var missed = new TripRoutes.Session.EditLeg(WEDNESDAY, "23:15", from, to, null, null, false);
+            var results = session.betweenAll(List.of(scheduled, scheduled, missed), true);
+            assertThat(results.get(0).route().departAt()).startsWith(WEDNESDAY + "T09:15");
+            assertThat(results.get(1)).isEqualTo(results.get(0));
+            assertThat(results.get(2)).isNull();
+            assertThat(session.betweenAll(List.of(missed), false).getFirst()).isNull();
+        } finally {
+            routes.close();
+        }
+        verify(engine, org.mockito.Mockito.times(1)).hasOfficialRailOrBusAccess(any());
+        verify(engine, org.mockito.Mockito.times(2)).officialRailOrBus(any(), any());
+        verify(engine, never()).route(any(RouteQuery.class), any(CallAllowance.class));
+    }
+
+    @Test
     void noChangedRouteCanReuseTheReservedTimeForOnePriorityLeg() {
         var queriesForPriority = new java.util.concurrent.atomic.AtomicInteger();
         answer = query -> query.departAt().getHour() == 11 && queriesForPriority.incrementAndGet() > 1
