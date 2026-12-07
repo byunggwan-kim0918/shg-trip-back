@@ -10,7 +10,7 @@ from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
 from publish_direct import (approved_catalog, boarding_places, collect_gtfs_sources, compile_scope,
-                            gtfs_catalog_expired, publish, reviewed_stop_locations, withdraw_expired_gtfs)
+                            gtfs_catalog_expired, gtfs_source_key, publish, reviewed_stop_locations, withdraw_expired_gtfs)
 
 
 class DirectPublishTest(TestCase):
@@ -181,6 +181,17 @@ class DirectPublishTest(TestCase):
         self.assertEqual(index['stops']['A'], reviewed)
         with self.assertRaisesRegex(ValueError, 'differs from the reviewed source'):
             reviewed_stop_locations(index, {'A': correction})
+
+    def test_gtfs_scope_storage_keeps_published_source_version_in_its_own_scope(self):
+        digest = 'a' * 64
+        self.assertEqual(gtfs_source_key('jp-provider', digest, 'shared'),
+                         f'routing/direct/sources/{digest}.zip')
+        self.assertEqual(gtfs_source_key('jp-provider', digest, 'scope'),
+                         f'routing/direct/jp-provider/sources/{digest}.zip')
+        with self.assertRaisesRegex(ValueError, 'invalid source digest'):
+            gtfs_source_key('jp-provider', '../other/provider', 'scope')
+        with self.assertRaisesRegex(ValueError, 'invalid GTFS source storage'):
+            gtfs_source_key('jp-provider', digest, 'other-provider')
 
     def test_disable_is_conditional_and_has_no_asset_download(self):
         with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws:

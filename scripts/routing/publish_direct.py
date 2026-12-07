@@ -186,6 +186,16 @@ def approved_catalog(review, scope):
     return review
 
 
+def gtfs_source_key(scope, digest, storage):
+    if not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('invalid source digest')
+    if storage == 'shared':
+        return f'{ROOT}/sources/{digest}.zip'
+    if storage == 'scope':
+        return f'{ROOT}/{scope}/sources/{digest}.zip'
+    raise ValueError('invalid GTFS source storage')
+
+
 def gtfs_period(feed):
     manifest = feed['manifest']
     if not manifest.get('official') or manifest.get('license') != feed['rights'].get('license'):
@@ -381,9 +391,8 @@ def main():
                 return
 
             def load_gtfs(digest):
-                if not re.fullmatch(r'[a-f0-9]{64}', digest):
-                    raise ValueError('invalid source digest')
-                return download(args.bucket, f'{ROOT}/sources/{digest}.zip', work / (digest + '.zip'), GTFS_SOURCE_MAX)
+                key = gtfs_source_key(args.scope, digest, review.get('gtfsSourceStorage', 'shared'))
+                return download(args.bucket, key, work / (digest + '.zip'), GTFS_SOURCE_MAX)
 
             def load_tago(kind, origin, destination, day):
                 return direct_rows(kind, origin, destination, day, os.environ['TAGO_SERVICE_KEY'])
