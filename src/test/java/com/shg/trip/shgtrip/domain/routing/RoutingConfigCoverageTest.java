@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.routing;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcessor;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.core.env.MapPropertySource;
@@ -28,6 +29,35 @@ class RoutingConfigCoverageTest {
         var properties = Binder.get(env).bind("routing", RoutingProperties.class).get();
         return new RouteProviderRegistry(properties, new RoutingHttp(), new ObjectMapper(), Clock.systemUTC(),
                 env.getRequiredProperty("routing.valhalla-tiles-sha256"));
+    }
+
+    @Test
+    void 운영_도로_프로필에서_직통_시간표만_선택적으로_켠다() {
+        var env = new StandardEnvironment();
+        env.setActiveProfiles("prod", "routing-road");
+        String bucket = "approved-timetables";
+        String pointer = "s3://" + bucket + "/routing/direct/kr-tago-land/current.json";
+        env.getPropertySources().addFirst(new MapPropertySource("production-direct-routing-test", Map.of(
+                "spring.config.location", "classpath:application-routing-road.yml",
+                "ROUTING_ROAD_ENABLED", "true",
+                "ROUTING_VALHALLA_COVERAGE_AREAS", "KR,JP",
+                "ROUTING_DIRECT_ENABLED", "true",
+                "ROUTING_DIRECT_INDEX_URI", pointer,
+                "ROUTING_DIRECT_COVERAGE_AREAS", "KR",
+                "ROUTING_DIRECT_COMMERCIAL_USE", "true",
+                "ROUTING_DIRECT_REFRESH_ENABLED", "true",
+                "ROUTING_DIRECT_REFRESH_BUCKET", bucket)));
+        ConfigDataEnvironmentPostProcessor.applyTo(env);
+
+        var routing = Binder.get(env).bind("routing", RoutingProperties.class).get();
+        assertThat(routing.providers()).containsOnlyKeys("valhalla", "direct-gtfs");
+        var direct = routing.providers().get("direct-gtfs");
+        assertThat(direct.enabled()).isTrue();
+        assertThat(direct.baseUrl()).isEqualTo(pointer);
+        assertThat(direct.coverageAreas()).containsExactly("KR");
+        assertThat(routing.providers().get("valhalla").coverageAreas()).containsExactly("KR", "JP");
+        assertThat(env.getProperty("routing.direct-refresh.enabled", Boolean.class)).isTrue();
+        assertThat(env.getProperty("routing.direct-refresh.bucket")).isEqualTo(bucket);
     }
 
     private static List<String> roadProvidersFor(RouteProviderRegistry registry, GeoPoint from, GeoPoint to, TravelMode mode) {
