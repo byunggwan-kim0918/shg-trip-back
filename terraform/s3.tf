@@ -124,6 +124,26 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
       days = 180
     }
   }
+
+  dynamic "rule" {
+    for_each = var.routing_direct_aws_enabled ? [1] : []
+    content {
+      id     = "routing-kr-tago-land-bundle-retention"
+      status = "Enabled"
+
+      filter {
+        prefix = "routing/direct/kr-tago-land/bundles/"
+      }
+
+      expiration {
+        days = 35
+      }
+
+      noncurrent_version_expiration {
+        noncurrent_days = 2
+      }
+    }
+  }
 }
 
 # ── Terraform 상태 버킷 (최초 1회 수동 생성 후 import) ────────────────────────

@@ -6,7 +6,7 @@
 resource "aws_ecs_service" "app" {
   name            = "shgtrip-app"
   cluster         = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.road_app.arn
+  task_definition = aws_ecs_task_definition.road_national.arn
   desired_count   = 1
   launch_type     = "FARGATE"
 

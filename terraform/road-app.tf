@@ -2,6 +2,22 @@ locals {
   road_versions   = jsondecode(file("${path.module}/road-versions.json"))
   road_containers = jsondecode(file("${path.module}/road-containers.json"))
   road_app_env    = { for item in one([for c in local.road_containers : c if c.name == "app"]).environment : item.name => item.value }
+  road_direct_runtime = {
+    ROUTING_DIRECT_ENABLED         = "true"
+    ROUTING_DIRECT_INDEX_URI       = "s3://${aws_s3_bucket.data.bucket}/routing/direct/kr-tago-land/current.json"
+    ROUTING_DIRECT_COVERAGE_AREAS  = "KR"
+    ROUTING_DIRECT_COMMERCIAL_USE  = "true"
+    ROUTING_DIRECT_REFRESH_ENABLED = "true"
+    ROUTING_DIRECT_REFRESH_BUCKET  = aws_s3_bucket.data.bucket
+  }
+
+  # :34는 직통 시간표를 켜기 전의 복구판이고, 배포 검사는 실제 운영 환경을 road-containers.json에서 읽는다.
+  road_import_containers = [
+    for container in local.road_containers : merge(container, {
+      environment = [for item in container.environment : item if
+      container.name != "app" || !contains(keys(local.road_direct_runtime), item.name)]
+    })
+  ]
 }
 resource "aws_iam_role_policy" "road_read" {
   name = "shgtrip-road-fixed-versions"
@@ -16,7 +32,20 @@ resource "aws_iam_role_policy" "road_read" {
     }]
   })
 }
-resource "aws_ecs_task_definition" "road_app" {
+removed {
+  from = aws_ecs_task_definition.road_app
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+import {
+  to = aws_ecs_task_definition.road_national
+  id = "arn:aws:ecs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:task-definition/shgtrip-app:34"
+}
+
+resource "aws_ecs_task_definition" "road_national" {
   family                   = "shgtrip-app"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
@@ -31,9 +60,11 @@ resource "aws_ecs_task_definition" "road_app" {
   }
   # 생략하면 Fargate 기본 20GiB 임시 저장소를 사용한다.
   volume { name = "road" }
-  container_definitions = jsonencode(local.road_containers)
+  container_definitions = jsonencode(local.road_import_containers)
   depends_on            = [aws_iam_role_policy.road_read]
   lifecycle {
+    prevent_destroy = true
+
     precondition {
       condition = (
         length(setsubtract(["KR", "JP"], split(",", local.road_app_env.ROUTING_VALHALLA_COVERAGE_AREAS))) == 0 &&
@@ -45,9 +76,16 @@ resource "aws_ecs_task_definition" "road_app" {
     }
 
     precondition {
+      condition = alltrue([
+        for name, value in local.road_direct_runtime : lookup(local.road_app_env, name, null) == value
+      ])
+      error_message = "직통 시간표를 켠 후에는 Git의 배포 검사 기준과 운영 앱 설정이 일치해야 합니다."
+    }
+
+    precondition {
       condition     = length(local.road_versions) == 5 && alltrue([for key in local.road_files : length(local.road_versions[key]) >= 20])
       error_message = "승인된 그래프 5개 버전 필수"
     }
   }
-  tags = { Project = var.project, Env = var.env }
+  tags = {}
 }
