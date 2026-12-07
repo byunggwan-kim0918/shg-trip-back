@@ -62,14 +62,18 @@ jobs:
 
       - name: Comment Plan on PR
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          TERRAFORM_PLAN_STDOUT: ${{ steps.plan.outputs.stdout }}
         with:
           script: |
-            const output = `#### Terraform Plan
-            \`\`\`
-            ${{ steps.plan.outputs.stdout }}
-            \`\`\`
-            *by @${{ github.actor }}*`;
-            github.rest.issues.createComment({
+            const output = [
+              '#### Terraform Plan',
+              '```',
+              process.env.TERRAFORM_PLAN_STDOUT,
+              '```',
+              `*by @${context.actor}*`,
+            ].join('\n');
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
