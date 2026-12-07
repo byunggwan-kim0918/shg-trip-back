@@ -886,8 +886,31 @@ class TripRoutesTest {
         assertThat(TripRoutes.modeOf("TRAIN", TravelMode.TRANSIT, highwayBus)).isEqualTo("TRAIN");
         assertThat(TripRoutes.modeOf("BUS", TravelMode.TRANSIT, highwayBus)).isEqualTo("BUS");
         assertThat(TripRoutes.modeOf("CAR", TravelMode.CAR, highwayBus)).as("차 경로에 낀 배").isEqualTo("CAR");
-        assertThat(TripRoutes.travelMode("FLIGHT")).isNull();
+        assertThat(TripRoutes.travelMode("FLIGHT")).isEqualTo(TravelMode.TRANSIT);
         assertThat(TripRoutes.travelMode("DRIVE")).isEqualTo(TravelMode.CAR);
+    }
+
+    @Test
+    void 항공과_선박은_등록된_장소로_조회하고_미확인_요금을_넣지_않는다() {
+        when(engine.boardingRoute(any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(RouteResult.of(RouteStatus.NOT_COVERED, null, "no reviewed boarding route"));
+        var routes = new TripRoutes(engine, clock);
+        try {
+            for (String mode : List.of("FLIGHT", "FERRY")) {
+                var estimate = new TransportLeg(mode, 70, BigDecimal.TEN, BigDecimal.TEN);
+                var result = routes.session("KR").legAt(WEDNESDAY, hotel, market, 600, estimate, TripRoutes.Need.FIXED);
+                assertThat(result.mode()).isEqualTo(mode);
+                assertThat(result.route().status()).isEqualTo("NOT_COVERED");
+                assertThat(result.route().fare().basis()).isEqualTo(TransportRoute.Fare.UNKNOWN);
+                assertThat(result.cost()).isNull();
+                verify(engine).boardingRoute(any(), any(), org.mockito.ArgumentMatchers.eq(hotel.placeId()),
+                        org.mockito.ArgumentMatchers.eq(market.placeId()), any(),
+                        org.mockito.ArgumentMatchers.eq("FLIGHT".equals(mode) ? LegMode.AIR : LegMode.FERRY), any());
+            }
+            assertThat(asked).isEmpty();
+        } finally {
+            routes.close();
+        }
     }
 
     private static RouteResult taxiTable(RouteQuery q, int minutes, Integer fareWon) {

@@ -17,9 +17,11 @@ import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -131,8 +133,8 @@ public class RouteEngine {
         java.time.Instant own = clock.instant().plus(ROUTE_DEADLINE);
         java.time.Instant until = allowance.deadline().isBefore(own) ? allowance.deadline() : own;
         var call = new Call(allowance, until);
-        if (q.mode() == TravelMode.TRANSIT && Integer.valueOf(0).equals(q.constraints().maxTransfers())
-                && !q.arriveBy() && q.stops() == null && candidates.stream().noneMatch(DirectTimetableProvider.class::isInstance)) {
+        if (q.mode() == TravelMode.TRANSIT && !q.arriveBy() && q.stops() == null
+                && candidates.stream().noneMatch(DirectTimetableProvider.class::isInstance)) {
             var walked = walkToDirectDeparture(q, call);
             if (walked.isPresent()) return walked.get();
         }
@@ -145,8 +147,34 @@ public class RouteEngine {
                 .flatMap(p -> p.walkAccess(q).stream().map(access -> java.util.Map.entry(p, access))).limit(2).toList();
         if (options.size() != 1) return Optional.empty();
         var option = options.getFirst();
-        var provider = option.getKey();
-        var access = option.getValue();
+        return joinDirect(q, call, option.getKey(), option.getValue(), true);
+    }
+
+    /** Review a scheduled air or water leg between places registered for the two boarding points. */
+    public RouteResult boardingRoute(GeoPoint from, GeoPoint to, Long fromPlace, Long toPlace,
+                                     ZonedDateTime at, LegMode mode, CallAllowance allowance) {
+        if (!enabled || fromPlace == null || toPlace == null || (mode != LegMode.AIR && mode != LegMode.FERRY)) {
+            return RouteResult.of(RouteStatus.NOT_COVERED, null, "boarding places unavailable");
+        }
+        var excluded = EnumSet.allOf(LegMode.class);
+        excluded.remove(mode);
+        excluded.remove(LegMode.WALK);
+        var constraints = new JourneyConstraints(excluded, Set.of(), null, 0, false, false, false, false, false);
+        var q = new RouteQuery(from, to, at, TravelMode.TRANSIT, false, constraints, null);
+        var matches = registry.directProvidersCovering(q).stream()
+                .flatMap(p -> p.boardingAccess(q, fromPlace, toPlace, mode)
+                        .stream().map(access -> Map.entry(p, access)))
+                .limit(2).toList();
+        if (matches.size() == 1) {
+            var match = matches.getFirst();
+            var route = joinDirect(q, new Call(allowance, allowance.deadline()), match.getKey(), match.getValue(), false);
+            if (route.isPresent()) return route.get().withReason("timetable only; boarding and booking unverified");
+        }
+        return RouteResult.of(RouteStatus.NOT_COVERED, null, "no reviewed boarding route for the date");
+    }
+
+    private Optional<RouteResult> joinDirect(RouteQuery q, Call call, DirectTimetableProvider provider,
+                                             DirectTimetableProvider.WalkAccess access, boolean limitDepartureWait) {
         String version = provider.dataVersion();
         if (version == null) return Optional.empty();
         var deadline = clock.instant().plusSeconds(2);
@@ -155,19 +183,23 @@ public class RouteEngine {
         if (inbound.isEmpty()) return Optional.empty();
         var ready = inbound.get().arrival().plusMinutes(provider.settings().transferMinutes())
                 .atZoneSameInstant(q.departAt().getZone());
-        var pinned = new RouteQuery(access.from(), access.to(), ready, TravelMode.TRANSIT, false, q.constraints(),
-                access.pair());
+        var requested = q.constraints();
+        var directOnly = new JourneyConstraints(requested.excluded(), requested.excludedServices(),
+                requested.maxWalkMeters(), 0, requested.accessible(), requested.baggage(), requested.vehicle(),
+                requested.requireBooking(), requested.requireDispatch());
+        var pinned = new RouteQuery(access.from(), access.to(), ready, TravelMode.TRANSIT, false, directOnly, access.pair());
         var cached = cache.get(provider, pinned, version);
         var result = cached.orElseGet(() -> call(provider, pinned, walkCall, version));
-        var train = result.earliestArrival();
-        if (train.isEmpty()) return Optional.empty();
+        var scheduled = result.earliestArrival();
+        if (scheduled.isEmpty()) return Optional.empty();
         var window = provider.settings().initialDepartureWindow();
-        if (!window.isZero() && train.get().departure().toInstant().isAfter(ready.toInstant().plus(window))) {
+        if (limitDepartureWait && !window.isZero()
+                && scheduled.get().departure().toInstant().isAfter(ready.toInstant().plus(window))) {
             return Optional.empty();
         }
         var outbound = exactWalk(access.to(), q.destination(),
-                train.get().arrival().atZoneSameInstant(q.departAt().getZone()), walkCall);
-        return outbound.map(walk -> join(inbound.get(), train.get(), walk))
+                scheduled.get().arrival().atZoneSameInstant(q.departAt().getZone()), walkCall);
+        return outbound.map(walk -> join(inbound.get(), scheduled.get(), walk))
                 .filter(it -> version.equals(provider.dataVersion())
                         && q.constraints().accepts(it, q.departAt().toInstant(), clock.instant()))
                 .map(it -> priced(RouteResult.found(provider.id(), List.of(it))).withAttempts(List.of(
