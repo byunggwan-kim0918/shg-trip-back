@@ -56,6 +56,26 @@ class OtpRouteProviderTest {
     }
 
     @Test
+    void 주문형_주소가_없으면_고정_URL로_보내지_않는다() {
+        var otp = provider(0);
+        otp.useManagedHost(java.util.Optional::empty);
+
+        assertThat(otp.graphReady()).isFalse();
+        org.mockito.Mockito.verifyNoInteractions(http);
+    }
+
+    @Test
+    void 확인된_주문형_주소로만_운행_범위를_확인한다() {
+        var otp = provider(0);
+        otp.useManagedHost(() -> java.util.Optional.of("10.200.1.8"));
+        when(http.postJson(any(), any(), anyMap(), any())).thenReturn(
+                new RoutingHttp.Response(200, "{\"data\":{\"serviceTimeRange\":{\"start\":100,\"end\":200}}}"));
+
+        assertThat(otp.graphReady()).isTrue();
+        verify(http).postJson(argThat(uri -> "10.200.1.8".equals(uri.getHost())), any(), anyMap(), any());
+    }
+
+    @Test
     void 교통_연결_판정과_별개로_준비_확인에_실패할_수_있다() {
         when(http.postJson(any(), any(), anyMap(), any())).thenReturn(new RoutingHttp.Response(503, ""));
         assertThat(provider(0).graphReady()).isFalse();
