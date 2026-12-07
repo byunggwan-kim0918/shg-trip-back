@@ -1,11 +1,12 @@
 # ── ECS 서비스 ────────────────────────────────────────────────────────────────
-# task_definition은 CI 배포가 바꾸므로 무시한다 — 태스크 정의를 바꾼 apply 뒤에는 배포 워크플로를 수동 실행
+# 서비스 리비전은 배포가 전환한다. 배포는 Git의 운영 태스크 설정과 대조한다.
+# Terraform에서 태스크 정의를 바꾸면 적용 후 승인된 새 리비전으로 배포를 수동 실행한다.
 # 앱·웹은 한 대라 태스크 장애 시 교체될 때까지 응답이 없다. 배포는 새 태스크가 정상이 된 뒤 옛 태스크를 내린다.
 
 resource "aws_ecs_service" "app" {
   name            = "shgtrip-app"
   cluster         = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.app.arn
+  task_definition = aws_ecs_task_definition.road_app.arn
   desired_count   = 1
   launch_type     = "FARGATE"
 

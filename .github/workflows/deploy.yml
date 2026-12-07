@@ -7,7 +7,16 @@ on:
       - 'terraform/**'
       - 'docs/**'
       - '*.md'
+      - '.github/workflows/deploy.yml'
+      - '.github/workflows/terraform.yml'
+      - 'place-pipeline/pipeline/dedup.py'
+      - 'place-pipeline/tests/test_dedup.py'
   workflow_dispatch:
+    inputs:
+      app_task_definition:
+        description: '적용할 앱 태스크 리비전 (예시 shgtrip-app:29)'
+        type: string
+        required: false
 
 env:
   AWS_REGION: ap-northeast-2
@@ -31,6 +40,69 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/shgtrip-github-deploy
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify approved app task configuration
+        env:
+          REQUESTED_APP_TASK: ${{ inputs.app_task_definition }}
+        run: |
+          if [[ -n "$REQUESTED_APP_TASK" ]]; then
+            [[ "$REQUESTED_APP_TASK" =~ ^shgtrip-app:[1-9][0-9]*$ ]] || {
+              echo "::error::앱 태스크 리비전은 shgtrip-app:<번호> 형식이어야 합니다."
+              exit 1
+            }
+            app_task="$REQUESTED_APP_TASK"
+          else
+            app_task=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services shgtrip-app \
+              --query 'services[0].taskDefinition' --output text) || exit 1
+            [[ "$app_task" =~ ^arn:aws:ecs:ap-northeast-2:[0-9]{12}:task-definition/shgtrip-app:[1-9][0-9]*$ ]] || exit 1
+          fi
+          aws ecs describe-task-definition --task-definition "$app_task" --query taskDefinition > task-def.json
+          python3 - <<'PYTHON'
+          import json
+          import re
+          from pathlib import Path
+
+          def containers(entries):
+              normalized = {}
+              for container in entries:
+                  name = container["name"]
+                  if name in normalized:
+                      raise SystemExit("::error::앱 태스크에 같은 이름의 컨테이너가 여러 개 있습니다.")
+                  cfg = {key: value for key, value in container.items() if value not in (None, [])}
+                  if cfg.get("cpu") == 0:
+                      del cfg["cpu"]
+                  for key in ("environment", "secrets", "mountPoints", "dependsOn",
+                              "portMappings", "systemControls", "volumesFrom"):
+                      if key in cfg:
+                          cfg[key] = sorted(cfg[key], key=lambda value: json.dumps(value, sort_keys=True))
+                  if name == "app":
+                      del cfg["image"]
+                  normalized[name] = cfg
+              return normalized
+
+          task = json.loads(Path("task-def.json").read_text())
+          baseline = json.loads(Path("terraform/road-containers.json").read_text())
+          expected = {
+              "family": "shgtrip-app", "status": "ACTIVE", "cpu": "1024", "memory": "3072",
+              "networkMode": "awsvpc", "requiresCompatibilities": ["FARGATE"],
+              "runtimePlatform": {"cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX"},
+          }
+          account = re.fullmatch(r"arn:aws:ecs:ap-northeast-2:(\d{12}):task-definition/shgtrip-app:[1-9]\d*",
+                                 task["taskDefinitionArn"])
+          if account:
+              role_prefix = f"arn:aws:iam::{account[1]}:role/"
+              expected["taskRoleArn"] = role_prefix + "shgtrip-app-task-role"
+              expected["executionRoleArn"] = role_prefix + "shgtrip-ecs-execution-role"
+          volumes = [{key: value for key, value in volume.items() if value != {}}
+                     for volume in task.get("volumes", [])]
+          if (not account or any(task.get(key) != value for key, value in expected.items())
+                  or task.get("ephemeralStorage", {"sizeInGiB": 20}) != {"sizeInGiB": 20}
+                  or volumes != [{"name": "road"}] or task.get("placementConstraints")
+                  or task.get("proxyConfiguration") or task.get("pidMode") or task.get("ipcMode")
+                  or containers(task["containerDefinitions"]) != containers(baseline)):
+              raise SystemExit("::error::ECS 앱 설정이 Git 전국 운영 기준과 다릅니다. 설정을 대조한 뒤 승인된 리비전을 지정하세요.")
+          print("ECS 앱 태스크가 Git 전국 운영 기준과 일치합니다.")
+          PYTHON
 
       - name: Login to Amazon ECR
         id: ecr-login
@@ -61,14 +133,6 @@ jobs:
 
           echo "image=$ECR_REGISTRY/$APP_REPO:$IMAGE_TAG" >> $GITHUB_OUTPUT
           echo "batch_image=$ECR_REGISTRY/$BATCH_REPO:$IMAGE_TAG" >> $GITHUB_OUTPUT
-
-      # ECS 앱 서비스 롤링 배포
-      - name: Download current task definition
-        run: |
-          aws ecs describe-task-definition \
-            --task-definition shgtrip-app \
-            --query taskDefinition \
-            > task-def.json
 
       - name: Render new task definition with updated image
         id: task-def
