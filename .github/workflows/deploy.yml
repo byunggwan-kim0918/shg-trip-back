@@ -7,6 +7,10 @@ on:
       - 'terraform/**'
       - 'docs/**'
       - '*.md'
+      - '.github/workflows/deploy.yml'
+      - '.github/workflows/terraform.yml'
+      - 'place-pipeline/pipeline/dedup.py'
+      - 'place-pipeline/tests/test_dedup.py'
   workflow_dispatch:
     inputs:
       app_task_definition:
