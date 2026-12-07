@@ -1,6 +1,10 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
+import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryRepository;
+import com.shg.trip.shgtrip.domain.user.entity.User;
+import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -11,6 +15,8 @@ import org.springframework.test.context.ActiveProfiles;
 import software.amazon.awssdk.services.ecs.EcsClient;
 import software.amazon.awssdk.services.ecs.model.*;
 import software.amazon.awssdk.services.s3.S3Client;
+import java.time.Duration;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -24,6 +30,9 @@ class TransferOwnershipIntegrationTest {
     @MockitoBean S3Client s3;
     @Autowired StringRedisTemplate redis;
     @Autowired ObjectMapper mapper;
+    @Autowired ItinerarySaveHelper saveHelper;
+    @Autowired ItineraryRepository itineraries;
+    @Autowired UserRepository users;
 
     @Test void 두_인스턴스가_권역과_그래프_기동을_공유하고_취소와_다른_판을_거부한다() throws Exception {
         String pin = UUID.randomUUID().toString().replace("-","").repeat(2);
@@ -49,8 +58,8 @@ class TransferOwnershipIntegrationTest {
 
     @Test void 대기중_인스턴스가_사라져도_한_작업자만_같은_내용을_이어받는다() throws Exception {
         String job=UUID.randomUUID().toString();
-        var old = new TransferRecovery(redis,mapper,null,null,null,null,null,null);
-        var next = new TransferRecovery(redis,mapper,null,null,null,null,null,null);
+        var old = new TransferRecovery(redis,mapper,null,null,null,null,null,null,saveHelper);
+        var next = new TransferRecovery(redis,mapper,null,null,null,null,null,null,saveHelper);
         var s=new TransferRecovery.Snapshot(job,1L,java.time.Instant.now(),null,null,null,null,null,List.of(),
                 null,List.of(),List.of(),1,2,Map.of("otp","a".repeat(64)),Set.of(java.time.LocalDate.now()), 8500);
         assertThat(old.park(s)).isTrue();
@@ -75,9 +84,9 @@ class TransferOwnershipIntegrationTest {
         var cancelled = new CancellationRegistry(redis);
         var results = new GenerationResultStore(redis);
         var admission = mock(GenerationAdmission.class);
-        var first = new TransferRecovery(redis, mapper, null, null, events, admission, cancelled, results);
+        var first = new TransferRecovery(redis, mapper, null, null, events, admission, cancelled, results, saveHelper);
         var second = new TransferRecovery(redis, mapper, null, beans.getBeanProvider(TripGenerationExecutor.class),
-                events, admission, cancelled, results);
+                events, admission, cancelled, results, saveHelper);
         for (String state : List.of("active","cancelled","changed","saved","expired")) {
             String job = UUID.randomUUID().toString();
             long user = 90001L;
@@ -102,8 +111,8 @@ class TransferOwnershipIntegrationTest {
 
     @Test void 인수_후_준비_확인_중_종료되면_같은_기록을_다른_작업자만_실행한다() {
         String job = UUID.randomUUID().toString();
-        var first = new TransferRecovery(redis, mapper, null, null, null, null, null, null);
-        var next = new TransferRecovery(redis, mapper, null, null, null, null, null, null);
+        var first = new TransferRecovery(redis, mapper, null, null, null, null, null, null, saveHelper);
+        var next = new TransferRecovery(redis, mapper, null, null, null, null, null, null, saveHelper);
         var snapshot = new TransferRecovery.Snapshot(job, 1L, java.time.Instant.now(), null, null, null, null,
                 null, List.of(), null, List.of(), List.of(), 1, 2, Map.of("otp", "a".repeat(64)),
                 Set.of(java.time.LocalDate.now()), 8500);
@@ -130,8 +139,8 @@ class TransferOwnershipIntegrationTest {
         var cancelled = new CancellationRegistry(redis);
         var results = new GenerationResultStore(redis);
         var readiness = mock(TransferReadiness.class);
-        var worker = new TransferRecovery(redis, mapper, readiness, null, events, admission, cancelled, results);
-        var replacement = new TransferRecovery(redis, mapper, readiness, null, events, admission, cancelled, results);
+        var worker = new TransferRecovery(redis, mapper, readiness, null, events, admission, cancelled, results, saveHelper);
+        var replacement = new TransferRecovery(redis, mapper, readiness, null, events, admission, cancelled, results, saveHelper);
         events.register(job, user);
         String activeKey = GenerationAdmission.ACTIVE_USER_KEY + user;
         redis.opsForValue().set(activeKey, job, java.time.Duration.ofMinutes(4));
@@ -150,6 +159,51 @@ class TransferOwnershipIntegrationTest {
         assertThat(events.readFrom(job, 0)).filteredOn(e -> e.contains("환승 확인 작업이 중단")).hasSize(1);
         assertThat(events.hasEnded(job)).isTrue();
         verify(admission).settle(job, false);
+    }
+
+    @Test void 일정_커밋_직후_중단되면_두_작업자가_확인해도_결과와_완료_기록을_한번만_저장한다() throws Exception {
+        UUID id = UUID.randomUUID();
+        String job = id.toString();
+        var owner = users.saveAndFlush(User.builder().email(job + "@invalid").build());
+        LocalDate date = LocalDate.of(2026, 12, 7);
+        var itinerary = Itinerary.builder().userId(owner.getId()).title("환승 시험 일정").destination("도쿄")
+                .startDate(date).endDate(date).build();
+        itinerary.linkResumedGeneration(id);
+        Long savedId = itineraries.saveAndFlush(itinerary).getId();
+
+        var events = new GenerationEventLog(redis, mapper);
+        var admission = mock(GenerationAdmission.class);
+        var cancellation = new CancellationRegistry(redis);
+        var results = new GenerationResultStore(redis);
+        var replacement = new TransferRecovery(redis, mapper, mock(TransferReadiness.class), null, events, admission,
+                cancellation, results, saveHelper);
+        var other = new TransferRecovery(redis, mapper, mock(TransferReadiness.class), null, events, admission,
+                cancellation, results, saveHelper);
+        events.register(job, owner.getId());
+        redis.opsForValue().set(GenerationAdmission.ACTIVE_USER_KEY + owner.getId(), job, Duration.ofMinutes(4));
+        redis.opsForZSet().add("gen:transfer:v1:claimed", job, System.currentTimeMillis() - 1);
+
+        assertThat(results.findForOwner(job, owner.getId())).isNull();
+        assertThat(saveHelper.findResumedResult(id, Long.MAX_VALUE)).isEmpty();
+        doAnswer(invocation -> {
+            assertThat(results.findForOwner(job, owner.getId())).isEqualTo(savedId);
+            assertThat(events.hasEnded(job)).isTrue();
+            assertThat(redis.opsForValue().get(GenerationAdmission.ACTIVE_USER_KEY + owner.getId())).isNull();
+            return null;
+        }).when(admission).settle(job, true);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> replacement.recover());
+            var second = pool.submit(() -> other.recover());
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        }
+        replacement.recover();
+
+        assertThat(results.findForOwner(job, owner.getId())).isEqualTo(savedId);
+        assertThat(events.readFrom(job, 0)).filteredOn(e -> e.contains("\"status\":\"DONE\"")).hasSize(1);
+        assertThat(events.hasEnded(job)).isTrue();
+        verify(admission).settle(job, true);
+        verify(admission, never()).settle(job, false);
     }
 
     @Test void 기동_전_취소는_잠금을_돌려주고_응답_유실은_다시_기동하지_않는다() {

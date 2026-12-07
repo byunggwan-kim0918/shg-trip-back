@@ -26,7 +26,7 @@ public class GenerationEventLog {
     /** 실제 프레임은 비어 있지 않아 빈 문자열을 작업 끝 표시로 쓴다. */
     static final String END = "";
     /** SSE 타임아웃(10분)보다 길어야 늦게 붙은 연결도 기록을 처음부터 받는다. */
-    private static final Duration TTL = Duration.ofMinutes(12);
+    static final Duration TTL = Duration.ofMinutes(12);
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
@@ -62,18 +62,22 @@ public class GenerationEventLog {
 
     /** index번째부터의 프레임. 끝 표시({@link #END})가 섞여 있을 수 있다. */
     List<String> readFrom(String jobId, long index) {
-        List<String> frames = redisTemplate.opsForList().range(EVENTS_PREFIX + jobId, index, -1);
+        List<String> frames = redisTemplate.opsForList().range(eventsKey(jobId), index, -1);
         return frames != null ? frames : List.of();
     }
 
     boolean hasEnded(String jobId) {
-        return END.equals(redisTemplate.opsForList().index(EVENTS_PREFIX + jobId, -1));
+        return END.equals(redisTemplate.opsForList().index(eventsKey(jobId), -1));
+    }
+
+    static String eventsKey(String jobId) {
+        return EVENTS_PREFIX + jobId;
     }
 
     private void push(String jobId, String frame) {
         try {
-            redisTemplate.opsForList().rightPush(EVENTS_PREFIX + jobId, frame);
-            redisTemplate.expire(EVENTS_PREFIX + jobId, TTL);
+            redisTemplate.opsForList().rightPush(eventsKey(jobId), frame);
+            redisTemplate.expire(eventsKey(jobId), TTL);
         } catch (RuntimeException e) {
             log.warn("SSE 이벤트 기록 실패 (jobId={}): {}", jobId, e.getMessage());
         }

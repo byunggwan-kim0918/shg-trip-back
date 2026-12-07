@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.PropertyAccessor;
 import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
@@ -18,6 +19,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -27,7 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** 환승 대기만 복구한다. 실행 세션·인증 정보·외부 호출 객체는 저장하지 않는다. */
+/** 환승 대기와 커밋된 결과를 이어준다. 실행 세션·인증 정보·외부 호출 객체는 저장하지 않는다. */
 @Slf4j
 @Component
 @ConditionalOnProperty(name = "routing.resume-transfers", havingValue = "true")
@@ -62,9 +64,18 @@ final class TransferRecovery {
             if data then redis.call('zadd',KEYS[3],ARGV[2],ARGV[1]) end
             return data
             """, String.class);
+    // 작업 인수 기록과 사용자 상태를 지우면서 결과와 마지막 이벤트를 같은 연산으로 저장한다.
     private static final DefaultRedisScript<Long> EXPIRE_CLAIM = new DefaultRedisScript<>("""
-            if redis.call('zrem',KEYS[1],ARGV[1]) == 0 then return 0 end
-            if redis.call('get',KEYS[2]) ~= ARGV[1] then return 0 end
+            if not redis.call('zscore',KEYS[1],ARGV[1]) then return 0 end
+            if redis.call('get',KEYS[2]) ~= ARGV[1] or redis.call('exists',KEYS[3]) == 1
+                    or redis.call('lindex',KEYS[4],-1) == '' then
+                redis.call('zrem',KEYS[1],ARGV[1])
+                return 0
+            end
+            if ARGV[2] ~= '' then redis.call('set',KEYS[3],ARGV[2],'EX',ARGV[4]) end
+            redis.call('rpush',KEYS[4],ARGV[3],'')
+            redis.call('expire',KEYS[4],ARGV[5])
+            redis.call('zrem',KEYS[1],ARGV[1])
             redis.call('del',KEYS[2])
             return 1
             """, Long.class);
@@ -76,6 +87,7 @@ final class TransferRecovery {
     private final GenerationAdmission admission;
     private final CancellationRegistry cancellation;
     private final GenerationResultStore results;
+    private final ItinerarySaveHelper saveHelper;
 
     record Frozen(List<com.shg.trip.shgtrip.domain.planning.dto.StepData> steps,
                   List<com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate> candidates,
@@ -95,7 +107,8 @@ final class TransferRecovery {
 
     TransferRecovery(StringRedisTemplate redis, ObjectMapper mapper, TransferReadiness readiness,
                      ObjectProvider<TripGenerationExecutor> executor, GenerationEventLog events,
-                     GenerationAdmission admission, CancellationRegistry cancellation, GenerationResultStore results) {
+                     GenerationAdmission admission, CancellationRegistry cancellation, GenerationResultStore results,
+                     ItinerarySaveHelper saveHelper) {
         this.redis = redis;
         this.codec = codec(mapper);
         this.readiness = readiness;
@@ -104,6 +117,7 @@ final class TransferRecovery {
         this.admission = admission;
         this.cancellation = cancellation;
         this.results = results;
+        this.saveHelper = saveHelper;
     }
 
     static ObjectMapper codec(ObjectMapper source) {
@@ -182,18 +196,24 @@ final class TransferRecovery {
             redis.opsForZSet().remove(CLAIMED, job);
             return;
         }
-        Long released = redis.execute(EXPIRE_CLAIM, List.of(CLAIMED, GenerationAdmission.ACTIVE_USER_KEY + user), job);
-        if (!Long.valueOf(1).equals(released)) return;
-
-        var stream = new GenerationStream(job, () -> admission.settle(job, false), events.mirrorFor(job));
+        Long itineraryId = saveHelper.findResumedResult(UUID.fromString(job), user).orElse(null);
+        var event = itineraryId != null
+                ? SseEmitter.event().name("complete").data(Map.of("status", "DONE", "itineraryId", itineraryId, "pipeline", "trip"))
+                : SseEmitter.event().name("error").data(Map.of("status", "error", "errorCode", "QUALITY_GATE_FAILED",
+                        "message", "환승 확인 작업이 중단됐어요. 여행함을 확인한 뒤 다시 시도해 주세요."));
+        String frame;
         try {
-            stream.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().name("error")
-                    .data(Map.of("status", "error", "errorCode", "QUALITY_GATE_FAILED",
-                            "message", "환승 확인 작업이 중단됐어요. 여행함을 확인한 뒤 다시 시도해 주세요.")));
-        } catch (IOException ignored) {
-            // 마지막 이벤트를 저장해 두므로 현재 연결이 없어도 재접속에서 확인할 수 있다.
-        } finally {
-            stream.complete();
+            frame = events.frameOf(event.build());
+        } catch (JsonProcessingException e) {
+            log.warn("만료된 환승 상태 기록 실패 cause={}", e.getClass().getSimpleName());
+            return;
+        }
+        String resultValue = itineraryId == null ? "" : GenerationResultStore.value(itineraryId, user);
+        Long released = redis.execute(EXPIRE_CLAIM, List.of(CLAIMED, GenerationAdmission.ACTIVE_USER_KEY + user,
+                        GenerationResultStore.key(job), GenerationEventLog.eventsKey(job)), job, resultValue, frame,
+                Long.toString(GenerationResultStore.TTL.toSeconds()), Long.toString(GenerationEventLog.TTL.toSeconds()));
+        if (Long.valueOf(1).equals(released)) {
+            admission.settle(job, itineraryId != null);
         }
     }
 
@@ -223,7 +243,7 @@ final class TransferRecovery {
                     || !beginReserved(job, token)) return;
             log.warn("환승 복구 불가 cause={}", e.getClass().getSimpleName());
             try {
-                stream.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().name("error")
+                stream.send(SseEmitter.event().name("error")
                         .data(Map.of("status","error","errorCode","QUALITY_GATE_FAILED","message","환승을 확인하지 못해 저장하지 않았어요. 기존 일정을 확인해 주세요.")));
             } catch (IOException ignored) {
                 // 재접속은 기존 이벤트 기록을 사용한다.

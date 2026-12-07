@@ -81,7 +81,8 @@ class ItinerarySaveHelperTest {
 
     @Test
     void 이미_취소된_재개는_저장_트랜잭션에서_거부한다() {
-        assertThatThrownBy(() -> saveHelper.saveResumed(null, null, 1L, null, null, null, () -> false))
+        assertThatThrownBy(() -> saveHelper.saveResumed(null, null, 1L, null, null, null,
+                "9c0c56cf-aa23-482d-b53e-c4e203f712af", () -> false))
                 .isInstanceOf(CancellationException.class);
         verifyNoInteractions(itineraryRepository);
     }
@@ -95,7 +96,8 @@ class ItinerarySaveHelperTest {
         var active = new AtomicBoolean(true);
         TransactionSynchronizationManager.initSynchronization();
         try {
-            saveHelper.saveResumed(null, null, 1L, null, null, null, active::get);
+            saveHelper.saveResumed(null, null, 1L, null, null, null,
+                    "9c0c56cf-aa23-482d-b53e-c4e203f712af", active::get);
             active.set(false);
             var guard = TransactionSynchronizationManager.getSynchronizations().getFirst();
             assertThatThrownBy(() -> guard.beforeCommit(false)).isInstanceOf(CancellationException.class);
