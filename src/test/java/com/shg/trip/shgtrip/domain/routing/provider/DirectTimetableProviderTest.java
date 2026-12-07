@@ -89,6 +89,14 @@ class DirectTimetableProviderTest {
                     assertThat(leg.arrival().toEpochSecond()).isEqualTo(row.get("end").asLong());
                     assertThat(leg.realtime()).isFalse();
                     assertThat(leg.fare()).isNull();
+                    var itineraryQuery = new RouteQuery(q.origin(), q.destination(), q.departAt(), TravelMode.TRANSIT);
+                    var unpinned = provider.route(itineraryQuery);
+                    if (leg.mode() == LegMode.FERRY) {
+                        assertThat(unpinned.status()).isEqualTo(RouteStatus.NOT_COVERED);
+                    } else {
+                        assertThat(unpinned.earliestArrival().orElseThrow().legs().getFirst().boarding())
+                                .isEqualTo(leg.boarding());
+                    }
                     modes.add(leg.mode());
                     count++;
                 }

@@ -29,6 +29,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class TagoScheduleVerifierTest {
@@ -44,7 +46,7 @@ class TagoScheduleVerifierTest {
     void setUp() {
         when(budget.tryAcquire(anyString(), anyInt(), anyInt(), anyInt(), any())).thenReturn(true);
         RoutingProperties props = new RoutingProperties(true, 4, Map.of(),
-                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "k", Duration.ofSeconds(5), 9000),
+                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "k", Duration.ofSeconds(5), 9000, false),
                 null, null, null, null, false, null, null, null);
         verifier = new TagoScheduleVerifier(props, trains, http, new ObjectMapper(), budget, Clock.systemUTC());
         when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetCtyCodeList")), anyMap(), any()))
@@ -127,8 +129,12 @@ class TagoScheduleVerifierTest {
     }
 
     private TagoScheduleVerifier at(String instant) {
+        return at(instant, false);
+    }
+
+    private TagoScheduleVerifier at(String instant, boolean shipEnabled) {
         RoutingProperties props = new RoutingProperties(true, 4, Map.of(),
-                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "k", Duration.ofSeconds(5), 9000),
+                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "k", Duration.ofSeconds(5), 9000, shipEnabled),
                 null, null, null, null, false, null, null, null);
         return new TagoScheduleVerifier(props, trains, http, new ObjectMapper(), budget,
                 Clock.fixed(java.time.Instant.parse(instant), java.time.ZoneOffset.UTC));
@@ -207,6 +213,119 @@ class TagoScheduleVerifierTest {
         assertThat(hit.fare().amount()).isEqualByComparingTo("61900");
         assertThat(hit.fare().kind()).isEqualTo(com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE);
         assertThat(miss.verdict()).as("도착 시각이 15분 넘게 다른 편").isEqualTo(ScheduleVerifier.Verdict.NOT_IN_OFFICIAL);
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "TAGO_REPLAY_DIR", matches = ".+")
+    void 공식_열차_항공_선박_응답의_운행일과_시각을_연결한다() throws Exception {
+        var dir = java.nio.file.Path.of(System.getenv("TAGO_REPLAY_DIR"));
+        var mapper = new ObjectMapper();
+        var settings = new RoutingProperties(true, 4, Map.of(),
+                new RoutingProperties.TagoSettings(true, "https://apis.data.go.kr", "fixture", Duration.ofSeconds(5), 9000, true),
+                null, null, null, null, false, null, null, null);
+        var train = mapper.readTree(dir.resolve("train.json").toFile());
+        var day = java.time.LocalDate.parse(train.path("date").asText(), java.time.format.DateTimeFormatter.BASIC_ISO_DATE);
+        var clock = Clock.fixed(day.minusDays(1).atStartOfDay(java.time.ZoneId.of("Asia/Seoul")).toInstant(), java.time.ZoneOffset.UTC);
+        var tago = new TagoTrainTimetable(settings, http, mapper, budget);
+        var checker = new TagoScheduleVerifier(settings, tago, http, mapper, budget, clock);
+        official("GetStrtpntAlocFndTrainInfo", train);
+        var trains = tago.trains("NAT010000", "NAT014445", day);
+        assertThat(trains.status()).isEqualTo(RouteStatus.FOUND);
+        assertThat(trains.trains()).hasSize(train.path("total").asInt());
+        assertThat(trains.trains()).allMatch(t -> t.departure().toLocalDate().equals(day)
+                && t.arrival().isAfter(t.departure()) && "서울".equals(t.fromStation()) && "부산".equals(t.toStation()));
+        var first = trains.trains().getFirst();
+        assertThat(checker.verify(datedLeg(LegMode.RAIL, "서울", "부산", first.grade(), first.departure(), first.arrival())))
+                .isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+
+        var air = mapper.readTree(dir.resolve("air.json").toFile());
+        official("GetFlightOpratInfoList", air);
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetArprtList")), anyMap(), any()))
+                .thenReturn(ok("{\"airportId\":\"NAARKSS\",\"airportNm\":\"김포국제공항\"},"
+                        + "{\"airportId\":\"NAARKPC\",\"airportNm\":\"제주국제공항\"}"));
+        var flight = air.path("rows").get(0);
+        var verified = checker.check(datedLeg(LegMode.AIR, "김포", "제주", null,
+                stamped(flight.path("depPlandTime").asText()), stamped(flight.path("arrPlandTime").asText())));
+        assertThat(verified.verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+        assertThat(verified.trainNumber()).isEqualTo(flight.path("vihicleId").asText());
+
+        official("GetPortList", mapper.readTree(dir.resolve("ports_all.json").toFile()));
+        var ferries = mapper.readTree(dir.resolve("ship.json").toFile());
+        official("GetShipOpratInfoList", ferries);
+        var row = ferries.path("rows").get(5);
+        var checked = checker.check(datedLeg(LegMode.FERRY, row.path("depPlaceNm").asText(),
+                row.path("arrPlaceNm").asText(), null, stamped(row.path("depPlandTime").asText()),
+                stamped(row.path("arrPlandTime").asText())));
+        assertThat(checked.verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+        assertThat(checked.fare()).isNull();
+    }
+
+    private static RouteLeg datedLeg(LegMode mode, String from, String to, String line,
+                                     OffsetDateTime depart, OffsetDateTime arrive) {
+        return new RouteLeg(mode, from, to, null, null, depart, arrive,
+                (int) Duration.between(depart, arrive).toSeconds(), null, line, null, false);
+    }
+
+    private static OffsetDateTime stamped(String stamp) {
+        return java.time.LocalDateTime.parse(stamp, java.time.format.DateTimeFormatter.ofPattern("uuuuMMddHHmm"))
+                .atZone(java.time.ZoneId.of("Asia/Seoul")).toOffsetDateTime();
+    }
+
+    private void official(String operation, com.fasterxml.jackson.databind.JsonNode captured) {
+        String payload = "{\"response\":{\"header\":{\"resultCode\":\"00\"},\"body\":{\"totalCount\":"
+                + captured.path("total").asInt() + ",\"items\":{\"item\":" + captured.path("rows") + "}}}}";
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith(operation)), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, payload));
+    }
+
+    private void ports(String names, int count) {
+        var response = ok(names);
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetPortList")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200,
+                        response.body().replace("\"body\":{", "\"body\":{\"totalCount\":" + count + ",")));
+    }
+
+    @Test
+    void 여객선은_두_항구와_날짜가_포함된_출도착_시각을_모두_대조한다() {
+        ports("""
+                {"nodeId":"SEA96060","nodeNm":"목포항"},
+                {"nodeId":"SEA96061","nodeNm":"제주항"},
+                {"nodeId":"SEA96062","nodeNm":"완도항"}
+                """, 3);
+        when(http.get(argThat((URI u) -> u != null && u.getPath().endsWith("GetShipOpratInfoList")
+                && u.getQuery().contains("depNodeId=SEA96060") && u.getQuery().contains("depPlandTime=20261127")),
+                anyMap(), any())).thenReturn(ok("""
+                {"depPlaceNm":"목포항","arrPlaceNm":"제주항","depPlandTime":"202611270928","arrPlandTime":"202611271158","charge":"30000"},
+                {"depPlaceNm":"목포항","arrPlaceNm":"완도항","depPlandTime":"0928","arrPlandTime":"1158"},
+                {"depPlaceNm":"완도항","arrPlaceNm":"제주항","depPlandTime":"202611270928","arrPlandTime":"202611271200"}
+                """));
+        var ship = at("2026-11-26T15:00:00Z", true);
+        assertThat(verifier.verify(leg(LegMode.FERRY, "목포항", "제주항", null, null, 150)))
+                .isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+        verify(http, never()).get(argThat((URI u) -> u != null && u.getPath().endsWith("GetPortList")), anyMap(), any());
+        var hit = ship.check(leg(LegMode.FERRY, "목포항", "제주항", null, null, 150));
+        assertThat(hit.verdict()).isEqualTo(ScheduleVerifier.Verdict.CONFIRMED);
+        assertThat(hit.fare()).isNull();
+        assertThat(ship.verify(leg(LegMode.FERRY, "목포항", "완도항", null, null, 150)))
+                .isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+        assertThat(ship.verify(leg(LegMode.FERRY, "목포항", "제주항", null, null, 152)))
+                .isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+    }
+
+    @Test
+    void 선박_항구_목록이_일부이거나_항구명이_중복되면_운항을_확정하지_않는다() throws Exception {
+        String names = """
+                {"nodeId":"SEA96060","nodeNm":"목포항"},
+                {"nodeId":"SEA96061","nodeNm":"목포항"},
+                {"nodeId":"SEA96062","nodeNm":"제주항"}
+                """;
+        for (int count : new int[]{3,4}) {
+            ports(names, count);
+            assertThat(at("2026-11-26T15:00:00Z", true).verify(leg(LegMode.FERRY, "목포항", "제주항", null, null, 150)))
+                    .isEqualTo(ScheduleVerifier.Verdict.UNKNOWN);
+        }
+        verify(http, never()).get(argThat((URI u) -> u != null && u.getPath().endsWith("GetShipOpratInfoList")),
+                anyMap(), any());
     }
 
     @Test

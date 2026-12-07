@@ -42,6 +42,49 @@ class RouteEngineTest {
     }
 
     @Test
+    void 일정의_정확한_승강장_쌍은_복합_환승_공급자_미준비_때만_직통편으로_이어진다(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+        var q = query(TravelMode.TRANSIT);
+        var dep = q.departAt().plusMinutes(5);
+        byte[] payload = """
+                {"feed":"rail","sha256":"%s","attribution":"fixture","serviceDate":"%s","zone":"Asia/Tokyo",
+                "stops":{"from":{"lat":43.0687,"lng":141.3508},"to":{"lat":43.1990,"lng":141.0020}},
+                "services":[{"origin":"from","destination":"to","trip":"trip","route":"line","type":2,
+                "start":%d,"end":%d}]}
+                """.formatted("b".repeat(64), dep.toLocalDate(), dep.toEpochSecond(),
+                dep.plusMinutes(35).toEpochSecond()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(payload));
+        var path = java.nio.file.Files.write(folder.resolve(digest + ".json"), payload);
+        var settings = new RoutingProperties.ProviderSettings("direct-gtfs", true, 1, path.toUri().toString(), null,
+                Set.of(TravelMode.TRANSIT), List.of(RoutingTestSettings.HOKKAIDO), null, Duration.ofSeconds(1), 0, 0,
+                Duration.ofHours(1), Duration.ofSeconds(1), Duration.ofMinutes(1), true, "fixture", "Asia/Tokyo",
+                0, false, null, null, null, 0, true, false, null, null, null);
+        var clock = java.time.Clock.fixed(q.departAt().minusHours(1).toInstant(), java.time.ZoneOffset.UTC);
+        var direct = new com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider("direct", settings,
+                new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(), clock);
+        var unavailable = new Fake("otp", 2, RouteResult.of(RouteStatus.UNAVAILABLE, "otp", "not ready"));
+        var ready = new Fake("otp", 2, found("otp", q));
+        var props = new RoutingProperties(true, 4, Map.of(), null, null, null, null, null, false, null, null, null);
+        var beanFactory = new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        var meters = beanFactory.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class);
+        var first = new RouteEngine(new RouteProviderRegistry(List.of(direct, ready)), cache, budget, props,
+                meters, clock, List.of());
+        assertThat(first.route(q).providerId()).isEqualTo("otp");
+
+        var fallback = new RouteEngine(new RouteProviderRegistry(List.of(direct, unavailable)), cache, budget, props,
+                meters, clock, List.of());
+        var result = fallback.route(q);
+        assertThat(result.providerId()).isEqualTo("direct");
+        assertThat(result.earliestArrival().orElseThrow().legs().getFirst().boarding().serviceDate())
+                .isEqualTo(dep.toLocalDate().toString());
+        var nearby = new RouteQuery(new GeoPoint(q.origin().lat() + 0.001, q.origin().lng()), q.destination(),
+                q.departAt(), q.mode());
+        assertThat(fallback.route(nearby).status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        var differentDay = new RouteQuery(q.origin(), q.destination(), q.departAt().plusDays(1), q.mode());
+        assertThat(fallback.route(differentDay).status()).isEqualTo(RouteStatus.UNAVAILABLE);
+    }
+
+    @Test
     void 우선순위가_높은_공급자가_찾으면_그_결과를_쓴다() {
         Fake first = new Fake("a", 1, found("a"));
         Fake second = new Fake("b", 2, found("b"));
