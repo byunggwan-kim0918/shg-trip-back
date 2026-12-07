@@ -4,7 +4,9 @@ from collections import defaultdict
 from datetime import date
 import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
@@ -89,7 +91,50 @@ def build(source, manifest, rights, feed, day, pairs):
                 services=services)
 
 
+def write_index(index, out):
+    data = json.dumps(index, separators=(',', ':'), sort_keys=True, ensure_ascii=False).encode()
+    if not index or len(data) > 8 << 20:
+        raise ValueError('empty or oversized direct index')
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / (hashlib.sha256(data).hexdigest() + '.json')
+    with NamedTemporaryFile(dir=out) as temporary:
+        temporary.write(data)
+        temporary.flush()
+        os.fchmod(temporary.fileno(), 0o644)
+        try:
+            os.link(temporary.name, target)
+        except FileExistsError:
+            if target.read_bytes() != data:
+                raise ValueError('existing index digest mismatch')
+    return target
+
+
+def bundle(paths, out):
+    editions = {}
+    for source in paths:
+        data = source.read_bytes()
+        if source.name != hashlib.sha256(data).hexdigest() + '.json' or len(data) > 8 << 20:
+            raise ValueError('invalid index digest or size')
+        index = json.loads(data)
+        if not isinstance(index, dict) or not index.get('services'):
+            raise ValueError('expected nonempty date-specific index')
+        key = (index['feed'], index['serviceDate'])
+        if key in editions:
+            raise ValueError('duplicate feed and service day')
+        editions[key] = index
+    return write_index([editions[key] for key in sorted(editions)], out)
+
+
 if __name__ == '__main__':
+    import sys
+
+    if sys.argv[1:2] == ['bundle']:
+        parser = argparse.ArgumentParser(description='Build a content-addressed set of approved service-day indexes')
+        parser.add_argument('out', type=Path)
+        parser.add_argument('editions', type=Path, nargs='+')
+        args = parser.parse_args(sys.argv[2:])
+        print(bundle(args.editions, args.out))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('source', 'manifest', 'rights', 'pairs', 'out'):
         parser.add_argument(name, type=Path)
@@ -98,11 +143,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     index = build(args.source, json.loads(args.manifest.read_text()), json.loads(args.rights.read_text()),
                   args.feed, args.day, json.loads(args.pairs.read_text()))
-    data = json.dumps(index, separators=(',', ':'), sort_keys=True).encode()
-    if not index['services'] or len(data) > 8 << 20:
-        parser.error('empty or oversized direct index')
-    args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / (hashlib.sha256(data).hexdigest() + '.json')
-    with path.open('xb') as out:
-        out.write(data)
-    print(path, len(index['services']))
+    if not index['services']:
+        parser.error('empty direct index')
+    print(write_index(index, args.out), len(index['services']))
