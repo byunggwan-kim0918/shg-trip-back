@@ -143,6 +143,53 @@ class ItineraryEditIntegrationTest {
         assertThat(itineraryRepository.findById(itineraryId).orElseThrow().getVersion()).isGreaterThan(version);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"RAIL", "BUS"})
+    void 검증된_서울_부산_철도와_버스는_200km를_넘어도_편집_후_원본_시간표_근거를_저장한다(String rideMode) {
+        Long busan = stepIdOf("edit-it-a");
+        Long seoul = stepIdOf("edit-it-b");
+        jdbc.update("DELETE FROM itinerary_steps WHERE id = ?", stepIdOf("edit-it-c"));
+        jdbc.update("UPDATE places SET latitude = ?, longitude = ? WHERE name = 'edit-it-b'", 37.5559, 126.9716);
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.officialRailOrBus(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var board = depart.plusMinutes(12);
+            var arrive = depart.plusMinutes(160);
+            var leg = new RouteLeg(LegMode.valueOf(rideMode), "서울", "부산", query.origin(), query.destination(),
+                    board, arrive, 148 * 60, null, null, null, false);
+            var source = new RouteSource("direct-gtfs", RouteBasis.OFFICIAL_SCHEDULE, true, "operator fixture", null, null);
+            return RouteResult.found("direct-gtfs", List.of(new RouteItinerary(depart, arrive, 160 * 60, 0,
+                    List.of(leg), List.of(), source))).withAttempts(List.of(
+                    new com.shg.trip.shgtrip.domain.routing.ProviderAttempt("direct-gtfs",
+                            com.shg.trip.shgtrip.domain.routing.RouteStatus.FOUND, null, false, "schedule-edition")));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(true).when(tripRoutes).canQueryOfficialRailOrBus(any(), any(), any(), any(), any());
+        var routes = new TripRoutes(engine, Clock.systemUTC());
+        try {
+            doReturn(routes.editSession("KR")).when(tripRoutes).editSession("KR");
+            var edited = itineraryService.reorderSteps(itineraryId, userId, 1, List.of(seoul, busan));
+            var saved = itineraryService.getItinerary(itineraryId, userId).steps().stream()
+                    .filter(step -> busan.equals(step.id())).findFirst().orElseThrow();
+            assertThat(edited.steps().stream().filter(step -> busan.equals(step.id())).findFirst().orElseThrow())
+                    .isEqualTo(saved);
+            assertThat(saved.transportationRoute().basis()).isEqualTo("OFFICIAL_SCHEDULE");
+            assertThat(saved.transportationRoute().dataVersion()).isEqualTo("schedule-edition");
+            assertThat(saved.transportationRoute().legs()).extracting(TransportRoute.Leg::mode).containsExactly(rideMode);
+            assertThat(saved.transportationDuration()).isEqualTo(160);
+            assertThat(saved.transportationDistance()).isNull();
+            assertThat(saved.travelEstimated()).isFalse();
+            verify(engine).officialRailOrBus(any(), any());
+            verify(engine, org.mockito.Mockito.never()).route(any(), any());
+            assertThat(events()).containsExactly("REORDER");
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(routes, "close");
+        }
+    }
+
     @Test
     void legacyScheduleRejectsMoveToClosedDay() {
         Long moving = stepIdOf("edit-it-b");

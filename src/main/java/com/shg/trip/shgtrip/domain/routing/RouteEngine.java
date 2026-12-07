@@ -150,6 +150,36 @@ public class RouteEngine {
         return joinDirect(q, call, option.getKey(), option.getValue(), true);
     }
 
+    /** 메모리에 설치한 시간표와 접근점만 확인한다. 엔진을 실행하거나 외부 API를 부르지 않는다. */
+    public boolean hasOfficialRailOrBusAccess(RouteQuery query) {
+        return officialRailOrBusAccess(query.snapped(coordinateDecimals)).isPresent();
+    }
+
+    /** 거리 추정 상한 밖에서는 확인된 직통편만 묻는다. 도보 접근도 유료 호출 없이 확인한다. */
+    public RouteResult officialRailOrBus(RouteQuery query, CallAllowance allowance) {
+        var requested = query.constraints();
+        var excluded = EnumSet.complementOf(EnumSet.of(LegMode.WALK, LegMode.RAIL, LegMode.BUS));
+        excluded.addAll(requested.excluded());
+        var constraints = new JourneyConstraints(excluded, requested.excludedServices(), requested.maxWalkMeters(),
+                0, requested.accessible(), requested.baggage(), requested.vehicle(),
+                requested.requireBooking(), requested.requireDispatch());
+        var q = new RouteQuery(query.origin(), query.destination(), query.departAt(), query.mode(),
+                query.arriveBy(), constraints, query.stops()).snapped(coordinateDecimals);
+        var call = new Call(CallAllowance.of(0).until(allowance.deadline()), allowance.deadline());
+        return officialRailOrBusAccess(q).flatMap(option -> joinDirect(q, call, option.getKey(), option.getValue(), true))
+                .filter(result -> result.earliestArrival().orElseThrow().source().officialData())
+                .orElseGet(() -> RouteResult.of(RouteStatus.NOT_COVERED, null, "no verified direct rail or bus"));
+    }
+
+    private Optional<java.util.Map.Entry<DirectTimetableProvider, DirectTimetableProvider.WalkAccess>>
+            officialRailOrBusAccess(RouteQuery q) {
+        if (!enabled || q.mode() != TravelMode.TRANSIT || q.arriveBy() || q.stops() != null) return Optional.empty();
+        var options = registry.directProvidersCovering(q).stream()
+                .flatMap(p -> p.officialRailOrBusAccess(q).stream().map(access -> java.util.Map.entry(p, access)))
+                .limit(2).toList();
+        return options.size() == 1 ? Optional.of(options.getFirst()) : Optional.empty();
+    }
+
     /** Review a scheduled air or water leg between places registered for the two boarding points. */
     public RouteResult boardingRoute(GeoPoint from, GeoPoint to, Long fromPlace, Long toPlace,
                                      ZonedDateTime at, LegMode mode, CallAllowance allowance) {
