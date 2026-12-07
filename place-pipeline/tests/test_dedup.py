@@ -1,4 +1,6 @@
 """풀 안 같은 장소 판정·병합. 합성 테이블에 후보·증거·역할부터 다시 만든다."""
+import pytest
+
 from pipeline import candidates, dedup, evidence, selection
 
 from test_candidates import OTARU, con, fs, ov  # noqa: F401
@@ -181,11 +183,12 @@ def test_partitioned_comparison_preserves_cross_partition_pairs(con):
     assert con.execute("SELECT * FROM dedup_pairs ORDER BY a_rid, b_rid").fetchall() == original
 
 
-def test_spelling_key_stream_preserves_raw_values_and_empty_result(con):
+@pytest.mark.parametrize("first", ['Ａ，"南"\n駅', '서울 "숲"\r\n입구', "11,22"])
+def test_spelling_key_stream_preserves_raw_values_and_empty_result(con, first):
     from pipeline.names import exact_key
 
     con.execute("CREATE TEMP TABLE dd_spellings (value VARCHAR)")
-    values = ['Ａ，"南"\n駅', 'Ａ，"南"\n駅', "11,22", "・"]
+    values = [first, 'Ａ，"南"\n駅', '서울 "숲"\r\n입구', "11,22", "・"]
     con.executemany("INSERT INTO dd_spellings VALUES (?)", [(v,) for v in values])
     dedup._stream_spelling_keys(con)
     assert dict(con.execute("SELECT value, k FROM dd_spelling_keys").fetchall()) == {
