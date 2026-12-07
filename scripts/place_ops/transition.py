@@ -38,6 +38,7 @@ def prepare(config, expected_version, target, *, version_of=None):
 
 def approved(spec, grant, step):
     require(grant == {"stage": step, "country": spec["country"], "release": digest(encode(spec))})
+    require(spec.get("mode", "flags") in ("flags", "physical"))
     require(spec["owner"] == "aws" and spec["legacy_drained"] is True)
     require(spec["new_orphans"] == 0 and spec["duplicate_excess"] == 0 and spec["quality_pass"] is True)
     require(spec["generation"] > 0 and re.fullmatch("[A-Z]{2}", spec["country"]))

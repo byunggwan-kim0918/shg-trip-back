@@ -87,6 +87,11 @@ def apply_release(conn, spec, version):
         if current == (generation, sha, version):
             return {"changed": 0, "current": sha, "status": "UNCHANGED"}
         require((list(current) if current else None) == spec["previous_pin"])
+        require(not current or not conn.execute("""
+            SELECT to_jsonb(r)->'physical_receipt' IS DISTINCT FROM 'null'::jsonb
+                   AND to_jsonb(r) ? 'physical_receipt'
+            FROM place_catalog_releases r WHERE country=%s
+        """, (code,)).fetchone()[0])
         require(not current or generation > current[0])
         require(country_baseline(conn, code) == spec["baseline"])
         refs = core.user_ref_counts(conn)
@@ -147,13 +152,18 @@ def check_undo(conn, spec):
         require(hashlib.file_digest(f, "sha256").hexdigest() == spec["backup"])
 
 
-def lock_writers(conn, code):
-    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+def lock_writers(conn, code, *, read_committed=False):
+    isolation = "READ COMMITTED" if read_committed else "REPEATABLE READ"
+    conn.execute("SET TRANSACTION ISOLATION LEVEL " + isolation)
     conn.execute("SET LOCAL statement_timeout='180s'")
     conn.execute("SET LOCAL lock_timeout='5s'")
     conn.execute("LOCK TABLE places IN SHARE ROW EXCLUSIVE MODE")
     require(conn.execute("SELECT pg_try_advisory_xact_lock(%s::bigint)", (PAID_LOCK,)).fetchone()[0])
     require(conn.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (f"place-cycle:{code}",)).fetchone()[0])
+    require_idle_queue(conn, code)
+
+
+def require_idle_queue(conn, code):
     require(not conn.execute("""
         SELECT EXISTS (SELECT 1 FROM place_enrich_requests r JOIN places p ON p.id=r.place_id
         WHERE p.country=%s AND (r.claimed_until>now() OR r.provider_stage IS NOT NULL))
