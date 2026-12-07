@@ -12,10 +12,11 @@ locals {
   }
 
   # :34는 직통 시간표를 켜기 전의 복구판이고, 배포 검사는 실제 운영 환경을 road-containers.json에서 읽는다.
+  road_live_routing_env = concat(keys(local.road_direct_runtime), ["SPRING_APPLICATION_JSON"])
   road_import_containers = [
     for container in local.road_containers : merge(container, {
       environment = [for item in container.environment : item if
-      container.name != "app" || !contains(keys(local.road_direct_runtime), item.name)]
+      container.name != "app" || !contains(local.road_live_routing_env, item.name)]
     })
   ]
 }

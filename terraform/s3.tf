@@ -126,13 +126,13 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
   }
 
   dynamic "rule" {
-    for_each = var.routing_direct_aws_enabled ? [1] : []
+    for_each = var.routing_direct_aws_enabled ? var.routing_direct_scopes : toset([])
     content {
-      id     = "routing-kr-tago-land-bundle-retention"
+      id     = "routing-${rule.value}-bundle-retention"
       status = "Enabled"
 
       filter {
-        prefix = "routing/direct/kr-tago-land/bundles/"
+        prefix = "routing/direct/${rule.value}/bundles/"
       }
 
       expiration {
