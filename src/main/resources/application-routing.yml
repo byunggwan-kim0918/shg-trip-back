@@ -2,14 +2,15 @@
 # 영역은 ISO 3166-2 구역 코드(coverage-areas, 나라 코드면 그 나라 전체) 또는 사각형(coverage)으로 적는다.
 # 출발지와 도착지가 모두 영역 안인 공급자를 priority 순으로 묻고, 앞 공급자가 데이터 밖이면 다음 공급자에 묻는다.
 # 지역 OTP는 scripts/routing/regions.json과 포트를 맞춘다. 도보·자전거·자동차·택시는 Valhalla가 맡는다.
+spring:
+  config:
+    import: classpath:routing-direct.yml
+
 routing:
   # 같은 배포에서 검증한 도로 타일 묶음의 해시를 캐시와 저장 경로의 판으로 쓴다.
   valhalla-tiles-sha256: ${ROUTING_VALHALLA_TILES_SHA256:}
   enabled: true
   resume-transfers: ${ROUTING_RESUME_TRANSFERS:false}
-  direct-refresh:
-    enabled: ${ROUTING_DIRECT_REFRESH_ENABLED:false}
-    bucket: ${ROUTING_DIRECT_REFRESH_BUCKET:}
   # 상업 이용이 안 되는 무료 플랜(commercial-use: false)은 평가·비교 실행에서만 켠다.
   allow-non-commercial: ${ROUTING_ALLOW_NON_COMMERCIAL:false}
   breaker-failures: 5
@@ -19,18 +20,6 @@ routing:
   admin-areas-file: routing/admin-areas.json
   area-buffer-km: 3
   providers:
-    direct-gtfs:
-      type: direct-gtfs
-      enabled: ${ROUTING_DIRECT_ENABLED:false}
-      priority: 1
-      base-url: ${ROUTING_DIRECT_INDEX_URI:}
-      coverage-areas: ${ROUTING_DIRECT_COVERAGE_AREAS:}
-      modes: [TRANSIT]
-      commercial-use: ${ROUTING_DIRECT_COMMERCIAL_USE:false}
-      transfer-minutes: 3
-      initial-departure-window: 20m
-      cache-ttl: 1h
-      no-connection-ttl: 0s
     otp-jp-hokkaido: &otp-jp
       type: otp
       enabled: ${ROUTING_OTP_JP_ENABLED:true}
