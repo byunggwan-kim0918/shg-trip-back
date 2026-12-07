@@ -38,6 +38,7 @@ jobs:
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
 
       - name: Terraform Format Check
         working-directory: ${{ env.WORKING_DIR }}
@@ -56,25 +57,83 @@ jobs:
 
       # 미리보기라 잠그지 않는다 — plan 역할은 ReadOnlyAccess뿐이라 잠금 파일을 쓸 수 없다
       - name: Terraform Plan
-        id: plan
         working-directory: ${{ env.WORKING_DIR }}
-        run: terraform plan -no-color -input=false -lock=false -out=tfplan
+        run: |
+          umask 077
+          if ! terraform plan -no-color -input=false -lock=false -out="$RUNNER_TEMP/tfplan" >"$RUNNER_TEMP/tfplan.log" 2>&1; then
+            echo "::error::Terraform plan 생성 실패. 권한, 변수 및 리소스 상태를 확인하세요."
+            exit 1
+          fi
+
+      - name: Summarize Terraform changes
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          set -o pipefail
+          terraform show -json "$RUNNER_TEMP/tfplan" | python3 -c '
+          from collections import Counter
+          import json
+          import re
+          import sys
+
+          plan = json.load(sys.stdin)
+          actions = {("create",): "create", ("update",): "update", ("delete",): "delete",
+                     ("create", "delete"): "replace", ("delete", "create"): "replace",
+                     ("read",): "read", ("forget",): "forget",
+                     ("create", "forget"): "replace", ("forget", "create"): "replace"}
+          entries = Counter()
+          for resource in plan.get("resource_changes", []):
+              change = resource["change"]
+              kinds = tuple(change["actions"])
+              if kinds == ("no-op",) and change.get("importing"):
+                  action = "import"
+              elif kinds == ("no-op",):
+                  continue
+              else:
+                  action = actions.get(kinds, "other")
+              kind = resource["type"]
+              name = resource["name"]
+              identifier = f"{kind}.{name}"
+              if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", identifier):
+                  identifier = "(resource identifier omitted)"
+              entries[(action, identifier)] += 1
+          totals = Counter()
+          for (action, _), count in entries.items():
+              totals[action] += count
+          print("#### Terraform Plan")
+          print()
+          if not entries:
+              print("리소스 변경 없음")
+              sys.exit(0)
+          print(" · ".join(f"{action}: {count}" for action, count in sorted(totals.items())))
+          print()
+          priority = {"replace": 0, "delete": 1, "forget": 1, "import": 2, "update": 3, "create": 4, "read": 5}
+          ordered = sorted(entries.items(), key=lambda item: (priority.get(item[0][0], 6), item[0][1]))
+          for (action, identifier), count in ordered[:40]:
+              print(f"- {action} `{identifier}` ({count})")
+          if len(entries) > 40:
+              print(f"- 나머지 변경 항목 {len(entries) - 40}개 생략")
+          ' >"$RUNNER_TEMP/tfplan-summary.md"
 
       - name: Comment Plan on PR
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
-            const output = `#### Terraform Plan
-            \`\`\`
-            ${{ steps.plan.outputs.stdout }}
-            \`\`\`
-            *by @${{ github.actor }}*`;
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: output
-            });
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'tfplan-summary.md'), 'utf8');
+            const issue = { ...context.repo, issue_number: context.issue.number };
+            const comments = await github.paginate(github.rest.issues.listComments, issue);
+            const previous = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith('#### Terraform Plan'));
+            if (previous) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }
+
+      - name: Remove temporary plan
+        if: always()
+        run: rm -f "$RUNNER_TEMP/tfplan" "$RUNNER_TEMP/tfplan.log" "$RUNNER_TEMP/tfplan-summary.md"
 
   # main merge 후: environment 게이트 통과 시 apply
   apply:
