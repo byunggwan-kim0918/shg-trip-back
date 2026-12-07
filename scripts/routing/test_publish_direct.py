@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from publish_direct import compile_scope, publish
+from publish_direct import boarding_places, compile_scope, publish
 
 
 class DirectPublishTest(TestCase):
@@ -34,6 +34,17 @@ class DirectPublishTest(TestCase):
             self.assertEqual(datetime.fromisoformat(index['validUntil']), now + timedelta(days=1))
             with self.assertRaisesRegex(ValueError, 'same-day'):
                 compile_scope({'tago': [dict(spec, days=2)]}, Path(tmp), now, None, timetable)
+
+    def test_boarding_places_require_reviewed_ids_in_the_approved_pair(self):
+        index = {'stops': {'a': {}, 'b': {}}}
+        binding = {'placeId': 18, 'evidence': 'https://transit.example/boarding/a'}
+        self.assertEqual(boarding_places(index, {'boardingPlaces': {'a': binding}}), {'a': 18})
+        with self.assertRaisesRegex(ValueError, 'approved stop pair'):
+            boarding_places(index, {'boardingPlaces': {'c': binding}})
+        with self.assertRaisesRegex(ValueError, 'unreviewed'):
+            boarding_places(index, {'boardingPlaces': {'a': {'placeId': 18}}})
+        with self.assertRaisesRegex(ValueError, 'multiple stops'):
+            boarding_places(index, {'boardingPlaces': {'a': binding, 'b': binding}})
 
     def test_disable_is_conditional_and_has_no_asset_download(self):
         with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws:
