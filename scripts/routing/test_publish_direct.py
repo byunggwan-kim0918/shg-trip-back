@@ -7,10 +7,39 @@ from unittest import TestCase
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from publish_direct import approved_catalog, boarding_places, compile_scope, publish
+from publish_direct import (approved_catalog, boarding_places, compile_scope, gtfs_catalog_expired, publish,
+                            withdraw_expired_gtfs)
 
 
 class DirectPublishTest(TestCase):
+    def test_expiry_uses_the_operator_service_day_and_leaves_mixed_scopes_to_compile(self):
+        now = datetime(2026, 12, 8, 0, 23, tzinfo=ZoneInfo('Asia/Seoul'))
+        manifest = {'official': True, 'license': 'CC0', 'serviceFrom': '20261201', 'serviceTo': '20261207'}
+        feed = {'manifest': manifest, 'rights': {'license': 'CC0'}, 'zone': 'Asia/Tokyo'}
+        self.assertTrue(gtfs_catalog_expired({'gtfs': [feed]}, now))
+        self.assertFalse(gtfs_catalog_expired({'gtfs': [dict(feed, zone='America/Los_Angeles')]}, now))
+        self.assertFalse(gtfs_catalog_expired({'gtfs': [feed], 'tago': [{}]}, now))
+        self.assertFalse(gtfs_catalog_expired({'gtfs': [dict(feed, manifest=dict(manifest, serviceTo='20261209'))]}, now))
+
+    def test_expired_gtfs_keeps_overnight_service_then_clears_only_the_pointer(self):
+        now = datetime(2026, 12, 8, 0, 23, tzinfo=ZoneInfo('Asia/Tokyo'))
+        state = {'schema': 1, 'digest': 'a' * 64, 'paused': False}
+        with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws, \
+                patch('publish_direct.verified_bundle') as verified:
+            work = Path(tmp)
+            current = {'ETag': '"active"'}
+            verified.return_value = json.dumps([{'services': [{'start': int(now.timestamp() + 1800)}]}]).encode()
+            withdraw_expired_gtfs('private', 'jp-reviewed', work, current, state, now)
+            aws.assert_not_called()
+
+            withdraw_expired_gtfs('private', 'jp-reviewed', work, current, state, now + timedelta(hours=1))
+            args = aws.call_args.args
+            self.assertIn('routing/direct/jp-reviewed/current.json', args)
+            self.assertIn('"active"', args)
+            self.assertEqual({'schema': 1, 'digest': None, 'paused': False},
+                             json.loads(Path(args[args.index('--body') + 1]).read_text()))
+            self.assertEqual(1, aws.call_count)
+
     def test_draft_catalog_is_rejected_before_any_source_is_loaded(self):
         approved = {'schema': 1, 'scope': 'kr-tago-land'}
         self.assertEqual(approved_catalog(approved, 'kr-tago-land'), approved)

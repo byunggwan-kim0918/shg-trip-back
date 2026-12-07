@@ -8,11 +8,34 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from compare.check_gtfs import active, records
-from direct_index import bundle, write_index
+from direct_index import build as build_gtfs, bundle, write_index
 from tago_direct_index import as_time, build
 
 
 class DirectServiceCalendarTest(unittest.TestCase):
+    def test_gtfs_keeps_operator_boarding_names(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'operator.zip'
+            with ZipFile(source, 'w') as feed:
+                feed.writestr('agency.txt', 'agency_timezone\nAsia/Tokyo\n')
+                feed.writestr('calendar_dates.txt', 'service_id,date,exception_type\nweekday,20261207,1\n')
+                feed.writestr('stops.txt', 'stop_id,stop_name,stop_lat,stop_lon\n'
+                                         'station,広島駅,34.397,132.474\n'
+                                         'downtown,紙屋町,34.394,132.458\n')
+                feed.writestr('routes.txt', 'route_id,route_type\nline,3\n')
+                feed.writestr('trips.txt', 'route_id,service_id,trip_id\nline,weekday,trip\n')
+                feed.writestr('stop_times.txt', 'trip_id,stop_id,stop_sequence,arrival_time,departure_time\n'
+                                              'trip,station,1,10:00:00,10:00:00\n'
+                                              'trip,downtown,2,10:15:00,10:15:00\n')
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            manifest = {'sha256': digest, 'serviceFrom': '20261207', 'serviceTo': '20261207'}
+            rights = {'sha256': digest, 'license': 'CC0', 'evidence': 'https://operator.example/dataset',
+                      'attribution': 'operator', 'uses': ['fetch', 'store', 'derive', 'serve']}
+            index = build_gtfs(source, {'test-feed': manifest}, {'test-feed': rights},
+                               'test-feed', date(2026, 12, 7), [('station', 'downtown')])
+            self.assertEqual({'station': '広島駅', 'downtown': '紙屋町'}, index['stopNames'])
+            self.assertEqual(1, len(index['services']))
+
     def test_operator_csv_overrides_weekly_calendar(self):
         source = io.BytesIO()
         with ZipFile(source, 'w') as feed:

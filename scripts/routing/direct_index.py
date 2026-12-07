@@ -88,6 +88,8 @@ def build(source, manifest, rights, feed, day, pairs):
     return dict(feed=feed, sha256=info['sha256'], attribution=rights[feed]['attribution'],
                 serviceDate=day.isoformat(), zone=zone.key,
                 stops={k: dict(lat=float(r['stop_lat']), lng=float(r['stop_lon'])) for k, r in stops.items()},
+                stopNames={key: row['stop_name'].strip() for key, row in stops.items()
+                           if row.get('stop_name', '').strip()},
                 services=services)
 
 
