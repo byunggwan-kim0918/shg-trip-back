@@ -33,6 +33,20 @@ class RoutingConfigCoverageTest {
 
     @Test
     void 운영_도로_프로필에서_직통_시간표만_선택적으로_켠다() {
+        var env = productionDirectEnvironment(Map.of());
+        var routing = Binder.get(env).bind("routing", RoutingProperties.class).get();
+        String bucket = "approved-timetables";
+        assertThat(routing.providers()).containsOnlyKeys("valhalla", "direct-gtfs");
+        var direct = routing.providers().get("direct-gtfs");
+        assertThat(direct.enabled()).isTrue();
+        assertThat(direct.baseUrl()).isEqualTo("s3://" + bucket + "/routing/direct/kr-tago-land/current.json");
+        assertThat(direct.coverageAreas()).containsExactly("KR");
+        assertThat(routing.providers().get("valhalla").coverageAreas()).containsExactly("KR", "JP");
+        assertThat(env.getProperty("routing.direct-refresh.enabled", Boolean.class)).isTrue();
+        assertThat(env.getProperty("routing.direct-refresh.bucket")).isEqualTo(bucket);
+    }
+
+    private static StandardEnvironment productionDirectEnvironment(Map<String, Object> overrides) {
         var env = new StandardEnvironment();
         env.setActiveProfiles("prod", "routing-road");
         String bucket = "approved-timetables";
@@ -47,17 +61,38 @@ class RoutingConfigCoverageTest {
                 "ROUTING_DIRECT_COMMERCIAL_USE", "true",
                 "ROUTING_DIRECT_REFRESH_ENABLED", "true",
                 "ROUTING_DIRECT_REFRESH_BUCKET", bucket)));
+        env.getPropertySources().addFirst(new MapPropertySource("additional-providers", overrides));
         ConfigDataEnvironmentPostProcessor.applyTo(env);
+        return env;
+    }
 
+    @Test
+    void 운영_프로필에서_새_권역_시간표를_기존_공급자와_독립적으로_등록한다() {
+        String scope = "jp-kanto-official";
+        String prefix = "routing.providers." + scope + ".";
+        var env = productionDirectEnvironment(Map.of(
+                "ROUTING_VALHALLA_TILES_SHA256", "a".repeat(64),
+                prefix + "type", "direct-gtfs",
+                prefix + "enabled", "true",
+                prefix + "priority", "1",
+                prefix + "commercial-use", "true",
+                prefix + "coverage-areas", "JP-13",
+                prefix + "modes", "TRANSIT",
+                prefix + "base-url", "s3://approved-timetables/routing/direct/" + scope + "/current.json"));
         var routing = Binder.get(env).bind("routing", RoutingProperties.class).get();
-        assertThat(routing.providers()).containsOnlyKeys("valhalla", "direct-gtfs");
-        var direct = routing.providers().get("direct-gtfs");
-        assertThat(direct.enabled()).isTrue();
-        assertThat(direct.baseUrl()).isEqualTo(pointer);
-        assertThat(direct.coverageAreas()).containsExactly("KR");
-        assertThat(routing.providers().get("valhalla").coverageAreas()).containsExactly("KR", "JP");
-        assertThat(env.getProperty("routing.direct-refresh.enabled", Boolean.class)).isTrue();
-        assertThat(env.getProperty("routing.direct-refresh.bucket")).isEqualTo(bucket);
+        var registry = new RouteProviderRegistry(routing, new RoutingHttp(), new ObjectMapper(), Clock.systemUTC(),
+                env.getRequiredProperty("routing.valhalla-tiles-sha256"));
+        var seoul = new GeoPoint(37.555, 126.970);
+        var busan = new GeoPoint(35.115, 129.042);
+        var sengakuji = new GeoPoint(35.639, 139.740);
+        var mita = new GeoPoint(35.647, 139.747);
+        var departure = ZonedDateTime.parse("2026-12-07T09:00+09:00[Asia/Tokyo]");
+        assertThat(registry.directProvidersCovering(new RouteQuery(seoul, busan, departure, TravelMode.TRANSIT)))
+                .extracting(RouteProvider::id).containsExactly("direct-gtfs");
+        assertThat(registry.directProvidersCovering(new RouteQuery(sengakuji, mita, departure, TravelMode.TRANSIT)))
+                .extracting(RouteProvider::id).containsExactly(scope);
+        assertThat(registry.directProvidersCovering(new RouteQuery(seoul, mita, departure, TravelMode.TRANSIT))).isEmpty();
+        assertThat(roadProvidersFor(registry, sengakuji, mita, TravelMode.WALK)).containsExactly("valhalla");
     }
 
     private static List<String> roadProvidersFor(RouteProviderRegistry registry, GeoPoint from, GeoPoint to, TravelMode mode) {

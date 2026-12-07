@@ -1,15 +1,24 @@
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from publish_direct import boarding_places, compile_scope, publish
+from publish_direct import approved_catalog, boarding_places, compile_scope, publish
 
 
 class DirectPublishTest(TestCase):
+    def test_draft_catalog_is_rejected_before_any_source_is_loaded(self):
+        approved = {'schema': 1, 'scope': 'kr-tago-land'}
+        self.assertEqual(approved_catalog(approved, 'kr-tago-land'), approved)
+        draft = {'schema': 1, 'scope': 'jp-kanto-official', 'productionApproved': False}
+        with self.assertRaisesRegex(ValueError, 'unapproved scope'):
+            approved_catalog(draft, 'jp-kanto-official')
+        with self.assertRaisesRegex(ValueError, 'unapproved scope'):
+            approved_catalog(approved, 'jp-kanto-official')
+
     def test_reviewed_boarding_points_and_same_day_bus_limit(self):
         now = datetime(2026, 12, 7, 6, tzinfo=ZoneInfo('Asia/Seoul'))
         origin = {'id': 'A', 'name': '서울남부', 'lat': 37.484, 'lng': 127.014}
@@ -45,6 +54,53 @@ class DirectPublishTest(TestCase):
             boarding_places(index, {'boardingPlaces': {'a': {'placeId': 18}}})
         with self.assertRaisesRegex(ValueError, 'multiple stops'):
             boarding_places(index, {'boardingPlaces': {'a': binding, 'b': binding}})
+
+    def test_shared_port_capture_skips_unserved_destination_and_expired_gtfs(self):
+        now = datetime(2026, 12, 7, 6, tzinfo=ZoneInfo('Asia/Seoul'))
+        origin = {'id': 'mokpo', 'name': '목포', 'lat': 34.78, 'lng': 126.38}
+        boarding = {'days': 1, 'mode': 'ship', 'origin': origin,
+                    'rights': {'evidence': 'https://www.data.go.kr/data/15098523/openapi.do',
+                               'attribution': 'TAGO', 'license': 'portal',
+                               'uses': ['fetch', 'store', 'derive', 'serve']}}
+        active = dict(boarding, feed='tago-ship-active',
+                      destination={'id': 'active', 'name': '외달도', 'lat': 34.77, 'lng': 126.29})
+        absent = dict(boarding, feed='tago-ship-absent',
+                      destination={'id': 'absent', 'name': '미운항 섬', 'lat': 34.75, 'lng': 126.24})
+        expired = {'feed': 'expired', 'days': 1, 'zone': 'Asia/Tokyo',
+                   'manifest': {'official': True, 'license': 'CC BY 4.0',
+                                'serviceFrom': '20261201', 'serviceTo': '20261206'},
+                   'rights': {'license': 'CC BY 4.0', 'sha256': 'a' * 64}}
+        row = {'depPlaceNm': '목포', 'arrPlaceNm': '외달도',
+               'depPlandTime': 202612071100, 'arrPlandTime': 202612071230}
+        with TemporaryDirectory() as tmp, patch('publish_direct.direct_rows') as load_tago, \
+                patch('publish_direct.download') as load_gtfs:
+            load_tago.return_value = {'date': '20261207', 'total': 1, 'rows': [row]}
+            result = compile_scope({'gtfs': [expired], 'tago': [absent, active]}, Path(tmp), now, load_gtfs, load_tago)
+            index, = json.loads(result.read_bytes())
+            self.assertEqual(index['feed'], active['feed'])
+            load_tago.assert_called_once_with('ship', 'mokpo', 'absent', '20261207')
+            load_gtfs.assert_not_called()
+
+            del row['arrPlaceNm']
+            with self.assertRaisesRegex(ValueError, 'destination differs'):
+                compile_scope({'tago': [absent, active]}, Path(tmp), now, load_gtfs, load_tago)
+
+    def test_gtfs_loads_only_dates_in_the_reviewed_edition(self):
+        now = datetime(2026, 12, 7, 6, tzinfo=ZoneInfo('Asia/Seoul'))
+        manifest = {'official': True, 'license': 'CC BY 4.0',
+                    'serviceFrom': '20261208', 'serviceTo': '20261208'}
+        rights = {'license': 'CC BY 4.0', 'sha256': 'a' * 64}
+        pairs = [['a', 'b']]
+        feed = {'feed': 'reviewed', 'days': 3, 'zone': 'Asia/Tokyo',
+                'manifest': manifest, 'rights': rights, 'pairs': pairs}
+        edition = {'feed': 'reviewed', 'serviceDate': '2026-12-08', 'zone': 'Asia/Tokyo',
+                   'stops': {'a': {}, 'b': {}}, 'services': [1]}
+        with TemporaryDirectory() as tmp, patch('publish_direct.build_gtfs', return_value=edition) as build:
+            source = Path(tmp) / 'source.zip'
+            result = compile_scope({'gtfs': [feed]}, Path(tmp), now, lambda digest: source, None)
+            build.assert_called_once_with(source, {'reviewed': manifest}, {'reviewed': rights},
+                                          'reviewed', date(2026, 12, 8), pairs)
+            self.assertEqual(json.loads(result.read_bytes()), [dict(edition, walkStops=[])])
 
     def test_disable_is_conditional_and_has_no_asset_download(self):
         with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws:

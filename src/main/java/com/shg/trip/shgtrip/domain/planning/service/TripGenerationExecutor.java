@@ -203,13 +203,15 @@ public class TripGenerationExecutor {
                 pending.stream().map(CriticalConnectionReview::date).collect(Collectors.toSet()), r.routes().remainingMillis()));
     }
 
-    void recoverTransfer(TransferRecovery.Snapshot s, GenerationStream stream) {
+    void recoverTransfer(TransferRecovery.Snapshot s, GenerationStream stream, BooleanSupplier begin) {
+        long started = System.nanoTime();
+        BooleanSupplier active = () -> !stream.isFinished() && cancellationRegistry.isCurrent(s.job(), s.user())
+                && resultStore.ownerOf(s.job()) == null && s.versions().entrySet().stream()
+                .allMatch(e -> e.getValue().equals(transferReadiness.version(e.getKey())));
+        boolean ready = transferReadiness.recoveredReady(s.versions(), active);
+        if (!begin.getAsBoolean()) return;
         guarded(s.job(), stream, () -> {
-            long started = System.nanoTime();
-            BooleanSupplier active = () -> !stream.isFinished() && cancellationRegistry.isCurrent(s.job(), s.user())
-                    && resultStore.ownerOf(s.job()) == null && s.versions().entrySet().stream()
-                    .allMatch(e -> e.getValue().equals(transferReadiness.version(e.getKey())));
-            if (!transferReadiness.recoveredReady(s.versions(), active)) {
+            if (!ready) {
                 sendError(stream, ErrorCode.QUALITY_GATE_FAILED.getCode(), "환승 검토가 끝나지 않아 일정을 저장하지 않았어요.");
                 return;
             }

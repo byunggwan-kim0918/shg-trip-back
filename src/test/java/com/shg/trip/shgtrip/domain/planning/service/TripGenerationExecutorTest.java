@@ -533,7 +533,7 @@ class TripGenerationExecutorTest {
         var saved = savedItinerary();
         when(saveHelper.saveResumed(any(),any(),eq(1L),any(),any(),eq(prior.revision()),any()))
                 .thenReturn(new ItinerarySaveHelper.Saved(saved,null));
-        executor.recoverTransfer(prior,stream);
+        executor.recoverTransfer(prior, stream, () -> true);
         verify(saveHelper).requireCurrentRevision(1L,prior.revision());
         verify(resultStore).save("job",7L,1L);
         verify(tripPlanner, never()).draft(any(),any());

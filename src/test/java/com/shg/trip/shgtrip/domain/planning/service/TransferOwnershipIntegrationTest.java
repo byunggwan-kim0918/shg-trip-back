@@ -65,6 +65,10 @@ class TransferOwnershipIntegrationTest {
 
     @Test void 다른_인스턴스가_기록을_인수해_유효한_작업만_재개한다() {
         var exec = mock(TripGenerationExecutor.class);
+        doAnswer(call -> {
+            assertThat(call.<java.util.function.BooleanSupplier>getArgument(2).getAsBoolean()).isTrue();
+            return null;
+        }).when(exec).recoverTransfer(any(), any(), any());
         var beans = new org.springframework.beans.factory.support.DefaultListableBeanFactory();
         beans.registerSingleton("testExecutor", exec);
         var events = new GenerationEventLog(redis, mapper);
@@ -88,12 +92,34 @@ class TransferOwnershipIntegrationTest {
             assertThat(first.park(s)).isTrue();
             second.recover(job);
             second.recover(job);
-            if (state.equals("active")) verify(exec).recoverTransfer(eq(s), any());
+            if (state.equals("active")) verify(exec).recoverTransfer(eq(s), any(), any());
             if (state.equals("expired")) assertThat(events.readFrom(job,0)).anyMatch(e -> e.contains("QUALITY_GATE_FAILED"));
             if (state.equals("changed")) assertThat(redis.opsForValue().get(key)).isEqualTo("replacement");
             redis.delete(key);
         }
         verifyNoMoreInteractions(exec);
+    }
+
+    @Test void 인수_후_준비_확인_중_종료되면_같은_기록을_다른_작업자만_실행한다() {
+        String job = UUID.randomUUID().toString();
+        var first = new TransferRecovery(redis, mapper, null, null, null, null, null, null);
+        var next = new TransferRecovery(redis, mapper, null, null, null, null, null, null);
+        var snapshot = new TransferRecovery.Snapshot(job, 1L, java.time.Instant.now(), null, null, null, null,
+                null, List.of(), null, List.of(), List.of(), 1, 2, Map.of("otp", "a".repeat(64)),
+                Set.of(java.time.LocalDate.now()), 8500);
+
+        assertThat(first.park(snapshot)).isTrue();
+        String raw = first.reserve(job, "first");
+        assertThat(raw).isNotNull();
+        assertThat(next.reserve(job, "next")).isNull();
+
+        // 기다리는 동안 인수 키만 만료된다. 대기 목록과 초안은 남아 있다.
+        redis.delete("gen:transfer:v1:reserved:" + job);
+        assertThat(next.reserve(job, "next")).isEqualTo(raw);
+        assertThat(first.beginReserved(job, "first")).isFalse();
+        assertThat(next.beginReserved(job, "next")).isTrue();
+        assertThat(first.take(job)).isNull();
+        assertThat(next.reserve(job, "third")).isNull();
     }
 
     @Test void 인수한_작업자가_종료되면_다시_처리하지_않고_만료_안내를_한_번_기록한다() {
