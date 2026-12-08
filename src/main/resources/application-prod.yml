@@ -110,12 +110,6 @@ planning:
   # 일정을 만들어 주는 국가(한국은 늘 포함). 장소 적재·검증을 마친 나라만 넣는다
   enabled-countries: ${PLANNING_ENABLED_COUNTRIES:KR,JP}
 
-anthropic:
-  models:
-    haiku: claude-haiku-5-5
-    sonnet: claude-sonnet-5-5
-    max-output-tokens: 64000
-
 openai:
   api-key: ${OPENAI_API_KEY}
   embedding-model: text-embedding-3-small

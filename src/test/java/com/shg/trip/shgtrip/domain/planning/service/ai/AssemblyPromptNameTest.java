@@ -3,7 +3,6 @@ package com.shg.trip.shgtrip.domain.planning.service.ai;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -15,8 +14,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class AssemblyPromptNameTest {
 
-    private final AssemblyCallGenerator generator = new AssemblyCallGenerator(null,
-            new AnthropicProperties("claude-haiku-4-5-20251001", "claude-sonnet-5", 8192));
+    private final AssemblyCallGenerator generator = new AssemblyCallGenerator(null);
 
     @Test
     @DisplayName("스토리 프롬프트의 장소명은 한국어 이름이다")

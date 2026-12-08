@@ -1,18 +1,14 @@
 package com.shg.trip.shgtrip.domain.planning.service.ai;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.core.JsonValue;
-import com.anthropic.models.messages.CacheControlEphemeral;
-import com.anthropic.models.messages.ContentBlock;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.TextBlockParam;
-import com.anthropic.models.messages.Tool;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftEdit;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
@@ -22,7 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
-/** Sonnet이 장소 이름으로 일정 초안을 쓴다. 시각·이동·숙소 선택은 코드가 한다. */
+/** 모델이 장소 이름으로 일정 초안을 쓴다. 시각·이동·숙소 선택은 코드가 한다. */
 @Slf4j
 @Service
 public class DraftCallGenerator {
@@ -32,13 +28,11 @@ public class DraftCallGenerator {
     private static final int TOKENS_PER_DAY = 1200;
     private static final int BASE_TOKENS = 500;
 
-    private final AnthropicClient anthropicClient;
-    private final AnthropicProperties anthropicProperties;
+    private final LlmClient llm;
     private final String systemPrompt;
 
-    public DraftCallGenerator(AnthropicClient anthropicClient, AnthropicProperties anthropicProperties) {
-        this.anthropicClient = anthropicClient;
-        this.anthropicProperties = anthropicProperties;
+    public DraftCallGenerator(LlmClient llm) {
+        this.llm = llm;
         this.systemPrompt = load("prompts/draft-itinerary.txt");
     }
 
@@ -74,37 +68,24 @@ public class DraftCallGenerator {
         String message = originalPrompt + "\n[지은 일정]\n" + timeline
                 + "\n[확인된 문제]\n- " + String.join("\n- ", problems)
                 + "\n\n" + EDIT_INSTRUCTION;
-        TextBlockParam system = TextBlockParam.builder().text(systemPrompt)
-                .cacheControl(CacheControlEphemeral.builder().build()).build();
-        MessageCreateParams params = MessageCreateParams.builder()
-                .model(anthropicProperties.sonnet())
-                .maxTokens(ModelRequestPolicy.sonnetMaxTokens(EDIT_TOKENS, anthropicProperties.maxOutputTokens()))
-                .systemOfTextBlockParams(List.of(system))
-                .addUserMessage(message)
-                .addTool(editTool())
-                .toolChoice(ModelRequestPolicy.SONNET_TOOL_CHOICE)
-                .outputConfig(ModelRequestPolicy.SONNET_OUTPUT)
-                .build();
-        Message reply = anthropicClient.messages().create(params);
+        LlmResponse reply = llm.call(LlmRequest.of(LlmTask.EDIT_ITINERARY, systemPrompt, message, EDIT_TOKENS)
+                .withSchema(editTool()));
         List<DraftEdit> edits = parseEdits(reply);
         if (edits == null) throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, "일정 수정 목록을 받지 못했습니다.");
-        long cacheRead = reply.usage().cacheReadInputTokens().orElse(0L);
         log.info("수정 목록 완료: {}건, inputTokens={}, outputTokens={}, 캐시읽음={}", edits.size(),
-                reply.usage().inputTokens(), reply.usage().outputTokens(), cacheRead);
-        return new Edited(edits, reply.usage().inputTokens(), reply.usage().outputTokens());
+                reply.usage().totalInputTokens(), reply.usage().outputTokens(), reply.usage().cacheReadTokens());
+        return new Edited(edits, reply.usage().totalInputTokens(), reply.usage().outputTokens());
     }
 
     @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
     private record EditList(List<DraftEdit> edits) {
     }
 
-    private static List<DraftEdit> parseEdits(Message reply) {
+    static List<DraftEdit> parseEdits(LlmResponse reply) {
         try {
-            com.fasterxml.jackson.databind.JsonNode input = reply.content().stream()
-                    .filter(ContentBlock::isToolUse).findFirst()
-                    .map(b -> b.asToolUse()._input().convert(com.fasterxml.jackson.databind.JsonNode.class))
-                    .orElse(null);
-            if (!(input instanceof com.fasterxml.jackson.databind.node.ObjectNode obj)) return null;
+            com.fasterxml.jackson.databind.JsonNode input = reply.completedStructured();
+            if (!(input instanceof com.fasterxml.jackson.databind.node.ObjectNode original)) return null;
+            com.fasterxml.jackson.databind.node.ObjectNode obj = original.deepCopy();
             com.fasterxml.jackson.databind.JsonNode v = obj.get("edits");
             if (v != null && v.isTextual()) obj.set("edits", JSON.readTree(v.asText()));
             return JSON.treeToValue(obj, EditList.class).edits();
@@ -114,7 +95,7 @@ public class DraftCallGenerator {
         }
     }
 
-    static Tool editTool() {
+    static LlmSchema editTool() {
         Map<String, Object> edit = Map.of(
                 "type", "object",
                 "properties", Map.of(
@@ -134,28 +115,26 @@ public class DraftCallGenerator {
                         "place_named", Map.of("type", "boolean"),
                         "reason", Map.of("type", "string")),
                 "required", List.of("op", "day", "kind", "reason"));
-        Tool.InputSchema.Properties properties = Tool.InputSchema.Properties.builder()
-                .putAdditionalProperty("edits", JsonValue.from(Map.of("type", "array", "items", edit)))
-                .build();
-        return Tool.builder().name(EDITS_TOOL).description("다 지은 일정의 고칠 곳")
-                .inputSchema(Tool.InputSchema.builder().properties(properties).required(List.of("edits")).build())
-                .build();
+        return LlmSchema.tool(EDITS_TOOL, "다 지은 일정의 고칠 곳", Map.of(
+                "type", "object",
+                "properties", Map.of("edits", Map.of("type", "array", "items", edit)),
+                "required", List.of("edits")));
     }
 
     /** 형식이 맞지 않거나({@link #wellFormed}) 도구 호출이 없으면 한 번 다시 부른다. */
     public Drafted draft(String userMessage, int days) {
-        long maxTokens = ModelRequestPolicy.sonnetMaxTokens((long) days * TOKENS_PER_DAY + BASE_TOKENS,
-                anthropicProperties.maxOutputTokens());
+        LlmRequest request = LlmRequest.of(LlmTask.DRAFT_ITINERARY, systemPrompt, userMessage,
+                (long) days * TOKENS_PER_DAY + BASE_TOKENS).withSchema(tool());
         for (int attempt = 1; attempt <= 2; attempt++) {
-            Message message = call(userMessage, maxTokens);
+            LlmResponse message = llm.call(request);
             DraftPlan plan = withinDays(withoutMalformedItems(parse(message)), days);
             if (wellFormed(plan, days)) {
-                long cacheRead = message.usage().cacheReadInputTokens().orElse(0L);
                 log.info("초안 완료: days={}, inputTokens={}, outputTokens={}, 캐시읽음={}", days,
-                        message.usage().inputTokens(), message.usage().outputTokens(), cacheRead);
-                return new Drafted(plan, message.usage().inputTokens(), message.usage().outputTokens());
+                        message.usage().totalInputTokens(), message.usage().outputTokens(),
+                        message.usage().cacheReadTokens());
+                return new Drafted(plan, message.usage().totalInputTokens(), message.usage().outputTokens());
             }
-            log.warn("초안 형식 불일치(시도 {}): 기대 {}일, 받은 날짜 {}, 요구 {}개", attempt, days,
+            log.warn("초안 형식 불일치(시도 {}, {}): 기대 {}일, 받은 날짜 {}, 요구 {}개", attempt, message.status(), days,
                     plan == null || plan.days() == null ? null
                             : plan.days().stream().map(d -> d == null ? null : d.day()).toList(),
                     plan == null || plan.wants() == null ? 0 : plan.wants().size());
@@ -234,31 +213,14 @@ public class DraftCallGenerator {
         return s == null || s.isBlank();
     }
 
-    private Message call(String userMessage, long maxTokens) {
-        TextBlockParam system = TextBlockParam.builder().text(systemPrompt)
-                .cacheControl(CacheControlEphemeral.builder().build()).build();
-        MessageCreateParams params = MessageCreateParams.builder()
-                .model(anthropicProperties.sonnet())
-                .maxTokens(maxTokens)
-                .systemOfTextBlockParams(List.of(system))
-                .addUserMessage(userMessage)
-                .addTool(tool())
-                .toolChoice(ModelRequestPolicy.SONNET_TOOL_CHOICE)
-                .outputConfig(ModelRequestPolicy.SONNET_OUTPUT)
-                .build();
-        return anthropicClient.messages().create(params);
-    }
-
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
 
     /** 자동 도구 호출에서 배열 필드를 JSON 문자열로 감싸 보내는 경우가 있어 풀어서 읽는다. 수정 목록도 같다. */
-    private static DraftPlan parse(Message message) {
+    static DraftPlan parse(LlmResponse message) {
         try {
-            com.fasterxml.jackson.databind.JsonNode input = message.content().stream()
-                    .filter(ContentBlock::isToolUse).findFirst()
-                    .map(b -> b.asToolUse()._input().convert(com.fasterxml.jackson.databind.JsonNode.class))
-                    .orElse(null);
-            if (!(input instanceof com.fasterxml.jackson.databind.node.ObjectNode obj)) return null;
+            com.fasterxml.jackson.databind.JsonNode input = message.completedStructured();
+            if (!(input instanceof com.fasterxml.jackson.databind.node.ObjectNode original)) return null;
+            com.fasterxml.jackson.databind.node.ObjectNode obj = original.deepCopy();
             for (String field : List.of("wants", "days")) {
                 com.fasterxml.jackson.databind.JsonNode v = obj.get(field);
                 if (v != null && v.isTextual()) obj.set(field, JSON.readTree(v.asText()));
@@ -270,7 +232,7 @@ public class DraftCallGenerator {
         }
     }
 
-    static Tool tool() {
+    static LlmSchema tool() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> strOrNull = Map.of("type", List.of("string", "null"));
         Map<String, Object> localNames = Map.of("type", "array", "items", str, "maxItems", 3,
@@ -317,17 +279,15 @@ public class DraftCallGenerator {
                         "spares", Map.of("type", "array", "items", item,
                                 "description", "그날 권역에서 같은 경험을 할 수 있는 다른 관광지 3~4곳")),
                 "required", List.of("day", "area", "items", "spares"));
-        Tool.InputSchema.Properties properties = Tool.InputSchema.Properties.builder()
-                .putAdditionalProperty("concept", JsonValue.from(Map.of("type", "string",
-                        "description", "여행 전체를 한 문장으로")))
-                .putAdditionalProperty("wants", JsonValue.from(Map.of("type", "array", "items", want,
-                        "description", "사용자가 직접 요구한 것. 없으면 빈 목록")))
-                .putAdditionalProperty("days", JsonValue.from(Map.of("type", "array", "items", day)))
-                .build();
-        return Tool.builder().name(TOOL_NAME).description("날짜별 일정 초안 제출")
-                .inputSchema(Tool.InputSchema.builder().properties(properties)
-                        .required(List.of("concept", "wants", "days")).build())
-                .build();
+        Map<String, Object> properties = new java.util.LinkedHashMap<>();
+        properties.put("concept", Map.of("type", "string", "description", "여행 전체를 한 문장으로"));
+        properties.put("wants", Map.of("type", "array", "items", want,
+                "description", "사용자가 직접 요구한 것. 없으면 빈 목록"));
+        properties.put("days", Map.of("type", "array", "items", day));
+        return LlmSchema.tool(TOOL_NAME, "날짜별 일정 초안 제출", Map.of(
+                "type", "object",
+                "properties", properties,
+                "required", List.of("concept", "wants", "days")));
     }
 
     private static String load(String path) {

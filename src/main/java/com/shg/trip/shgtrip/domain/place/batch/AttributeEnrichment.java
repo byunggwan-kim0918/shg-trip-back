@@ -1,6 +1,10 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
 
@@ -49,7 +53,7 @@ final class AttributeEnrichment {
             breakfast — 숙소만: 이름·설명에 조식 제공이 있으면 true, 조식 없음이 적혀 있으면 false, 그 외 null
             """;
 
-    static Map<String, Object> toolDefinition() {
+    static LlmSchema toolDefinition() {
         Map<String, Object> props = new LinkedHashMap<>();
         props.put("venue", nullableEnum(PlaceAttributes.VENUES));
         props.put("sub_type", nullableEnum(PlaceAttributes.SUB_TYPES));
@@ -57,10 +61,7 @@ final class AttributeEnrichment {
         props.put("hike_level", nullableEnum(PlaceAttributes.HIKE_LEVELS));
         props.put("lodging_type", nullableEnum(PlaceAttributes.LODGING_TYPES));
         props.put("breakfast", Map.of("type", List.of("boolean", "null")));
-        return Map.of(
-                "name", TOOL_NAME,
-                "description", "장소 분류를 기록한다. 근거가 없는 필드는 null.",
-                "input_schema", Map.of(
+        return LlmSchema.tool(TOOL_NAME, "장소 분류를 기록한다. 근거가 없는 필드는 null.", Map.of(
                         "type", "object",
                         "properties", props,
                         "required", List.copyOf(props.keySet()),
@@ -73,8 +74,8 @@ final class AttributeEnrichment {
         return Map.of("type", List.of("string", "null"), "enum", options);
     }
 
-    static Map<String, Object> requestParams(Place place, String model) {
-        return ForcedToolCall.params(model, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(), userMessage(place));
+    static LlmRequest request(Place place) {
+        return ForcedToolCall.request(LlmTask.PLACE_ENRICH_BATCH, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(), userMessage(place));
     }
 
     static String userMessage(Place place) {
@@ -103,14 +104,14 @@ final class AttributeEnrichment {
     }
 
     /**
-     * 도구 호출이 없거나 max_tokens에서 잘렸으면 null이다. 버전을 찍지 않아 다음 실행에서 다시 잡힌다.
+     * 도구 호출이 없거나 출력 상한에서 잘렸으면 null이다. 버전을 찍지 않아 다음 실행에서 다시 잡힌다.
      * 분류가 전부 null이면 빈 속성을 돌려준다. 출력 형식이 강제돼 있어 "분류할 것 없음"이라는 답이고,
      * 실패로 두면 항구·터미널 같은 곳이 매 실행 다시 과금된다.
      *
      * <p>업종은 카테고리가 구체적이면 카테고리 판정을 따르고, "Restaurant" 같은 총칭일 때만 모델 값을 쓴다.
      */
-    static PlaceAttributes interpret(JsonNode message, String category) {
-        JsonNode input = ForcedToolCall.input(message, TOOL_NAME);
+    static PlaceAttributes interpret(LlmResponse response, String category) {
+        JsonNode input = ForcedToolCall.input(response);
         if (input == null || !input.isObject()) return null;
         String venue = text(input, "venue");
         DiningEnrichment.Venue byCategory = DiningEnrichment.venueOf(category);

@@ -3,6 +3,13 @@ package com.shg.trip.shgtrip.domain.place.batch;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmProvider;
+import com.shg.trip.shgtrip.global.llm.LlmRoute;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -16,7 +23,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.List;
-import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -34,22 +40,27 @@ class BatchEnrichSchedulerTest {
 
     private BatchEnrichScheduler scheduler;
     private ObjectMapper objectMapper;
+    private LlmBatchClient batchClient;
 
     @BeforeEach
     void setUp() {
         objectMapper = new ObjectMapper();
-        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, mock(AnthropicBatchClient.class));
+        batchClient = mock(LlmBatchClient.class);
+        lenient().when(batchClient.available(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(true);
+        lenient().when(batchClient.route(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(new LlmRoute(
+                LlmTask.PLACE_ENRICH_BATCH, LlmProvider.OPENAI, "gpt-6-luna", "none", 128000,
+                java.time.Duration.ofSeconds(60), 1, false, 0, "30m", true));
+        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, batchClient,
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "maxDuration", java.time.Duration.ofHours(10));
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
-        ReflectionTestUtils.setField(scheduler, "anthropicApiKey", "test-api-key");
-        ReflectionTestUtils.setField(scheduler, "enrichModel", "claude-haiku-4-5-20251001");
         lenient().when(placeRepository.writeEnrichment(any(Place.class))).thenReturn(1);
     }
 
     @Test
-    @DisplayName("API 키가 없으면 보강을 건너뛴다")
+    @DisplayName("보강 경로의 공급자가 꺼져 있거나 API 키가 없으면 보강을 건너뛴다")
     void enrich_noApiKey_skips() {
-        ReflectionTestUtils.setField(scheduler, "anthropicApiKey", "");
+        when(batchClient.available(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(false);
 
         scheduler.enrich();
 
@@ -112,12 +123,14 @@ class BatchEnrichSchedulerTest {
         Place place1 = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
         Place place2 = createPlace(2L, "메이지신궁", "관광", "하라주쿠", "일본");
 
-        List<Map<String, Object>> requests = scheduler.buildBatchRequests(List.of(place1, place2));
+        List<LlmBatchItem> requests = scheduler.buildBatchRequests(List.of(place1, place2));
 
         assertThat(requests).hasSize(2);
-        assertThat(requests.get(0).get("custom_id")).isEqualTo("place_1_" + com.shg.trip.shgtrip.domain.place
+        assertThat(requests.get(0).customId()).isEqualTo("place_1_" + com.shg.trip.shgtrip.domain.place
                 .integrity.PlaceFingerprints.enrichInput("센소지", "관광", "아사쿠사", "일본"));
-        assertThat(BatchEnrichScheduler.placeIdOf((String) requests.get(1).get("custom_id"))).isEqualTo(2L);
+        assertThat(BatchEnrichScheduler.placeIdOf(requests.get(1).customId())).isEqualTo(2L);
+        assertThat(requests.get(0).request().task()).isEqualTo(LlmTask.PLACE_ENRICH_BATCH);
+        assertThat(requests.get(0).request().schema()).isNull();
     }
 
     @Test
@@ -327,15 +340,12 @@ class BatchEnrichSchedulerTest {
         Place ok = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
         Place errored = createPlace(2L, "메이지신궁", "관광", "하라주쿠", "일본");
         Place missing = createPlace(3L, "도쿄타워", "관광", "미나토", "일본");
-        String succeeded = """
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"{\\"tags\\":[\\"사찰\\"]}"}]}}}""";
-        String error = """
-                {"custom_id":"place_2","result":{"type":"errored","error":{"type":"error","error":{"type":"invalid_request_error"}}}}""";
-        String foreign = """
-                {"custom_id":"place_99","result":{"type":"succeeded","message":{"content":[]}}}""";
-        String jsonl = String.join("\n", succeeded, error, "{깨진 행", foreign, "");
+        List<LlmBatchResult> results = List.of(
+                LlmFixtures.succeededText("place_1", "{\"tags\":[\"사찰\"]}"),
+                LlmFixtures.failed("place_2", LlmBatchResult.Outcome.REQUEST_ERROR),
+                LlmFixtures.succeededText("place_99", ""));
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(jsonl, List.of(ok, errored, missing));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(results, List.of(ok, errored, missing));
 
         assertThat(result.success()).isEqualTo(1);
         assertThat(result.failed()).isEqualTo(2);
@@ -353,11 +363,11 @@ class BatchEnrichSchedulerTest {
     void applyResults_expiredNotCounted() {
         Place a = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
         Place b = createPlace(2L, "메이지신궁", "관광", "하라주쿠", "일본");
-        String jsonl = String.join("\n",
-                "{\"custom_id\":\"place_1\",\"result\":{\"type\":\"expired\"}}",
-                "{\"custom_id\":\"place_2\",\"result\":{\"type\":\"canceled\"}}");
+        List<LlmBatchResult> results = List.of(
+                LlmFixtures.failed("place_1", LlmBatchResult.Outcome.EXPIRED),
+                LlmFixtures.failed("place_2", LlmBatchResult.Outcome.CANCELED));
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(jsonl, List.of(a, b));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(results, List.of(a, b));
 
         assertThat(result.failed()).isEqualTo(2);
         assertThat(result.countsTowardAbort()).isFalse();
@@ -368,9 +378,9 @@ class BatchEnrichSchedulerTest {
     @DisplayName("결과 반영: 성공 없이 전부 오류인 묶음은 묶음 전체 장애라 실패 횟수에 세지 않고 중단 판정에는 센다")
     void applyResults_allErroredIsBatchFault() {
         Place a = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
-        String jsonl = "{\"custom_id\":\"place_1\",\"result\":{\"type\":\"errored\",\"error\":{\"type\":\"invalid_request_error\"}}}";
+        List<LlmBatchResult> results = List.of(LlmFixtures.failed("place_1", LlmBatchResult.Outcome.REQUEST_ERROR));
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(jsonl, List.of(a));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(results, List.of(a));
 
         assertThat(result.countsTowardAbort()).isTrue();
         verify(placeRepository, never()).incrementEnrichAttempts(anyCollection());
@@ -380,10 +390,7 @@ class BatchEnrichSchedulerTest {
     @DisplayName("결과 반영: 응답을 해석하지 못한 장소는 실패 횟수에 센다")
     void applyResults_unreadableCounted() {
         Place place = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
-        String line = """
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"이건 JSON이 아님"}]}}}""";
-
-        scheduler.applyResults(line, List.of(place));
+        scheduler.applyResults(List.of(LlmFixtures.succeededText("place_1", "이건 JSON이 아님")), List.of(place));
 
         verify(placeRepository).incrementEnrichAttempts(java.util.Set.of(1L));
     }
@@ -393,10 +400,7 @@ class BatchEnrichSchedulerTest {
     void applyResults_reembedFailure_resetsOnlyFailed() {
         Place place = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
         when(embeddingBatchJob.reembed(List.of(place))).thenReturn(List.of(1L));
-        String line = """
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"{\\"tags\\":[\\"사찰\\"]}"}]}}}""";
-
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(line, List.of(place));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(List.of(LlmFixtures.succeededText("place_1", "{\"tags\":[\"사찰\"]}")), List.of(place));
 
         assertThat(result.success()).isEqualTo(1);
         verify(placeRepository).resetEmbeddings(List.of(1L));
@@ -407,10 +411,7 @@ class BatchEnrichSchedulerTest {
     void applyResults_saveFailure_isFailed() {
         Place place = createPlace(1L, "센소지", "관광", "아사쿠사", "일본");
         when(placeRepository.writeEnrichment(place)).thenThrow(new RuntimeException("DB down"));
-        String line = """
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"{\\"tags\\":[\\"사찰\\"]}"}]}}}""";
-
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(line, List.of(place));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(List.of(LlmFixtures.succeededText("place_1", "{\"tags\":[\"사찰\"]}")), List.of(place));
 
         assertThat(result.success()).isZero();
         assertThat(result.failedIds()).containsExactly(1L);
@@ -445,32 +446,6 @@ class BatchEnrichSchedulerTest {
         String result = EnrichOutputs.extractJson(input);
 
         assertThat(result).isEqualTo("{\"tags\": [\"test\"]}");
-    }
-
-    @Test
-    @DisplayName("extractTextContent는 메시지에서 텍스트를 추출한다")
-    void extractTextContent_validMessage_extractsText() throws Exception {
-        String messageJson = """
-                {
-                  "content": [
-                    {"type": "text", "text": "Hello"},
-                    {"type": "text", "text": " World"}
-                  ]
-                }
-                """;
-        var messageNode = objectMapper.readTree(messageJson);
-
-        String result = EnrichOutputs.extractText(messageNode);
-
-        assertThat(result).isEqualTo("Hello World");
-    }
-
-    @Test
-    @DisplayName("extractTextContent는 메시지가 null이면 null을 반환한다")
-    void extractTextContent_nullMessage_returnsNull() {
-        String result = EnrichOutputs.extractText(null);
-
-        assertThat(result).isNull();
     }
 
     @Test
@@ -630,9 +605,8 @@ class BatchEnrichSchedulerTest {
         ReflectionTestUtils.setField(scheduler, "resumeBatchId", "msgbatch_a, msgbatch_b");
         Place place = createPlace(7L, "센소지", "관광", "아사쿠사", "일본");
         BatchEnrichScheduler spied = spy(scheduler);
-        String jsonl = """
-                {"custom_id":"place_7","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"{\\"tags\\":[\\"사찰\\"]}"}]}}}""";
-        doReturn(jsonl).when(spied).fetchResults("msgbatch_a");
+        doReturn(List.of(LlmFixtures.succeededText("place_7", "{\"tags\":[\"사찰\"]}"))).when(spied)
+                .fetchResults("msgbatch_a");
         doReturn(null).when(spied).fetchResults("msgbatch_b");
         when(placeRepository.findAllById(List.of(7L))).thenReturn(List.of(place));
 
@@ -650,10 +624,8 @@ class BatchEnrichSchedulerTest {
         done.enrichWith(List.of("사찰"), "이미 보강됨", List.of("morning"));
         Place pending = createPlace(8L, "메이지신궁", "관광", "하라주쿠", "일본");
         BatchEnrichScheduler spied = spy(scheduler);
-        String jsonl = String.join("\n",
-                "{\"custom_id\":\"place_7\",\"result\":{\"type\":\"succeeded\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"{}\"}]}}}",
-                "{\"custom_id\":\"place_8\",\"result\":{\"type\":\"succeeded\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"깨짐\"}]}}}");
-        doReturn(jsonl).when(spied).fetchResults("b1");
+        doReturn(List.of(LlmFixtures.succeededText("place_7", "{}"), LlmFixtures.succeededText("place_8", "깨짐")))
+                .when(spied).fetchResults("b1");
         when(placeRepository.findAllById(List.of(7L, 8L))).thenReturn(List.of(done, pending));
 
         assertThatThrownBy(() -> spied.resume(List.of("b1"))).isInstanceOf(BatchStageFailed.class);
@@ -689,23 +661,6 @@ class BatchEnrichSchedulerTest {
         assertThatThrownBy(spied::enrich).isInstanceOf(BatchStageFailed.class);
 
         verify(spied, times(5)).processChunk(anyList());
-    }
-
-    @Test
-    @DisplayName("429는 Retry-After(초)만큼 기다리되 2분을 넘기지 않는다. 다른 상태는 0이다")
-    @SuppressWarnings("unchecked")
-    void retryAfter() {
-        java.net.http.HttpResponse<String> limited = mock(java.net.http.HttpResponse.class);
-        when(limited.statusCode()).thenReturn(429);
-        when(limited.headers()).thenReturn(
-                java.net.http.HttpHeaders.of(java.util.Map.of("retry-after", List.of("30")), (a, b) -> true),
-                java.net.http.HttpHeaders.of(java.util.Map.of("retry-after", List.of("900")), (a, b) -> true));
-        java.net.http.HttpResponse<String> server = mock(java.net.http.HttpResponse.class);
-        when(server.statusCode()).thenReturn(503);
-
-        assertThat(AnthropicBatchClient.retryAfterMs(limited)).isEqualTo(30_000);
-        assertThat(AnthropicBatchClient.retryAfterMs(limited)).isEqualTo(120_000);
-        assertThat(AnthropicBatchClient.retryAfterMs(server)).isZero();
     }
 
     @Test

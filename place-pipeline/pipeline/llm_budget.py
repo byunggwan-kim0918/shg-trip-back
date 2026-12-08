@@ -1,5 +1,5 @@
 """
-배치 jar의 유료 모델 단계(장소 보강 Haiku·임베딩 OpenAI) 일간·월간 비용 상한. 나라·프로세스가 같은 Valkey 장부를 함께 쓴다.
+배치 jar의 유료 모델 단계(장소 보강 LLM 배치·임베딩 OpenAI) 일간·월간 비용 상한. 나라·프로세스가 같은 Valkey 장부를 함께 쓴다.
 상한 금액은 countries/apis.json(llm_enrich·llm_embedding) 한 곳에 둔다.
 
 jar를 띄우기 전에 이번 실행이 쓸 수 있는 최대 금액(요청 수 × 상한 쪽 단가)을 장부에 먼저 적고(예약), 끝나면 실제 금액과의 차이만
@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from .web.budget import PREFIX, TTLS, CallBudget, load_apis
 
-# Haiku 5.5 Batch 단가(USD/백만 토큰). 배치 jar EnrichEstimate와 같고, 캐시 쓰기는 입력의 1.25배다. 실제 청구는 공급처 콘솔이 기준이다.
+# 보강 배치 경로 모델(gpt-6-luna) Batch 단가(USD/백만 토큰). 배치 jar LlmBudgetProperties.batchPriceOf와 같고, 캐시 쓰기는 입력의 1.25배다. 실제 청구는 공급처 콘솔이 기준이다.
 TOKEN_PRICES = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}
 # 보강 요청 하나의 상한 금액: 가장 긴 갈래(해외 관광지) 입력 2,000토큰을 모두 캐시 쓰기로, 출력은 EnrichPrompt.MAX_TOKENS(1,024)로 본다.
 ENRICH_USD_PER_REQUEST = 2_000 * TOKEN_PRICES["cache_write"] / 1e6 + 1_024 * TOKEN_PRICES["output"] / 1e6

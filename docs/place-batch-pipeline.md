@@ -97,7 +97,7 @@ Step Functions (월 1회)
         detailIntro2(영업시간·휴무·이용 요금·주차·예약·문의) → detailCommon2(전화·홈페이지·개요·대표 사진) → detailImage2(추가 사진)
         → 이름·좌표로 콘텐츠 id 연결(match-all이면 전 지역). 대상 순서는 일정 참조 → 최근 후보 → 인기도, 기능마다 남은 한도까지
         → 값은 place_fact_claims(source_kind TOURISM, source_ref tourapi:<id>, method dataset)에 두고 사진은 공공누리 1·3유형만 SERVE
-        → 같은 정보를 웹 검색·Haiku로 다시 묻지 않는다(관광공사 홈페이지·전화가 있으면 수집기가 그 주소부터 본다)
+        → 같은 정보를 웹 검색·LLM으로 다시 묻지 않는다(관광공사 홈페이지·전화가 있으면 수집기가 그 주소부터 본다)
   [1/4-행사] TourApiEventJob.run()  (batch.tourapi.events.enabled)
         searchFestival2 → place_events. 장소는 개최지(eventplace)가 DB 장소 이름과 맞을 때만 잇는다(주소의 짧은 지명으로 잇지 않는다)
   [1/4-관문] GatewaySeeder.seed()  (batch.gateways.enabled, 기본 true)
@@ -213,8 +213,8 @@ Step Functions (월 1회)
         → 요청 본문이 글자까지 같은 장소(주소를 묻지 않는 국내 체인 지점 등)는 묶음 안에서 요청 하나로 묻고 결과를 장소마다 쓴다.
           묶음 크기(chunk-size)는 요청 수로 센다. 로그 "요청 본문이 같은 장소 N건을 요청 M건으로 묶음"
           (국내 대상 모의 계산: 페이지 안 묶기로 요청 13.8% 감소. 국내 식당 프롬프트에는 지역이 없어 도시가 달라도 같은 요청이다)
-        → Anthropic Batch API(Haiku 5.5, thinking off, 50% 할인) 제출 → 폴링 → 결과 JSON 파싱
-          규칙(응답 형식·가이드)은 장소와 무관해 system에 두고 캐시한다(cache_control). 장소 정보만 user로 간다.
+        → 보강 배치 경로(llm.routing.tasks.place-enrich-batch, 기본 OpenAI Batch API·gpt-6-luna·추론 끔, 50% 할인) 제출 → 폴링 → 결과 JSON 파싱
+          규칙(응답 형식·가이드)은 장소와 무관해 첫 developer 메시지(Anthropic은 system)에 두고 캐시한다. 장소 정보만 user로 간다.
           같은 갈래(국내·해외, 업종, 물을 항목)끼리 system이 글자까지 같아야 캐시가 맞으므로 규칙에 장소 값을 넣지 않는다
         → tags/description/recommended_time_slots 갱신
         → 식당·카페·술집(카테고리 "Dining and Drinking …")은 DiningEnrichment 규칙:
@@ -247,8 +247,8 @@ Step Functions (월 1회)
           보강 완료로 찍지 않고 실패(enrich_attempts)로 센다
         → 성공분은 바로 재임베딩, 실패분만 embedding=NULL → 다음 단계에서 재임베딩
           (임베딩 텍스트가 tags/description을 포함하므로 재임베딩 없이는 검색에 미반영)
-        → 결과 반영만 다시 할 때: BATCH_ENRICH_RESUME_BATCH_ID="msgbatch_a,msgbatch_b" — 결과의 custom_id로 장소를
-          읽어 반영하고 새 보강은 하지 않는다(재제출·재과금 없음, Anthropic 결과 보관 29일). 같은 요청으로 묶여 결과 행이 없는
+        → 결과 반영만 다시 할 때: BATCH_ENRICH_RESUME_BATCH_ID="batch_a,batch_b" — 결과의 custom_id로 장소를
+          읽어 반영하고 새 보강은 하지 않는다(재제출·재과금 없음, OpenAI 결과 파일 기본 30일 보관. 배치 id 접두어로 만든 공급자를 찾고, 꺼진 공급자의 배치는 받지 않는다). 같은 요청으로 묶여 결과 행이 없는
           장소(결과 파일에는 질문을 보낸 대표만 있다)는 반영되지 않고 다음 실행에서 다시 묻는다. 그 사이 보강된 행은
           덮지 않고(v2는 속성 버전, ingredients는 주재료 키 기준) 실패 횟수도 올리지 않는다. ingredients 결과는
           custom_id(place_{id}_{입력 지문})로 요청 입력을 확인해 그사이 이름·업종·태그·메뉴가 바뀐 장소에는 쓰지 않는다.
@@ -351,7 +351,7 @@ Step Functions (월 1회)
             이름 근거(같은 Wikidata 항목·괄호 설명/영문 꼬리를 뗀 같은 이름·한쪽 이름이 다른 쪽으로 시작)가 없으면 40m 안만
           · 숙소: 150m 안, 후보로 나왔거나 한쪽 이름이 다른 쪽으로 시작하는 쌍 / 식당: 60m 안, 이름 앞부분이 겹치는 쌍
           · 역할(place_role)이 없는 미보강 행은 대상이 아니다. 보강으로 역할이 생기면 다음 실행에서 잡힌다
-        → 대소문자·띄어쓰기·문장부호만 다른 이름은 묻지 않고 같은 곳으로 남긴다. 나머지는 Haiku Batch 도구 강제 호출
+        → 대소문자·띄어쓰기·문장부호만 다른 이름은 묻지 않고 같은 곳으로 남긴다. 나머지는 같은 장소 판정 배치 경로(place-link-batch) 도구 강제 호출
           (PlacePairJudge, 보강 설명은 넣지 않음). 판정은 입력 지문(판정 버전·이름·카테고리·출처·주소·Wikidata·거리)이
           바뀐 쌍만 다시 묻는다. 모든 지역의 묻을 쌍을 모아 묶음으로 낸 뒤 함께 기다린다. 새로 물을 쌍은 실행당
           BATCH_PLACE_LINKS_MAX_PAIRS(기본 10만, 1 이상)까지다. 판정 모델은 보강과 같은 anthropic.batch.model이다
@@ -395,7 +395,7 @@ Step Functions (월 1회)
 ### 규모와 비용 (2026-10 실측, 한국 12개 도시)
 
 - Foursquare 추출 약 23.8만(영문 체인 제외 후) → 비여행 카테고리 제외 후 약 18.2만(식음료 약 12.5만), TourAPI 약 4,400(법정동 코드 전환 후 증가)
-- 첫 실행 약 $13(Haiku 5.5 Batch 단가 $0.05/$0.25 per MTok 기준, count_tokens 실측):
+- 첫 실행 약 $13(Batch 단가 $0.05/$0.25 per MTok 기준, count_tokens 실측. gpt-6-luna Batch 단가도 같다):
   식음료 약 $7.4(입력 929~1,239토큰·출력 평균 45토큰 × 12.5만) + 그 외 약 $5.5(입력 약 560·출력 약 240토큰 × 6.2만)
   + 임베딩 $0.3 미만. 이후 매달 신규분만 처리해 $2 미만. 보강은 1,000건씩 순차라 첫 실행은 하루 이상 걸릴 수 있다
 
@@ -412,7 +412,7 @@ Step Functions (월 1회)
 | 임베딩 생성 추상화 | `domain/place/embedding/EmbeddingService.java` (interface) → `OpenAIEmbeddingService.java` (구현체) |
 | 임베딩 텍스트 결합 | `domain/place/embedding/EmbeddingTextBuilder.java` |
 | 벡터 저장/검색 추상화 | `domain/place/vector/PlaceVectorSearchService.java` (interface) → `PgVectorPlaceSearchService.java` (구현체, JdbcTemplate + pgvector `<=>`) |
-| 태그/설명 보강 | `domain/place/batch/BatchEnrichScheduler.java` (Anthropic Batch API 직접 HTTP 호출, SDK 미사용) |
+| 태그/설명 보강 | `domain/place/batch/BatchEnrichScheduler.java` (`LlmBatchClient` → `global/llm/openai/OpenAIBatchAdapter`) |
 | 마이그레이션 | `db/migration/V19__add_embedding_columns.sql` (embedding 컬럼+HNSW 인덱스), `V23__create_place_seeding_history.sql`, `V24__remove_places_unique_constraint.sql` |
 | 인기도 매칭 | `domain/place/batch/WikidataSitelinksJob.java` (Wikidata SPARQL, CC0·무인증), 해외 이름 키 `OverseasNameKeys.java` |
 | 대표 명소 적재 | `domain/place/batch/WikidataLandmarkSeeder.java` |
@@ -420,7 +420,7 @@ Step Functions (월 1회)
 | 공용 사진 연결 | `domain/place/batch/CommonsImageJob.java` (Wikidata 대표 사진 → 위키미디어 공용 썸네일·저작자·라이선스), `V54__add_places_image_attribution.sql` |
 | 해외 여행지 | `src/main/resources/destinations.json` → `domain/place/destination/Destinations.java` (추출기와 같은 파일·배정 규칙) |
 | FSQ 추출 | `fsq-extractor/extract.py` (+ `test_extract.py`) |
-| 설정 | `application-batch.yml` (`batch.foursquare.chunk-size=1000`, `batch.embedding.batch-size=100`, `batch.enrich.chunk-size=1000`, `batch.enrich.enabled` 기본 false, `anthropic.batch.model=claude-haiku-5-5`) |
+| 설정 | `application-batch.yml` (`batch.foursquare.chunk-size=1000`, `batch.embedding.batch-size=100`, `batch.enrich.chunk-size=1000`, `batch.enrich.enabled` 기본 false, 모델은 `application.yml` `llm.routing.tasks.place-enrich-batch`) |
 
 ## 설계 특징 (검증됨)
 

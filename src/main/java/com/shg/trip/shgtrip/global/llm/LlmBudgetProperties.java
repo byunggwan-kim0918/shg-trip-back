@@ -18,15 +18,23 @@ import java.util.Map;
 public record LlmBudgetProperties(BigDecimal dailyUsdLimit, BigDecimal guestShare, Map<String, Price> prices,
                                   Price fallback, String scope) {
 
-    /** 백만 토큰당 USD. cacheWrite는 5분 캐시 쓰기 단가다. */
+    /** 백만 토큰당 USD. cacheWrite는 기본 보관 시간(Anthropic 5분, OpenAI 30분) 캐시 쓰기 단가다. */
     public record Price(BigDecimal input, BigDecimal output, BigDecimal cacheRead, BigDecimal cacheWrite) {
     }
 
     public LlmBudgetProperties {
         if (dailyUsdLimit == null) dailyUsdLimit = new BigDecimal("10");
         if (guestShare == null) guestShare = new BigDecimal("0.5");
-        // Anthropic 공시 단가(2026-11, Haiku는 프롬프트 10만 토큰 이하). 캐시 쓰기는 입력의 1.25배다.
+        // 공급자 공시 표준 단가(OpenAI는 입력 27만 2천 토큰 이하). 캐시 쓰기는 입력의 1.25배다.
         if (prices == null || prices.isEmpty()) prices = Map.of(
+                "gpt-6-luna", new Price(new BigDecimal("0.10"), new BigDecimal("0.50"),
+                        new BigDecimal("0.01"), new BigDecimal("0.125")),
+                "gpt-6.1-terra", new Price(new BigDecimal("1.00"), new BigDecimal("5.00"),
+                        new BigDecimal("0.05"), new BigDecimal("1.25")),
+                "gpt-6.2-sol", new Price(new BigDecimal("2.00"), new BigDecimal("10.00"),
+                        new BigDecimal("0.10"), new BigDecimal("2.50")),
+                "gpt-6.2-astra", new Price(new BigDecimal("8.00"), new BigDecimal("40.00"),
+                        new BigDecimal("0.40"), new BigDecimal("10.00")),
                 "claude-haiku-5-5", new Price(new BigDecimal("0.10"), new BigDecimal("0.50"),
                         new BigDecimal("0.01"), new BigDecimal("0.125")),
                 "claude-sonnet-5-5", new Price(new BigDecimal("2.00"), new BigDecimal("10.00"),
@@ -38,6 +46,16 @@ public record LlmBudgetProperties(BigDecimal dailyUsdLimit, BigDecimal guestShar
 
     public static LlmBudgetProperties defaults() {
         return new LlmBudgetProperties(null, null, null, null, null);
+    }
+
+    /** Batch API 단가. 두 공급자 모두 표준 단가의 절반이다. */
+    public Price batchPriceOf(String model) {
+        Price p = priceOf(model);
+        return new Price(half(p.input()), half(p.output()), half(p.cacheRead()), half(p.cacheWrite()));
+    }
+
+    private static BigDecimal half(BigDecimal value) {
+        return value.divide(BigDecimal.valueOf(2));
     }
 
     public Price priceOf(String model) {

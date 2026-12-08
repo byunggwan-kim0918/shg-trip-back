@@ -1,10 +1,12 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
+import com.shg.trip.shgtrip.global.llm.LlmBudgetProperties;
+
 import java.util.List;
 import java.util.Locale;
 
 /**
- * v1 보강 실행 전 견적. 요청당 토큰은 프롬프트 갈래별 실측 평균이고 단가는 Haiku 5.5 Batch 기준이다.
+ * v1 보강 실행 전 견적. 요청당 토큰은 프롬프트 갈래별 실측 평균이고 단가는 보강 배치 경로 모델의 Batch 단가다.
  * 같은 요청 묶기로 줄어드는 몫은 빼지 않아 상한 쪽 값이다.
  */
 final class EnrichEstimate {
@@ -19,11 +21,6 @@ final class EnrichEstimate {
     // 해외 프롬프트는 한국어 이름·알려진 정도 규칙이 붙어 규칙이 두 배 넘게 길다.
     static final Profile OVERSEAS_DINING = new Profile(160, 2_100, 70);
     static final Profile OVERSEAS_SIGHT = new Profile(150, 1_850, 280);
-
-    // Haiku 5.5 Batch 단가(USD / 백만 토큰). 캐시 읽기는 입력의 0.1배다.
-    private static final double INPUT_USD = 0.05;
-    private static final double CACHE_READ_USD = 0.005;
-    private static final double OUTPUT_USD = 0.25;
 
     /** 국가·식당 여부별 대상 수. */
     record Line(String country, boolean dining, long targets) {
@@ -45,7 +42,8 @@ final class EnrichEstimate {
         }
     }
 
-    static Total of(List<Line> lines, long maxRequests) {
+    /** @param price 백만 토큰당 USD */
+    static Total of(List<Line> lines, long maxRequests, LlmBudgetProperties.Price price) {
         long budget = maxRequests > 0 ? maxRequests : Long.MAX_VALUE;
         long requests = 0, placeTokens = 0, ruleTokens = 0, outputTokens = 0;
         for (Line line : lines) {
@@ -57,9 +55,10 @@ final class EnrichEstimate {
             ruleTokens += n * p.ruleTokens();
             outputTokens += n * p.outputTokens();
         }
-        double output = outputTokens * OUTPUT_USD / 1e6;
-        double cached = placeTokens * INPUT_USD / 1e6 + ruleTokens * CACHE_READ_USD / 1e6 + output;
-        double uncached = (placeTokens + ruleTokens) * INPUT_USD / 1e6 + output;
+        double inputUsd = price.input().doubleValue();
+        double output = outputTokens * price.output().doubleValue() / 1e6;
+        double cached = placeTokens * inputUsd / 1e6 + ruleTokens * price.cacheRead().doubleValue() / 1e6 + output;
+        double uncached = (placeTokens + ruleTokens) * inputUsd / 1e6 + output;
         return new Total(requests, placeTokens + ruleTokens, outputTokens, cached, uncached);
     }
 }

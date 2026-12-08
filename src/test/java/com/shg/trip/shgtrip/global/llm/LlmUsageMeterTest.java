@@ -1,23 +1,17 @@
 package com.shg.trip.shgtrip.global.llm;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.Model;
-import com.anthropic.models.messages.Usage;
-import com.anthropic.services.blocking.MessageService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.Clock;
-import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.*;
 
 class LlmUsageMeterTest {
@@ -27,52 +21,76 @@ class LlmUsageMeterTest {
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     private final LlmUsageMeter meter = new LlmUsageMeter(redis, LlmBudgetProperties.defaults(), Clock.systemUTC());
 
-    private static Usage usage(long in, long out, long cacheRead, long cacheWrite) {
-        Usage usage = mock(Usage.class);
-        when(usage.inputTokens()).thenReturn(in);
-        when(usage.outputTokens()).thenReturn(out);
-        when(usage.cacheReadInputTokens()).thenReturn(Optional.of(cacheRead));
-        when(usage.cacheCreationInputTokens()).thenReturn(Optional.of(cacheWrite));
-        return usage;
+    private static LlmUsage usage(String model, long in, long out, long cacheRead, long cacheWrite, long longWrite,
+                                  long reasoning) {
+        return new LlmUsage(LlmProvider.OPENAI, model, in, cacheRead, cacheWrite, longWrite, out, reasoning, true);
     }
 
     @Test
-    @DisplayName("모델 단가표로 입력·출력·캐시 토큰 비용을 마이크로 USD로 센다")
+    @DisplayName("Batch 단가는 표준 단가의 절반이고 날짜 접미사가 붙은 모델 id도 같은 단가를 쓴다")
+    void batchPriceIsHalf() {
+        LlmBudgetProperties.Price luna = LlmBudgetProperties.defaults().batchPriceOf("gpt-6-luna-2026-11-01");
+
+        assertThat(luna.input()).isEqualByComparingTo("0.05");
+        assertThat(luna.output()).isEqualByComparingTo("0.25");
+        assertThat(luna.cacheRead()).isEqualByComparingTo("0.005");
+        assertThat(luna.cacheWrite()).isEqualByComparingTo("0.0625");
+    }
+
+    @Test
+    @DisplayName("모델 단가표로 일반 입력·출력·캐시 읽기·캐시 쓰기를 따로 센다")
     void costPerModel() {
-        // Sonnet 5.5: 입력 1만($0.02) + 출력 2천($0.02) + 캐시 읽기 10만($0.01) + 캐시 쓰기 4천($0.01)
-        assertThat(meter.costMicros("claude-sonnet-5-5", usage(10_000, 2_000, 100_000, 4_000))).isEqualTo(60_000);
-        // Haiku 5.5: 입력 1천($0.0001) + 출력 200($0.0001)
-        assertThat(meter.costMicros("claude-haiku-5-5", usage(1_000, 200, 0, 0))).isEqualTo(200);
+        // Sol: 입력 1만($0.02) + 출력 2천($0.02) + 캐시 읽기 10만($0.01) + 캐시 쓰기 4천($0.01)
+        assertThat(meter.costMicros(usage("gpt-6.2-sol", 10_000, 2_000, 100_000, 4_000, 0, 0))).isEqualTo(60_000);
+        // Luna: 입력 1천($0.0001) + 출력 200($0.0001)
+        assertThat(meter.costMicros(usage("gpt-6-luna", 1_000, 200, 0, 0, 0, 0))).isEqualTo(200);
+        // Astra는 기본 경로에 없어도 단가표에 있어 기본 단가보다 낮게 세지 않는다
+        assertThat(meter.costMicros(usage("gpt-6.2-astra", 1_000_000, 0, 0, 0, 0, 0))).isEqualTo(8_000_000);
         // 표에 없는 모델은 비싼 기본 단가로 센다
-        assertThat(meter.costMicros("claude-unknown", usage(1_000_000, 0, 0, 0))).isEqualTo(4_000_000);
+        assertThat(meter.costMicros(usage("unknown-model", 1_000_000, 0, 0, 0, 0, 0))).isEqualTo(4_000_000);
     }
 
     @Test
-    @DisplayName("클라이언트 래퍼는 messages().create 응답마다 사용량을 넘기고 나머지는 그대로 맡긴다")
-    void meteredClientRecordsEveryCreate() {
-        AnthropicClient client = mock(AnthropicClient.class);
-        MessageService messages = mock(MessageService.class);
-        Message reply = mock(Message.class);
-        when(client.messages()).thenReturn(messages);
-        when(messages.create(any(MessageCreateParams.class))).thenReturn(reply);
-        when(reply.model()).thenReturn(Model.of("claude-haiku-5-5"));
-        Usage usage = usage(1_000, 200, 0, 0);
-        when(reply.usage()).thenReturn(usage);
+    @DisplayName("추론 토큰은 출력에 들어 있어 다시 더하지 않는다")
+    void reasoningIsNotChargedTwice() {
+        long withReasoning = meter.costMicros(usage("gpt-6.2-sol", 0, 5_000, 0, 0, 0, 4_000));
+        long withoutReasoning = meter.costMicros(usage("gpt-6.2-sol", 0, 5_000, 0, 0, 0, 0));
+
+        assertThat(withReasoning).isEqualTo(withoutReasoning).isEqualTo(50_000);
+    }
+
+    @Test
+    @DisplayName("12시간 캐시 쓰기는 30분 쓰기 단가의 두 배(입력의 2.5배)로 센다")
+    void longCacheWriteCostsDouble() {
+        // Luna 입력 단가 $0.10/M, 30분 쓰기 $0.125/M, 12시간 쓰기 $0.25/M
+        assertThat(meter.costMicros(usage("gpt-6-luna", 0, 0, 0, 1_000_000, 0, 0))).isEqualTo(125_000);
+        assertThat(meter.costMicros(usage("gpt-6-luna", 0, 0, 0, 1_000_000, 1_000_000, 0))).isEqualTo(250_000);
+    }
+
+    @Test
+    @DisplayName("사용량을 받지 못한 응답도 추정값으로 비용을 센다")
+    void estimatedUsageIsCharged() {
+        assertThat(meter.costMicros(LlmUsage.estimated(LlmProvider.OPENAI, "gpt-6-luna", 10_000, 2_000)))
+                .isEqualTo(2_000);
+    }
+
+    @Test
+    @DisplayName("응답마다 오늘 비용 키에 더하고, 첫 기록이면 만료 시간을 건다")
+    void recordAddsToDailyKey() {
         when(redis.opsForValue()).thenReturn(values);
         when(values.increment(anyString(), anyLong())).thenReturn(200L);
 
-        AnthropicClient metered = MeteredAnthropicClient.wrap(client, meter);
-        Message result = metered.messages().create(mock(MessageCreateParams.class));
+        meter.record(usage("gpt-6-luna", 1_000, 200, 0, 0, 0, 0));
 
-        assertThat(result).isSameAs(reply);
         verify(values).increment(startsWith("llm:cost:service:"), eq(200L));
+        verify(redis).expire(startsWith("llm:cost:service:"), any());
     }
 
-    private static String startsWith(String prefix) {
-        return org.mockito.ArgumentMatchers.startsWith(prefix);
-    }
+    @Test
+    @DisplayName("비용을 세지 못해도 예외를 밖으로 내지 않는다")
+    void recordSwallowsStoreFailure() {
+        when(redis.opsForValue()).thenThrow(new IllegalStateException("redis down"));
 
-    private static <T> T eq(T value) {
-        return org.mockito.ArgumentMatchers.eq(value);
+        meter.record(usage("gpt-6-luna", 1_000, 200, 0, 0, 0, 0));
     }
 }

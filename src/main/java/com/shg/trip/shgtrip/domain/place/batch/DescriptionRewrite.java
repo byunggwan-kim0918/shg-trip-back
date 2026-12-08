@@ -1,6 +1,10 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 
 import java.util.List;
@@ -73,19 +77,16 @@ public final class DescriptionRewrite {
                 || (place.getNameKo() != null && place.getNameKo().contains(word));
     }
 
-    static Map<String, Object> toolDefinition() {
-        return Map.of(
-                "name", TOOL_NAME,
-                "description", "고친 장소 소개를 기록한다.",
-                "input_schema", Map.of(
+    static LlmSchema toolDefinition() {
+        return LlmSchema.tool(TOOL_NAME, "고친 장소 소개를 기록한다.", Map.of(
                         "type", "object",
                         "properties", Map.of("description", Map.of("type", "string")),
                         "required", List.of("description"),
                         "additionalProperties", false));
     }
 
-    static Map<String, Object> requestParams(Place place, String model) {
-        return ForcedToolCall.params(model, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(), userMessage(place));
+    static LlmRequest request(Place place) {
+        return ForcedToolCall.request(LlmTask.PLACE_ENRICH_BATCH, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(), userMessage(place));
     }
 
     static String userMessage(Place place) {
@@ -108,8 +109,8 @@ public final class DescriptionRewrite {
      * 고친 소개. 도구 호출이 없거나 잘렸거나, 평판 문구·섞인 글자가 남았거나, 기존 소개보다 눈에 띄게 길거나 괄호가
      * 늘었으면 null이라 다음 실행에서 다시 묻는다. 길어지거나 괄호가 는 소개는 기존 설명에 없던 내용을 지어낸 것이다.
      */
-    static String interpret(JsonNode message, Place place) {
-        JsonNode input = ForcedToolCall.input(message, TOOL_NAME);
+    static String interpret(LlmResponse response, Place place) {
+        JsonNode input = ForcedToolCall.input(response);
         if (input == null || !input.path("description").isTextual()) return null;
         String text = input.get("description").asText().strip();
         if (text.isEmpty() || hasReputation(text, place) || longerThanOriginal(text, place)

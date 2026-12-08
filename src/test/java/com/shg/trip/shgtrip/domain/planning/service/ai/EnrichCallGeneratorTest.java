@@ -1,14 +1,16 @@
 package com.shg.trip.shgtrip.domain.planning.service.ai;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.services.blocking.MessageService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichmentResult;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmException;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import org.mockito.ArgumentCaptor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -27,20 +29,15 @@ import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-class OptimizedClaudeAIServiceTest {
+class EnrichCallGeneratorTest {
 
-    @Mock private AnthropicClient anthropicClient;
-    @Mock private MessageService messageService;
+    @Mock private LlmClient llm;
 
-    private OptimizedClaudeAIService service;
-    private AnthropicProperties properties;
+    private EnrichCallGenerator service;
 
     @BeforeEach
     void setUp() {
-        ObjectMapper objectMapper = new ObjectMapper();
-        properties = new AnthropicProperties("claude-haiku-4-5-20250610", "claude-sonnet-4-20250514", 64000);
-        lenient().when(anthropicClient.messages()).thenReturn(messageService);
-        service = new OptimizedClaudeAIService(anthropicClient, properties, objectMapper,
+        service = new EnrichCallGenerator(llm, new ObjectMapper(),
                 com.shg.trip.shgtrip.domain.place.destination.Destinations.fromClasspath());
     }
 
@@ -242,12 +239,48 @@ class OptimizedClaudeAIServiceTest {
     @Test
     @DisplayName("API가 계속 실패하면 AI 오류로 끝낸다")
     void enrichInput_apiFailure_fails() {
-        given(messageService.create(any(MessageCreateParams.class)))
-                .willThrow(new RuntimeException("API 연결 실패"));
+        given(llm.call(any(LlmRequest.class)))
+                .willThrow(new LlmException(LlmException.Kind.TRANSIENT, "API 연결 실패", null, null));
 
         assertThatThrownBy(() -> service.enrichInput(createRequest()))
                 .isInstanceOf(BusinessException.class)
                 .extracting(e -> ((BusinessException) e).getErrorCode()).isEqualTo(ErrorCode.AI_SERVICE_ERROR);
+        verify(llm, times(1)).call(any(LlmRequest.class));
+    }
+
+    @Test
+    @DisplayName("고정 지침은 요청마다 같고 입력 칸만 user로 보낸다")
+    void enrichInput_separatesFixedInstructions() {
+        given(llm.call(any(LlmRequest.class))).willReturn(
+                LlmFixtures.text("{\"valid\":true,\"normalizedDestination\":\"도쿄\",\"country\":\"JP\"}"));
+
+        service.enrichInput(createRequest());
+
+        ArgumentCaptor<LlmRequest> sent = ArgumentCaptor.forClass(LlmRequest.class);
+        verify(llm).call(sent.capture());
+        LlmRequest request = sent.getValue();
+        assertThat(request.user()).startsWith("## 입력").contains("- 여행지: 도쿄").contains("- 설명: 도쿄 여행")
+                .doesNotContain("## 작업");
+        assertThat(request.system()).contains("## 작업").doesNotContain("## 입력").doesNotContain("{destination}")
+                .doesNotContain("- 설명: 도쿄 여행");
+    }
+
+    @Test
+    @DisplayName("읽지 못한 응답은 한 번 더 묻고, 그래도 못 읽으면 AI 오류로 끝낸다")
+    void enrichInput_unreadableAsksOnceMore() {
+        given(llm.call(any(LlmRequest.class))).willReturn(LlmFixtures.text("JSON 아님"),
+                LlmFixtures.text("{\"valid\":true,\"normalizedDestination\":\"도쿄\",\"country\":\"일본\"}"));
+
+        EnrichmentResult result = service.enrichInput(createRequest());
+
+        assertThat(result.valid()).isTrue();
+        ArgumentCaptor<LlmRequest> sent = ArgumentCaptor.forClass(LlmRequest.class);
+        verify(llm, times(2)).call(sent.capture());
+        assertThat(sent.getValue().task()).isEqualTo(LlmTask.ENRICH_INPUT);
+        assertThat(sent.getValue().user()).contains("도쿄");
+
+        given(llm.call(any(LlmRequest.class))).willReturn(LlmFixtures.text("JSON 아님"));
+        assertThatThrownBy(() -> service.enrichInput(createRequest())).isInstanceOf(BusinessException.class);
     }
 
     @Test

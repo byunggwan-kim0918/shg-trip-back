@@ -1,11 +1,19 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
 import com.shg.trip.shgtrip.domain.place.integrity.PlaceFingerprints;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmBudgetProperties;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.LlmUsage;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchPoll;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
@@ -26,7 +34,7 @@ import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
 /**
- * Anthropic Batch API로 미보강 장소의 태그·설명·추천 시간대를 채운다.
+ * 공급자 Batch API로 미보강 장소의 태그·설명·추천 시간대를 채운다. 공급자·모델은 경로 place-enrich-batch가 정한다.
  * 실패한 장소는 enriched_at이 NULL로 남아 다음 실행에서 다시 잡힌다.
  * <p>
  * 식당·카페·술집은 프롬프트와 결과 해석이 따로 있다({@link DiningEnrichment}).
@@ -51,18 +59,12 @@ public class BatchEnrichScheduler {
 
     private final PlaceRepository placeRepository;
     private final ObjectMapper objectMapper;
-    private final AnthropicBatchClient batchClient;
+    private final LlmBatchClient batchClient;
     private final EmbeddingBatchJob embeddingBatchJob;
-
-    @Value("${anthropic.api-key:${ANTHROPIC_API_KEY:}}")
-    private String anthropicApiKey;
+    private final LlmBudgetProperties prices;
 
     @Value("${batch.enrich.chunk-size:1000}")
     private int chunkSize;
-
-    /** 태그·설명 생성은 Haiku로 충분하다. */
-    @Value("${anthropic.batch.model:claude-haiku-5-5}")
-    private String enrichModel;
 
     /**
      * 지역 스코프(쉼표 구분, 예: "Jeju,Gangneung"). 비어 있으면 전체 대상.
@@ -107,8 +109,8 @@ public class BatchEnrichScheduler {
 
     /**
      * 이미 제출·완료된 배치의 결과를 다시 적용할 때 쓰는 batchId.
-     * Anthropic이 결과를 29일간 보관하므로, 결과 처리 단계에서만 실패한 경우 재제출(재과금) 없이
-     * 복구할 수 있다.
+     * 공급자가 결과를 보관하는 동안(OpenAI 30일, Anthropic 29일) 결과 처리 단계에서만 실패한 경우 재제출(재과금) 없이
+     * 복구할 수 있다. 끈 공급자의 배치는 받지 않는다.
      */
     @Value("${batch.enrich.resume-batch-id:}")
     private String resumeBatchId;
@@ -156,11 +158,13 @@ public class BatchEnrichScheduler {
 
     @org.springframework.beans.factory.annotation.Autowired
     public BatchEnrichScheduler(PlaceRepository placeRepository, ObjectMapper objectMapper,
-                                EmbeddingBatchJob embeddingBatchJob, AnthropicBatchClient batchClient) {
+                                EmbeddingBatchJob embeddingBatchJob, LlmBatchClient batchClient,
+                                LlmBudgetProperties prices) {
         this.placeRepository = placeRepository;
         this.objectMapper = objectMapper;
         this.embeddingBatchJob = embeddingBatchJob;
         this.batchClient = batchClient;
+        this.prices = prices;
     }
 
     /**
@@ -186,8 +190,9 @@ public class BatchEnrichScheduler {
         if (mode() == null) {
             throw new BatchStageFailed("알 수 없는 batch.enrich.mode=" + mode + " (v1, v2, ingredients, descriptions 중 하나)");
         }
-        if (anthropicApiKey == null || anthropicApiKey.isBlank()) {
-            log.warn("Anthropic API key가 설정되지 않았습니다. 배치 보강을 건너뜁니다.");
+        if (!batchClient.available(LlmTask.PLACE_ENRICH_BATCH)) {
+            log.warn("보강 경로의 공급자가 꺼져 있거나 API 키가 없습니다. 배치 보강을 건너뜁니다. (경로 {})",
+                    batchClient.route(LlmTask.PLACE_ENRICH_BATCH).provider().key);
             return;
         }
 
@@ -434,7 +439,8 @@ public class BatchEnrichScheduler {
             long perRegion = (long) maxPerRegion * regions.size();
             budget = budget > 0 ? Math.min(budget, perRegion) : perRegion;
         }
-        return EnrichEstimate.of(lines, budget);
+        return EnrichEstimate.of(lines, budget,
+                prices.batchPriceOf(batchClient.route(LlmTask.PLACE_ENRICH_BATCH).model()));
     }
 
     private static List<String> parseList(String csv) {
@@ -458,20 +464,20 @@ public class BatchEnrichScheduler {
         for (String batchId : batchIds) {
             try {
                 log.info("기존 배치 결과 재반영 - batchId={} (재제출 없음)", batchId);
-                String jsonl = fetchResults(batchId);
-                if (jsonl == null) {
+                List<LlmBatchResult> results = fetchResults(batchId);
+                if (results == null) {
                     log.error("배치 결과를 가져오지 못함 - batchId={}", batchId);
                     failedBatches++;
                     continue;
                 }
-                Mode resultMode = modeOf(jsonl);
+                Mode resultMode = modeOf(results);
                 if (resultMode != null && resultMode != mode()) {
                     log.error("배치 결과 모드({})가 실행 모드({})와 다름 - batchId={}. BATCH_ENRICH_MODE를 맞춰 다시 반영",
                             resultMode.value, mode().value, batchId);
                     failedBatches++;
                     continue;
                 }
-                Map<Long, String> inputKeys = inputKeysIn(jsonl);
+                Map<Long, String> inputKeys = inputKeysIn(results);
                 List<Place> unanswered = placeRepository.findAllById(List.copyOf(inputKeys.keySet())).stream()
                         .filter(this::stillPending)
                         .toList();
@@ -484,7 +490,7 @@ public class BatchEnrichScheduler {
                             unanswered.size() - pending.size(), batchId);
                 }
                 if (pending.isEmpty()) log.warn("재반영할 장소 없음(모두 이미 반영됨) - batchId={}, mode={}", batchId, mode().value);
-                ChunkResult result = applyResults(jsonl, pending, false);
+                ChunkResult result = applyResults(results, pending, false);
                 succeeded += result.success();
                 failed += result.failed();
             } catch (Exception e) {
@@ -498,26 +504,27 @@ public class BatchEnrichScheduler {
         }
     }
 
-    /** 결과를 만든 모드. 가를 수 있는 성공 행이 없으면 null이다. */
-    Mode modeOf(String jsonl) {
-        for (String line : jsonl.split("\n")) {
-            if (line.isBlank()) continue;
-            try {
-                JsonNode result = objectMapper.readTree(line).path("result");
-                if (!"succeeded".equals(result.path("type").asText())) continue;
-                for (JsonNode block : result.path("message").path("content")) {
-                    String type = block.path("type").asText();
-                    String tool = block.path("name").asText();
-                    if ("tool_use".equals(type) && AttributeEnrichment.TOOL_NAME.equals(tool)) return Mode.ATTRIBUTES;
-                    if ("tool_use".equals(type) && IngredientEnrichment.TOOL_NAME.equals(tool)) return Mode.INGREDIENTS;
-                    if ("tool_use".equals(type) && DescriptionRewrite.TOOL_NAME.equals(tool)) return Mode.DESCRIPTIONS;
-                    if ("text".equals(type)) return Mode.V1;
-                }
-            } catch (Exception e) {
-                log.warn("결과 행 모드 읽기 실패: {}", e.getMessage());
-            }
+    /** 결과를 만든 모드. 가를 수 있는 성공 행이 없으면 null이다. 끝까지 받은 글 응답은 v1이다. */
+    Mode modeOf(List<LlmBatchResult> results) {
+        for (LlmBatchResult r : results) {
+            if (!r.succeeded() || r.response() == null) continue;
+            String schema = r.schemaName();
+            if (schema == null && r.response().completed()) return Mode.V1;
+            if (AttributeEnrichment.TOOL_NAME.equals(schema)) return Mode.ATTRIBUTES;
+            if (IngredientEnrichment.TOOL_NAME.equals(schema)) return Mode.INGREDIENTS;
+            if (DescriptionRewrite.TOOL_NAME.equals(schema)) return Mode.DESCRIPTIONS;
         }
         return null;
+    }
+
+    /** 이 모드가 요청한 구조화 형식 이름. v1은 글로 받아 null이다. */
+    private static String schemaOf(Mode mode) {
+        return switch (mode) {
+            case ATTRIBUTES -> AttributeEnrichment.TOOL_NAME;
+            case INGREDIENTS -> IngredientEnrichment.TOOL_NAME;
+            case DESCRIPTIONS -> DescriptionRewrite.TOOL_NAME;
+            case V1 -> null;
+        };
     }
 
     private boolean stillPending(Place p) {
@@ -529,24 +536,18 @@ public class BatchEnrichScheduler {
         };
     }
 
-    /** 끝난 배치의 결과 JSONL. 끝나지 않았거나 실패면 null. */
-    String fetchResults(String batchId) {
-        AnthropicBatchClient.PollResult poll = pollForCompletion(batchId);
-        return poll.resultsUrl() == null ? null : downloadResults(poll.resultsUrl());
+    /** 끝난 배치의 결과. 끝나지 않았거나 실패면 null. */
+    List<LlmBatchResult> fetchResults(String batchId) {
+        LlmBatchPoll poll = pollForCompletion(batchId);
+        return poll.ready() ? downloadResults(poll) : null;
     }
 
     /** 결과 행의 장소 id → 요청 입력 지문(지문 없는 옛 custom_id면 null). */
-    Map<Long, String> inputKeysIn(String jsonl) {
+    Map<Long, String> inputKeysIn(List<LlmBatchResult> results) {
         Map<Long, String> keys = new LinkedHashMap<>();
-        for (String line : jsonl.split("\n")) {
-            if (line.isBlank()) continue;
-            try {
-                String customId = objectMapper.readTree(line).path("custom_id").asText("");
-                Long id = placeIdOf(customId);
-                if (id != null) keys.put(id, inputKeyOf(customId));
-            } catch (Exception e) {
-                log.warn("결과 행 custom_id 읽기 실패: {}", e.getMessage());
-            }
+        for (LlmBatchResult r : results) {
+            Long id = placeIdOf(r.customId());
+            if (id != null) keys.put(id, inputKeyOf(r.customId()));
         }
         return keys;
     }
@@ -616,7 +617,7 @@ public class BatchEnrichScheduler {
 
     ChunkResult processChunk(List<Place> places) {
         try {
-            List<Map<String, Object>> requests = buildBatchRequests(places);
+            List<LlmBatchItem> requests = buildBatchRequests(places);
             String batchId = submitBatch(requests);
             if (batchId == null) {
                 log.error("배치 제출 실패 - {}건 모두 실패 처리", places.size());
@@ -624,14 +625,14 @@ public class BatchEnrichScheduler {
             }
             submittedRequests.addAndGet(requests.size());
 
-            AnthropicBatchClient.PollResult poll = pollForCompletion(batchId);
-            if (poll.resultsUrl() == null) {
+            LlmBatchPoll poll = pollForCompletion(batchId);
+            if (!poll.ready()) {
                 // 결과는 나중에 batch.enrich.resume-batch-id로 다시 반영할 수 있다
                 log.error("배치 결과 대기 실패 - batchId={}, 시간 초과={}", batchId, poll.timedOut());
                 return new ChunkResult(0, places.size(), allIds(places), !poll.timedOut());
             }
 
-            return processResults(batchId, poll.resultsUrl(), places);
+            return processResults(batchId, poll, places);
 
         } catch (Exception e) {
             log.error("배치 보강 처리 중 예외 발생: {}", e.getMessage(), e);
@@ -644,21 +645,21 @@ public class BatchEnrichScheduler {
     }
 
     /** 요청 본문이 같은 장소는 한 번만 묻는다. custom_id는 묶음의 첫 장소다. */
-    List<Map<String, Object>> buildBatchRequests(List<Place> places) {
-        List<Map<String, Object>> requests = new ArrayList<>();
+    List<LlmBatchItem> buildBatchRequests(List<Place> places) {
+        List<LlmBatchItem> requests = new ArrayList<>();
         for (List<Place> group : requestGroups(places)) {
             Place first = group.get(0);
-            requests.add(Map.of("custom_id", customId(first, mode()), "params", requestParams(first)));
+            requests.add(new LlmBatchItem(customId(first, mode()), request(first)));
         }
         return requests;
     }
 
-    private Map<String, Object> requestParams(Place place) {
+    private LlmRequest request(Place place) {
         return switch (mode()) {
-            case ATTRIBUTES -> AttributeEnrichment.requestParams(place, enrichModel);
-            case INGREDIENTS -> IngredientEnrichment.requestParams(place, enrichModel);
-            case DESCRIPTIONS -> DescriptionRewrite.requestParams(place, enrichModel);
-            case V1 -> buildEnrichPrompt(place).requestParams(enrichModel);
+            case ATTRIBUTES -> AttributeEnrichment.request(place);
+            case INGREDIENTS -> IngredientEnrichment.request(place);
+            case DESCRIPTIONS -> DescriptionRewrite.request(place);
+            case V1 -> buildEnrichPrompt(place).request(LlmTask.PLACE_ENRICH_BATCH);
         };
     }
 
@@ -676,7 +677,7 @@ public class BatchEnrichScheduler {
 
     private String requestKey(Place place) {
         try {
-            return REQUEST_KEY_WRITER.writeValueAsString(requestParams(place));
+            return REQUEST_KEY_WRITER.writeValueAsString(request(place));
         } catch (JsonProcessingException e) {
             log.debug("요청 본문 키를 만들지 못해 묶지 않음 - placeId={}: {}", place.getId(), e.getMessage());
             return "place:" + place.getId();
@@ -687,49 +688,49 @@ public class BatchEnrichScheduler {
         return PlaceEnrichment.prompt(place);
     }
 
-    String submitBatch(List<Map<String, Object>> requests) {
-        return batchClient.submit(requests);
+    String submitBatch(List<LlmBatchItem> requests) {
+        return batchClient.submit(LlmTask.PLACE_ENRICH_BATCH, requests);
     }
 
-    AnthropicBatchClient.PollResult pollForCompletion(String batchId) {
+    LlmBatchPoll pollForCompletion(String batchId) {
         return batchClient.poll(batchId, runDeadlineMs);
     }
 
-    ChunkResult processResults(String batchId, String resultsUrl, List<Place> places) {
-        String jsonl = downloadResults(resultsUrl);
-        if (jsonl == null) {
+    ChunkResult processResults(String batchId, LlmBatchPoll poll, List<Place> places) {
+        List<LlmBatchResult> results = downloadResults(poll);
+        if (results == null) {
             log.error("배치 결과 다운로드 실패 - batchId={} (resume-batch-id로 다시 반영 가능)", batchId);
             return new ChunkResult(0, places.size(), allIds(places));
         }
-        return applyResults(jsonl, places);
+        return applyResults(results, places);
     }
 
-    /** 결과 JSONL. 실패면 null. 비용은 이미 낸 뒤라 실패해도 resume-batch-id로 다시 받을 수 있다. */
-    String downloadResults(String resultsUrl) {
-        return batchClient.download(resultsUrl);
+    /** 결과. 실패면 null. 비용은 이미 낸 뒤라 실패해도 resume-batch-id로 다시 받을 수 있다. */
+    List<LlmBatchResult> downloadResults(LlmBatchPoll poll) {
+        return batchClient.download(poll);
     }
 
     /**
      * 실패 목록은 "청크에서 성공하지 못한 전부"로 계산한다. 행 처리 중 예외가 나거나 결과에서 빠진
      * 장소를 하나씩 챙기지 않으면 enriched_at이 NULL로 남아 다음 청크마다 다시 제출된다.
      */
-    ChunkResult applyResults(String jsonl, List<Place> places) {
-        return applyResults(jsonl, places, true);
+    ChunkResult applyResults(List<LlmBatchResult> results, List<Place> places) {
+        return applyResults(results, places, true);
     }
 
     /**
-     * 장소 실패 횟수에는 응답을 해석하지 못한 경우와, 성공이 있는 묶음의 요청 오류(invalid_request_error)만 센다.
-     * 만료·취소·일시 오류(overloaded·api_error)·성공 0건 묶음의 오류(모델명 등 묶음 전체 장애)는 장소 탓이 아니다.
+     * 장소 실패 횟수에는 응답을 해석하지 못한 경우와, 성공이 있는 묶음의 요청 오류만 센다.
+     * 만료·취소·일시 오류·성공 0건 묶음의 오류(모델명 등 묶음 전체 장애)는 장소 탓이 아니다.
      *
      * @param countAttempts 장소 실패 횟수(enrich_attempts)를 올린다. 이미 반영한 결과를 다시 반영할 때는 끈다
      */
-    ChunkResult applyResults(String jsonl, List<Place> places, boolean countAttempts) {
+    ChunkResult applyResults(List<LlmBatchResult> results, List<Place> places, boolean countAttempts) {
         Map<Long, Place> placeMap = new HashMap<>();
         for (Place place : places) {
             placeMap.put(place.getId(), place);
         }
         // 결과에 자기 행이 있는 장소(따로 물은 묶음의 재반영)는 그 행으로만 반영한다.
-        Set<Long> answered = inputKeysIn(jsonl).keySet();
+        Set<Long> answered = inputKeysIn(results).keySet();
         Map<Long, List<Place>> followers = new HashMap<>();
         for (List<Place> group : requestGroups(places)) {
             followers.put(group.get(0).getId(),
@@ -738,33 +739,21 @@ public class BatchEnrichScheduler {
 
         Tally tally = new Tally();
         Set<Long> handled = new HashSet<>();
-        for (String line : jsonl.split("\n")) {
-            if (line.isBlank()) continue;
-
-            JsonNode resultBody;
-            List<Place> members = new ArrayList<>();
-            try {
-                JsonNode resultNode = objectMapper.readTree(line);
-                String customId = resultNode.get("custom_id").asText();
-                Long placeId = placeIdOf(customId);
-                Place place = placeId == null ? null : placeMap.get(placeId);
-                if (place == null) {
-                    log.warn("결과에 매칭되는 장소 없음 - customId={}", customId);
-                    continue;
-                }
-                resultBody = resultNode.get("result");
-                members.add(place);
-                members.addAll(followers.getOrDefault(placeId, List.of()));
-            } catch (Exception e) {
-                log.error("결과 행 처리 중 오류: {}", e.getMessage(), e);
+        for (LlmBatchResult result : results) {
+            Long placeId = placeIdOf(result.customId());
+            Place place = placeId == null ? null : placeMap.get(placeId);
+            if (place == null) {
+                log.warn("결과에 매칭되는 장소 없음 - customId={}", result.customId());
                 continue;
             }
-            String type = resultBody == null ? "" : resultBody.path("type").asText();
-            if ("succeeded".equals(type)) tally.addUsage(resultBody.path("message").path("usage"));
+            List<Place> members = new ArrayList<>();
+            members.add(place);
+            members.addAll(followers.getOrDefault(placeId, List.of()));
+            if (result.succeeded() && result.response() != null) tally.addUsage(result.response().usage());
             for (Place member : members) {
                 if (!handled.add(member.getId())) continue;
                 try {
-                    applyOne(member, type, resultBody, tally);
+                    applyOne(member, result, tally);
                 } catch (Exception e) {
                     // 저장 실패·코드 오류는 장소 탓이 아니라 실패 횟수에 넣지 않는다
                     log.error("결과 행 처리 중 오류 - placeId={}: {}", member.getId(), e.getMessage(), e);
@@ -820,24 +809,33 @@ public class BatchEnrichScheduler {
         int seen;
         int unclassifiable;
 
-        void addUsage(JsonNode node) {
-            inputTokens += node.path("input_tokens").asLong(0);
-            outputTokens += node.path("output_tokens").asLong(0);
-            cacheReadTokens += node.path("cache_read_input_tokens").asLong(0);
-            cacheWriteTokens += node.path("cache_creation_input_tokens").asLong(0);
+        void addUsage(LlmUsage usage) {
+            if (usage == null) return;
+            inputTokens += usage.inputTokens();
+            outputTokens += usage.outputTokens();
+            cacheReadTokens += usage.cacheReadTokens();
+            cacheWriteTokens += usage.cacheWriteTokens();
         }
     }
 
-    private void applyOne(Place place, String type, JsonNode resultBody, Tally t) throws Exception {
+    private void applyOne(Place place, LlmBatchResult result, Tally t) throws Exception {
         long placeId = place.getId();
         t.seen++;
-        if (!"succeeded".equals(type)) {
-            log.warn("장소 보강 실패 - placeId={}, result={}", placeId, resultBody);
-            if ("expired".equals(type) || "canceled".equals(type)) t.expiredOrCanceled++;
-            else if (isRequestError(resultBody)) t.erroredIds.add(placeId);
+        if (!result.succeeded() || result.response() == null) {
+            log.warn("장소 보강 실패 - placeId={}, outcome={}, error={}", placeId, result.outcome(), result.error());
+            switch (result.outcome()) {
+                case EXPIRED, CANCELED -> t.expiredOrCanceled++;
+                case REQUEST_ERROR -> t.erroredIds.add(placeId);
+                default -> { }
+            }
             return;
         }
-        JsonNode message = resultBody.get("message");
+        LlmResponse message = result.response();
+        if (message.completed() && !Objects.equals(result.schemaName(), schemaOf(mode()))) {
+            log.warn("다른 형식의 응답 - placeId={}, schema={}", placeId, result.schemaName());
+            t.unreadableIds.add(placeId);
+            return;
+        }
         switch (mode()) {
             case INGREDIENTS -> {
                 List<String> ingredients = IngredientEnrichment.interpret(message);
@@ -883,7 +881,8 @@ public class BatchEnrichScheduler {
                 t.succeededIds.add(placeId);
             }
             case V1 -> {
-                String content = EnrichOutputs.extractText(message);
+                String content = message.completed() && message.text() != null && !message.text().isEmpty()
+                        ? message.text() : null;
                 if (content == null) {
                     log.warn("응답 텍스트 추출 실패 - placeId={}", placeId);
                     t.unreadableIds.add(placeId);
@@ -901,14 +900,6 @@ public class BatchEnrichScheduler {
                 t.succeededIds.add(placeId);
             }
         }
-    }
-
-    /** errored 결과의 오류 종류. 결과 형식이 error.error.type이라 한 단계 안쪽을 먼저 본다. */
-    static boolean isRequestError(JsonNode resultBody) {
-        JsonNode error = resultBody == null ? null : resultBody.path("error");
-        if (error == null || error.isMissingNode()) return false;
-        String type = error.path("error").path("type").asText(error.path("type").asText(""));
-        return "invalid_request_error".equals(type);
     }
 
     boolean applyEnrichment(Place place, String content) {

@@ -1,10 +1,15 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -38,25 +43,23 @@ class AttributeEnrichmentTest {
 
     @BeforeEach
     void setUp() {
-        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, mock(AnthropicBatchClient.class));
+        LlmBatchClient batchClient = mock(LlmBatchClient.class);
+        lenient().when(batchClient.available(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(true);
+        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, batchClient,
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
-        ReflectionTestUtils.setField(scheduler, "anthropicApiKey", "test-api-key");
-        ReflectionTestUtils.setField(scheduler, "enrichModel", "claude-haiku-5-5");
         ReflectionTestUtils.setField(scheduler, "mode", "v2");
         org.mockito.Mockito.lenient().when(placeRepository.writeAttributeClassification(
                 org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.anyShort())).thenReturn(1);
     }
 
-    private JsonNode message(String toolInputJson) throws Exception {
-        return objectMapper.readTree("""
-                {"content":[{"type":"tool_use","name":"record_place_attributes","input":%s}]}""".formatted(toolInputJson));
+    private static LlmResponse message(String toolInputJson) {
+        return LlmFixtures.structured(toolInputJson);
     }
 
-    private static String line(long id, String toolInputJson) {
-        return """
-                {"custom_id":"place_%d","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","name":"record_place_attributes","input":%s}],"usage":{"input_tokens":900,"output_tokens":40}}}}"""
-                .formatted(id, toolInputJson);
+    private static LlmBatchResult line(long id, String toolInputJson) {
+        return LlmFixtures.succeeded("place_" + id, AttributeEnrichment.TOOL_NAME, toolInputJson);
     }
 
     @Test
@@ -92,12 +95,13 @@ class AttributeEnrichmentTest {
     }
 
     @Test
-    @DisplayName("도구 호출이 없거나 max_tokens에서 잘리면 실패(null)")
-    void interpret_missingOrTruncatedIsFailure() throws Exception {
-        assertThat(AttributeEnrichment.interpret(objectMapper.readTree("""
-                {"content":[{"type":"text","text":"{}"}]}"""), "Landmarks")).isNull();
-        assertThat(AttributeEnrichment.interpret(objectMapper.readTree("""
-                {"stop_reason":"max_tokens","content":[{"type":"tool_use","name":"record_place_attributes","input":{"sub_type":"hill"}}]}"""),
+    @DisplayName("도구 호출이 없거나 출력 상한에서 잘리거나 거절되면 실패(null)")
+    void interpret_missingOrTruncatedIsFailure() {
+        assertThat(AttributeEnrichment.interpret(LlmFixtures.response(LlmResponse.Status.MALFORMED, null),
+                "Landmarks")).isNull();
+        assertThat(AttributeEnrichment.interpret(LlmFixtures.response(LlmResponse.Status.TRUNCATED, """
+                {"sub_type":"hill"}"""), "Landmarks")).isNull();
+        assertThat(AttributeEnrichment.interpret(LlmFixtures.response(LlmResponse.Status.REFUSED, null),
                 "Landmarks")).isNull();
     }
 
@@ -113,14 +117,16 @@ class AttributeEnrichmentTest {
     }
 
     @Test
-    @DisplayName("요청은 도구 강제 호출 + thinking 끔 + system 캐시")
-    @SuppressWarnings("unchecked")
-    void requestParams_forcesTool() {
-        Map<String, Object> params = AttributeEnrichment.requestParams(place(1L, "한라산", "Landmarks"), "claude-haiku-5-5");
+    @DisplayName("요청은 배치 보강 경로로 고정 지침과 도구 스키마를 싣고 장소는 사용자 메시지에만 넣는다")
+    void request_carriesToolAndFixedInstructions() {
+        LlmRequest request = AttributeEnrichment.request(place(1L, "비자림", "Landmarks"));
 
-        assertThat(params.get("tool_choice")).isEqualTo(Map.of("type", "tool", "name", AttributeEnrichment.TOOL_NAME));
-        assertThat(params.get("thinking")).isEqualTo(Map.of("type", "disabled"));
-        assertThat(((List<Map<String, Object>>) params.get("system")).get(0)).containsKey("cache_control");
+        assertThat(request.task()).isEqualTo(LlmTask.PLACE_ENRICH_BATCH);
+        assertThat(request.schema().tool()).isTrue();
+        assertThat(request.schema().name()).isEqualTo(AttributeEnrichment.TOOL_NAME);
+        assertThat(request.system()).doesNotContain("비자림");
+        assertThat(request.user()).contains("비자림");
+        assertThat(AttributeEnrichment.request(place(2L, "사려니숲길", "Landmarks")).system()).isEqualTo(request.system());
     }
 
     @Test
@@ -129,15 +135,14 @@ class AttributeEnrichmentTest {
         Place ok = place(1L, "새별오름", "Landmarks and Outdoors > Tourist Attraction");
         Place none = place(2L, "제주항", "Travel and Transportation > Ferry Terminal");
         Place cut = place(3L, "어딘가", "Landmarks and Outdoors > Tourist Attraction");
-        String jsonl = String.join("\n",
+        List<LlmBatchResult> results = List.of(
                 line(1, """
                         {"venue":null,"sub_type":"hill","visit_style":"STOP","hike_level":"EASY","lodging_type":null,"breakfast":null}"""),
                 line(2, """
                         {"venue":null,"sub_type":null,"visit_style":null,"hike_level":null,"lodging_type":null,"breakfast":null}"""),
-                """
-                {"custom_id":"place_3","result":{"type":"succeeded","message":{"stop_reason":"max_tokens","content":[]}}}""");
+                LlmFixtures.withStatus("place_3", AttributeEnrichment.TOOL_NAME, LlmResponse.Status.TRUNCATED, null));
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(jsonl, List.of(ok, none, cut));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(results, List.of(ok, none, cut));
 
         assertThat(result.success()).isEqualTo(2);
         assertThat(result.failedIds()).containsExactly(3L);
