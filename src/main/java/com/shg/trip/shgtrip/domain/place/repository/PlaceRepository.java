@@ -451,12 +451,6 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
             + NO_PENDING_PROVIDER + " AND (p.placeRole IS NULL OR p.placeRole <> 'NOT_VISITABLE') ORDER BY p.id")
     Page<Place> findEmbeddingTargetsByCountry(@Param("country") String country, Pageable pageable);
 
-    /** 벡터 검색 후보로 등장한 장소들의 last_candidate_at을 생성당 1회 벌크로 갱신한다. */
-    @Modifying
-    @Transactional
-    @Query("UPDATE Place p SET p.lastCandidateAt = :now WHERE p.id IN :placeIds")
-    void markCandidateAppearance(@Param("placeIds") List<Long> placeIds, @Param("now") OffsetDateTime now);
-
     /**
      * 지역별 좌표 경계 상자(bbox)를 <b>백분위수</b>로 계산한다. Wikidata SPARQL 질의 범위용.
      *
@@ -1245,7 +1239,7 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
 
     /**
      * 위 행을 최대 limit건 deactivated_reason = 'stale'로 끈다. 다음 적재에 다시 나오면 upsert가 되살린다.
-     * 한 번에 다 끄면 생성 경로의 후보 기록(markCandidateAppearance)이 행 잠금을 오래 기다린다.
+     * 한 번에 다 끄면 후보 등장 기록을 반영하는 배치가 행 잠금을 오래 기다린다.
      *
      * @return 끈 행 수. limit보다 작으면 남은 대상이 없다.
      */

@@ -8,6 +8,7 @@ import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.itinerary.repository.GenerationTraceRepository;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
+import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard;
 import com.shg.trip.shgtrip.global.llm.LlmClient;
@@ -22,6 +23,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** 측정용 기록이라 저장에 실패해도 생성은 그대로 성공시킨다. */
 @Slf4j
@@ -31,6 +33,7 @@ public class GenerationTraceRecorder {
     /** 필드 의미가 바뀔 때만 올린다. */
     static final int TRIP_TRACE_VERSION = 3;
     static final String TRIP_PIPELINE = "trip";
+    static final String CANDIDATES_ONLY_PIPELINE = "trip-candidates";
 
     private static final List<LlmTask> TRIP_TASKS =
             List.of(LlmTask.ENRICH_INPUT, LlmTask.DRAFT_ITINERARY, LlmTask.EDIT_ITINERARY, LlmTask.TRIP_STORY);
@@ -72,8 +75,8 @@ public class GenerationTraceRecorder {
     public void recordTrip(Itinerary saved, Long userId, String jobId, ItineraryGenerateRequest request,
                            VectorEnrichedInput input, TripRun run, ItineraryRules.Verdict quality,
                            String rejectReason) {
+        TripPlanner.Planned p = run.planned();
         try {
-            TripPlanner.Planned p = run.planned();
             Map<String, Object> outcome = new LinkedHashMap<>();
             outcome.put("problems", p == null ? List.of() : p.problems());
             outcome.put("edits", p == null ? List.of() : p.edits());
@@ -111,14 +114,36 @@ public class GenerationTraceRecorder {
                     .generatedSteps(saved == null ? null : snapshotJson(saved))
                     .pipeline(TRIP_PIPELINE)
                     .build();
-            // 요청 문장이 들어 있어 탈퇴가 trace를 지운 뒤에 들어가면 안 된다.
-            transactionTemplate.executeWithoutResult(status -> {
-                trace.assignOwner(activeUserGuard.lockOwner(userId));
-                traceRepository.save(trace);
-            });
+            save(userId, trace);
         } catch (Exception e) {
             log.warn("생성 기록 저장 실패 (jobId={}): {}", jobId, e.getMessage());
+            if (p != null) recordCandidatesOnly(userId, jobId, p.built().result().candidates());
         }
+    }
+
+    /** 배치할 후보는 끝난 일정이나 품질 판정이 없어도 남긴다. */
+    void recordCandidatesOnly(Long userId, String jobId, List<PlaceCandidate> candidates) {
+        List<Long> ids = candidates.stream().map(PlaceCandidate::placeId).filter(Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) return;
+        try {
+            var trace = GenerationTrace.builder()
+                    .jobId(jobId).traceVersion(TRIP_TRACE_VERSION).pipeline(CANDIDATES_ONLY_PIPELINE)
+                    .request("{}").enrichedInput("{}").selectionRaw("{}").selectionFinal("{}").scheduleArgs("{}")
+                    .candidates(json(ids.stream().map(id -> Map.of("placeId", id)).toList()))
+                    .searchPoolSize(ids.size())
+                    .build();
+            save(userId, trace);
+        } catch (Exception e) {
+            log.warn("후보 생성 추적 저장 실패 (jobId={}): {}", jobId, e.getMessage());
+        }
+    }
+
+    private void save(Long userId, GenerationTrace trace) {
+        // 탈퇴와 함께 삭제되는 추적은 탈퇴 처리 뒤에 새로 저장될 수 없다.
+        transactionTemplate.executeWithoutResult(status -> {
+            trace.assignOwner(activeUserGuard.lockOwner(userId));
+            traceRepository.save(trace);
+        });
     }
 
     private Map<String, Object> routes() {

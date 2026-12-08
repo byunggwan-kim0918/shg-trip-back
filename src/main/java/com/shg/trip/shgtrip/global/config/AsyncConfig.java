@@ -25,6 +25,17 @@ public class AsyncConfig {
         return new DelegatingSecurityContextAsyncTaskExecutor(executor);
     }
 
+    @Bean(name = "candidateUsageExecutor")
+    public Executor candidateUsageExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(0);
+        executor.setThreadNamePrefix("candidate-usage-");
+        executor.initialize();
+        return executor;
+    }
+
     /**
      * 승격 장소 즉시 보강(PromotedPlaceEnricher). 생성 실행기와 나눠 Haiku 대기가 생성 스레드를 잡지 않는다.
      * 큐가 차면 거절하고, 거절된 요청은 대기열에 남아 주기 작업이 다시 맡는다.

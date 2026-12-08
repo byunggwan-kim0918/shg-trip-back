@@ -4,7 +4,6 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
-import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichmentResult;
 import com.shg.trip.shgtrip.domain.planning.dto.ItineraryData;
@@ -64,7 +63,6 @@ class TripGenerationExecutorTest {
     @Mock private GenerationResultStore resultStore;
     @Mock private CancellationRegistry cancellationRegistry;
     @Mock private GenerationPolicyService generationPolicyService;
-    @Mock private PlaceRepository placeRepository;
     @Mock private GenerationTraceRecorder traceRecorder;
     @Mock private PlanningCountries planningCountries;
     @Mock private TransferReadiness transferReadiness;
@@ -137,6 +135,7 @@ class TripGenerationExecutorTest {
                 eq(input), eq("바다 여행"));
         verify(traceRecorder).recordTrip(eq(saved), eq(1L), eq("job"), eq(request), eq(input), any(), isNull(),
                 isNull());
+        verify(traceRecorder, never()).recordCandidatesOnly(anyLong(), anyString(), any());
     }
 
     @Test
@@ -289,6 +288,30 @@ class TripGenerationExecutorTest {
     }
 
     @Test
+    void cancellationAfterPlanningRecordsOnlyCandidateIds() {
+        when(cancellationRegistry.isCancelled("job")).thenReturn(false, false, false, false, true);
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(stream.isFinished()).isTrue();
+        assertThat(stages()).endsWith("OPTIMIZING");
+        verify(traceRecorder).recordCandidatesOnly(1L, "job", defaultPlanned.built().result().candidates());
+        verifyNoInteractions(saveHelper, resultStore);
+    }
+
+    @Test
+    void unexpectedSaveFailureStillRecordsCandidateIds() {
+        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+                .thenThrow(new IllegalStateException("save failed"));
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(lastEvent()).contains("event:error", "UNEXPECTED_ERROR");
+        verify(traceRecorder).recordCandidatesOnly(1L, "job", defaultPlanned.built().result().candidates());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
     @DisplayName("요청 변환이 업무 오류로 막으면 그 코드로 알린다")
     void prepareRejected() {
         when(requestFactory.prepare(any(), any()))
@@ -344,6 +367,7 @@ class TripGenerationExecutorTest {
         assertThat(stream.isFinished()).isTrue();
         verify(tripPlanner, never()).resumeTransfers(any(), any());
         verify(saveHelper, never()).saveResumed(any(), any(), anyLong(), any(), any(), any(), anyString(), any());
+        verify(traceRecorder).recordCandidatesOnly(eq(1L), eq("job"), any());
         verifyNoInteractions(resultStore);
     }
 

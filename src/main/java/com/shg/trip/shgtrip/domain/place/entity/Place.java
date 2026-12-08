@@ -246,10 +246,6 @@ public class Place extends BaseTimeEntity {
     }
 
     /** 벡터 검색 후보로 등장했음을 기록 (배치 사전채움 인기도 기준). */
-    public void markCandidateAppearance() {
-        this.lastCandidateAt = OffsetDateTime.now();
-    }
-
 
     /**
      * TourAPI {@code firstimage}는 약관 제약이 없는 출처라 쓰기 통로를 둔다.
