@@ -10,6 +10,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -90,9 +91,27 @@ public record TransportRoute(
                 arriveAt, waitMinutes, transfers, legs, fare, checkedAt, validUntil, newNote, attribution, false, choice);
     }
 
-    /** 화면에 보낼 근거. 조회 실패 사유 같은 내부 메모는 뺀다. */
+    /** 저장 당시 근거는 유지하되, 여행자에게 유효기간이 지난 시간표를 확인된 편으로 표시하지 않는다. */
     public TransportRoute forTraveler() {
+        return forTraveler(Instant.now());
+    }
+
+    TransportRoute forTraveler(Instant now) {
+        if (("OFFICIAL_SCHEDULE".equals(confidence) || "GTFS_SCHEDULE".equals(confidence))
+                && validUntil != null && expiredAt(now)) {
+            return new TransportRoute("ESTIMATED", "UNVERIFIED_SCHEDULE", status, provider, dataVersion,
+                    fromPlaceId, toPlaceId, departAt, arriveAt, waitMinutes, transfers, legs, fare, checkedAt,
+                    validUntil, null, attribution, false, choice);
+        }
         return withNote(null);
+    }
+
+    private boolean expiredAt(Instant now) {
+        try {
+            return !Instant.parse(validUntil).isAfter(now);
+        } catch (DateTimeException invalidExpiry) {
+            return true;
+        }
     }
 
     /** 고른 수단으로는 그 시각에 갈 수 없다고 표시한다. */

@@ -57,7 +57,8 @@ public record ItineraryStepResponse(
 
     public static ItineraryStepResponse from(ItineraryStep step, java.util.Map<Long, VisitFacts> facts,
                                               VisitReservation reservation, List<EmbeddedMeals.Break> mealBreaks) {
-        TransportRoute route = TransportRoute.fromJson(step.getTransportationRoute());
+        TransportRoute savedRoute = TransportRoute.fromJson(step.getTransportationRoute());
+        TransportRoute route = savedRoute == null ? null : savedRoute.forTraveler();
         return new ItineraryStepResponse(
                 step.getId(),
                 step.getStepOrder(),
@@ -77,7 +78,7 @@ public record ItineraryStepResponse(
                         .map(alt -> AlternativeOptionResponse.from(alt, step.getPlace(), facts))
                         .toList(),
                 step.getTransportationDuration() != null && (route == null || route.estimated()),
-                route == null ? null : route.forTraveler(),
+                route,
                 step.getCostBasis(),
                 reservation != null || SavedDayEdits.isAnchor(step.getPlace()),
                 reservation == null ? null : new ReservationWindow(reservation.date(), reservation.earliestStart(),

@@ -1,5 +1,6 @@
 """Refresh reviewed timetables and publish a versioned S3 pointer."""
 import argparse
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 import hashlib
 from io import BytesIO
@@ -15,7 +16,7 @@ from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 from direct_index import build as build_gtfs, bundle, write_index
-from tago_direct_index import build as build_tago, SEARCH_OPERATIONS
+from tago_direct_index import build as build_tago, MIN_RAIL_COVERAGE_PERCENT, SEARCH_OPERATIONS
 
 SEOUL = ZoneInfo('Asia/Seoul')
 ROOT = 'routing/direct'
@@ -111,7 +112,9 @@ def download(bucket, key, out, maximum):
     return out
 
 
-def direct_rows(kind, a, b, day, token):
+def direct_rows(kind, a, b, day, token=None):
+    if token is None:
+        token = os.environ['TAGO_SERVICE_KEY']
     path, origin_arg, destination_arg = SEARCH_OPERATIONS[kind]
     values = {'depPlandTime': day, origin_arg: a}
     if destination_arg:
@@ -251,6 +254,8 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
             else:
                 raw = load_tago(mode, origin, destination, day)
             if not raw['rows']:
+                if mode == 'rail':
+                    raise ValueError(f'{spec["feed"]} {day}: approved rail route has no departures')
                 continue
             capture = work / 'capture.json'
             data = json.dumps(raw, ensure_ascii=False, separators=(',', ':')).encode()
@@ -258,7 +263,7 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
             approval = dict(spec, serviceDate=day, capturedAt=now.isoformat(),
                             validUntil=(now + timedelta(days=1)).isoformat(),
                             rights=dict(spec['rights'], sha256=hashlib.sha256(data).hexdigest()))
-            index = build_tago(capture, approval, allow_no_sailings=mode == 'ship')
+            index = build_tago(capture, approval, allow_no_sailings=mode == 'ship', skip_invalid_rail_times=True)
             if index is None:
                 continue
             index['walkStops'] = walk_stops(index, spec.get('walkEvidence', {}))
@@ -310,6 +315,32 @@ def withdraw_expired_gtfs(bucket, scope, work, current, state, now):
         write_pointer(bucket, scope, work, current, None, False)
 
 
+def rail_coverage(data):
+    counts = defaultdict(Counter)
+    for edition in json.loads(data):
+        if not edition.get('feed', '').startswith('tago-rail-'):
+            continue
+        for service in edition['services']:
+            key = (edition['feed'], service['origin'], service['destination'], service['type'])
+            counts[key][edition['serviceDate']] += 1
+    return counts
+
+
+def check_rail_coverage(candidate, previous):
+    dates_by_route = defaultdict(set)
+    for key, counts in candidate.items():
+        dates_by_route[key[:3]].update(counts)
+    for key, daily_counts in rail_coverage(previous).items():
+        feed, origin, destination, service_type = key
+        for day in sorted(dates_by_route[key[:3]]):
+            expected = daily_counts.get(day, min(daily_counts.values()))
+            actual = candidate.get(key, {}).get(day, 0)
+            if actual * 100 < expected * MIN_RAIL_COVERAGE_PERCENT:
+                print(f'{feed} {day} {origin}-{destination} type={service_type}: {actual} below floor from {expected}')
+                raise ValueError('rail coverage fell below the previous verified timetable')
+
+
+
 def publish(bucket, scope, work, current, artifact=None, restore=None, resume=False):
     if current is None:
         raise ValueError('approved scope pointer is missing')
@@ -324,7 +355,11 @@ def publish(bucket, scope, work, current, artifact=None, restore=None, resume=Fa
         if state.get('digest') == digest and not state.get('paused'):
             return
         now = datetime.now(SEOUL)
-        last_start = max(active_departures(artifact.read_bytes(), now), default=None)
+        candidate = artifact.read_bytes()
+        coverage = rail_coverage(candidate)
+        if state.get('digest') and coverage:
+            check_rail_coverage(coverage, verified_bundle(bucket, scope, work, state['digest']))
+        last_start = max(active_departures(candidate, now), default=None)
         if last_start is None:
             raise ValueError('no usable future departures')
         if last_start <= now.timestamp():
@@ -351,14 +386,14 @@ def publish(bucket, scope, work, current, artifact=None, restore=None, resume=Fa
     write_pointer(bucket, scope, work, current, digest, artifact is None and digest is None)
 
 
-def main():
+def main(argv=None, fetch_tago=direct_rows):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('refresh', 'resume', 'rollback', 'disable', 'collect'))
     parser.add_argument('--bucket', required=True)
     parser.add_argument('--scope', required=True)
     parser.add_argument('--digest')
     parser.add_argument('--candidate-dir', type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', args.scope):
         parser.error('invalid scope')
     if (args.command == 'rollback') != bool(args.digest) or (args.digest and
@@ -381,25 +416,26 @@ def main():
             state = json.loads(before.read_bytes())
             if args.command == 'refresh' and state.get('paused'):
                 print(f'{args.scope} publication is paused')
-                return
+                return 'paused'
             config = download(args.bucket, f'{ROOT}/catalog/{args.scope}.json', work / 'catalog.json', 256 << 10)
             review = approved_catalog(json.loads(config.read_bytes()), args.scope)
             now = datetime.now(SEOUL)
             if args.command == 'refresh' and gtfs_catalog_expired(review, now):
                 withdraw_expired_gtfs(args.bucket, args.scope, work, current, state, now)
                 print(f'{args.scope} refresh completed; approved GTFS service period expired')
-                return
+                return 'source_expired'
 
             def load_gtfs(digest):
                 key = gtfs_source_key(args.scope, digest, review.get('gtfsSourceStorage', 'shared'))
                 return download(args.bucket, key, work / (digest + '.zip'), GTFS_SOURCE_MAX)
 
             def load_tago(kind, origin, destination, day):
-                return direct_rows(kind, origin, destination, day, os.environ['TAGO_SERVICE_KEY'])
+                return fetch_tago(kind, origin, destination, day)
 
             artifact = compile_scope(review, work, now, load_gtfs, load_tago)
         publish(args.bucket, args.scope, work, current, artifact, args.digest, args.command == 'resume')
     print(f'{args.scope} {args.command} completed')
+    return 'checked'
 
 
 if __name__ == '__main__':

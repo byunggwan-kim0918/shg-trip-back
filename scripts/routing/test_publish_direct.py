@@ -76,6 +76,56 @@ class DirectPublishTest(TestCase):
             with self.assertRaisesRegex(ValueError, 'same-day'):
                 compile_scope({'tago': [dict(spec, days=2)]}, Path(tmp), now, None, timetable)
 
+    def test_rail_rows_with_unordered_times_do_not_discard_valid_services(self):
+        now = datetime(2026, 12, 8, 10, tzinfo=ZoneInfo('Asia/Seoul'))
+        spec = {
+            'mode': 'rail', 'feed': 'tago-rail-reviewed', 'days': 1,
+            'origin': {'id': 'A', 'name': '서울', 'lat': 37.55, 'lng': 126.97},
+            'destination': {'id': 'B', 'name': '부산', 'lat': 35.11, 'lng': 129.04},
+            'rights': {'evidence': 'https://www.data.go.kr/data/15098552/openapi.do',
+                       'attribution': 'TAGO', 'license': 'portal', 'uses': ['fetch', 'store', 'derive', 'serve']},
+        }
+        valid = {'depplacename': '서울', 'arrplacename': '부산', 'depplandtime': '202612081200',
+                 'arrplandtime': '202612081430'}
+        overnight = dict(valid, depplandtime='202612082350', arrplandtime='202612090210')
+        midnight = dict(valid, depplandtime='202612082400', arrplandtime='202612090400')
+        rows = [dict(valid, depplandtime=f'2026120811{i:02d}', trainno=str(i)) for i in range(12)]
+        rows += [overnight, midnight, dict(valid, arrplandtime='202612081125'),
+                 dict(valid, depplandtime='202612071200'), dict(valid, arrplandtime=None)]
+        capture = {'date': '20261208', 'total': len(rows), 'rows': rows}
+        with TemporaryDirectory() as tmp:
+            path = compile_scope({'tago': [spec]}, Path(tmp), now, None, lambda *_: capture)
+            edition, = json.loads(path.read_bytes())
+            self.assertEqual(len(edition['services']), 14)
+            self.assertEqual(edition['serviceDate'], '2026-12-08')
+            for row, expected in ((overnight, '2026-12-09T02:10:00+09:00'),
+                                  (midnight, '2026-12-09T04:00:00+09:00')):
+                end = datetime.fromisoformat(expected).timestamp()
+                self.assertTrue(any(service['end'] == end for service in edition['services']))
+
+            for failed in (rows[-3:], []):
+                broken = {'date': '20261208', 'total': len(failed), 'rows': failed}
+                with self.assertRaisesRegex(ValueError, 'too many invalid|approved rail route has no departures'):
+                    compile_scope({'tago': [spec]}, Path(tmp), now, None, lambda *_: broken)
+
+    def test_train_class_loss_protects_the_live_pointer_before_any_writes(self):
+        now = datetime.now(ZoneInfo('Asia/Seoul'))
+        route = {'origin': 'A', 'destination': 'B', 'type': 101, 'start': int(now.timestamp()) + 1800}
+        edition = {'feed': 'tago-rail-test', 'serviceDate': now.date().isoformat()}
+        old = json.dumps([dict(edition, services=[route] * 10)]).encode()
+        degraded = json.dumps([dict(edition, services=[dict(route, type=2)] * 10 + [route] * 2)]).encode()
+        with TemporaryDirectory() as tmp, patch('publish_direct.download') as download, \
+                patch('publish_direct.verified_bundle', return_value=old), patch('publish_direct.aws') as aws:
+            work = Path(tmp)
+            pointer = work / 'active.json'
+            pointer.write_text(json.dumps({'digest': 'a' * 64, 'paused': False}))
+            download.return_value = pointer
+            artifact = work / ('b' * 64 + '.json')
+            artifact.write_bytes(degraded)
+            with self.assertRaisesRegex(ValueError, 'rail coverage fell below'):
+                publish('bucket', 'kr-tago-rail', work, {'ETag': 'previous'}, artifact)
+            aws.assert_not_called()
+
     def test_boarding_places_require_reviewed_ids_in_the_approved_pair(self):
         index = {'stops': {'a': {}, 'b': {}}}
         binding = {'placeId': 18, 'evidence': 'https://transit.example/boarding/a'}
