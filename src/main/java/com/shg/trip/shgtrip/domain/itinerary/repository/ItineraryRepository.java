@@ -14,6 +14,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 public interface ItineraryRepository extends JpaRepository<Itinerary, Long> {
 
@@ -30,6 +31,8 @@ public interface ItineraryRepository extends JpaRepository<Itinerary, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT i FROM Itinerary i WHERE i.id = :id AND i.deletedAt IS NULL")
     Optional<Itinerary> findByIdForUpdate(@Param("id") Long id);
+
+    Optional<Itinerary> findByResumedGenerationJobIdAndDeletedAtIsNull(UUID jobId);
 
     Page<Itinerary> findByUserIdAndDeletedAtIsNullOrderByCreatedAtDesc(Long userId, Pageable pageable);
 

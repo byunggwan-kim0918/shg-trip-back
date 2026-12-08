@@ -313,7 +313,7 @@ class TripGenerationExecutorTest {
         });
         when(tripPlanner.resumeTransfers(prior, Set.of(review.date()))).thenReturn(defaultPlanned);
         var saved = savedItinerary();
-        when(saveHelper.saveResumed(any(), any(), eq(1L), any(), any(), isNull(), any()))
+        when(saveHelper.saveResumed(any(), any(), eq(1L), any(), any(), isNull(), eq("job"), any()))
                 .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
 
         executor.execute("job", request, 1L, stream);
@@ -322,7 +322,7 @@ class TripGenerationExecutorTest {
         verify(tripPlanner).draft(eq(base), anyString());
         verify(tripPlanner).finish(eq(base), anyString(), eq(drafted));
         verify(tripPlanner).resumeTransfers(prior, Set.of(review.date()));
-        verify(saveHelper).saveResumed(any(), any(), eq(1L), any(), any(), isNull(), any());
+        verify(saveHelper).saveResumed(any(), any(), eq(1L), any(), any(), isNull(), eq("job"), any());
         verify(resultStore).save("job", 7L, 1L);
         assertThat(lastEvent()).contains("event:complete");
     }
@@ -343,7 +343,7 @@ class TripGenerationExecutorTest {
 
         assertThat(stream.isFinished()).isTrue();
         verify(tripPlanner, never()).resumeTransfers(any(), any());
-        verify(saveHelper, never()).saveResumed(any(), any(), anyLong(), any(), any(), any(), any());
+        verify(saveHelper, never()).saveResumed(any(), any(), anyLong(), any(), any(), any(), anyString(), any());
         verifyNoInteractions(resultStore);
     }
 
@@ -531,7 +531,7 @@ class TripGenerationExecutorTest {
         when(cancellationRegistry.isCurrent("job",1L)).thenReturn(true);
         when(tripPlanner.recover(prior,routes)).thenReturn(defaultPlanned);
         var saved = savedItinerary();
-        when(saveHelper.saveResumed(any(),any(),eq(1L),any(),any(),eq(prior.revision()),any()))
+        when(saveHelper.saveResumed(any(),any(),eq(1L),any(),any(),eq(prior.revision()),eq("job"),any()))
                 .thenReturn(new ItinerarySaveHelper.Saved(saved,null));
         executor.recoverTransfer(prior, stream, () -> true);
         verify(saveHelper).requireCurrentRevision(1L,prior.revision());

@@ -299,7 +299,7 @@ public class TripGenerationExecutor {
         ItinerarySaveHelper.Saved saved;
         if (resumeActive != null) {
             saved = saveHelper.saveResumed(data, legacyInput(input), userId, centers, context, request.revision(),
-                    resumeActive);
+                    jobId, resumeActive);
         } else {
             saved = request.revision() == null ? saveHelper.save(data, legacyInput(input), userId, centers, context)
                     : saveHelper.save(data, legacyInput(input), userId, centers, context, request.revision());

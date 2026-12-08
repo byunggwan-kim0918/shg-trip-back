@@ -1,14 +1,16 @@
 import json
 import hashlib
+from io import BytesIO
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
-from publish_direct import (approved_catalog, boarding_places, compile_scope, gtfs_catalog_expired, publish,
-                            withdraw_expired_gtfs)
+from publish_direct import (approved_catalog, boarding_places, collect_gtfs_sources, compile_scope,
+                            gtfs_catalog_expired, gtfs_source_key, publish, reviewed_stop_locations, withdraw_expired_gtfs)
 
 
 class DirectPublishTest(TestCase):
@@ -181,6 +183,65 @@ class DirectPublishTest(TestCase):
             build.assert_called_once_with(source, {'reviewed': manifest}, {'reviewed': rights},
                                           'reviewed', date(2026, 12, 8), pairs)
             self.assertEqual(json.loads(result.read_bytes()), [dict(edition, walkStops=[])])
+
+    def test_collects_changed_public_gtfs_for_review_without_publishing(self):
+        feed_buffer = BytesIO()
+        with ZipFile(feed_buffer, 'w') as archive:
+            for table in ('agency', 'routes', 'stops', 'trips', 'stop_times', 'calendar_dates'):
+                archive.writestr(f'{table}.txt', 'fixture')
+        data = feed_buffer.getvalue()
+        digest = hashlib.sha256(data).hexdigest()
+        old = 'a' * 64
+        source = 'https://transit.example/feed.zip?rid=current'
+        manifest = {'official': True, 'serviceFrom': '20261201', 'serviceTo': '20261203',
+                    'license': 'CC BY 4.0', 'sha256': old}
+        reviewed = {'feed': 'jp-feed', 'sourceUrl': source, 'zone': 'Asia/Tokyo',
+                    'manifest': manifest, 'rights': {'license': 'CC BY 4.0', 'sha256': old}}
+        with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws:
+            output = Path(tmp) / 'candidate'
+            collect_gtfs_sources({'scope': 'jp-feed', 'gtfs': [reviewed]}, output, lambda _: data)
+            item = output / 'jp-feed.json'
+            approval, = json.loads(item.read_text())
+            self.assertEqual(approval['candidateSha256'], digest)
+            self.assertEqual(approval['source'], 'https://transit.example/feed.zip')
+            self.assertEqual(list(output.iterdir()), [item])
+            self.assertFalse(approval['productionApproved'])
+            aws.assert_not_called()
+
+            unchanged = dict(reviewed, manifest=dict(manifest, sha256=digest),
+                             rights=dict(reviewed['rights'], sha256=digest))
+            collect_gtfs_sources({'scope': 'jp-feed', 'gtfs': [unchanged]},
+                                 Path(tmp) / 'same', lambda _: data)
+            self.assertFalse((Path(tmp) / 'same').exists())
+            with self.assertRaisesRegex(ValueError, '1 GTFS source checks failed'):
+                collect_gtfs_sources({'scope': 'jp-feed', 'gtfs': [
+                    dict(reviewed, sourceUrl='http://transit.example/feed.zip'), reviewed,
+                ]}, Path(tmp) / 'partial', lambda _: data)
+            self.assertTrue((Path(tmp) / 'partial' / item.name).exists())
+
+    def test_stop_location_requires_matching_gtfs_stop_and_public_evidence(self):
+        raw = {'lat': 33.6622398, 'lng': 130.309634}
+        reviewed = {'lat': 33.6622492, 'lng': 130.3141669}
+        index = {'stops': {'A': raw}}
+        correction = {'from': raw, 'to': reviewed, 'evidence': 'https://transit.example/boarding'}
+        with self.assertRaisesRegex(ValueError, 'public HTTPS'):
+            reviewed_stop_locations(index, {'A': dict(correction, evidence='http://transit.example/boarding')})
+        self.assertEqual(index['stops']['A'], raw)
+        reviewed_stop_locations(index, {'A': correction})
+        self.assertEqual(index['stops']['A'], reviewed)
+        with self.assertRaisesRegex(ValueError, 'differs from the reviewed source'):
+            reviewed_stop_locations(index, {'A': correction})
+
+    def test_gtfs_scope_storage_keeps_published_source_version_in_its_own_scope(self):
+        digest = 'a' * 64
+        self.assertEqual(gtfs_source_key('jp-provider', digest, 'shared'),
+                         f'routing/direct/sources/{digest}.zip')
+        self.assertEqual(gtfs_source_key('jp-provider', digest, 'scope'),
+                         f'routing/direct/jp-provider/sources/{digest}.zip')
+        with self.assertRaisesRegex(ValueError, 'invalid source digest'):
+            gtfs_source_key('jp-provider', '../other/provider', 'scope')
+        with self.assertRaisesRegex(ValueError, 'invalid GTFS source storage'):
+            gtfs_source_key('jp-provider', digest, 'other-provider')
 
     def test_disable_is_conditional_and_has_no_asset_download(self):
         with TemporaryDirectory() as tmp, patch('publish_direct.aws') as aws:

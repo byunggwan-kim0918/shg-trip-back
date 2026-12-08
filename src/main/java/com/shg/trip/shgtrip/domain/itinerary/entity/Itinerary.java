@@ -13,6 +13,7 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 /**
@@ -96,6 +97,10 @@ public class Itinerary extends BaseTimeEntity {
 
     private OffsetDateTime deletedAt;
 
+    @Getter(AccessLevel.NONE)
+    @Column(updatable = false)
+    private UUID resumedGenerationJobId;
+
     @OneToMany(mappedBy = "itinerary", cascade = CascadeType.ALL, orphanRemoval = true)
     @OrderBy("stepOrder ASC")
     @Builder.Default
@@ -104,6 +109,10 @@ public class Itinerary extends BaseTimeEntity {
     public void addStep(ItineraryStep step) {
         steps.add(step);
         step.setItinerary(this);
+    }
+
+    public void linkResumedGeneration(UUID jobId) {
+        resumedGenerationJobId = Objects.requireNonNull(jobId);
     }
 
     /** 스텝 제거 (orphanRemoval=true 이므로 컬렉션에서 빼면 DELETE 된다). */

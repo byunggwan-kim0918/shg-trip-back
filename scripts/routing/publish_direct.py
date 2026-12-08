@@ -3,14 +3,16 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener, urlopen
+from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 from direct_index import build as build_gtfs, bundle, write_index
@@ -19,6 +21,69 @@ from tago_direct_index import build as build_tago, MIN_RAIL_COVERAGE_PERCENT, SE
 SEOUL = ZoneInfo('Asia/Seoul')
 ROOT = 'routing/direct'
 INDEX_MAX = 8 << 20
+GTFS_SOURCE_MAX = 64 << 20
+
+
+def public_url(value):
+    if not isinstance(value, str):
+        raise ValueError('public HTTPS source required')
+    url = urlsplit(value)
+    if url.scheme != 'https' or not url.hostname or url.username or url.password or url.fragment:
+        raise ValueError('public HTTPS source required')
+    return url
+
+
+class SameOriginRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if public_url(req.full_url).netloc != public_url(newurl).netloc:
+            raise ValueError('GTFS source redirected outside the approved host')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def public_gtfs(url):
+    public_url(url)
+    with build_opener(SameOriginRedirect()).open(url, timeout=12) as response:
+        data = response.read(GTFS_SOURCE_MAX + 1)
+    if not 0 < len(data) <= GTFS_SOURCE_MAX:
+        raise ValueError('missing or oversized GTFS source')
+    return data
+
+
+def collect_gtfs_sources(review, output, fetch=public_gtfs):
+    failures = 0
+    candidates = []
+    for feed in review.get('gtfs', []):
+        if 'sourceUrl' not in feed:
+            continue
+        try:
+            gtfs_period(feed)
+            url = feed['sourceUrl']
+            public_url(url)
+            approved = feed['rights']['sha256']
+            if not re.fullmatch(r'[a-f0-9]{64}', approved) or approved != feed['manifest'].get('sha256'):
+                raise ValueError('invalid approved GTFS digest')
+            data = fetch(url)
+            digest = hashlib.sha256(data).hexdigest()
+            if digest == approved:
+                continue
+            with ZipFile(BytesIO(data)) as archive:
+                members = set(archive.namelist())
+                expected = {'agency.txt', 'routes.txt', 'stops.txt', 'trips.txt', 'stop_times.txt'}
+                if not expected <= members or not members & {'calendar.txt', 'calendar_dates.txt'}:
+                    raise ValueError('incomplete GTFS source')
+            candidates.append({
+                'scope': review['scope'], 'feed': feed['feed'],
+                'source': public_url(url)._replace(query='').geturl(), 'bytes': len(data),
+                'candidateSha256': digest, 'approvedSha256': approved, 'productionApproved': False,
+            })
+        except (BadZipFile, OSError, ValueError, KeyError):
+            failures += 1
+    if candidates:
+        output.mkdir(parents=True, exist_ok=True)
+        (output / (review['scope'] + '.json')).write_text(
+            json.dumps(candidates, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    if failures:
+        raise ValueError(f'{failures} GTFS source checks failed')
 
 
 def aws(*args):
@@ -83,6 +148,19 @@ def dates(now, zone, days):
     return [start + timedelta(days=offset) for offset in range(days)]
 
 
+def reviewed_stop_locations(index, corrections):
+    for stop, correction in corrections.items():
+        if stop not in index['stops'] or index['stops'][stop] != correction.get('from'):
+            raise ValueError('GTFS stop position differs from the reviewed source')
+        target = correction['to']
+        if (target.keys() != {'lat', 'lng'} or type(target['lat']) not in {int, float}
+                or type(target['lng']) not in {int, float}
+                or not -90 <= target['lat'] <= 90 or not -180 <= target['lng'] <= 180):
+            raise ValueError('invalid reviewed GTFS stop position')
+        public_url(correction.get('evidence'))
+        index['stops'][stop] = target
+
+
 def walk_stops(index, evidence):
     return sorted(stop for stop, url in evidence.items()
                   if stop in index['stops'] and isinstance(url, str) and url.startswith('https://'))
@@ -109,6 +187,16 @@ def approved_catalog(review, scope):
             or review.get('productionApproved', True) is not True):
         raise ValueError('unapproved scope catalog')
     return review
+
+
+def gtfs_source_key(scope, digest, storage):
+    if not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('invalid source digest')
+    if storage == 'shared':
+        return f'{ROOT}/sources/{digest}.zip'
+    if storage == 'scope':
+        return f'{ROOT}/{scope}/sources/{digest}.zip'
+    raise ValueError('invalid GTFS source storage')
 
 
 def gtfs_period(feed):
@@ -145,6 +233,7 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
             if index['zone'] != feed['zone']:
                 raise ValueError('GTFS agency timezone differs from the reviewed catalog')
             if index['services']:
+                reviewed_stop_locations(index, feed.get('stopLocations', {}))
                 index['walkStops'] = walk_stops(index, feed.get('walkEvidence', {}))
                 places = boarding_places(index, feed)
                 if places:
@@ -299,18 +388,27 @@ def publish(bucket, scope, work, current, artifact=None, restore=None, resume=Fa
 
 def main(argv=None, fetch_tago=direct_rows):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('refresh', 'resume', 'rollback', 'disable'))
+    parser.add_argument('command', choices=('refresh', 'resume', 'rollback', 'disable', 'collect'))
     parser.add_argument('--bucket', required=True)
     parser.add_argument('--scope', required=True)
     parser.add_argument('--digest')
+    parser.add_argument('--candidate-dir', type=Path)
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', args.scope):
         parser.error('invalid scope')
     if (args.command == 'rollback') != bool(args.digest) or (args.digest and
             not re.fullmatch(r'[a-f0-9]{64}', args.digest)):
         parser.error('rollback requires a known bundle digest')
+    if (args.command == 'collect') != (args.candidate_dir is not None):
+        parser.error('collect requires --candidate-dir')
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
+        if args.command == 'collect':
+            config = download(args.bucket, f'{ROOT}/catalog/{args.scope}.json', work / 'catalog.json', 256 << 10)
+            review = approved_catalog(json.loads(config.read_bytes()), args.scope)
+            collect_gtfs_sources(review, args.candidate_dir)
+            print(f'{args.scope} source collection checked')
+            return
         current = object_meta(args.bucket, f'{ROOT}/{args.scope}/current.json')
         artifact = None
         if args.command in {'refresh', 'resume'}:
@@ -328,9 +426,8 @@ def main(argv=None, fetch_tago=direct_rows):
                 return 'source_expired'
 
             def load_gtfs(digest):
-                if not re.fullmatch(r'[a-f0-9]{64}', digest):
-                    raise ValueError('invalid source digest')
-                return download(args.bucket, f'{ROOT}/sources/{digest}.zip', work / (digest + '.zip'), 64 << 20)
+                key = gtfs_source_key(args.scope, digest, review.get('gtfsSourceStorage', 'shared'))
+                return download(args.bucket, key, work / (digest + '.zip'), GTFS_SOURCE_MAX)
 
             def load_tago(kind, origin, destination, day):
                 return fetch_tago(kind, origin, destination, day)

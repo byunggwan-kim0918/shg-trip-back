@@ -86,3 +86,26 @@ jobs:
             done
             exit "$status"
           fi
+      - name: Collect new GTFS editions
+        if: always() && !cancelled() && github.event_name == 'schedule' && github.event.schedule == '23 21 * * *'
+        env:
+          AWS_MAX_ATTEMPTS: '2'
+          BUCKET: ${{ vars.ROUTING_DIRECT_DATA_BUCKET }}
+          SCOPES: ${{ vars.ROUTING_DIRECT_SCOPES }}
+        run: |
+          set -euo pipefail
+          IFS=, read -ra scopes <<< "$SCOPES"
+          status=0
+          for scope in "${scopes[@]}"; do
+            python3 scripts/routing/publish_direct.py collect --bucket "$BUCKET" --scope "$scope" \
+              --candidate-dir "$RUNNER_TEMP/gtfs-candidates" || status=1
+          done
+          exit "$status"
+      - name: Keep GTFS change records for review
+        if: always() && !cancelled() && github.event_name == 'schedule' && github.event.schedule == '23 21 * * *'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gtfs-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/gtfs-candidates/*.json
+          if-no-files-found: ignore
+          retention-days: 7

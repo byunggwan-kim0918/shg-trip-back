@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -58,6 +59,11 @@ public class ItinerarySaveHelper {
     @Transactional
     public Saved save(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
                       QualityGate.PlanContext planContext, SavedTripRevision revision) {
+        return save(data, input, userId, referenceCenters, planContext, revision, null);
+    }
+
+    private Saved save(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
+                       QualityGate.PlanContext planContext, SavedTripRevision revision, UUID resumedJob) {
         Long ownerId = activeUserGuard.lockOwner(userId);
         if (revision != null) {
             var source = itineraryRepository.findByIdForUpdate(revision.itineraryId())
@@ -81,6 +87,7 @@ public class ItinerarySaveHelper {
                     .ifPresent(place -> itinerary.assignCoverPlaceIfAbsent(place.getId()));
         }
         itinerary.recalculateEstimatedCost();
+        if (resumedJob != null) itinerary.linkResumedGeneration(resumedJob);
         return new Saved(itineraryRepository.save(itinerary), verdict);
     }
 
@@ -94,7 +101,8 @@ public class ItinerarySaveHelper {
 
     @Transactional
     public Saved saveResumed(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
-                             QualityGate.PlanContext planContext, SavedTripRevision revision, BooleanSupplier active) {
+                             QualityGate.PlanContext planContext, SavedTripRevision revision, String jobId,
+                             BooleanSupplier active) {
         requireActiveJob(active);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
@@ -102,7 +110,14 @@ public class ItinerarySaveHelper {
                 requireActiveJob(active);
             }
         });
-        return save(data, input, userId, referenceCenters, planContext, revision);
+        return save(data, input, userId, referenceCenters, planContext, revision, UUID.fromString(jobId));
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<Long> findResumedResult(UUID jobId, Long requester) {
+        return itineraryRepository.findByResumedGenerationJobIdAndDeletedAtIsNull(jobId)
+                .filter(it -> activeUserGuard.sameOwner(requester, it.getUserId()))
+                .map(Itinerary::getId);
     }
 
     private static void requireActiveJob(BooleanSupplier active) {
