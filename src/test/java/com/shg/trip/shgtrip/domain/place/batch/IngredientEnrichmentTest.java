@@ -1,10 +1,16 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -44,28 +50,34 @@ class IngredientEnrichmentTest {
 
     @BeforeEach
     void setUp() {
-        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, mock(AnthropicBatchClient.class));
+        LlmBatchClient batchClient = mock(LlmBatchClient.class);
+        lenient().when(batchClient.available(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(true);
+        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, batchClient,
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
-        ReflectionTestUtils.setField(scheduler, "anthropicApiKey", "test-api-key");
-        ReflectionTestUtils.setField(scheduler, "enrichModel", "claude-haiku-5-5");
         ReflectionTestUtils.setField(scheduler, "mode", "ingredients");
         ReflectionTestUtils.setField(scheduler, "maxDuration", java.time.Duration.ofHours(1));
     }
 
-    private JsonNode message(String toolInputJson) throws Exception {
-        return objectMapper.readTree("""
-                {"content":[{"type":"tool_use","name":"record_main_ingredients","input":%s}]}""".formatted(toolInputJson));
+    private static LlmResponse message(String toolInputJson) {
+        return LlmFixtures.structured(toolInputJson);
     }
 
-    private static String line(long id, String toolInputJson) {
-        return """
-                {"custom_id":"place_%d","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","name":"record_main_ingredients","input":%s}],"usage":{"input_tokens":700,"output_tokens":30}}}}"""
-                .formatted(id, toolInputJson);
+    private static LlmBatchResult line(String customId, String toolInputJson) {
+        return LlmFixtures.succeeded(customId, IngredientEnrichment.TOOL_NAME, toolInputJson);
+    }
+
+    private static LlmBatchResult line(long id, String toolInputJson) {
+        return line("place_" + id, toolInputJson);
+    }
+
+    private static LlmBatchResult truncated(long id) {
+        return LlmFixtures.withStatus("place_" + id, null, LlmResponse.Status.TRUNCATED, null);
     }
 
     @Test
     @DisplayName("도구 입력의 주재료를 읽고 허용 목록 밖의 값과 중복은 버린다")
-    void interpret_filtersValues() throws Exception {
+    void interpret_filtersValues() {
         assertThat(IngredientEnrichment.interpret(message("""
                 {"ingredients":["beef","PORK","BEEF","FISH"]}"""))).containsExactly("BEEF", "PORK");
         assertThat(IngredientEnrichment.interpret(message("""
@@ -73,31 +85,39 @@ class IngredientEnrichmentTest {
     }
 
     @Test
-    @DisplayName("도구 호출이 없거나 다른 도구거나 잘렸거나 배열이 아니면 실패(null)")
-    void interpret_missingOrTruncatedIsFailure() throws Exception {
-        assertThat(IngredientEnrichment.interpret(objectMapper.readTree("""
-                {"content":[{"type":"text","text":"[]"}]}"""))).isNull();
-        assertThat(IngredientEnrichment.interpret(objectMapper.readTree("""
-                {"content":[{"type":"tool_use","name":"record_place_attributes","input":{"ingredients":["BEEF"]}}]}""")))
-                .isNull();
-        assertThat(IngredientEnrichment.interpret(objectMapper.readTree("""
-                {"stop_reason":"max_tokens","content":[{"type":"tool_use","name":"record_main_ingredients","input":{"ingredients":["BEEF"]}}]}""")))
-                .isNull();
+    @DisplayName("도구 호출이 없거나 잘렸거나 배열이 아니면 실패(null)")
+    void interpret_missingOrTruncatedIsFailure() {
+        assertThat(IngredientEnrichment.interpret(LlmFixtures.text("[]"))).isNull();
+        assertThat(IngredientEnrichment.interpret(LlmFixtures.response(LlmResponse.Status.TRUNCATED, """
+                {"ingredients":["BEEF"]}"""))).isNull();
         assertThat(IngredientEnrichment.interpret(message("""
                 {"ingredients":"BEEF"}"""))).isNull();
     }
 
     @Test
-    @DisplayName("요청은 도구 강제 호출 + thinking 끔 + system 캐시, 고를 수 있는 값은 저장 허용 목록과 같다")
-    @SuppressWarnings("unchecked")
-    void requestParams_forcesTool() {
-        Map<String, Object> params = IngredientEnrichment.requestParams(
-                place(1L, "큰집 설렁탕", List.of("식당", "설렁탕"), null), "claude-haiku-5-5");
+    @DisplayName("주재료 모드에서 다른 도구로 받은 응답은 반영하지 않고 실패로 센다")
+    void applyResults_otherToolIsFailure() {
+        Place soup = place(1L, "큰집 설렁탕", List.of("식당", "설렁탕"), null);
 
-        assertThat(params.get("tool_choice")).isEqualTo(Map.of("type", "tool", "name", IngredientEnrichment.TOOL_NAME));
-        assertThat(params.get("thinking")).isEqualTo(Map.of("type", "disabled"));
-        assertThat(((List<Map<String, Object>>) params.get("system")).get(0)).containsKey("cache_control");
-        Map<String, Object> schema = (Map<String, Object>) IngredientEnrichment.toolDefinition().get("input_schema");
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(List.of(LlmFixtures.succeeded("place_1",
+                AttributeEnrichment.TOOL_NAME, """
+                        {"ingredients":["BEEF"]}""")), List.of(soup));
+
+        assertThat(result.failedIds()).containsExactly(1L);
+        verify(placeRepository, never()).writeIngredients(any(), any());
+    }
+
+    @Test
+    @DisplayName("요청은 배치 보강 경로로 주재료 도구를 싣고, 고를 수 있는 값은 저장 허용 목록과 같다")
+    @SuppressWarnings("unchecked")
+    void request_carriesTool() {
+        LlmRequest request = IngredientEnrichment.request(place(1L, "큰집 설렁탕", List.of("식당", "설렁탕"), null));
+
+        assertThat(request.task()).isEqualTo(LlmTask.PLACE_ENRICH_BATCH);
+        assertThat(request.schema().tool()).isTrue();
+        assertThat(request.schema().name()).isEqualTo(IngredientEnrichment.TOOL_NAME);
+        assertThat(request.system()).doesNotContain("큰집 설렁탕");
+        Map<String, Object> schema = IngredientEnrichment.toolDefinition().schema();
         Map<String, Object> items = (Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>)
                 schema.get("properties")).get("ingredients")).get("items");
         assertThat((List<String>) items.get("enum")).containsExactlyInAnyOrderElementsOf(PlaceAttributes.INGREDIENTS);
@@ -125,15 +145,14 @@ class IngredientEnrichmentTest {
         Place soup = place(1L, "큰집 설렁탕", List.of("식당", "설렁탕"), null);
         Place bibim = place(2L, "비빔밥집", List.of("식당", "비빔밥"), null);
         Place cut = place(3L, "어딘가", List.of(), null);
-        String jsonl = String.join("\n",
+        List<LlmBatchResult> results = List.of(
                 line(1, """
                         {"ingredients":["BEEF"]}"""),
                 line(2, """
                         {"ingredients":[]}"""),
-                """
-                {"custom_id":"place_3","result":{"type":"succeeded","message":{"stop_reason":"max_tokens","content":[]}}}""");
+                truncated(3));
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(jsonl, List.of(soup, bibim, cut));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(results, List.of(soup, bibim, cut));
 
         assertThat(result.success()).isEqualTo(2);
         assertThat(result.failedIds()).containsExactly(3L);
@@ -147,16 +166,15 @@ class IngredientEnrichmentTest {
 
     @Test
     @DisplayName("요청은 장소 id로 짝을 짓고 주재료 도구를 부른다")
-    @SuppressWarnings("unchecked")
     void buildBatchRequests_usesIngredientTool() {
-        List<Map<String, Object>> requests = scheduler.buildBatchRequests(
+        List<LlmBatchItem> requests = scheduler.buildBatchRequests(
                 List.of(place(7L, "큰집 설렁탕", List.of("식당", "설렁탕"), null)));
 
         assertThat(requests).singleElement().satisfies(r -> {
-            assertThat(r.get("custom_id")).isEqualTo("place_7_" + IngredientEnrichment.inputKey(
+            assertThat(r.customId()).isEqualTo("place_7_" + IngredientEnrichment.inputKey(
                     place(7L, "큰집 설렁탕", List.of("식당", "설렁탕"), null)));
-            assertThat(((Map<String, Object>) r.get("params")).get("tool_choice"))
-                    .isEqualTo(Map.of("type", "tool", "name", IngredientEnrichment.TOOL_NAME));
+            assertThat(r.request().schema().name()).isEqualTo(IngredientEnrichment.TOOL_NAME);
+            assertThat(r.request().schema().tool()).isTrue();
         });
     }
 
@@ -165,23 +183,19 @@ class IngredientEnrichmentTest {
     void resume_rejectsResultsOfAnotherMode() {
         ReflectionTestUtils.setField(scheduler, "mode", "v1");
         BatchEnrichScheduler spied = spy(scheduler);
-        doReturn(line(6, """
-                {"ingredients":["BEEF"]}""")).when(spied).fetchResults("b1");
+        doReturn(List.of(line(6, """
+                {"ingredients":["BEEF"]}"""))).when(spied).fetchResults("b1");
 
         assertThatThrownBy(() -> spied.resume(List.of("b1"))).isInstanceOf(BatchStageFailed.class);
 
         verify(placeRepository, never()).findAllById(anyList());
         verify(placeRepository, never()).writeIngredients(any(), any());
-        assertThat(scheduler.modeOf("""
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"{}"}]}}}"""))
+        assertThat(scheduler.modeOf(List.of(LlmFixtures.succeededText("place_1", "{}"))))
                 .isEqualTo(BatchEnrichScheduler.Mode.V1);
-        assertThat(scheduler.modeOf("""
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","name":"record_place_attributes","input":{}}]}}}"""))
+        assertThat(scheduler.modeOf(List.of(LlmFixtures.succeeded("place_1", AttributeEnrichment.TOOL_NAME, "{}"))))
                 .isEqualTo(BatchEnrichScheduler.Mode.ATTRIBUTES);
-        assertThat(scheduler.modeOf("""
-                {"custom_id":"place_1","result":{"type":"expired"}}""")).isNull();
-        assertThat(scheduler.modeOf("""
-                {"custom_id":"place_1","result":{"type":"succeeded","message":{"stop_reason":"max_tokens","content":[]}}}""")).isNull();
+        assertThat(scheduler.modeOf(List.of(LlmFixtures.failed("place_1", LlmBatchResult.Outcome.EXPIRED)))).isNull();
+        assertThat(scheduler.modeOf(List.of(truncated(1)))).isNull();
     }
 
     @Test
@@ -214,14 +228,14 @@ class IngredientEnrichmentTest {
         Place pending = place(6L, "큰집 설렁탕", List.of(), new PlaceAttributes("MEAL", null, null, null, null, null,
                 null));
         BatchEnrichScheduler spied = spy(scheduler);
-        String jsonl = line(6, """
-                {"ingredients":["BEEF"]}""");
-        doReturn(jsonl).when(spied).fetchResults("b1");
+        List<LlmBatchResult> results = List.of(line(6, """
+                {"ingredients":["BEEF"]}"""));
+        doReturn(results).when(spied).fetchResults("b1");
         when(placeRepository.findAllById(List.of(6L))).thenReturn(List.of(asked, pending));
 
         spied.resume(List.of("b1"));
 
-        verify(spied).applyResults(eq(jsonl), argThat((List<Place> l) -> l.equals(List.of(pending))), eq(false));
+        verify(spied).applyResults(eq(results), argThat((List<Place> l) -> l.equals(List.of(pending))), eq(false));
         verify(placeRepository).writeIngredients(6L, "[\"BEEF\"]");
     }
 
@@ -255,9 +269,8 @@ class IngredientEnrichmentTest {
     @DisplayName("주재료 모드에 속성 보강 결과를 넣으면 재반영하지 않는다")
     void resume_ingredientModeRejectsAttributeResults() {
         BatchEnrichScheduler spied = spy(scheduler);
-        doReturn("""
-                {"custom_id":"place_6","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","name":"record_place_attributes","input":{"venue":"MEAL"}}]}}}""")
-                .when(spied).fetchResults("b1");
+        doReturn(List.of(LlmFixtures.succeeded("place_6", AttributeEnrichment.TOOL_NAME, """
+                {"venue":"MEAL"}"""))).when(spied).fetchResults("b1");
 
         assertThatThrownBy(() -> spied.resume(List.of("b1"))).isInstanceOf(BatchStageFailed.class);
 
@@ -272,14 +285,13 @@ class IngredientEnrichmentTest {
         Place changed = place(6L, "큰집 설렁탕", List.of("식당", "설렁탕"), new PlaceAttributes("MEAL", null, null, null,
                 null, null, Map.of("firstmenu", "도가니탕")));
         Place same = place(7L, "할매국밥", List.of("식당"), null);
-        String jsonl = String.join("\n",
-                line(6, """
-                        {"ingredients":["BEEF"]}""").replace("\"place_6\"", "\"place_6_" + oldKey + "\""),
-                line(7, """
-                        {"ingredients":["PORK"]}""").replace("\"place_7\"",
-                        "\"place_7_" + IngredientEnrichment.inputKey(same) + "\""));
+        List<LlmBatchResult> results = List.of(
+                line("place_6_" + oldKey, """
+                        {"ingredients":["BEEF"]}"""),
+                line("place_7_" + IngredientEnrichment.inputKey(same), """
+                        {"ingredients":["PORK"]}"""));
         BatchEnrichScheduler spied = spy(scheduler);
-        doReturn(jsonl).when(spied).fetchResults("b1");
+        doReturn(results).when(spied).fetchResults("b1");
         when(placeRepository.findAllById(List.of(6L, 7L))).thenReturn(List.of(changed, same));
 
         spied.resume(List.of("b1"));

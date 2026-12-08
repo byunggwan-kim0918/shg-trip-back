@@ -1,6 +1,10 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes;
 
@@ -42,22 +46,19 @@ final class IngredientEnrichment {
             식당은 빈 배열이다. 그럴듯하게 추측해 채우지 않는다.
             """.formatted(TOOL_NAME);
 
-    static Map<String, Object> toolDefinition() {
+    static LlmSchema toolDefinition() {
         Map<String, Object> ingredients = Map.of(
                 "type", "array",
                 "items", Map.of("type", "string", "enum", PlaceAttributes.INGREDIENTS.stream().sorted().toList()));
-        return Map.of(
-                "name", TOOL_NAME,
-                "description", "식당 대표 요리의 주재료를 기록한다. 근거가 없으면 빈 배열.",
-                "input_schema", Map.of(
+        return LlmSchema.tool(TOOL_NAME, "식당 대표 요리의 주재료를 기록한다. 근거가 없으면 빈 배열.", Map.of(
                         "type", "object",
                         "properties", Map.of("ingredients", ingredients),
                         "required", List.of("ingredients"),
                         "additionalProperties", false));
     }
 
-    static Map<String, Object> requestParams(Place place, String model) {
-        return ForcedToolCall.params(model, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(), userMessage(place));
+    static LlmRequest request(Place place) {
+        return ForcedToolCall.request(LlmTask.PLACE_ENRICH_BATCH, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(), userMessage(place));
     }
 
     static String userMessage(Place place) {
@@ -93,11 +94,11 @@ final class IngredientEnrichment {
     }
 
     /**
-     * 도구 호출이 없거나 max_tokens에서 잘렸으면 null이다. 다음 실행에서 다시 잡힌다.
+     * 도구 호출이 없거나 출력 상한에서 잘렸으면 null이다. 다음 실행에서 다시 잡힌다.
      * 빈 목록은 "물었고 고를 것이 없다"는 답이라 저장해서 다시 과금되지 않게 한다.
      */
-    static List<String> interpret(JsonNode message) {
-        JsonNode input = ForcedToolCall.input(message, TOOL_NAME);
+    static List<String> interpret(LlmResponse response) {
+        JsonNode input = ForcedToolCall.input(response);
         if (input == null || !input.path("ingredients").isArray()) return null;
         List<String> values = new ArrayList<>();
         for (JsonNode item : input.get("ingredients")) {

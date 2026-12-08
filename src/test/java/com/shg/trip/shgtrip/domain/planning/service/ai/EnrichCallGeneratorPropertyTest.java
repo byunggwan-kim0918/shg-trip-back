@@ -1,10 +1,9 @@
 package com.shg.trip.shgtrip.domain.planning.service.ai;
 
-import com.anthropic.client.AnthropicClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichmentResult;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
 import net.jqwik.api.*;
 import net.jqwik.api.constraints.NotBlank;
 
@@ -16,16 +15,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 // Feature: llm-optimization, Property 7: 비현실적 입력 시 파이프라인 중단
-class OptimizedClaudeAIServicePropertyTest {
+class EnrichCallGeneratorPropertyTest {
 
-    private final OptimizedClaudeAIService service;
+    private final EnrichCallGenerator service;
 
-    OptimizedClaudeAIServicePropertyTest() {
-        AnthropicClient anthropicClient = mock(AnthropicClient.class);
-        AnthropicProperties properties = new AnthropicProperties(
-                "claude-haiku-4-5-20250610", "claude-sonnet-4-20250514", 64000);
+    EnrichCallGeneratorPropertyTest() {
         ObjectMapper objectMapper = new ObjectMapper();
-        service = new OptimizedClaudeAIService(anthropicClient, properties, objectMapper,
+        service = new EnrichCallGenerator(mock(LlmClient.class), objectMapper,
                 com.shg.trip.shgtrip.domain.place.destination.Destinations.fromClasspath());
     }
 

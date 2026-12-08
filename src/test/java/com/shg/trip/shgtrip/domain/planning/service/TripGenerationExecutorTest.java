@@ -14,7 +14,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
-import com.shg.trip.shgtrip.domain.planning.service.ai.OptimizedClaudeAIService;
+import com.shg.trip.shgtrip.domain.planning.service.ai.EnrichCallGenerator;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,7 +56,7 @@ import static org.mockito.Mockito.when;
 @MockitoSettings(strictness = Strictness.LENIENT)
 class TripGenerationExecutorTest {
 
-    @Mock private OptimizedClaudeAIService enrichService;
+    @Mock private EnrichCallGenerator enrichService;
     @Mock private DraftRequestFactory requestFactory;
     @Mock private TripPlanner tripPlanner;
     @Mock private ItinerarySaveHelper saveHelper;

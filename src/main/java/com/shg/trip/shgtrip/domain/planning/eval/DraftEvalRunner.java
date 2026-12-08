@@ -17,7 +17,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.DraftItineraryPlanner;
 import com.shg.trip.shgtrip.domain.planning.service.DraftRequestFactory;
 import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
-import com.shg.trip.shgtrip.domain.planning.service.ai.OptimizedClaudeAIService;
+import com.shg.trip.shgtrip.domain.planning.service.ai.EnrichCallGenerator;
 import com.shg.trip.shgtrip.global.llm.LlmUsageMeter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -80,7 +80,7 @@ class DraftEvalRunner implements CommandLineRunner {
     private final TripPlanner tripPlanner;
     private final DraftRequestFactory requestFactory;
     private final Destinations destinations;
-    private final OptimizedClaudeAIService enrichService;
+    private final EnrichCallGenerator enrichService;
     private final LlmUsageMeter llmUsageMeter;
     private final ApplicationContext context;
 

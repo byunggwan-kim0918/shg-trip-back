@@ -17,11 +17,10 @@ import com.shg.trip.shgtrip.domain.planning.service.StoryGenerationService;
 import com.shg.trip.shgtrip.domain.planning.service.StorySaveHelper;
 import com.shg.trip.shgtrip.domain.planning.service.ai.AssemblyCallGenerator;
 import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
-import com.shg.trip.shgtrip.domain.planning.service.ai.OptimizedClaudeAIService;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
+import com.shg.trip.shgtrip.domain.planning.service.ai.EnrichCallGenerator;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
-import com.anthropic.client.AnthropicClient;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Primary;
@@ -41,7 +40,7 @@ import java.util.stream.Stream;
 
 /**
  * LLM 없이 실제 생성 흐름(입장 예약 → 장소 연결·시각 확정 → 저장 → SSE → 횟수 확정 → 화면)을 돌리는 로컬 검증용 프로필.
- * 입력 보강 기록이 있으면 같은 요청에 재생하고,, 초안·편집은 {@code llm.replay.drafts} 폴더의 기록(DraftEvalRunner 형식)을 프롬프트로 찾아 돌려준다.
+ * 입력 보강 기록이 있으면 같은 요청에 재생하고, 초안·편집은 {@code llm.replay.drafts} 폴더의 기록(DraftEvalRunner 형식)을 프롬프트로 찾아 돌려준다.
  * 이야기는 만들지 않고 실패로 둔다. 기록에 없는 프롬프트는 실패로 끝나 실제 LLM을 부르지 않는다.
  */
 @Slf4j
@@ -99,15 +98,14 @@ final class LlmReplay {
     @Primary
     @Component
     @Profile("llm-replay")
-    static class ReplayEnrich extends OptimizedClaudeAIService {
+    static class ReplayEnrich extends EnrichCallGenerator {
 
         private final Destinations destinations;
 
         private final RecordedDrafts recorded;
 
-        ReplayEnrich(AnthropicClient anthropicClient, AnthropicProperties anthropicProperties,
-                     ObjectMapper objectMapper, Destinations destinations, RecordedDrafts recorded) {
-            super(anthropicClient, anthropicProperties, objectMapper, destinations);
+        ReplayEnrich(LlmClient llm, ObjectMapper objectMapper, Destinations destinations, RecordedDrafts recorded) {
+            super(llm, objectMapper, destinations);
             this.destinations = destinations;
             this.recorded = recorded;
         }
@@ -128,9 +126,8 @@ final class LlmReplay {
         private final RecordedDrafts recorded;
         private final ObjectMapper objectMapper;
 
-        ReplayDraft(AnthropicClient anthropicClient, AnthropicProperties anthropicProperties,
-                    RecordedDrafts recorded, ObjectMapper objectMapper) {
-            super(anthropicClient, anthropicProperties);
+        ReplayDraft(LlmClient llm, RecordedDrafts recorded, ObjectMapper objectMapper) {
+            super(llm);
             this.recorded = recorded;
             this.objectMapper = objectMapper;
         }

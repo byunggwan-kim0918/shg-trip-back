@@ -1,16 +1,16 @@
 package com.shg.trip.shgtrip.domain.planning.service.ai;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichmentResult;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportationHub;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import lombok.extern.slf4j.Slf4j;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
 import org.springframework.core.io.ClassPathResource;
@@ -20,62 +20,58 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Slf4j
 @Service
-public class OptimizedClaudeAIService {
+public class EnrichCallGenerator {
 
-    private static final int MAX_RETRIES = 2;
     private static final int READ_ATTEMPTS = 2;
+    private static final String INPUT_HEADING = "## 입력";
+    private static final String TASK_HEADING = "## 작업";
     /** 동행·섬·검색쿼리까지 담은 enrich JSON은 1024 토큰이면 잘린다. */
     private static final int ENRICH_MAX_TOKENS = 2048;
 
-    private final AnthropicClient anthropicClient;
-    private final AnthropicProperties anthropicProperties;
+    private final LlmClient llm;
     private final ObjectMapper objectMapper;
     private final Destinations destinations;
-    private final String enrichPromptTemplate;
+    /** 고정 지침. 템플릿에 입력 칸 구획이 없으면 null이고 전체를 user로 보낸다. */
+    private final String enrichInstructions;
+    private final String enrichInputTemplate;
 
-    public OptimizedClaudeAIService(AnthropicClient anthropicClient,
-                                     AnthropicProperties anthropicProperties,
-                                     ObjectMapper objectMapper,
-                                     Destinations destinations) {
-        this.anthropicClient = anthropicClient;
-        this.anthropicProperties = anthropicProperties;
+    public EnrichCallGenerator(LlmClient llm, ObjectMapper objectMapper, Destinations destinations) {
+        this.llm = llm;
         this.objectMapper = objectMapper;
         this.destinations = destinations;
-        this.enrichPromptTemplate = loadPromptTemplateSafe("prompts/enrich-input.txt")
+        String template = loadPromptTemplateSafe("prompts/enrich-input.txt")
                 .replace(EnrichDestinations.PLACEHOLDER, EnrichDestinations.promptLines(destinations));
+        // 공급자 캐시는 앞부분이 글자까지 같아야 맞아, 요청마다 다른 입력 칸은 지침에서 떼어 user로 보낸다.
+        int input = template.indexOf(INPUT_HEADING);
+        int task = template.indexOf(TASK_HEADING);
+        if (input < 0 || task < input) {
+            this.enrichInstructions = null;
+            this.enrichInputTemplate = template;
+        } else {
+            this.enrichInstructions = template.substring(0, input) + template.substring(task);
+            this.enrichInputTemplate = template.substring(input, task).strip();
+        }
     }
 
     /**
      * 비현실적 입력이면 에러 코드와 수정 제안을 반환해 파이프라인을 중단한다.
-     * API 실패는 최대 3회 재시도하고, 응답을 읽지 못하면 한 번 다시 묻는다. 그래도 안 되면
+     * 일시 오류 재시도는 경로 설정을 따르고, 응답을 읽지 못하면 한 번 다시 묻는다. 그래도 안 되면
      * {@link ErrorCode#AI_SERVICE_ERROR}로 끝낸다.
      */
     public EnrichmentResult enrichInput(ItineraryGenerateRequest input) {
-        String prompt = buildEnrichPrompt(input);
+        LlmRequest request = LlmRequest.of(LlmTask.ENRICH_INPUT, enrichInstructions, buildEnrichPrompt(input),
+                ENRICH_MAX_TOKENS);
         try {
-            MessageCreateParams params = MessageCreateParams.builder()
-                    .model(anthropicProperties.haiku())
-                    .thinking(ModelRequestPolicy.HAIKU_THINKING)
-                    .maxTokens(ENRICH_MAX_TOKENS)
-                    .addUserMessage(prompt)
-                    .build();
             for (int attempt = 1; attempt <= READ_ATTEMPTS; attempt++) {
-                Message message = executeWithRetry(
-                        () -> anthropicClient.messages().create(params), MAX_RETRIES);
-                if (message.stopReason().isPresent()
-                        && message.stopReason().get().equals(com.anthropic.models.messages.StopReason.MAX_TOKENS)) {
-                    log.warn("enrichInput 응답이 max_tokens({})에서 잘림", ENRICH_MAX_TOKENS);
+                LlmResponse response = llm.call(request);
+                if (response.status() == LlmResponse.Status.TRUNCATED) {
+                    log.warn("enrichInput 응답이 출력 상한({})에서 잘림", ENRICH_MAX_TOKENS);
                 }
-                String responseText = message.content().stream()
-                        .filter(block -> block.isText())
-                        .map(block -> block.asText().text())
-                        .collect(Collectors.joining());
-                EnrichmentResult result = readEnrichResponse(responseText, input);
+                EnrichmentResult result = readEnrichResponse(response.text(), input);
                 if (result != null) return result;
             }
         } catch (Exception e) {
@@ -204,7 +200,7 @@ public class OptimizedClaudeAIService {
         String formattedBudget = input.budget() != null
                 ? String.format("%,.0f원", input.budget())
                 : "선택 없음";
-        return enrichPromptTemplate
+        return enrichInputTemplate
                 .replace("{destination}", input.destination())
                 .replace("{themes}", String.join(", ", input.themes()))
                 .replace("{categories}", String.join(", ", input.categories()))
@@ -276,32 +272,6 @@ public class OptimizedClaudeAIService {
                   "enrichedContext": "기존 형식의 텍스트 컨텍스트"
                 }
                 """;
-    }
-
-    private <T> T executeWithRetry(Supplier<T> action, int maxRetries) {
-        int attempt = 0;
-        Exception lastException = null;
-        while (attempt <= maxRetries) {
-            try {
-                return action.get();
-            } catch (Exception e) {
-                lastException = e;
-                attempt++;
-                if (attempt > maxRetries) {
-                    break;
-                }
-                long waitMs = 1000L * attempt;
-                log.warn("Anthropic API 호출 실패 (시도 {}/{}), {}ms 후 재시도: {}",
-                        attempt, maxRetries, waitMs, e.getMessage());
-                try {
-                    Thread.sleep(waitMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException("재시도 중 인터럽트 발생", ie);
-                }
-            }
-        }
-        throw new RuntimeException("Anthropic API 최대 재시도 초과", lastException);
     }
 
     private String getStringOrDefault(Map<String, Object> map, String key, String defaultValue) {

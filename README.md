@@ -35,7 +35,7 @@ flowchart LR
     D --> E["검증·저장"]
 ```
 
-Sonnet이 요청과 여행지를 보고 날짜별 초안(권역·관광·끼니 종류)을 쓰면, 코드가 DB 장소로 잇고 pgvector 근처 검색으로 끼니·숙소·빈 시간을 채운 뒤 영업시간·휴무·이동 시간에 맞춰 방문 순서와 시각을 확정합니다.
+초안 모델이 요청과 여행지를 보고 날짜별 초안(권역·관광·끼니 종류)을 쓰면, 코드가 DB 장소로 잇고 pgvector 근처 검색으로 끼니·숙소·빈 시간을 채운 뒤 영업시간·휴무·이동 시간에 맞춰 방문 순서와 시각을 확정합니다.
 
 ## 설계와 개선
 
@@ -47,7 +47,7 @@ Sonnet이 요청과 여행지를 보고 날짜별 초안(권역·관광·끼니 
 
 ### 생성된 일정도 별도로 평가합니다
 
-일정이 완성된 뒤에는 `ItineraryRules`로 요청 누락, 휴무일 방문, 끼니 누락, 출발 마감 초과 등을 확인합니다. 지킬 수 없는 위반(HARD)이 있을 때만 Sonnet에 한 번 고치게 하고, 그래도 남으면 저장하지 않습니다.
+일정이 완성된 뒤에는 `ItineraryRules`로 요청 누락, 휴무일 방문, 끼니 누락, 출발 마감 초과 등을 확인합니다. 지킬 수 없는 위반(HARD)이 있을 때만 편집 모델에 한 번 고치게 하고, 그래도 남으면 저장하지 않습니다.
 
 생성 로직을 수정할 때는 기록된 초안을 다시 짓습니다(`--eval.mode=trip`). LLM을 재호출하지 않고 변경 전후의 결과를 비교할 수 있습니다.
 
@@ -66,7 +66,7 @@ Foursquare OS Places, 한국관광공사 TourAPI, Wikidata에서 매달 장소 �
 | 서버 | Java 21, Spring Boot 3.5 |
 | 장소 저장·검색 | PostgreSQL, pgvector |
 | 인증 토큰·요청 제한 | Valkey |
-| 입력 해석·장소 선택·가이드 문구 | Claude Haiku, Sonnet |
+| 입력 해석·장소 선택·가이드 문구 | OpenAI GPT-6 Luna·Sol(작업별 설정 `llm.routing`) |
 | 장소 임베딩 | OpenAI Embeddings |
 | 데이터 처리·마이그레이션 | DuckDB, Flyway |
 | 운영 인프라 | AWS ECS Fargate, RDS, ElastiCache, Step Functions |

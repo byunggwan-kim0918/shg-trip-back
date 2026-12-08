@@ -11,7 +11,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
-import com.shg.trip.shgtrip.domain.planning.service.ai.OptimizedClaudeAIService;
+import com.shg.trip.shgtrip.domain.planning.service.ai.EnrichCallGenerator;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
@@ -54,7 +54,7 @@ public class TripGenerationExecutor {
     private static final ItineraryRules RULES = new ItineraryRules();
     private static final int HEARTBEAT_SECONDS = 30;
 
-    private final OptimizedClaudeAIService enrichService;
+    private final EnrichCallGenerator enrichService;
     private final DraftRequestFactory requestFactory;
     private final TripPlanner tripPlanner;
     private final ItinerarySaveHelper saveHelper;
@@ -316,7 +316,7 @@ public class TripGenerationExecutor {
         sendQualityNotices(emitter, itinerary.getQualityNotices());
         sendProgress(emitter, "COMPLETE", 100, "일정 생성이 완료되었습니다.");
         sendCompleteKeepOpen(emitter, itinerary.getId());
-        log.info("일정 생성 완료: jobId={}, itineraryId={}, days={}, 편집={}건, sonnet in/out={}/{}, {}ms",
+        log.info("일정 생성 완료: jobId={}, itineraryId={}, days={}, 편집={}건, 초안 in/out={}/{}, {}ms",
                 jobId, itinerary.getId(), days, planned.edits().size(),
                 planned.inputTokens(), planned.outputTokens(), elapsedMs(started));
 

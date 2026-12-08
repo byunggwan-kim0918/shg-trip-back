@@ -19,18 +19,6 @@ final class EnrichOutputs {
 
     static final Set<String> TIME_SLOTS = Set.of("morning", "afternoon", "evening", "night", "all_day");
 
-    /** 응답의 텍스트 블록을 이은 글. 텍스트가 없으면 null. */
-    static String extractText(JsonNode message) {
-        if (message == null) return null;
-        JsonNode contentArray = message.get("content");
-        if (contentArray == null || !contentArray.isArray()) return null;
-        StringBuilder text = new StringBuilder();
-        for (JsonNode block : contentArray) {
-            if ("text".equals(block.path("type").asText())) text.append(block.get("text").asText());
-        }
-        return text.isEmpty() ? null : text.toString();
-    }
-
     /** 코드 블록(```json ... ```)과 순수 JSON을 모두 받는다. */
     static String extractJson(String content) {
         String trimmed = content.trim();

@@ -1,20 +1,14 @@
 package com.shg.trip.shgtrip.domain.tripchat.service;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.core.JsonValue;
-import com.anthropic.core.RequestOptions;
-import com.anthropic.models.messages.CacheControlEphemeral;
-import com.anthropic.models.messages.JsonOutputFormat;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.OutputConfig;
-import com.anthropic.models.messages.StopReason;
-import com.anthropic.models.messages.TextBlockParam;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shg.trip.shgtrip.domain.planning.service.ai.ModelRequestPolicy;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
 import com.shg.trip.shgtrip.domain.tripchat.model.Interpretation;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmGateway;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Component;
@@ -26,11 +20,10 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /**
- * 대화 답 하나를 Haiku로 해석한다. 출력은 JSON 스키마로 강제하고 값 검사는 호출부(UpdateSanitizer·NextStepPolicy)가 한다.
- * 요청 스레드에서 사용자가 기다리는 호출이라 SDK 재시도를 끄고 한 번만 다시 시도한다.
+ * 대화 답 하나를 모델로 해석한다. 출력은 JSON 스키마로 강제하고 값 검사는 호출부(UpdateSanitizer·NextStepPolicy)가 한다.
+ * 요청 스레드에서 사용자가 기다리는 호출이라 경로 설정({@code llm.routing.tasks.trip-chat-turn})이 한 번만 다시 시도한다.
  */
 @Slf4j
 @Component
@@ -40,22 +33,20 @@ public class TripChatInterpreter {
     private static final long MAX_TOKENS = 2000;
     private static final long DETAILED_MAX_TOKENS = 4600;
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
-    private static final Duration DETAILED_TIMEOUT = Duration.ofSeconds(30);
-    private static final int MAX_ATTEMPTS = 2;
-    private static final long RETRY_BACKOFF_MS = 500;
-    static final Duration LONGEST_CALL = DETAILED_TIMEOUT.multipliedBy(MAX_ATTEMPTS).plusMillis(RETRY_BACKOFF_MS);
+    static final Duration DETAILED_TIMEOUT = Duration.ofSeconds(30);
+    /** 대화 대기 상한이 가정하는 시도 횟수. 경로 시한(trip-chat-turn.max-total)은 LONGEST_CALL을 넘지 않는다. */
+    static final int MAX_ATTEMPTS = 2;
+    static final Duration LONGEST_CALL = DETAILED_TIMEOUT.multipliedBy(MAX_ATTEMPTS)
+            .plus(LlmGateway.longestRetryWait(MAX_ATTEMPTS));
 
-    private static final JsonOutputFormat FORMAT = JsonOutputFormat.builder().schema(schema()).build();
+    private static final LlmSchema FORMAT = LlmSchema.format("trip_chat_turn", schema());
 
-    private final AnthropicClient client;
-    private final AnthropicProperties properties;
+    private final LlmClient llm;
     private final ObjectMapper objectMapper;
     private final String systemPrompt;
 
-    public TripChatInterpreter(AnthropicClient anthropicClient, AnthropicProperties properties,
-                               ObjectMapper objectMapper) {
-        this.client = anthropicClient.withOptions(o -> o.maxRetries(0));
-        this.properties = properties;
+    public TripChatInterpreter(LlmClient llm, ObjectMapper objectMapper) {
+        this.llm = llm;
         this.objectMapper = objectMapper;
         this.systemPrompt = load("prompts/trip-chat-turn.txt");
     }
@@ -84,51 +75,36 @@ public class TripChatInterpreter {
     public Result interpret(String context, String answer) {
         // 긴 첫 답에는 여럿의 날짜·장소·이동·예약 조건이 한꺼번에 들어온다.
         boolean detailed = answer.codePointCount(0, answer.length()) >= 140;
-        MessageCreateParams params = MessageCreateParams.builder()
-                .model(properties.haiku())
-                .thinking(ModelRequestPolicy.HAIKU_THINKING)
-                .maxTokens(detailed ? DETAILED_MAX_TOKENS : MAX_TOKENS)
-                .systemOfTextBlockParams(List.of(TextBlockParam.builder()
-                        .text(systemPrompt)
-                        .cacheControl(CacheControlEphemeral.builder().build())
-                        .build()))
-                .outputConfig(OutputConfig.builder().format(FORMAT).build())
-                .addUserMessage(context + "\n<answer>" + jsonString(TextNormalizer.untag(answer)) + "</answer>")
-                .build();
-        RequestOptions options = RequestOptions.builder().timeout(detailed ? DETAILED_TIMEOUT : TIMEOUT).build();
-
-        RuntimeException last = null;
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            long started = System.currentTimeMillis();
-            try {
-                Message message = client.messages().create(params, options);
-                Usage usage = new Usage(message.usage().inputTokens(), message.usage().outputTokens(),
-                        message.usage().cacheReadInputTokens().orElse(0L), System.currentTimeMillis() - started);
-                // 거절과 잘림은 같은 답으로 다시 보내도 대개 같은 결과라 재시도하지 않는다.
-                if (StopReason.REFUSAL.equals(message.stopReason().orElse(null))) {
-                    return new Result(Interpretation.refused(), usage);
-                }
-                return new Result(parse(message), usage);
-            } catch (RuntimeException e) {
-                last = e;
-                log.warn("대화 답 해석 실패 (시도 {}/{}): {}", attempt, MAX_ATTEMPTS, e.getMessage());
-                if (e instanceof TruncatedException) break;
-                if (attempt < MAX_ATTEMPTS) sleep(RETRY_BACKOFF_MS * attempt);
-            }
+        LlmRequest request = LlmRequest.of(LlmTask.TRIP_CHAT_TURN, systemPrompt,
+                        context + "\n<answer>" + jsonString(TextNormalizer.untag(answer)) + "</answer>",
+                        detailed ? DETAILED_MAX_TOKENS : MAX_TOKENS)
+                .withSchema(FORMAT)
+                .withTimeout(detailed ? DETAILED_TIMEOUT : TIMEOUT);
+        LlmResponse response;
+        try {
+            response = llm.call(request);
+        } catch (RuntimeException e) {
+            log.warn("대화 답 해석 실패: {}", e.getMessage());
+            throw new InterpretException("대화 답 해석 실패", e);
         }
-        throw new InterpretException("대화 답 해석 실패", last);
+        Usage usage = new Usage(response.usage().inputTokens(), response.usage().outputTokens(),
+                response.usage().cacheReadTokens(), response.millis());
+        // 거절과 잘림은 같은 답으로 다시 보내도 대개 같은 결과라 다시 묻지 않는다.
+        // 형식 오류도 다시 묻지 않는다. 경로 시도 밖에서 다시 부르면 대화 대기 상한을 넘는다.
+        if (response.status() == LlmResponse.Status.REFUSED) return new Result(Interpretation.refused(), usage);
+        try {
+            return new Result(parse(response), usage);
+        } catch (RuntimeException e) {
+            log.warn("대화 답 해석 실패 ({}): {}", response.status(), e.getMessage());
+            throw new InterpretException("대화 답 해석 실패", e);
+        }
     }
 
-    Interpretation parse(Message message) {
-        StopReason stop = message.stopReason().orElse(null);
-        if (StopReason.MAX_TOKENS.equals(stop)) {
+    Interpretation parse(LlmResponse response) {
+        if (response.status() == LlmResponse.Status.TRUNCATED) {
             throw new TruncatedException();
         }
-        String json = message.content().stream()
-                .filter(b -> b.isText())
-                .map(b -> b.asText().text())
-                .collect(Collectors.joining());
-        return parseJson(json);
+        return parseJson(response.text());
     }
 
     Interpretation parseJson(String json) {
@@ -145,7 +121,7 @@ public class TripChatInterpreter {
      * 구조화 출력 스키마. 필드 이름은 DraftField에서 만들어 서버 모델과 어긋나지 않는다.
      * 구조화 출력이 지원하지 않는 길이·개수 키워드는 쓰지 않고 서버가 다시 검사한다.
      */
-    static JsonOutputFormat.Schema schema() {
+    static Map<String, Object> schema() {
         var ordinary = new LinkedHashMap<String, Object>();
         ordinary.put("field", enumOf(Arrays.stream(DraftField.values()).filter(f -> f != DraftField.BOOKED)
                 .map(Enum::name).toList()));
@@ -174,11 +150,7 @@ public class TripChatInterpreter {
         rootProperties.put("slotOutcome", enumOf(List.of("answered", "tentative", "undecided", "any", "delegated", "none", "unclear")));
         rootProperties.put("followUp", followUp);
         rootProperties.put("reply", type("string"));
-        Map<String, Object> root = orderedObject(rootProperties);
-
-        JsonOutputFormat.Schema.Builder b = JsonOutputFormat.Schema.builder();
-        root.forEach((k, v) -> b.putAdditionalProperty(k, JsonValue.from(v)));
-        return b.build();
+        return orderedObject(rootProperties);
     }
 
     private static Map<String, Object> object(Map<String, Object> properties) {
@@ -229,14 +201,6 @@ public class TripChatInterpreter {
             return new ClassPathResource(path).getContentAsString(StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new IllegalStateException(path + " 로드 실패", e);
-        }
-    }
-
-    private static void sleep(long ms) {
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
     }
 }

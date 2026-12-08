@@ -1,7 +1,7 @@
 """
 저장 정책 비교 지표. 같은 풀에 kept 열을 단 표(storage_policy.build 결과) 여러 개를 같은 기준으로 잰다.
 수치는 정책 사이 비교용이고 정답 판정이 아니다.
-  저장·비용      : 담긴 행 수 × 행당 크기(로컬 Postgres 실측), 보강(Haiku)·임베딩 비용(행당 단가).
+  저장·비용      : 담긴 행 수 × 행당 크기(로컬 Postgres 실측), 보강(LLM 배치)·임베딩 비용(행당 단가).
   유명 보존      : 위키데이터 언어판이 많은(famous_wd) / 위키보야주에 실린(famous_wv) 목적지·경험, 위키보야주 식음료(famous_food).
                    위키보야주를 판정 근거로 쓰는 선별은 famous_wv가 저절로 오르니 famous_wd로도 본다.
                    famous_items는 행의 연결 여부와 상관없이 항목 쪽에서 센다(연결이 빠진 명소도 분모에 든다).
@@ -15,7 +15,7 @@ from .selection import dish_sql
 
 # 행당 저장 크기(places 표·TOAST·색인·halfvec(768) HNSW m=16 포함). bench/pg_storage_bench.py 결과로 맞춘다.
 BYTES_PER_PLACE = 4546
-# 보강(Haiku 배치) 행당 비용과 임베딩(text-embedding-3-small 100만 토큰 0.02달러 × 행당 약 120토큰) 행당 비용.
+# 보강(LLM 배치) 행당 비용과 임베딩(text-embedding-3-small 100만 토큰 0.02달러 × 행당 약 120토큰) 행당 비용.
 ENRICH_USD_PER_PLACE = 13 / 240000
 EMBED_USD_PER_PLACE = 0.02 * 120 / 1_000_000
 COVERAGE_CELL = 0.1
