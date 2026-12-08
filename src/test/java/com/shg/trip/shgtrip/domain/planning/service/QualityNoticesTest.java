@@ -25,6 +25,13 @@ class QualityNoticesTest {
     }
 
     @Test
+    void embeddedMealIsShownByTheScheduleNotByANotice() {
+        var verdict = verdict(new Violation(Rule.MEAL_VENUE_UNKNOWN, 1, "식사 시간 확보",
+                List.of("LUNCH", "해안 테마파크", "12:10", "12:50")));
+        assertThat(QualityNotices.of(verdict, context(2, null))).isEmpty();
+    }
+
+    @Test
     void lateLunchShowsTheMealActuallyPlanned() {
         var verdict = verdict(new Violation(Rule.LUNCH_MISSING, 1, "day1 점심 없음",
                 List.of("lateMeal", "역 앞 식당", "14:18")));
