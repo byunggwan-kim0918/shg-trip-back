@@ -283,10 +283,11 @@ resource "aws_scheduler_schedule" "routing_direct" {
   target {
     arn      = aws_sfn_state_machine.routing_scheduler[0].arn
     role_arn = aws_iam_role.routing_scheduler["clock"].arn
-    input = jsonencode({
+    # 예약 시각 표시의 꺾쇠가 JSON에서 이스케이프되면 Scheduler가 이를 실제 시간으로 바꾸지 못한다.
+    input = replace(jsonencode({
       scheduledTime = "<aws.scheduler.scheduled-time>"
       canaryAt      = var.routing_scheduler.canary_at == null ? "-" : "${var.routing_scheduler.canary_at}+09:00"
-    })
+    }), "\\u003caws.scheduler.scheduled-time\\u003e", "<aws.scheduler.scheduled-time>")
     retry_policy {
       maximum_retry_attempts       = 1
       maximum_event_age_in_seconds = 900
