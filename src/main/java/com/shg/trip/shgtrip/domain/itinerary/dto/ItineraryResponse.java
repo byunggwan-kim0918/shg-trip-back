@@ -121,6 +121,12 @@ public record ItineraryResponse(
         public record Day(int dayNumber, BigDecimal placeCost, BigDecimal transportCost, int unknownTransportLegs,
                           int unknownPlaceCosts) {}
 
+        CostSummary withoutBudget() {
+            return new CostSummary(placeCost, transportCost, unknownTransportLegs, total, complete, travellers,
+                    perPerson, days, fareBasis, null, excludes, transportConfirmed, unknownPlaceCosts,
+                    placeConfirmed, accessFares);
+        }
+
         /** 금액이 있어도 확정 운임이 아닌 근거. */
         private static final java.util.Set<String> UNCONFIRMED_BASES = java.util.Set.of("ESTIMATED", "UNKNOWN", "NONE");
 
@@ -195,10 +201,10 @@ public record ItineraryResponse(
         }
     }
 
-    /** 공유 링크는 누구나 열 수 있어 소유자용 품질 안내(사용자가 적은 장소 이름 포함)를 뺀다. */
+    /** 공유 링크는 누구나 열 수 있어 소유자용 품질 안내(사용자가 적은 장소 이름 포함)와 예산을 뺀다. */
     public ItineraryResponse forSharing() {
-        return new ItineraryResponse(id, title, destination, startDate, endDate, totalBudget, estimatedCost, coverImage,
+        return new ItineraryResponse(id, title, destination, startDate, endDate, null, estimatedCost, coverImage,
                 coverImageCredit, coverImageLicense, coverImageSourceUrl, tags, status, List.of(), steps, List.of(),
-                storyStatus, costSummary, null);
+                storyStatus, costSummary == null ? null : costSummary.withoutBudget(), null);
     }
 }

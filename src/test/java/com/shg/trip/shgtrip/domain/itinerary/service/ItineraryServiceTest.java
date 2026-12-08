@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.itinerary.service;
 
+import com.shg.trip.shgtrip.domain.itinerary.dto.BudgetComparison;
 import com.shg.trip.shgtrip.domain.itinerary.dto.AlternativePreviewResponse;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryResponse;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryStepResponse;
@@ -42,6 +43,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -1039,8 +1041,12 @@ class ItineraryServiceTest {
     }
 
     @Test
-    @DisplayName("공유 링크 응답에는 소유자용 품질 안내가 없다")
-    void sharedResponseHidesQuality() {
+    @DisplayName("공유 링크 응답에는 소유자용 품질 안내와 예산이 없다")
+    void sharedResponseHidesQualityAndBudget() {
+        ReflectionTestUtils.setField(itinerary, "totalBudget", BigDecimal.ONE);
+        itinerary.getSteps().forEach(st -> ReflectionTestUtils.setField(st, "estimatedCost", BigDecimal.valueOf(10_000)));
+        when(qualityGate.budgetComparison(any(), any()))
+                .thenReturn(mock(BudgetComparison.class));
         itinerary.applyQuality(List.of("꼭 가고 싶다고 한 '우리 동네 국밥'을(를) 일정에 넣지 못했어요."), "{}");
         itinerary.generateShareToken("token", null);
         when(itineraryRepository.findByShareToken("token")).thenReturn(Optional.of(itinerary));
@@ -1049,6 +1055,11 @@ class ItineraryServiceTest {
 
         assertThat(shared.qualityNotices()).isEmpty();
         assertThat(shared.steps()).hasSize(6);
+        assertThat(shared.totalBudget()).isNull();
+        assertThat(shared.budgetComparison()).isNull();
+        assertThat(shared.costSummary().overBudget()).isNull();
+        // 공유 화면의 일자 교통비는 합계에서 읽는다.
+        assertThat(shared.costSummary().days()).isNotEmpty();
     }
 
     @Test
