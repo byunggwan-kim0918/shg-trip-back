@@ -1,6 +1,11 @@
 name: Refresh direct timetables
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/routing-direct-refresh.yml'
+      - 'scripts/routing/**'
   schedule:
     - cron: '23 3 * * *'
     - cron: '23 9 * * *'
@@ -24,12 +29,30 @@ permissions:
   id-token: write
 
 concurrency:
-  group: routing-direct-refresh
+  group: routing-direct-refresh-${{ github.event.pull_request.number || 'production' }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Test timetable validation and scheduled deduplication
+        working-directory: scripts/routing
+        run: |
+          python3 -m venv "$RUNNER_TEMP/routing-tests"
+          "$RUNNER_TEMP/routing-tests/bin/pip" install boto3==1.40.50
+          "$RUNNER_TEMP/routing-tests/bin/python" -B -m unittest test_direct_index test_publish_direct test_scheduled_direct
+
   publish:
-    if: vars.ROUTING_DIRECT_AUTOMATION_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && vars.ROUTING_DIRECT_AUTOMATION_ENABLED == 'true' && github.ref == 'refs/heads/main'
+      && (github.event_name != 'schedule' || vars.ROUTING_GITHUB_SCHEDULE_ENABLED != 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 8
     environment: transport-data
