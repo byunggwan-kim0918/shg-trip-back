@@ -11,6 +11,7 @@ from compare.check_otp_pilot_inputs import check
 from direct_index import write_index
 
 SEOUL = ZoneInfo('Asia/Seoul')
+MIN_RAIL_COVERAGE_PERCENT = 80
 SOURCES = {
     'rail': ('15098552', 2, 'TRAIN', 'depplacename', 'arrplacename', 'trainno'),
     'express': ('15098522', 200, 'EXPRESS_BUS', 'depPlaceNm', 'arrPlaceNm', None),
@@ -38,7 +39,7 @@ def as_time(value):
     return parsed + timedelta(days=1) if midnight else parsed
 
 
-def build(source, approval, *, allow_no_sailings=False):
+def build(source, approval, *, allow_no_sailings=False, skip_invalid_rail_times=False):
     kind = approval['mode']
     item, route_type, service, dep_name, arr_name, number_key = SOURCES[kind]
     feed = approval['feed']
@@ -70,19 +71,29 @@ def build(source, approval, *, allow_no_sailings=False):
     stops = {p['id']: {'lat': p['lat'], 'lng': p['lng']} for p in (origin, destination)}
     names = {p['id']: p['name'] for p in (origin, destination)}
     services = {}
+    rejected_rail_times = 0
+    quarantine = kind == 'rail' and skip_invalid_rail_times
     for row in rows:
-        if dep_name and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
-            raise ValueError('TAGO origin differs from reviewed boarding point')
-        actual_destination = row.get(arr_name, row.get('arrTerminalNm'))
-        if arr_name and actual_destination != destination['name']:
-            if kind == 'ship' and actual_destination:
-                continue  # 선박은 출발항으로 조회하므로 서로 다른 도착항이 섞인다.
-            raise ValueError('TAGO destination differs from reviewed boarding point')
-        departure_stamp = row.get('depPlandTime', row.get('depplandtime'))
-        departure = as_time(departure_stamp)
-        arrival = as_time(row.get('arrPlandTime', row.get('arrplandtime')))
-        if str(departure_stamp)[:8] != day or not departure < arrival:
-            raise ValueError('TAGO row has an invalid service day or time order')
+        try:
+            if dep_name and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
+                raise ValueError('TAGO origin differs from reviewed boarding point')
+            actual_destination = row.get(arr_name, row.get('arrTerminalNm'))
+            if arr_name and actual_destination != destination['name']:
+                if kind == 'ship' and actual_destination:
+                    continue  # 선박은 출발항으로 조회하므로 서로 다른 도착항이 섞인다.
+                raise ValueError('TAGO destination differs from reviewed boarding point')
+            departure_stamp = row.get('depPlandTime', row.get('depplandtime'))
+            departure = as_time(departure_stamp)
+            arrival = as_time(row.get('arrPlandTime', row.get('arrplandtime')))
+            if str(departure_stamp)[:8] != day or not departure < arrival:
+                raise ValueError('TAGO row has an invalid service day or time order')
+            if kind == 'rail' and arrival.date() > departure.date() + timedelta(days=1):
+                raise ValueError('TAGO rail arrival is outside the departure or following day')
+        except (AttributeError, ValueError):
+            if not quarantine:
+                raise
+            rejected_rail_times += 1
+            continue
         number = str(row[number_key]).strip() if number_key and row.get(number_key) else None
         start, end = int(departure.timestamp()), int(arrival.timestamp())
         # 일부 버스 응답은 편 식별자를 주지 않는다. 이 키는 시간표 레코드 구분에만 사용한다.
@@ -101,6 +112,10 @@ def build(source, approval, *, allow_no_sailings=False):
         if trip in services and services[trip] != record:
             raise ValueError('conflicting duplicate TAGO service')
         services[trip] = record
+    if rejected_rail_times:
+        print(f'{feed} {day}: quarantined {rejected_rail_times}/{len(rows)} rail rows with invalid times or stations')
+        if (len(rows) - rejected_rail_times) * 100 < len(rows) * MIN_RAIL_COVERAGE_PERCENT:
+            raise ValueError('too many invalid TAGO rail rows to publish safely')
     if not services:
         if kind == 'ship' and allow_no_sailings:
             return None
