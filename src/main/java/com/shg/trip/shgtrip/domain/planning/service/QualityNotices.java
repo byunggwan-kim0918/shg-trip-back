@@ -56,8 +56,6 @@ public final class QualityNotices {
             case REQUIRED_NOT_FOUND, REQUIRED_NO_SLOT ->
                     "꼭 가고 싶다고 한 " + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
             case REQUIRED_FOOD_MISSING -> "필수 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
-            case MEAL_VENUE_UNKNOWN -> d + "일차 " + quoted(v, 1) + "에서 " + v.evidence().get(2)
-                    + "–" + v.evidence().get(3) + "에 식사할 시간을 확보했어요. 이용할 식당과 가격은 확인해 주세요.";
             case HOURS_UNKNOWN -> d + "일차 " + quoted(v, 1) + "은(는) 영업시간을 확인하지 못했어요. 가기 전에 확인해 주세요.";
             case SOLAR_TIME_UNKNOWN -> d + "일차 " + quoted(v, 0) + "의 현지 일출·일몰 시각을 확인하지 못했어요.";
             case RESERVATION_MISSED -> quoted(v, 0) + " 예약(" + quoted(v, 1) + ")을 지킬 수 없어요. " + v.message();
@@ -76,6 +74,8 @@ public final class QualityNotices {
             case EARLY_FINISH -> isLastDayWithoutDeparture(d, ctx)
                     ? d + "일차 일정이 " + first(v) + "에 끝나요. 다음에 만들 때 출발 시간을 알려 주면 마지막 날을 더 채울 수 있어요."
                     : null;
+            // 시설 안·환승 대기 식사는 일정 카드가 시각과 장소를 보인다.
+            case MEAL_VENUE_UNKNOWN -> null;
             // 거리·시각 배치는 사용자가 대안 하나를 바꿔서는 고칠 수 없다.
             case LEG_OVER_CAP, DAY_DISTANCE_OVER_CAP, MEALS_BACK_TO_BACK, PACE_SHORT, LONG_GAP, LONG_LEG -> null;
             // 근거가 이름·분류 추정이라 경고로 띄우면 잘못 본 것까지 사용자에게 보인다.
