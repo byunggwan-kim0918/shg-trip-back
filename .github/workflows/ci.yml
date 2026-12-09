@@ -145,6 +145,16 @@ jobs:
       - name: Download Gradle
         run: for i in 1 2 3; do ./gradlew --version --no-daemon -q && exit 0; sleep 15; done; exit 1
 
+      - name: Run place release tests
+        run: |
+          PGPASSWORD=testpassword123 createdb -h localhost -U postgres trip_core_rebuild_physical_test
+          python3 -m venv /tmp/place-ops
+          /tmp/place-ops/bin/pip install -q duckdb==1.4.4 numpy==2.5.5 'psycopg[binary]==3.3.9' boto3==1.40.50 redis==6.4.0 pytest==9.0.0
+          /tmp/place-ops/bin/python -m pytest -q scripts/place_ops --ignore=scripts/place_ops/deployment_audit
+        env:
+          PYTHONPATH: place-pipeline:scripts/place_ops
+          PLACE_PHYSICAL_TEST_DSN: host=localhost user=postgres password=testpassword123 dbname=trip_core_rebuild_physical_test
+
       - name: Run integration tests
         run: ./gradlew integrationTest --no-daemon
         env:

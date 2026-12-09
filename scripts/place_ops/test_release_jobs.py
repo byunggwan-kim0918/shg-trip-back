@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from io import BytesIO
 import json
 from types import SimpleNamespace
@@ -5,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from apply_release import version_key
-from release_job import receipt
+import release_job
+from release_job import PERFORMANCE_PROBES, receipt, verify_performance
 from source_job import restore_inputs
 import report_worker as worker
 
@@ -41,6 +43,57 @@ def test_consumer_receipt_checks_all_evidence():
         with pytest.raises(ValueError):
             receipt(s3, "bucket", "phase6/release/KR/", "release", spec, "v1")
         values[key] = correct
+
+
+def test_physical_confirm_requires_matched_workload_without_regressions():
+    baseline = dict(workload_sha256="b" * 64, probes={
+        operation: dict(samples=6, p95_ms=3000) for operation in PERFORMANCE_PROBES
+    })
+    observed = dict(workload_sha256=baseline["workload_sha256"], probes={
+        operation: dict(samples=6, p95_ms=2800, failed=0) for operation in PERFORMANCE_PROBES
+    })
+    verify_performance(baseline, observed)
+    with pytest.raises(ValueError):
+        verify_performance(baseline, {**observed, "workload_sha256": "c" * 64})
+    for key, bad in [("samples", 5), ("p95_ms", 3001), ("failed", 1)]:
+        with pytest.raises(ValueError):
+            verify_performance(baseline, {**observed, "probes": {
+                **observed["probes"], "itinerary_save": {**observed["probes"]["itinerary_save"], key: bad},
+            }})
+
+
+def test_maintenance_uses_one_receipt_per_slot_and_checks_country_lock(monkeypatch):
+    spec = dict(country="KR", catalog="hash")
+    scheduled = "2026-12-07T06:30:00Z"
+    now = datetime(2026, 12, 7, 6, 33, tzinfo=timezone.utc)
+    available = True
+    queries, dispatched = [], []
+
+    def execute(sql, params):
+        queries.append((sql, params))
+        return SimpleNamespace(fetchone=lambda: (available,))
+
+    def action(spec, batch):
+        assert spec["country"] == "KR"
+        if batch in dispatched:
+            raise ValueError("duplicate reservation")
+        dispatched.append(batch)
+        return dict(release=batch, stage="enrich", ok=True, settled=True)
+
+    monkeypatch.setattr(release_job, "live_release", lambda *_: "r" * 64)
+    conn = SimpleNamespace(execute=execute)
+    run = release_job.run_maintenance
+    assert run(None, conn, spec, "enrich", scheduled, action, now=now) == "SETTLED"
+    with pytest.raises(ValueError, match="duplicate reservation"):
+        run(None, conn, spec, "enrich", scheduled, action, now=now)
+    assert len(dispatched) == 1
+    assert queries[-1] == ("SELECT pg_advisory_unlock_shared(hashtext(%s))", ("place-cycle:KR",))
+    available = False
+    with pytest.raises(ValueError):
+        run(None, conn, spec, "enrich", "2026-12-07T06:32:00Z", action, now=now)
+    with pytest.raises(ValueError):
+        run(None, conn, spec, "enrich", "2026-12-07T05:30:00Z", action, now=now)
+    assert len(dispatched) == 1
 
 
 def test_source_snapshot_verifies_and_reuses_exact_version(tmp_path):
@@ -99,3 +152,77 @@ def test_reconcile_leaves_unconfirmed_database_change_pending(monkeypatch):
     with pytest.raises(ValueError):
         reconcile_database_stage(store, conn, RELEASE, grant("reconcile"))
     assert store.value["pending"] == "apply"
+
+
+def test_physical_reconcile_accepts_the_recorded_database_state(monkeypatch):
+    from contextlib import nullcontext
+    import pipeline
+    import release_job
+    from test_operations import RELEASE, grant, ready
+    from transition import advance
+
+    spec = dict(RELEASE, mode="physical", selected=3)
+    key = worker.digest(worker.encode(spec))
+    monkeypatch.setattr(pipeline, "core_rebuild", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(release_job.physical, "active_ids_digest", lambda *_: (3, "ids"))
+    store = ready()
+
+    def interrupted(*args):
+        raise TimeoutError()
+
+    def execute(query, *args):
+        if "physical_receipt" in query:
+            row = ({"release": key, "active_ids": [3, "ids"]},)
+        elif "count(*)" in query:
+            row = (3,)
+        else:
+            row = (spec["generation"], spec["catalog"], spec["catalog_version"])
+        return SimpleNamespace(fetchone=lambda: row)
+
+    allowed = dict(grant("apply"), release=key)
+    with pytest.raises(TimeoutError):
+        advance(store, spec, allowed, "apply", interrupted)
+    conn = SimpleNamespace(transaction=nullcontext, execute=execute)
+    assert release_job.reconcile_database_stage(store, conn, spec, dict(allowed, stage="reconcile")) == "apply"
+
+
+def test_untrusted_response_or_backup_is_rejected():
+    from release_job import verify_object, read_undo
+    sha = worker.digest(b"catalog")
+    for response, body in [(None, b"catalog"), ("v0", b"catalog"), ("v1", b"changed"), ("v1", b"catalog")]:
+        def get(**kwargs):
+            assert kwargs["VersionId"] == "v1"
+            return dict(Body=BytesIO(body), VersionId=response, ContentLength=len(body))
+
+        def verify():
+            verify_object(SimpleNamespace(get_object=get), "bucket", "KR", sha, "v1")
+
+        def backup():
+            return read_undo(SimpleNamespace(get=lambda key, v: get(VersionId=v)),
+                             dict(backup=sha, backup_version="v1"))
+
+        if response == "v1" and body == b"catalog":
+            verify()
+            assert backup() == body
+        else:
+            for check in (verify, backup):
+                with pytest.raises(ValueError):
+                    check()
+
+
+def test_rollback_cannot_be_reported_as_live_before_consumer_check():
+    from test_operations import RELEASE, grant, ready, action
+    from transition import advance, reconcile_pending
+    store = ready()
+    for stage in ("apply", "publish", "confirm"):
+        advance(store, RELEASE, grant(stage), stage, action(stage))
+    assert store.value["phase"] == "live"
+    assert store.value["completed"] == ["apply", "publish", "confirm"]
+    assert advance(store, RELEASE, grant("rollback"), "rollback",
+                   lambda *_: {"awaiting_consumer": True}) == "ROLLBACK_AWAITING_CONSUMER"
+    for step in ("apply", "enrich", "rollback"):
+        with pytest.raises(ValueError):
+            advance(store, RELEASE, grant(step), step, None)
+    assert reconcile_pending(store, RELEASE, grant("reconcile"),
+        lambda stage, key: dict(action(stage)(RELEASE, key), verified=True)) == "rolled_back"
+    assert advance(store, RELEASE, grant("rollback"), "rollback", None) == "UNCHANGED"

@@ -52,7 +52,14 @@ public class PlaceCatalog implements AutoCloseable {
     /** 행 하나가 설명·태그를 합쳐 1KB 안팎이라 캐시를 수십 MB 안에 둔다. */
     private static final int CACHE_MAX_ROWS = 50_000;
 
+    private final java.util.function.Supplier<java.util.Set<String>> outdated;
+
     public PlaceCatalog(String path) {
+        this(path, java.util.Set::of);
+    }
+
+    PlaceCatalog(String path, java.util.function.Supplier<java.util.Set<String>> outdated) {
+        this.outdated = outdated;
         this.connection = path == null || path.isBlank() ? null : open(path);
         this.hasBareKey = hasColumn("bare_key");
         this.hasAliasKeys = hasColumn("alias_keys");
@@ -63,6 +70,16 @@ public class PlaceCatalog implements AutoCloseable {
                         : ", false AS wikidata_checked");
         this.twinColumns = columns + (hasColumn("readings") ? ", readings" : ", []::VARCHAR[] AS readings")
                 + (hasColumn("latin") ? ", latin" : ", []::VARCHAR[] AS latin");
+    }
+
+    boolean current(String country) {
+        return country != null && !outdated.get().contains(country);
+    }
+
+    private List<CatalogPlace> currentRows(List<CatalogPlace> rows) {
+        if (rows.isEmpty()) return rows;
+        var excluded = outdated.get();
+        return excluded.isEmpty() ? rows : rows.stream().filter(row -> !excluded.contains(row.country())).toList();
     }
 
     private boolean hasColumn(String column) {
@@ -83,11 +100,11 @@ public class PlaceCatalog implements AutoCloseable {
         if (connection == null || name == null || region == null) return null;
         String key = name + "|" + region + "|" + latitude + "|" + longitude;
         java.util.Optional<CatalogPlace> hit = twins.get(key);
-        if (hit != null) return hit.orElse(null);
+        if (hit != null) return hit.filter(row -> current(row.country())).orElse(null);
         CatalogPlace found = findTwin(name, region, latitude, longitude);
         if (twins.size() >= CACHE_MAX_ROWS) twins.clear();
         twins.put(key, java.util.Optional.ofNullable(found));
-        return found;
+        return found != null && current(found.country()) ? found : null;
     }
 
     private final java.util.Map<String, java.util.Optional<CatalogPlace>> twins = new java.util.concurrent.ConcurrentHashMap<>();
@@ -154,7 +171,7 @@ public class PlaceCatalog implements AutoCloseable {
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) return Optional.empty();
                 CatalogPlace place = row(result, false);
-                return result.next() ? Optional.empty() : Optional.of(place);
+                return result.next() || !current(country) ? Optional.empty() : Optional.of(place);
             }
         } catch (SQLException e) {
             log.warn("장소 카탈로그 이전 ID 조회 실패: {}", e.getMessage());
@@ -203,7 +220,7 @@ public class PlaceCatalog implements AutoCloseable {
                 + roleFilter + " AND " + where + " ORDER BY length(name), name LIMIT " + limit;
         String cacheKey = sql + "|" + regions + "|" + roleList + "|" + params;
         List<CatalogPlace> cached = cache.get(cacheKey);
-        if (cached != null) return cached;
+        if (cached != null) return currentRows(cached);
         List<CatalogPlace> out = new ArrayList<>();
         try (DuckDBConnection c = (DuckDBConnection) connection.duplicate();
              PreparedStatement ps = c.prepareStatement(sql)) {
@@ -225,13 +242,13 @@ public class PlaceCatalog implements AutoCloseable {
             cachedRows.set(result.size());
         }
         cache.put(cacheKey, result);
-        return result;
+        return currentRows(result);
     }
 
     /** 좌표 상자 안 카탈로그 행의 지역 값. 목록 밖 여행지 장소를 광역 지역 값으로 찾을 때 쓴다. 조회가 실패하면 비어 있다. */
     public List<String> regionsInBox(double lat, double lng, double dLat, double dLng) {
         if (connection == null) return List.of();
-        String sql = "SELECT DISTINCT region FROM catalog WHERE region IS NOT NULL"
+        String sql = "SELECT DISTINCT region, country FROM catalog WHERE region IS NOT NULL"
                 + " AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?";
         List<String> out = new ArrayList<>();
         try (DuckDBConnection c = (DuckDBConnection) connection.duplicate(); PreparedStatement ps = c.prepareStatement(sql)) {
@@ -240,13 +257,14 @@ public class PlaceCatalog implements AutoCloseable {
             ps.setDouble(3, lng - dLng);
             ps.setDouble(4, lng + dLng);
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) out.add(rs.getString(1));
+                var excluded = outdated.get();
+                while (rs.next()) if (!excluded.contains(rs.getString(2))) out.add(rs.getString(1));
             }
         } catch (SQLException e) {
             log.warn("장소 카탈로그 지역 조회 실패: {}", e.getMessage());
             return List.of();
         }
-        return out;
+        return out.stream().distinct().toList();
     }
 
     /**
@@ -272,22 +290,23 @@ public class PlaceCatalog implements AutoCloseable {
             log.warn("장소 카탈로그 주소 조회 실패: {}", e.getMessage());
             return List.of();
         }
-        return out;
+        return current(country) ? out : List.of();
     }
 
     /** DB에 새로 넣을 행의 임베딩(halfvec 문자열). 없거나 못 읽으면 null이고, 그 행은 임베딩 배치가 채운다. */
     public String embeddingOf(CatalogPlace c) {
         if (connection == null) return null;
         String sql = "SELECT embedding FROM catalog WHERE name = ? AND address IS NOT DISTINCT FROM ? AND source = ?"
-                + " AND latitude = ? AND longitude = ? LIMIT 1";
+                + " AND latitude = ? AND longitude = ? AND country = ? LIMIT 1";
         try (DuckDBConnection d = (DuckDBConnection) connection.duplicate(); PreparedStatement ps = d.prepareStatement(sql)) {
             ps.setString(1, c.name());
             ps.setString(2, c.address());
             ps.setString(3, c.source());
             ps.setDouble(4, c.latitude());
             ps.setDouble(5, c.longitude());
+            ps.setString(6, c.country());
             try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getString(1) : null;
+                return rs.next() && current(c.country()) ? rs.getString(1) : null;
             }
         } catch (SQLException e) {
             log.warn("장소 카탈로그 임베딩 조회 실패: {}", e.getMessage());

@@ -38,10 +38,11 @@ def prepare(config, expected_version, target, *, version_of=None):
 
 def approved(spec, grant, step):
     require(grant == {"stage": step, "country": spec["country"], "release": digest(encode(spec))})
+    require(spec.get("mode", "flags") in ("flags", "physical"))
     require(spec["owner"] == "aws" and spec["legacy_drained"] is True)
     require(spec["new_orphans"] == 0 and spec["duplicate_excess"] == 0 and spec["quality_pass"] is True)
     require(spec["generation"] > 0 and re.fullmatch("[A-Z]{2}", spec["country"]))
-    for key in ("backup", "report", "catalog", "selection", "policy", "references"):
+    for key in ("backup", "report", "catalog", "selection", "policy", "references", "membership", "baseline"):
         require(re.fullmatch(SHA, spec[key]))
 
 
@@ -78,6 +79,9 @@ def advance(store, spec, grant, step, action):
     if step in ("enrich", "embed"):
         require(getattr(action, "stage", step) == step)
     receipt = action(spec, key)
+    if step == "rollback" and receipt.get("awaiting_consumer") is True:
+        # DB 원복과 실제 앱 복구를 분리한다. 별도 증빙 대조 전에는 pending을 유지한다.
+        return "ROLLBACK_AWAITING_CONSUMER"
     return finish(store, spec, state, step, key, receipt, tag)
 
 

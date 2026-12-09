@@ -75,10 +75,14 @@ resource "aws_ecs_task_definition" "report" {
   family                   = "shgtrip-report-${lower(each.key)}"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = 1024
-  memory                   = 4096
-  execution_role_arn       = aws_iam_role.report["execution-${each.key}"].arn
-  task_role_arn            = aws_iam_role.report["task-${each.key}"].arn
+  cpu                      = try(var.country_resources[each.key].cpu, 1024)
+  memory                   = try(var.country_resources[each.key].memory, 4096)
+  dynamic "ephemeral_storage" {
+    for_each = try(var.country_resources[each.key].disk, 20) > 20 ? [var.country_resources[each.key].disk] : []
+    content { size_in_gib = ephemeral_storage.value }
+  }
+  execution_role_arn = aws_iam_role.report["execution-${each.key}"].arn
+  task_role_arn      = aws_iam_role.report["task-${each.key}"].arn
   runtime_platform {
     operating_system_family = "LINUX"
     cpu_architecture        = "ARM64"

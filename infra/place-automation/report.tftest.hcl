@@ -45,11 +45,20 @@ run "country" {
     source_jobs = { KR = { image = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("image")}",
       reader = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/report-reader-kr-123456",
     spec_json = jsonencode({ country = "KR", timeout = 900, legacy_drained = true }), schedule = "rate(1 day)", timeout = 900 } }
+    catalog_read_pins = [
+      { country = "KR", sha256 = sha256("catalog"), version = "catalog-v1" },
+      { country = "KR", sha256 = sha256("previous"), version = "old" }
+    ]
+    country_resources = { KR = { cpu = 2048, memory = 8192, disk = 40 } }
     releases = { KR = {
-      image     = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("release")}"
-      spec_json = jsonencode({ country = "KR", catalog = sha256("catalog"), report_run = sha256("report"), selection_logic_sha256 = sha256("logic"), generation = 1 })
-      roles = { for stage in ["apply", "publish", "confirm", "enrich", "embed", "reconcile"] : stage => {
-        timeout = 900, secrets = { PLACE_RELEASE_DSN = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/place/kr/${stage}/dsn-123456" }
+      image = "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip-batch@sha256:${sha256("release")}"
+      spec_json = jsonencode({ country = "KR", mode = "physical", archive = sha256("archive"), archive_content = sha256("archive-content"),
+        selection = sha256("selection"), policy = sha256("policy"), policy_version = "kr-travel-20261206.v1", policy_manifest = sha256("policy-manifest"), physical_logic_sha256 = sha256("physical-logic"),
+      baseline = sha256("baseline"), membership = sha256("membership"), changed = 1, previous_pin = [1, sha256("previous"), "old"], previous = sha256("previous"), backup = sha256("undo"), backup_version = "backup-v1", catalog_version = "catalog-v1", catalog = sha256("catalog"), report = sha256("handoff-manifest"), report_version = "manifest-v1", handoff_checksums = sha256("package"), selected = 30000, catalog_rows = 338328, selection_logic_sha256 = sha256("logic"), generation = 2, api_limit = { enrich = 10, embed = 100 } })
+      roles = { for stage in ["apply", "publish", "confirm", "enrich", "embed", "images", "reconcile", "rollback"] : stage => {
+        timeout              = 900, secrets = { PLACE_RELEASE_DSN = "arn:aws:secretsmanager:ap-northeast-2:136497099467:secret:shgtrip/place/kr/${stage}/dsn-123456" }
+        image_approval       = stage == "images" ? { sha256 = sha256("photos"), object_version = "photos-v2" } : null
+        maintenance_schedule = stage == "enrich" ? "cron(10 3 * * ? *)" : stage == "embed" ? "cron(0 4 * * ? *)" : null
       } }
     } }
   }
@@ -66,11 +75,46 @@ run "country" {
   }
 
   assert {
-    condition = (aws_scheduler_schedule.source["KR"].state == "DISABLED" && length(aws_ecs_task_definition.release) == 6 &&
-      !contains(keys(jsondecode(aws_sfn_state_machine.release["KR"].definition).States), "reconcile") &&
+    condition = (aws_scheduler_schedule.source["KR"].state == "DISABLED" && length(aws_ecs_task_definition.release) == 8 &&
+      length(setintersection(keys(jsondecode(aws_sfn_state_machine.release["KR"].definition).States), ["enrich", "embed", "images", "rollback", "reconcile"])) == 0 &&
+      jsondecode(aws_sfn_state_machine.release["KR"].definition).States["confirm-result"].Choices[0].Next == "Done" &&
+      length(local.release_flow["KR"].stages) == 3 &&
+      aws_ecs_task_definition.report["KR"].cpu == "2048" && aws_ecs_task_definition.release["KR-apply"].memory == "8192" &&
+      one(aws_ecs_task_definition.report["KR"].ephemeral_storage).size_in_gib == 40 &&
+      strcontains(aws_iam_role_policy.stage_task["KR-rollback"].policy, sha256("previous")) &&
+      strcontains(aws_iam_role_policy.stage_task["KR-apply"].policy, "/selection/${sha256("selection")}.csv") &&
+      strcontains(aws_iam_role_policy.stage_task["KR-apply"].policy, "/selection/${sha256("handoff-manifest")}.json") &&
+      !strcontains(aws_iam_role_policy.stage_task["KR-rollback"].policy, "/selection/${sha256("handoff-manifest")}.json") &&
+      strcontains(aws_iam_role_policy.stage_task["KR-rollback"].policy, "/archive/${sha256("archive")}.csv.gz") &&
+      strcontains(aws_iam_role_policy.stage_task["KR-rollback"].policy, "/undo/${sha256("undo")}.json") &&
+      !strcontains(aws_iam_role_policy.stage_task["KR-rollback"].policy, "/selection/${sha256("selection")}.csv") &&
       jsondecode(aws_sfn_state_machine.release["KR"].definition).States["publish-result"].Choices[0].Next == "Attestation" &&
     jsondecode(aws_sfn_state_machine.release["KR"].definition).States.AttestationReady.Choices[0].Next == "confirm")
     error_message = "스케줄 비활성과 배포 확인 경계가 필요합니다."
+  }
+
+  assert {
+    condition = (
+      strcontains(aws_iam_role_policy.stage_task["KR-images"].policy, "/images/${sha256("photos")}.json") &&
+      strcontains(aws_iam_role_policy.stage_task["KR-images"].policy, "photos-v2") &&
+      !strcontains(aws_iam_role_policy.stage_task["KR-images"].policy, "s3:PutObject") &&
+      !strcontains(aws_iam_role_policy.stage_task["KR-images"].policy, "/selection/") &&
+      !strcontains(aws_iam_role_policy.stage_task["KR-apply"].policy, "/images/")
+    )
+    error_message = "사진 태스크만 승인된 사진 객체의 정확한 버전을 읽어야 합니다."
+  }
+
+  assert {
+    condition = (
+      length(aws_scheduler_schedule.maintenance) == 2 &&
+      alltrue([for key, schedule in aws_scheduler_schedule.maintenance :
+        schedule.state == "DISABLED" &&
+        one(schedule.target).ecs_parameters[0].task_definition_arn == aws_ecs_task_definition.release[key].arn &&
+        one(schedule.target).retry_policy[0].maximum_retry_attempts == 0 &&
+        strcontains(one(schedule.target).input, "<aws.scheduler.scheduled-time>")
+      ])
+    )
+    error_message = "유료 보강 예약은 기본 비활성이며 자신의 고정 태스크만 재시도 없이 실행해야 합니다."
   }
 
 }
@@ -95,4 +139,19 @@ run "disabled_country" {
     } }
   }
   expect_failures = [aws_scheduler_schedule.phase6_report["TW"]]
+}
+
+run "only_approved_versions" {
+  command = plan
+  variables {
+    catalog_read_pins = [for v in ["current", "previous"] : { country = "KR", sha256 = sha256(v), version = v }]
+  }
+  assert {
+    condition = alltrue([for s in jsondecode(aws_iam_role_policy.catalog_consumption[0].policy).Statement :
+      s.Effect == "Deny" ? contains(s.Action, "s3:DeleteObjectVersion") : (
+        s.Action == "s3:GetObjectVersion" && endswith(s.Resource, "/KR/${sha256(s.Condition.StringEquals["s3:VersionId"])}/kr.parquet")
+      )
+    ])
+    error_message = "객체와 버전은 한 쌍으로 제한합니다."
+  }
 }

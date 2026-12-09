@@ -47,6 +47,10 @@ public class PlaceCatalogPromoter {
     @Transactional
     public Optional<Place> promote(CatalogPlace c) {
         // 배치와 대표가 달라도 공유하는 구성원 키에서는 같은 잠금을 잡는다.
+        if (c.country() == null || !Boolean.TRUE.equals(named.queryForObject(
+                "SELECT pg_try_advisory_xact_lock_shared(hashtext(:cycle))",
+                Map.of("cycle", "place-cycle:" + c.country()), Boolean.class))
+                || !catalog.current(c.country())) return Optional.empty();
         lockPromotion(c);
         List<Map<String, Object>> hits = existing(c);
         Map<String, Object> row = hits.isEmpty() ? null : hits.get(0);

@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
+import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
@@ -14,6 +15,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -185,7 +187,11 @@ final class TripConditionChecks {
                     }
                 }
             }
-            // 같은 장소를 낮에도 지나가면 시각 조건을 지킨 방문을 찾는다.
+            if (want.food() == null && areaMeal == null && selected.isEmpty()) {
+                List<Visit> exactHits = hits.stream().filter(v -> exactWantPlace(want, v.place())).toList();
+                if (!exactHits.isEmpty()) hits = exactHits;
+            }
+            // 동일 장소를 여러 번 방문하면 시각 조건을 지킨 방문을 찾는다.
             Visit hit = hits.stream().filter(v -> timingMet(want, v, startDate, country)).findFirst()
                     .orElse(hits.isEmpty() ? null : hits.get(0));
             if (hit == null) {
@@ -262,6 +268,17 @@ final class TripConditionChecks {
         if (InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)) return "lunch";
         if (InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END)) return "dinner";
         return "";
+    }
+
+    private static boolean exactWantPlace(TripConditions.Want want, PlaceCandidate place) {
+        if (place.placeId() != null && want.placeIds().contains(place.placeId())) return true;
+        Set<String> keys = new HashSet<>();
+        keys.add(PlaceNames.bareKey(WantMatcher.withoutTimeWords(want.text())));
+        if (want.satisfy() != null) want.satisfy().stream().map(PlaceNames::bareKey).forEach(keys::add);
+        want.localNames().stream().map(PlaceNames::bareKey).forEach(keys::add);
+        keys.remove("");
+        return keys.contains(PlaceNames.bareKey(Objects.toString(place.name(), "")))
+                || keys.contains(PlaceNames.bareKey(Objects.toString(place.displayName(), "")));
     }
 
     private static boolean timingMet(TripConditions.Want want, Visit v, LocalDate startDate, String country) {

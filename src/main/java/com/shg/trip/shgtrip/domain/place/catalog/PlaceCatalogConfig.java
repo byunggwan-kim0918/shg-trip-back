@@ -44,7 +44,7 @@ public class PlaceCatalogConfig {
                 PlaceCatalogRelease.download(client, bucket, pins, directory);
                 if (!pins.equals(PlaceCatalogRelease.pins(db))) throw new IllegalStateException("카탈로그 판 변경 중");
                 log.info("장소 카탈로그 적용 세대 {}", pins.stream().map(pin -> pin.country() + "/" + pin.generation()).toList());
-                return new PlaceCatalog(directory.toString());
+                return new PlaceCatalog(directory.toString(), () -> outdated(pins, PlaceCatalogRelease.pins(db)));
             } catch (IOException e) {
                 throw new IllegalStateException("승인된 카탈로그 검증 실패", e);
             }
@@ -52,11 +52,19 @@ public class PlaceCatalogConfig {
         if (keys.isEmpty()) return new PlaceCatalog(path);
         // 카탈로그는 DB에 없는 장소를 보충할 뿐이라, 받지 못하면 꺼진 채로 띄우고 생성은 DB 장소로 계속한다.
         try {
-            return new PlaceCatalog(download(s3.getObject(), s3Properties.getObject().bucket(), keys).toString());
+            return new PlaceCatalog(download(s3.getObject(), s3Properties.getObject().bucket(), keys).toString(),
+                    () -> outdated(List.of(), PlaceCatalogRelease.pins(jdbc.getObject())));
         } catch (RuntimeException | IOException e) {
             log.error("장소 카탈로그를 받지 못해 끈 채로 시작한다: keys={}", keys, e);
             return new PlaceCatalog("");
         }
+    }
+
+    static java.util.Set<String> outdated(List<PlaceCatalogRelease.Pin> loaded, List<PlaceCatalogRelease.Pin> current) {
+        var countries = new java.util.HashSet<String>();
+        for (var pin : loaded) if (!current.contains(pin)) countries.add(pin.country());
+        for (var pin : current) if (!loaded.contains(pin)) countries.add(pin.country());
+        return countries;
     }
 
     static Path download(S3Client s3, String bucket, List<String> keys) throws IOException {

@@ -89,7 +89,9 @@ def plan_query(conn):
                         ELSE 'eligible' END AS reason,
                    coalesce(nullif(p.place_role,''), 'OTHER') AS role,
                    CASE
-                       WHEN p.place_role='TRANSIT' AND p.category ~* '> (Airport|Airport Terminal)$' THEN 'airport'
+                       -- 공항 내부 탑승구가 터미널로 분류돼도 지역의 공항 대표를 대신하지 않는다.
+                       WHEN p.place_role='TRANSIT'
+                           AND p.category ~* '> ((International|Domestic|Regional) )?Airport$' THEN 'airport'
                        WHEN p.place_role='TRANSIT' AND p.category ~* '> (Train Station|Railway Station|Rail Station)$'
                             THEN 'rail'
                        WHEN p.place_role='TRANSIT' AND p.category ~* '> (Port|Passenger Port|Ferry Terminal)$' THEN 'ferry'
@@ -325,10 +327,6 @@ def compact_plan(conn, pending):
     """Remove exported rows that have no relational or known historical references."""
     conn.execute("""CREATE TEMP TABLE removable AS SELECT id FROM core_plan
                     WHERE valid AND NOT selected AND NOT referenced""")
-    # 후보 FK가 없는 이전 대표 사진도 출처와 함께 보존한다.
-    if conn.execute("""SELECT 1 FROM information_schema.columns WHERE table_schema='public'
-                       AND table_name='places' AND column_name='image_url'""").fetchone():
-        conn.execute("DELETE FROM removable r USING places p WHERE p.id=r.id AND p.image_url IS NOT NULL")
     foreign = conn.execute("""
         SELECT n.nspname,t.relname,a.attname
         FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
