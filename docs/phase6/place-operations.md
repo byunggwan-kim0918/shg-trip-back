@@ -237,18 +237,24 @@ absent_searchable은 DB에서 빠지고 이름이 있는 보관 행 수다. 앱�
 
 ### 실행 순서
 
-1. `physical_handoff.py`로 선정 매니페스트를 만들고 `phase6/release/{국가}/selection/{SHA-256}.json`, 선정 CSV, 카탈로그를 S3에 고정한다.
-2. 앱 서비스를 내리고(desired 0) 장소 작업을 멈춘다. 잠금은 전 국가의 장소·일정·대화 표에 걸리고, 진행 중인 생성이 남으면 전환 뒤에 없는 장소를 담은 일정이 저장된다. 준비와 적용 사이에 행이 바뀌면 적용이 중단된다.
-3. 작업 이미지에서 `python scripts/place_ops/physical_release.py prepare 매니페스트 Parquet 선정CSV 출력 --bucket 버킷`을 실행한다. 저장된 데이터는 바꾸지 않는다. `PLACE_RELEASE_APPROVED_DB`에 대상 DB 이름이 있어야 격리 DB가 아닌 곳에서 실행된다. 출력의 `physical_counts`가 영향 범위다.
-4. 영향 범위를 승인받고 RDS 수동 스냅샷을 만든다. 출력의 해시와 VersionId를 작업 정의에 고정한다. `apply`·`rollback`의 작업 시간 상한은 3600초 이상으로 둔다.
-5. `apply` → `publish` 단계를 실행하고 `python scripts/place_ops/physical_release.py tidy`로 HNSW 재구축과 `VACUUM ANALYZE`를 실행한다.
-6. `PLACE_CATALOG_REQUIRE_RELEASE=true`로 앱을 띄운다. 핀이 있는데 이 값이 false이면 해당 국가 카탈로그가 꺼진다. 최초 전환을 복구해 핀이 없어지면 다시 false로 되돌려야 앱이 뜬다. 그 뒤 검색, 일정 생성·편집·저장·재조회를 확인하고 `confirm`한다. 같은 요청 묶음의 실패 0건과 기존 p95 이내를 요구한다.
+나라마다 다른 값은 선정 매니페스트와 요청 파일뿐이다. 실행 환경은 Terraform의 `shgtrip-place-release` 태스크 하나를 같이 쓴다. 대상 나라는 `place-pipeline/countries/<코드>.json`이 `enabled`여야 한다.
+
+1. 커밋한 상태에서 `./gradlew bootJar` 뒤 `operate.py image --jar build/libs/shg-trip-0.0.1-SNAPSHOT.jar`로 `shgtrip-place-release`에 올린다. `rollback`은 `apply`와 같은 실행 코드를 요구하므로, 이미지를 다시 올렸으면 출력된 커밋으로 되돌려 빌드한다.
+2. `physical_handoff.py`로 선정 매니페스트를 만들고 `operate.py stage --manifest … --catalog … --selection … --generation N --out request.json`으로 입력을 S3에 고정한다.
+3. `operate.py run prepare --spec request.json --out spec.json`. 저장된 데이터는 바꾸지 않는다. 출력의 `counts`가 영향 범위다.
+4. 영향 범위를 승인받고 RDS 수동 스냅샷을 만든다.
+5. 앱 서비스를 desired 0으로 내리고 장소 작업을 멈춘다. 잠금은 전 국가의 장소·일정·대화 표에 걸리고, 진행 중인 생성이 남으면 전환 뒤에 없는 장소를 담은 일정이 저장된다. 준비 이후 행이 바뀌었으면 `apply`가 중단되므로 앱을 내린 뒤 3을 다시 실행한다.
+6. `run apply` → `run publish`. 앱을 desired 1로 올린다. 앱은 DB에 등록된 판을 시작할 때 읽는다.
+7. `run tidy --timeout 7200`으로 HNSW를 다시 만들고 `VACUUM ANALYZE`를 실행한다. 앱이 떠 있어도 된다.
+8. 검색, 카탈로그 승격, 일정 생성·편집·저장·재조회를 확인한 뒤 `operate.py attest --spec spec.json --verified consumer,search,promotion,itinerary`, `run confirm`.
 
 ### 복구
 
-`rollback`은 현재 해당 국가 장소와 그 장소를 담은 일정·대화를 모두 지우고 아카이브를 되살린다. 전환 뒤에 생긴 해당 국가 데이터는 남지 않는다. 탈퇴한 계정의 일정·대화는 되살리지 않는다. 대상 표의 열이 전환 뒤 바뀌었으면 중단하므로 복구 판단 전에는 스키마를 바꾸는 배포를 하지 않는다. 아카이브 복구가 실패하면 4의 스냅샷에서 복원한다.
+`apply`나 `rollback`이 실패하면 DB는 바뀌지 않지만 S3 제어 기록이 진행 중으로 남는다. `run abort`가 DB에 반영되지 않은 것을 확인하고 풀어 준다. 반영이 끝났는데 기록만 남았으면 `run reconcile`을 쓴다.
 
-`tidy`가 중간에 실패하면 이름이 `_ccnew`로 끝나는 INVALID 인덱스를 지우고 다시 실행한다. 아카이브 S3 객체에는 복구 판단 기간보다 긴 보관 기간을 두고 그 뒤 삭제한다.
+`rollback`도 먼저 앱을 desired 0으로 내리고 장소 작업을 멈춘다. `run rollback`은 현재 해당 국가 장소와 그 장소를 담은 일정·대화를 모두 지우고 아카이브를 되살린다. 전환 뒤에 생긴 해당 국가 데이터는 남지 않는다. 탈퇴한 계정의 일정·대화는 되살리지 않는다. 대상 표의 열이 전환 뒤 바뀌었으면 중단하므로 복구 판단 전에는 스키마를 바꾸는 배포를 하지 않는다. 복구 뒤 앱을 다시 띄우면 이전 판을 읽는다. 서비스에서 확인한 다음 `attest --rollback`과 `run reconcile`로 마감한다. 아카이브 복구가 실패하면 4의 스냅샷에서 복원한다.
+
+`tidy`가 중간에 실패하면 이름이 `_ccnew`로 끝나는 INVALID 인덱스를 지우고 다시 실행한다. 아카이브와 복구 파일은 `retention=release-backup` 태그를 받아 30일 뒤 버킷 수명 주기 규칙이 지운다. 그 뒤에는 RDS 스냅샷만 남는다.
 
 ### 전환 이후의 증분 운영
 

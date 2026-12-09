@@ -225,6 +225,49 @@ def test_tidy_runs_outside_a_transaction(conn):
     physical.tidy(conn)
 
 
+def test_prepare_stage_builds_an_applicable_spec_from_pinned_inputs(conn, tmp_path):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from release_job import ReleaseStore, apply_action, prepare_physical
+    from report_worker import digest, encode
+
+    catalog, selection, fields = input_files(tmp_path)
+    fields.update(policy_fields())
+    manifest = encode(dict(format=handoff.FORMAT, **fields))
+    objects = {}
+
+    def put_object(Bucket, Key, Body, **_):
+        data = Body if isinstance(Body, bytes) else Body.read()
+        objects[Key] = data
+        return dict(VersionId="v-" + digest(data)[:8], ETag="etag")
+
+    def get_object(Bucket, Key, VersionId=None):
+        data = objects[Key]
+        assert VersionId in (None, "v-" + digest(data)[:8])
+        return dict(VersionId=VersionId, ContentLength=len(data), Body=BytesIO(data))
+
+    client = SimpleNamespace(put_object=put_object, get_object=get_object,
+                             list_objects_v2=lambda **_: {})
+    request = dict(country="KR", generation=1, report=digest(manifest), owner="aws", legacy_drained=True,
+                   new_orphans=0, duplicate_excess=0, quality_pass=True)
+    for field, key, data in (
+        ("report_version", f"phase6/release/KR/selection/{request['report']}.json", manifest),
+        ("catalog_version", f"catalog/releases/KR/{fields['catalog']}/kr.parquet", catalog.read_bytes()),
+        ("selection_version", f"phase6/release/KR/selection/{fields['selection']}.csv", selection.read_bytes()),
+    ):
+        request[field] = put_object("bucket", key, data)["VersionId"]
+    store = ReleaseStore(client, "bucket", "KR")
+    before = snapshot(conn)
+
+    release, counts = prepare_physical(client, store, conn, request)
+
+    assert snapshot(conn) == before and counts["inserted"] == 3
+    spec = json.loads(objects[f"phase6/release/KR/spec/{release}.json"])
+    assert apply_action(client, store, conn)(spec, release)["ok"] is True
+    assert conn.execute("SELECT count(*) FROM places WHERE country='KR'").fetchone() == (3,)
+
+
 def test_worker_fetches_pinned_physical_artifacts(tmp_path):
     from io import BytesIO
     from types import SimpleNamespace

@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import traceback
 
 import report_worker as worker
 from transition import advance, approved, paid_action, reconcile_pending
@@ -18,6 +19,8 @@ import physical_handoff
 from image_delta import apply_images
 
 PERFORMANCE_PROBES = ("search", "generation_replay", "itinerary_save", "itinerary_read")
+# 일정·대화 원문이 담긴 복구 파일은 버킷 수명 주기 규칙이 이 태그로 만료시킨다.
+BACKUP_TAG = "retention=release-backup"
 
 
 class ReleaseStore(worker.Store):
@@ -50,7 +53,7 @@ def receipt(client, bucket, prefix, release, spec, version):
     )
     for key in ("consumer", "search", "promotion", "itinerary"):
         worker.require(observed.get(key) is True)
-    if spec.get("mode") == "physical":
+    if "performance_baseline" in spec:
         verify_performance(spec["performance_baseline"], observed["performance"])
     return observed
 
@@ -115,6 +118,51 @@ def physical_files(client, store, spec, folder, *, applying):
                         spec["selection_version"], spec["selection"], selection, 64 * 1024**2)
         return catalog, selection, json.loads(undo.read_bytes())
     return archive, json.loads(undo.read_bytes())
+
+
+def prepare_physical(client, store, conn, request):
+    """고정한 입력으로 영향 건수와 복구 파일을 만들고, apply·rollback이 쓸 spec을 S3에 남긴다.
+
+    저장된 DB 데이터는 바꾸지 않는다.
+    """
+    code = request["country"]
+    state, _ = store.read()
+    # apply에서야 막히지 않게 영향 계산 전에 확인한다.
+    worker.require(not state.get("pending") and request["generation"] > state.get("generation", 0))
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        manifest = folder / "manifest.json"
+        download_pinned(client, store.bucket, f"{store.prefix}selection/{request['report']}.json",
+                        request["report_version"], request["report"], manifest, 1024**2)
+        raw = manifest.read_bytes()
+        fields = json.loads(raw)
+        spec = dict(request, mode="physical", **{name: fields[name] for name in physical_handoff.FIELDS})
+        worker.require(spec["country"] == code)
+        physical_handoff.verify(raw, spec)
+        catalog, selection = folder / "catalog.parquet", folder / "selection.csv"
+        download_pinned(client, store.bucket, version_key(code, spec["catalog"]),
+                        spec["catalog_version"], spec["catalog"], catalog)
+        download_pinned(client, store.bucket, f"{store.prefix}selection/{spec['selection']}.csv",
+                        spec["selection_version"], spec["selection"], selection, 64 * 1024**2)
+        output = folder / "output"
+        result = physical.prepare(conn, spec, catalog, selection, output)
+        pin = json.loads((output / "undo.json").read_bytes())["prior_pin"]
+        spec.update(result, previous_pin=pin, previous=pin[1] if pin else "0" * 64,
+                    physical_logic_sha256=worker.report_bundle.checksum(Path(physical.__file__)))
+        for field, name, key in (
+            ("backup_version", "undo.json", f"{store.prefix}undo/{spec['backup']}.json"),
+            ("archive_version", "archive.csv.gz",
+             f"catalog/releases/{code}/{spec['catalog']}/archive/{spec['archive']}.csv.gz"),
+        ):
+            with (output / name).open("rb") as body:
+                spec[field] = client.put_object(Bucket=store.bucket, Key=key, Body=body,
+                                                Tagging=BACKUP_TAG).get("VersionId")
+            worker.require(spec[field] not in (None, "", "null"))
+    release = worker.digest(worker.encode(spec))
+    approved(spec, {"stage": "apply", "country": code, "release": release}, "apply")
+    physical.validate_spec(spec)
+    client.put_object(Bucket=store.bucket, Key=f"{store.prefix}spec/{release}.json", Body=worker.encode(spec))
+    return release, spec["physical_counts"]
 
 
 def verify_object(client, bucket, code, sha, version, *, expected_membership=None):
@@ -189,6 +237,24 @@ def apply_action(client, store, conn):
         return dict(ok=True, stage="apply", release=release, db=sha, references=spec["references"])
 
     return run
+
+
+def abort_pending(store, conn, spec, grant):
+    """실패한 apply·rollback이 DB에 반영되지 않았음을 확인한 뒤에만 다시 실행할 수 있게 푼다."""
+    approved(spec, grant, "abort")
+    state, tag = store.read()
+    step = state.pop("pending", None)
+    release = worker.digest(worker.encode(spec))
+    worker.require(step in ("apply", "rollback") and state["release"] == release)
+    applied = read_pin(conn, spec["country"]) == (spec["generation"], spec["catalog"], spec["catalog_version"])
+    if step == "apply":
+        worker.require(not applied)
+        state = dict(generation=spec["generation"] - 1, current=spec["previous"], completed=[])
+    else:
+        # rollback은 핀을 한 트랜잭션에서 되돌리므로 핀이 남아 있으면 반영되지 않은 것이다.
+        worker.require(applied)
+    store.put("control.json", worker.encode(state), tag)
+    return step
 
 
 def verify_consumed(store, conn, spec, release):
@@ -296,7 +362,11 @@ def main():
     spec = json.loads(raw)
     worker.require(worker.encode(spec) == raw)
     grant = json.loads(os.environ["PLACE_RELEASE_GRANT"])
-    approved(spec, grant, stage)
+    if stage == "prepare":
+        # 완성된 spec은 prepare의 출력이라 요청 자체의 승인만 확인한다.
+        worker.require(grant == {"stage": stage, "country": spec["country"], "release": worker.digest(raw)})
+    else:
+        approved(spec, grant, stage)
     worker.require(countries.load(spec["country"]).raw.get("enabled") is True)
     timeout = int(os.environ["PLACE_RELEASE_TIMEOUT"])
     worker.require(60 <= timeout <= 43200)
@@ -306,9 +376,21 @@ def main():
     )
     store = ReleaseStore(client, os.environ["REPORT_BUCKET"], spec["country"])
     with psycopg.connect(os.environ["PLACE_RELEASE_DSN"], autocommit=True, connect_timeout=5) as conn:
+        if stage == "prepare":
+            release, counts = prepare_physical(client, store, conn, spec)
+            print(json.dumps({"country": spec["country"], "stage": stage, "release": release, "counts": counts}))
+            return
+        if stage == "tidy":
+            physical.tidy(conn)
+            print(json.dumps({"country": spec["country"], "stage": stage, "status": "TIDIED"}))
+            return
         if stage == "images":
             counts = apply_image_manifest(client, store, conn, spec, json.loads(os.environ["PLACE_IMAGE_APPROVAL"]))
             print(json.dumps({"country": spec["country"], "stage": stage, **counts}))
+            return
+        if stage == "abort":
+            step = abort_pending(store, conn, spec, grant)
+            print(json.dumps({"country": spec["country"], "stage": stage, "released": step}))
             return
         if stage == "reconcile":
             phase = reconcile_database_stage(store, conn, spec, grant)
@@ -414,5 +496,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
+        # 위치만 남긴다. 메시지에는 접속 정보나 행 값이 섞일 수 있다.
+        traceback.print_tb(e.__traceback__)
         print(json.dumps({"status": "FAILED", "error": type(e).__name__}))
         raise SystemExit(1)

@@ -31,25 +31,18 @@ public class PlaceCatalogConfig {
                                      ObjectProvider<S3Client> s3, ObjectProvider<S3Properties> s3Properties,
                                      ObjectProvider<JdbcTemplate> jdbc) {
         List<String> keys = Arrays.stream(s3Keys.split(",")).map(String::trim).filter(k -> !k.isEmpty()).toList();
-        if (requireRelease) {
-            try {
-                var db = jdbc.getObject();
-                var pins = PlaceCatalogRelease.pins(db);
-                if (pins.isEmpty()) throw new IllegalStateException("승인된 카탈로그 판 없음");
-                var managed = pins.stream().map(PlaceCatalogRelease.Pin::filename).toList();
-                var remaining = keys.stream().filter(key -> !managed.contains(Path.of(key).getFileName().toString())).toList();
-                var client = s3.getObject();
-                var bucket = s3Properties.getObject().bucket();
-                var directory = download(client, bucket, remaining);
-                PlaceCatalogRelease.download(client, bucket, pins, directory);
-                if (!pins.equals(PlaceCatalogRelease.pins(db))) throw new IllegalStateException("카탈로그 판 변경 중");
-                log.info("장소 카탈로그 적용 세대 {}", pins.stream().map(pin -> pin.country() + "/" + pin.generation()).toList());
-                return new PlaceCatalog(directory.toString(), () -> outdated(pins, PlaceCatalogRelease.pins(db)));
-            } catch (IOException e) {
-                throw new IllegalStateException("승인된 카탈로그 검증 실패", e);
-            }
+        if (keys.isEmpty() && !requireRelease) return new PlaceCatalog(path);
+        // 승인된 판이 DB에 등록돼 있으면 설정을 바꾸지 않아도 그 판을 읽는다.
+        try {
+            var db = jdbc.getObject();
+            var pins = PlaceCatalogRelease.pins(db);
+            if (!pins.isEmpty()) return pinned(db, pins, keys, s3.getObject(), s3Properties.getObject().bucket());
+            if (requireRelease) throw new IllegalStateException("승인된 카탈로그 판 없음");
+        } catch (RuntimeException | IOException e) {
+            if (requireRelease) throw new IllegalStateException("승인된 카탈로그 검증 실패", e);
+            // 판을 못 읽은 나라는 아래에서 제외되고, 나머지 나라의 카탈로그는 계속 쓴다.
+            log.error("승인된 카탈로그를 읽지 못했다", e);
         }
-        if (keys.isEmpty()) return new PlaceCatalog(path);
         // 카탈로그는 DB에 없는 장소를 보충할 뿐이라, 받지 못하면 꺼진 채로 띄우고 생성은 DB 장소로 계속한다.
         try {
             return new PlaceCatalog(download(s3.getObject(), s3Properties.getObject().bucket(), keys).toString(),
@@ -58,6 +51,17 @@ public class PlaceCatalogConfig {
             log.error("장소 카탈로그를 받지 못해 끈 채로 시작한다: keys={}", keys, e);
             return new PlaceCatalog("");
         }
+    }
+
+    private PlaceCatalog pinned(JdbcTemplate db, List<PlaceCatalogRelease.Pin> pins, List<String> keys,
+                                S3Client client, String bucket) throws IOException {
+        var managed = pins.stream().map(PlaceCatalogRelease.Pin::filename).toList();
+        var remaining = keys.stream().filter(key -> !managed.contains(Path.of(key).getFileName().toString())).toList();
+        var directory = download(client, bucket, remaining);
+        PlaceCatalogRelease.download(client, bucket, pins, directory);
+        if (!pins.equals(PlaceCatalogRelease.pins(db))) throw new IllegalStateException("카탈로그 판 변경 중");
+        log.info("장소 카탈로그 적용 세대 {}", pins.stream().map(pin -> pin.country() + "/" + pin.generation()).toList());
+        return new PlaceCatalog(directory.toString(), () -> outdated(pins, PlaceCatalogRelease.pins(db)));
     }
 
     static java.util.Set<String> outdated(List<PlaceCatalogRelease.Pin> loaded, List<PlaceCatalogRelease.Pin> current) {
