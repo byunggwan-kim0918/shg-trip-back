@@ -10,7 +10,8 @@ COPY place-pipeline/pipeline place-pipeline/pipeline
 COPY place-pipeline/countries place-pipeline/countries
 COPY scripts/pilot/report_job.py scripts/pilot/
 COPY scripts/place_ops/physical_release.py scripts/place_ops/physical_handoff.py scripts/place_ops/apply_release.py scripts/place_ops/release_job.py scripts/place_ops/image_delta.py scripts/place_ops/report_worker.py scripts/place_ops/transition.py scripts/place_ops/
-RUN mkdir -p /app/place-pipeline/build /logs && chown 10001 /app/place-pipeline/build /logs
+# DuckDB는 메모리를 넘는 정렬을 작업 폴더의 .tmp에 쓴다.
+RUN mkdir -p /app/place-pipeline/build /app/.tmp /logs && chown 10001 /app/place-pipeline/build /app/.tmp /logs
 USER 10001
 RUN java -version && PYTHONPATH=place-pipeline:scripts/place_ops python -B -c "import release_job,pipeline.core_rebuild"
 ENTRYPOINT ["python","-B","scripts/place_ops/release_job.py"]

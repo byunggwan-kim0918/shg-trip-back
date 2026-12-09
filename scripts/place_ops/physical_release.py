@@ -13,7 +13,6 @@ from apply_release import country_baseline, digest_records, lock_writers, member
 from physical_handoff import catalog_counts, validate_fields
 from report_worker import SHA, encode, report_bundle, require
 
-ISOLATED_DB = r"trip_core_rebuild_[a-z0-9_]+"
 # 앱을 내리고 실행하는 작업이다. 전체 아카이브를 읽고 쓰는 문장은 일반 상한을 넘는다.
 STATEMENT_TIMEOUT = "900s"
 
@@ -640,52 +639,3 @@ def tidy(conn):
     conn.execute("VACUUM (ANALYZE) public.places")
     for table in PLACE_ROWS:
         conn.execute(sql.SQL("VACUUM (ANALYZE) public.{}").format(sql.Identifier(table)))
-
-
-def upload(bucket, spec, output, result):
-    import boto3
-
-    client = boto3.client("s3")
-    code = spec["country"]
-    for field, name, key in (
-        ("backup_version", "undo.json", f"phase6/release/{code}/undo/{result['backup']}.json"),
-        ("archive_version", "archive.csv.gz",
-         f"catalog/releases/{code}/{spec['catalog']}/archive/{result['archive']}.csv.gz"),
-    ):
-        with (output / name).open("rb") as body:
-            version = client.put_object(Bucket=bucket, Key=key, Body=body).get("VersionId")
-        require(version not in (None, "", "null"))
-        result[field] = version
-
-
-def main():
-    import argparse
-    import os
-
-    import psycopg
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    preparing = commands.add_parser("prepare", help=prepare.__doc__)
-    for arg in ("manifest", "catalog", "selection", "output"):
-        preparing.add_argument(arg, type=Path)
-    preparing.add_argument("--bucket", help="아카이브와 복구 파일을 올릴 버킷")
-    commands.add_parser("tidy", help=tidy.__doc__)
-    args = parser.parse_args()
-    with psycopg.connect(os.environ["PLACE_RELEASE_DSN"], autocommit=True, connect_timeout=5) as connection:
-        # 격리 DB가 아니면 대상 DB 이름을 실행 설정에 적어야 한다.
-        name = connection.info.dbname
-        require(re.fullmatch(ISOLATED_DB, name) or os.environ.get("PLACE_RELEASE_APPROVED_DB") == name)
-        if args.command == "tidy":
-            tidy(connection)
-            print(json.dumps({"status": "TIDIED"}))
-            return
-        spec = json.loads(args.manifest.read_bytes())
-        result = prepare(connection, spec, args.catalog, args.selection, args.output)
-    if args.bucket:
-        upload(args.bucket, spec, args.output, result)
-    print(encode(result).decode())
-
-
-if __name__ == "__main__":
-    main()

@@ -38,7 +38,8 @@ resource "aws_ecs_service" "app" {
   }
 
   lifecycle {
-    ignore_changes = [task_definition]
+    # 점검으로 내려 둔 서비스를 apply가 다시 올리지 않는다.
+    ignore_changes = [task_definition, desired_count]
   }
 }
 
@@ -76,6 +77,7 @@ resource "aws_ecs_service" "web" {
   }
 
   lifecycle {
-    ignore_changes = [task_definition]
+    # 점검으로 내려 둔 서비스를 apply가 다시 올리지 않는다.
+    ignore_changes = [task_definition, desired_count]
   }
 }

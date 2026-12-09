@@ -113,6 +113,27 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
   bucket = aws_s3_bucket.data.id
 
   rule {
+    # 장소 교체의 복구 파일. 버전 관리 버킷이라 이전 버전까지 지워야 원문이 남지 않는다.
+    id     = "place-release-backup-retention"
+    status = "Enabled"
+
+    filter {
+      tag {
+        key   = "retention"
+        value = "release-backup"
+      }
+    }
+
+    expiration {
+      days = 30
+    }
+
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
+
+  rule {
     id     = "foursquare-retention"
     status = "Enabled"
 

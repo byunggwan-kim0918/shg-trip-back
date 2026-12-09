@@ -214,6 +214,12 @@ resource "aws_iam_role_policy" "app_task" {
         Resource = ["${aws_s3_bucket.data.arn}/*"]
       },
       {
+        # 장소 카탈로그는 DB에 등록된 객체 버전을 지정해 읽는다.
+        Effect   = "Allow"
+        Action   = ["s3:GetObjectVersion"]
+        Resource = ["${aws_s3_bucket.data.arn}/catalog/releases/*"]
+      },
+      {
         # ECS Exec (운영 중 디버깅용 — 필요 없으면 제거 가능)
         Effect = "Allow"
         Action = [

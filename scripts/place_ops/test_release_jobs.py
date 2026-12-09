@@ -186,6 +186,69 @@ def test_physical_reconcile_accepts_the_recorded_database_state(monkeypatch):
     assert release_job.reconcile_database_stage(store, conn, spec, dict(allowed, stage="reconcile")) == "apply"
 
 
+def test_operator_request_matches_the_worker_approval():
+    import json
+    import operate
+    from transition import approved
+    from test_operations import RELEASE
+
+    raw = operate.encode(RELEASE)
+    assert raw == worker.encode(RELEASE)
+    override = json.loads(operate.overrides("apply", raw, 3600))["containerOverrides"][0]
+    env = {item["name"]: item["value"] for item in override["environment"]}
+    assert override["name"] == "release" and env["PLACE_RELEASE_SPEC"].encode() == raw
+    approved(RELEASE, json.loads(env["PLACE_RELEASE_GRANT"]), "apply")
+    with pytest.raises(SystemExit):
+        operate.parse(["run", "prepare", "--spec", "request.json"])
+
+
+def test_release_image_context_holds_every_copied_file(tmp_path):
+    from pathlib import Path
+    import re
+    import operate
+
+    jar = tmp_path / "app.jar"
+    jar.write_bytes(b"jar")
+    context = tmp_path / "context"
+    context.mkdir()
+    operate.build_context(context, jar)
+    dockerfile = (operate.ROOT / "scripts/place_ops/release.Dockerfile").read_text()
+    for line in re.findall(r"^COPY (?!--from)(.+)$", dockerfile, re.MULTILINE):
+        for source in line.split()[:-1]:
+            assert (context / source).exists(), source
+
+
+def test_abort_releases_only_a_stage_that_never_reached_the_database():
+    from contextlib import nullcontext
+    from release_job import abort_pending
+    from test_operations import RELEASE, grant, ready
+    from transition import advance
+
+    pin = (RELEASE["generation"], RELEASE["catalog"], RELEASE["catalog_version"])
+
+    def database(row):
+        return SimpleNamespace(transaction=nullcontext,
+                               execute=lambda *_: SimpleNamespace(fetchone=lambda: row))
+
+    def failed(*args):
+        raise TimeoutError()
+
+    store = ready()
+    with pytest.raises(TimeoutError):
+        advance(store, RELEASE, grant("apply"), "apply", failed)
+    with pytest.raises(ValueError):
+        abort_pending(store, database(pin), RELEASE, grant("abort"))
+    assert abort_pending(store, database(None), RELEASE, grant("abort")) == "apply"
+    assert advance(store, RELEASE, grant("apply"), "apply", lambda spec, key: dict(
+        ok=True, stage="apply", release=key, db=spec["catalog"], references=spec["references"])) == "apply"
+    with pytest.raises(TimeoutError):
+        advance(store, RELEASE, grant("rollback"), "rollback", failed)
+    with pytest.raises(ValueError):
+        abort_pending(store, database(None), RELEASE, grant("abort"))
+    assert abort_pending(store, database(pin), RELEASE, grant("abort")) == "rollback"
+    assert store.value["phase"] == "apply" and "pending" not in store.value
+
+
 def test_untrusted_response_or_backup_is_rejected():
     from release_job import verify_object, read_undo
     sha = worker.digest(b"catalog")
