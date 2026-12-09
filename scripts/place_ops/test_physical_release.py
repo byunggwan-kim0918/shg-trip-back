@@ -172,13 +172,15 @@ def test_reviewed_mapping_preserves_ambiguous_rows_and_reuses_exact_tourapi_id(c
         physical.prepare(conn, spec, catalog, selection, tmp_path / "blocked")
     assert error.value.conflicts["conflicting_edges"] == 4
     assert error.value.conflicts["user_referenced_existing_rows"] == 1
+    assert {e["source_ref"] for e in error.value.conflicts["edges"]} == {"tourapi:41", "pg-place:42"}
     spec["mapping_resolutions"] = [
         dict(archive_id=41,source_ref="tourapi:41",candidate_ids=[10,11],keep_id=10),
         dict(archive_id=42,source_ref="pg-place:42",candidate_ids=[50,51],keep_id=None),
     ]
     drifted = [spec["mapping_resolutions"][0] | {"candidate_ids": [10,12]}, spec["mapping_resolutions"][1]]
-    with pytest.raises(physical.PhysicalIdentityMismatch, match="mapping_review_drift"):
+    with pytest.raises(physical.PhysicalIdentityMismatch, match="mapping_review_drift") as drift:
         physical.prepare(conn, spec | {"mapping_resolutions": drifted}, catalog, selection, tmp_path / "drifted")
+    assert [m["id"] for m in drift.value.conflicts["observed"]] == [10,11]
     artifacts = tmp_path / "reviewed"
     spec.update(physical.prepare(conn, spec, catalog, selection, artifacts), **policy_fields(),
                 mode="physical", generation=2, catalog_version="catalog-v2", selection_version="selection-v2",

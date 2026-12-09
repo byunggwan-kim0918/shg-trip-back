@@ -274,11 +274,14 @@ def mapping_conflicts(conn, *, limit=200):
         ), existing_conflict AS (
             SELECT id FROM physical_candidates GROUP BY id HAVING count(*) > 1
         ), edges AS (
-            SELECT m.archive_id, m.id AS existing_id,
+            SELECT m.archive_id, m.id AS existing_id, seed.source_ref,
+                   place.source AS existing_source, place.tourapi_content_id,
                    u.id IS NOT NULL AS user_reference, r.id IS NOT NULL AS protected_reference,
                    s.archive_id IS NOT NULL AS selection_has_multiple_matches,
                    e.id IS NOT NULL AS existing_has_multiple_matches
             FROM physical_candidates m
+            LEFT JOIN physical_seed seed USING (archive_id)
+            LEFT JOIN public.places place USING (id)
             LEFT JOIN seed_conflict s USING (archive_id)
             LEFT JOIN existing_conflict e USING (id)
             LEFT JOIN physical_user_refs u USING (id)
@@ -322,21 +325,27 @@ def apply_mapping_resolutions(conn, spec):
     conn.execute("CREATE TEMP TABLE physical_mapping_held(id bigint PRIMARY KEY) ON COMMIT DROP")
     for row in decisions:
         matches = conn.execute("""
-            SELECT c.id, s.source_ref, p.tourapi_content_id
+            SELECT c.id, s.source_ref, p.tourapi_content_id, p.source,
+                   EXISTS(SELECT FROM physical_user_refs u WHERE u.id=c.id),
+                   EXISTS(SELECT FROM physical_refs r WHERE r.id=c.id)
             FROM physical_candidates c JOIN physical_seed s USING(archive_id)
             JOIN public.places p ON p.id=c.id
             WHERE c.archive_id=%s ORDER BY c.id
         """, (row["archive_id"],)).fetchall()
+        evidence = dict(archive_id=row["archive_id"], source_ref=row["source_ref"],
+                        expected_ids=row["candidate_ids"], observed_count=len(matches),
+                        observed=[dict(zip(("id","source_ref","tourapi_content_id","existing_source",
+                                            "user_reference","protected_reference"), m)) for m in matches[:200]])
         if ([m[0] for m in matches] != row["candidate_ids"]
                 or any(m[1] != row["source_ref"] for m in matches)):
-            raise PhysicalIdentityMismatch("mapping_review_drift")
+            raise PhysicalIdentityMismatch("mapping_review_drift", conflicts=evidence)
         target = row["keep_id"]
         if target is not None:
-            strong = [i for i, ref, content in matches
+            strong = [i for i, ref, content, *_ in matches
                       if content is not None and ref == "tourapi:" + content]
             if strong != [target]:
-                raise PhysicalIdentityMismatch("mapping_review_tourapi_mismatch")
-        held = [i for i, _, _ in matches if i != target]
+                raise PhysicalIdentityMismatch("mapping_review_tourapi_mismatch", conflicts=evidence)
+        held = [m[0] for m in matches if m[0] != target]
         conn.execute("INSERT INTO physical_mapping_held SELECT unnest(%s::bigint[]) ON CONFLICT DO NOTHING", (held,))
         conn.execute("DELETE FROM physical_candidates WHERE archive_id=%s AND id IS DISTINCT FROM %s",
                      (row["archive_id"], target))
