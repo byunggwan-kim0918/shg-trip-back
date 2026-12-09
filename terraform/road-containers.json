@@ -1,7 +1,7 @@
 [
   {
     "name": "road-folder",
-    "image": "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip/app@sha256:d2947c12f6d9527fe257ecde05a2f83f4138d00515da77eecadc656091094a4f",
+    "image": "public.ecr.aws/aws-cli/aws-cli@sha256:2ce8afacd9475127dc525f1f48e9863be00fa4ffb10741e87bf5e410d286eebe",
     "cpu": 0,
     "portMappings": [],
     "essential": false,

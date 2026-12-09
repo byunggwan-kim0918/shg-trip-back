@@ -64,8 +64,6 @@ resource "aws_ecs_task_definition" "road_national" {
   container_definitions = jsonencode(local.road_import_containers)
   depends_on            = [aws_iam_role_policy.road_read]
   lifecycle {
-    prevent_destroy = true
-
     precondition {
       condition = (
         length(setsubtract(["KR", "JP"], split(",", local.road_app_env.ROUTING_VALHALLA_COVERAGE_AREAS))) == 0 &&
