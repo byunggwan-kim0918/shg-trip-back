@@ -135,7 +135,8 @@ def load_selection(conn, spec, catalog, selection):
     require(membership(selection, code, parquet=False) == spec["membership"])
     require(membership(catalog, code, parquet=True) == spec["membership"])
     conn.execute("CREATE TEMP TABLE physical_seed (" + SEED + ") ON COMMIT DROP")
-    with duckdb.connect(config={"threads": 1, "memory_limit": "384MB"}) as db:
+    # 선정 행마다 임베딩 문자열이 있어 결과가 수백 MB다. 작업 태스크 메모리(4GiB) 안의 값이다.
+    with duckdb.connect(config={"threads": 1, "memory_limit": "1500MB"}) as db:
         require(catalog_counts(db, catalog) == (spec["catalog_rows"], spec["selected"]))
         cursor = db.execute("""
           SELECT archive_place_id,source_ref,name,name_ko,coalesce(address,''),latitude,longitude,
@@ -143,7 +144,7 @@ def load_selection(conn, spec, catalog, selection):
             fsq_place_id,wikidata_id,wikidata_sitelinks,place_role,cuisine,to_json(coalesce(tags,[])),
             description,enriched_at,enrich_input_fp,embedding_text_fp,embedding,wikidata_checked,
             to_json(coalesce(member_refs,[]))
-          FROM read_parquet(?) WHERE in_postgres_core AND country=? ORDER BY archive_place_id
+          FROM read_parquet(?) WHERE in_postgres_core AND country=?
         """, [str(catalog), code])
         count = 0
         with conn.cursor().copy("COPY physical_seed FROM STDIN") as copy:
@@ -153,7 +154,8 @@ def load_selection(conn, spec, catalog, selection):
                 count += len(batch)
     require(count == spec["selected"])
     conn.execute("CREATE INDEX ON physical_seed(name,latitude,longitude)")
-    conn.execute("ANALYZE physical_seed")
+    # 임베딩 열까지 통계를 내면 분 단위가 걸린다. 조인에 쓰는 열만 분석한다.
+    conn.execute("ANALYZE physical_seed(archive_id,source_ref,name,latitude,longitude,embedding_text_fp)")
 
 
 def require_known_references(conn):

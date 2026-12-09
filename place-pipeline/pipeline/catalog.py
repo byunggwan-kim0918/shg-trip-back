@@ -28,6 +28,8 @@ from .storage_policy import Policy
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "catalog")
 DUCKDB_MEMORY = "3GB"
+# 큰 벡터 열도 운영 DuckDB의 256MB 안에서 읽을 수 있도록 저장 묶음을 제한한다.
+SERVING_ROW_GROUP_SIZE = 4096
 # 같은 원천 행의 좌표가 이만큼 넘게 움직이면 변경으로 본다(원천 좌표 보정의 흔한 폭보다 크다).
 MOVED_METERS = 50
 # 새 판 카탈로그가 직전 판보다 이 비율 넘게 줄면 규칙·원천 이상으로 보고 current를 바꾸지 않는다(원천 갱신 검증과 같은 폭).
@@ -327,7 +329,7 @@ def _export(con, config, spec, wd, path):
             {admin_join}
             {budget_join}
             ORDER BY region, floor(r.lat / 0.05), r.lon
-        ) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 8192, COMPRESSION zstd)""")
+        ) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE {SERVING_ROW_GROUP_SIZE}, COMPRESSION zstd)""")
 
 
 def _area_rows(con, wd):

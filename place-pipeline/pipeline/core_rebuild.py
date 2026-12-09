@@ -15,6 +15,7 @@ import psycopg
 from psycopg import sql
 
 from . import names
+from .catalog import SERVING_ROW_GROUP_SIZE
 
 TARGETS = Path(__file__).resolve().parent.parent / "countries" / "core-targets.json"
 LOCAL = {"127.0.0.1", "::1", "localhost"}
@@ -272,7 +273,7 @@ def export_catalog(conn, plan, params, national, out):
             duck.execute(f"""
                 COPY (SELECT * FROM (SELECT * FROM eligible {extra})
                       ORDER BY region, floor(latitude / 0.05), longitude, source_ref)
-                TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)
+                TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {SERVING_ROW_GROUP_SIZE})
             """, (str(out),))
             rows, archived, regions, core, distinct_refs = duck.execute("""SELECT count(*),count(archive_place_id),
                 count(distinct region),count(*) FILTER (WHERE in_postgres_core),count(distinct source_ref)
