@@ -24,7 +24,7 @@ variable "releases" {
         can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json).membership)) &&
         contains(["flags", "physical"], try(jsondecode(r.spec_json).mode, "flags")) &&
         (try(jsondecode(r.spec_json).mode, "flags") == "physical" ? (
-          alltrue([for name in ["archive", "archive_content", "selection", "policy", "policy_manifest", "physical_logic_sha256", "physical_references", "handoff_checksums", "report"] :
+          alltrue([for name in ["archive", "archive_content", "selection", "policy", "policy_manifest", "physical_logic_sha256", "handoff_checksums", "report"] :
             can(regex("^[0-9a-f]{64}$", jsondecode(r.spec_json)[name]))
           ]) &&
           can(regex("^[a-z0-9][a-z0-9._-]{0,127}$", jsondecode(r.spec_json).policy_version)) &&

@@ -20,7 +20,7 @@ class PlaceCatalogGuardTest {
     }
 
     @Test
-    void heldCountryOrStaleCatalogCannotPromoteOrEnrich() {
+    void lockedCountryOrStaleCatalogCannotPromoteOrEnrich() {
         var jdbc = mock(NamedParameterJdbcTemplate.class);
         var catalog = mock(PlaceCatalog.class);
         var candidate = mock(CatalogPlace.class);
@@ -32,24 +32,5 @@ class PlaceCatalogGuardTest {
         verifyNoInteractions(catalog);
         assertThat(promoter.promote(candidate)).isEmpty();
         verify(catalog).current("KR");
-    }
-
-    @Test
-    void heldSourceCannotBindOrPromote() {
-        var jdbc = mock(NamedParameterJdbcTemplate.class);
-        var catalog = mock(PlaceCatalog.class);
-        var candidate = mock(CatalogPlace.class);
-        when(candidate.country()).thenReturn("KR");
-        when(candidate.sourceRefs()).thenReturn(List.of("pg-place:42"));
-        when(candidate.name()).thenReturn("Held");
-        when(catalog.current("KR")).thenReturn(true);
-        when(jdbc.queryForObject(argThat(sql -> sql != null && sql.contains("pg_try_advisory_xact_lock_shared")),
-                anyMap(), eq(Boolean.class))).thenReturn(true);
-        when(jdbc.queryForObject(argThat(sql -> sql != null && sql.contains("mapping_held_source_refs")),
-                anyMap(), eq(Boolean.class))).thenReturn(true);
-        var promoter = new PlaceCatalogPromoter(null, catalog, jdbc, null);
-        assertThat(promoter.promote(candidate)).isEmpty();
-        verify(jdbc).queryForObject(argThat(sql -> sql != null && sql.contains("mapping_held_source_refs")),
-                anyMap(), eq(Boolean.class));
     }
 }

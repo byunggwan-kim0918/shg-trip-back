@@ -249,7 +249,9 @@ def reconcile_database_stage(store, conn, spec, grant):
                 worker.require(0 < obj["ContentLength"] <= 32768)
                 result = json.load(body)
             worker.require(result["release"] == release and result["pin"] == prior
-                           and result["catalog"] == spec["previous"] and result["references_preserved"] is True)
+                           and result["catalog"] == spec["previous"])
+            # 물리 복구는 전환 뒤의 해당 국가 일정·대화를 지운다.
+            worker.require(spec.get("mode") == "physical" or result["references_preserved"] is True)
             return dict(result, verified=True, ok=True, stage=stage, db=spec["previous"],
                         references=spec["references"])
         worker.require(stage in ("apply", "publish", "confirm"))
@@ -270,10 +272,11 @@ def reconcile_database_stage(store, conn, spec, grant):
                 physical_record = conn.execute(
                     "SELECT physical_receipt FROM place_catalog_releases WHERE country=%s", (spec["country"],)
                 ).fetchone()[0]
-                stored = physical_record[0] if physical_record else None
-                worker.require(stored and stored["release"] == release
-                    and tuple(stored["active_ids"]) == physical.active_ids_digest(conn, spec["country"]))
-            worker.require(digest_records(core_rebuild.user_ref_counts(conn)) == spec["references"])
+                worker.require(physical_record and physical_record["release"] == release
+                    and tuple(physical_record["active_ids"]) == physical.active_ids_digest(conn, spec["country"]))
+            else:
+                # 물리 교체는 해당 국가의 일정 참조를 지우므로 전환 전 참조 지문과 비교하지 않는다.
+                worker.require(digest_records(core_rebuild.user_ref_counts(conn)) == spec["references"])
         result = receipt(store.client, store.bucket, store.prefix, release, spec, current[2]) if stage == "confirm" else {}
         return dict(result, verified=True, ok=True, release=release, stage=stage, db=current[1],
                     catalog=current[1], references=spec["references"])
@@ -410,9 +413,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except physical.PhysicalIdentityMismatch as e:
-        print(json.dumps({"status": "BLOCKED", "reason": str(e)}))
-        raise SystemExit(1) from None
     except Exception as e:
         print(json.dumps({"status": "FAILED", "error": type(e).__name__}))
         raise SystemExit(1)

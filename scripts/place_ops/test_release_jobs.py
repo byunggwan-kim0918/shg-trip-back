@@ -154,6 +154,38 @@ def test_reconcile_leaves_unconfirmed_database_change_pending(monkeypatch):
     assert store.value["pending"] == "apply"
 
 
+def test_physical_reconcile_accepts_the_recorded_database_state(monkeypatch):
+    from contextlib import nullcontext
+    import pipeline
+    import release_job
+    from test_operations import RELEASE, grant, ready
+    from transition import advance
+
+    spec = dict(RELEASE, mode="physical", selected=3)
+    key = worker.digest(worker.encode(spec))
+    monkeypatch.setattr(pipeline, "core_rebuild", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(release_job.physical, "active_ids_digest", lambda *_: (3, "ids"))
+    store = ready()
+
+    def interrupted(*args):
+        raise TimeoutError()
+
+    def execute(query, *args):
+        if "physical_receipt" in query:
+            row = ({"release": key, "active_ids": [3, "ids"]},)
+        elif "count(*)" in query:
+            row = (3,)
+        else:
+            row = (spec["generation"], spec["catalog"], spec["catalog_version"])
+        return SimpleNamespace(fetchone=lambda: row)
+
+    allowed = dict(grant("apply"), release=key)
+    with pytest.raises(TimeoutError):
+        advance(store, spec, allowed, "apply", interrupted)
+    conn = SimpleNamespace(transaction=nullcontext, execute=execute)
+    assert release_job.reconcile_database_stage(store, conn, spec, dict(allowed, stage="reconcile")) == "apply"
+
+
 def test_untrusted_response_or_backup_is_rejected():
     from release_job import verify_object, read_undo
     sha = worker.digest(b"catalog")
