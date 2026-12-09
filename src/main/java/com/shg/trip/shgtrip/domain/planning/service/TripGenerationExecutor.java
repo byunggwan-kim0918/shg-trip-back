@@ -3,7 +3,6 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
-import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.dto.EnrichmentResult;
 import com.shg.trip.shgtrip.domain.planning.dto.ItineraryData;
@@ -23,7 +22,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -62,7 +60,6 @@ public class TripGenerationExecutor {
     private final GenerationResultStore resultStore;
     private final CancellationRegistry cancellationRegistry;
     private final GenerationPolicyService generationPolicyService;
-    private final PlaceRepository placeRepository;
     private final GenerationTraceRecorder traceRecorder;
     private final PlanningCountries planningCountries;
     private final TransferReadiness transferReadiness;
@@ -143,16 +140,18 @@ public class TripGenerationExecutor {
                     "짓기 예외: " + e);
             throw e;
         }
-        markCandidateAppearance(planned.built().result().candidates());
         BooleanSupplier active = () -> !emitter.isFinished() && cancellationRegistry.isCurrent(jobId, userId);
+        boolean hasOutcomeTrace = false;
         try {
             confirm(jobId, request, userId, emitter, started, prepared, prompt, drafted, planned, null);
+            hasOutcomeTrace = true;
         } catch (QualityGate.Rejected rejected) {
             var session = planned.built().result().routes();
             var pending = session == null || !session.canRecheck()
                     ? List.<CriticalConnectionReview>of() : transferReadiness.pending(rejected.review());
             if (pending.isEmpty()) {
                 reject(jobId, request, userId, emitter, started, prepared, prompt, drafted, planned, rejected, false);
+                hasOutcomeTrace = true;
                 return;
             }
             if (!active.getAsBoolean()) throw new CancellationException();
@@ -185,6 +184,11 @@ public class TripGenerationExecutor {
                 if (parked && recovery.take(jobId) == null) return;
                 if (!active.getAsBoolean()) throw new CancellationException();
                 incomplete.run();
+                hasOutcomeTrace = true;
+            }
+        } finally {
+            if (!hasOutcomeTrace) {
+                traceRecorder.recordCandidatesOnly(userId, jobId, planned.built().result().candidates());
             }
         }
     }
@@ -266,7 +270,7 @@ public class TripGenerationExecutor {
         QualityGate.PlanContext context = new QualityGate.PlanContext(rules, fixed, input.partySize(),
                 request.budgetPolicy(), tripPlanner.budgetOption(planned.built()), request.consultation());
         ItineraryRules.Verdict preview = previewQuality(steps, result.candidates(), rules, planned.built().facts());
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "VALIDATING", 80, "일정을 검증하고 있습니다...");
         if (steps.isEmpty()) {
             log.error("짓기 결과에 스텝이 없음 (jobId={}), 메모={}", jobId, result.notes());
@@ -287,7 +291,7 @@ public class TripGenerationExecutor {
             return;
         }
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "SAVING", 90, "일정을 저장하고 있습니다...");
         String destination = input.normalizedDestination() != null ? input.normalizedDestination() : input.destination();
         String draftTitle = draftTitle(destination, input);
@@ -365,18 +369,6 @@ public class TripGenerationExecutor {
                 : e.verdict().hard() ? QualityNotices.rejection(e.verdict(), rules, result) : e.reason();
         return QualityGate.rejectionMessage(reason,
                 atLimit ? generationPolicyService.unbilledLimitNotice(userId) : null);
-    }
-
-    /** 배치가 보강 우선순위를 정하는 데 쓴다. */
-    private void markCandidateAppearance(List<PlaceCandidate> candidates) {
-        List<Long> ids = candidates.stream().map(PlaceCandidate::placeId).filter(Objects::nonNull).distinct().toList();
-        if (ids.isEmpty()) return;
-        // 부가 기록이라 실패해도 비용을 낸 생성을 끝내지 않는다.
-        try {
-            placeRepository.markCandidateAppearance(ids, OffsetDateTime.now());
-        } catch (RuntimeException e) {
-            log.warn("후보 등장 기록 실패: {}", e.getMessage());
-        }
     }
 
     /**

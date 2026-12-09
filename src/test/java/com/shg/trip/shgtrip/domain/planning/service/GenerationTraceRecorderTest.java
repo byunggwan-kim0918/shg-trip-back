@@ -104,4 +104,33 @@ class GenerationTraceRecorderTest {
         });
         return llm;
     }
+    @Test
+    void compactTraceKeepsDistinctPlaceIdsWithoutTheRequestOrItinerary() {
+        var repository = mock(com.shg.trip.shgtrip.domain.itinerary.repository.GenerationTraceRepository.class);
+        var guard = mock(com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard.class);
+        org.mockito.Mockito.when(guard.lockOwner(7L)).thenReturn(7L);
+        var tx = mock(org.springframework.transaction.support.TransactionTemplate.class);
+        doAnswer(inv -> {
+            inv.<java.util.function.Consumer<org.springframework.transaction.TransactionStatus>>getArgument(0).accept(null);
+            return null;
+        }).when(tx).executeWithoutResult(any());
+        var mapper = com.fasterxml.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
+        var recorder = new GenerationTraceRecorder(repository, mapper,
+                mock(com.shg.trip.shgtrip.global.llm.LlmClient.class), guard, tx);
+        var candidate = mock(com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate.class);
+        var transientCandidate = mock(com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate.class);
+        org.mockito.Mockito.when(candidate.placeId()).thenReturn(42L);
+        org.mockito.Mockito.when(transientCandidate.placeId()).thenReturn(null);
+
+        recorder.recordCandidatesOnly(7L, "job-compact", List.of(candidate, transientCandidate, candidate));
+
+        var saved = org.mockito.ArgumentCaptor.forClass(com.shg.trip.shgtrip.domain.itinerary.entity.GenerationTrace.class);
+        verify(repository).save(saved.capture());
+        assertThat(saved.getValue().getItineraryId()).isNull();
+        assertThat(saved.getValue().getUserId()).isEqualTo(7L);
+        assertThat(saved.getValue().getPipeline()).isEqualTo("trip-candidates");
+        assertThat(saved.getValue().getSearchPoolSize()).isEqualTo(1);
+        assertThat(saved.getValue().getRequest()).isEqualTo("{}");
+        assertThat(saved.getValue().getCandidates()).isEqualTo("[{\"placeId\":42}]");
+    }
 }
