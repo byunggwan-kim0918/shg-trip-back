@@ -1,0 +1,223 @@
+[
+  {
+    "name": "road-folder",
+    "image": "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip/app@sha256:d2947c12f6d9527fe257ecde05a2f83f4138d00515da77eecadc656091094a4f",
+    "cpu": 0,
+    "portMappings": [],
+    "essential": false,
+    "entryPoint": [
+      "/bin/sh",
+      "-ec"
+    ],
+    "command": [
+      "test ! -e /routing/road && install -d -m 0755 -o 999 -g 999 /routing/road"
+    ],
+    "environment": [],
+    "mountPoints": [
+      {
+        "sourceVolume": "road",
+        "containerPath": "/routing",
+        "readOnly": false
+      }
+    ],
+    "volumesFrom": [],
+    "startTimeout": 120,
+    "user": "0:0",
+    "readonlyRootFilesystem": true,
+    "logConfiguration": {
+      "logDriver": "awslogs",
+      "options": {
+        "awslogs-group": "/shgtrip/app",
+        "awslogs-region": "ap-northeast-2",
+        "awslogs-stream-prefix": "ecs"
+      }
+    },
+    "systemControls": []
+  },
+  {
+    "name": "road-stage",
+    "image": "public.ecr.aws/aws-cli/aws-cli@sha256:2ce8afacd9475127dc525f1f48e9863be00fa4ffb10741e87bf5e410d286eebe",
+    "cpu": 0,
+    "portMappings": [],
+    "essential": false,
+    "entryPoint": [
+      "/bin/sh",
+      "-ec"
+    ],
+    "command": [
+      "set -eu\numask 077\ntest \"$(id -u)\" = 999\ncd /routing/road\nmkdir incoming\ncd incoming\nexport HOME=/tmp AWS_MAX_ATTEMPTS=1 AWS_PAGER=\"\" AWS_REGION=ap-northeast-2\nwhile read -r name version bytes digest; do\n  t=$(date +%s)\n  aws s3api get-object --bucket shgtrip-data-136497099467 --expected-bucket-owner 136497099467 --key \"$PREFIX$name\" --version-id \"$version\" --checksum-mode ENABLED --cli-connect-timeout 4 --cli-read-timeout 20 --query VersionId --output text \"$name\" > .result\n  test \"$(cat .result)\" = \"$version\"\n  test \"$(stat -c %s \"$name\")\" = \"$bytes\"\n  printf '%s  %s\\n' \"$digest\" \"$name\" | sha256sum -c -\n  chmod 0444 \"$name\"\n  echo \"ROAD_STAGE $name $bytes seconds=$(($(date +%s)-t))\"\ndone <<MANIFEST\n$FILES\nMANIFEST\nrm -f .result\ntest \"$(ls -1|wc -l)\" -eq 5\ncd ..\nchmod 0555 incoming\nmv -T incoming \"$TILES\"\nchmod 0555 /routing/road\ndf -k /routing\n"
+    ],
+    "environment": [
+      {
+        "name": "PREFIX",
+        "value": "routing/road/kr-jp/valhalla-3.9.3/524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6/"
+      },
+      {
+        "name": "FILES",
+        "value": "valhalla_tiles.tar rcLPU5H0zPQZomX2JahuzqeawYaaHqgs 4353013760 524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6\nadmins.sqlite oUcKyQgOKCf_EtXD7nK3Wu4myGu6KyWp 18993152 04a61261a5f109a07c930a7f747857068062787cdb854905a3f5d97f253b3a01\ntimezones.sqlite hyu1ZY3rmFGCTLx75lyFh3tnzSoQtcsk 123133952 ba7b06e0ef82ddfd7064409b8b1cefd73bae3fbc601569dc4b331126ac9c90bd\ndefault_speeds.json 2zIuSbfoZjFxu_qrj1f9j71LzINYZWRb 2740486 9953f78c2407b8d2e3701fce6cc93c6a91b207a365a5d2f5564a6d1c231e5ba7\nroad.json Vo0jASyinfR5sPscrZB0PcQxkjdMYLH0 7702 1fe62a48ac75c8dd30f4439ec36c417aae88747d574b5dbf061f1ade402ea5ec"
+      },
+      {
+        "name": "TILES",
+        "value": "524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6"
+      }
+    ],
+    "mountPoints": [
+      {
+        "sourceVolume": "road",
+        "containerPath": "/routing",
+        "readOnly": false
+      }
+    ],
+    "volumesFrom": [],
+    "dependsOn": [
+      {
+        "containerName": "road-folder",
+        "condition": "SUCCESS"
+      }
+    ],
+    "startTimeout": 120,
+    "user": "999:999",
+    "logConfiguration": {
+      "logDriver": "awslogs",
+      "options": {
+        "awslogs-group": "/shgtrip/app",
+        "awslogs-region": "ap-northeast-2",
+        "awslogs-stream-prefix": "ecs"
+      }
+    },
+    "systemControls": []
+  },
+  {
+    "name": "app",
+    "image": "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip/app:0b8839e52a04a73117593231c05f45b421d8b98f",
+    "cpu": 0,
+    "portMappings": [
+      {
+        "containerPort": 8080,
+        "hostPort": 8080,
+        "protocol": "tcp"
+      }
+    ],
+    "essential": true,
+    "entryPoint": [
+      "/bin/sh",
+      "-ec"
+    ],
+    "command": [
+      "set -eu\numask 077\ntest \"$(id -u)\" = 999\ntest \"$(valhalla_service --version)\" = 3.9.3\ntest ! -w /routing/road\ntest \"$ROUTING_VALHALLA_MODES\" = CAR,WALK\ntest \"$ROUTING_VALHALLA_COVERAGE_AREAS\" = KR,JP\nreq=$(mktemp)\nprintf '%s' '{\"locations\":[{\"lat\":37.5547,\"lon\":126.9707},{\"lat\":37.5796,\"lon\":126.9770}],\"costing\":\"auto\",\"units\":\"kilometers\",\"date_time\":{\"type\":1,\"value\":\"2026-12-04T09:00\"}}' > \"$req\"\nt=$(date +%s%3N)\nroute=$(timeout 4 nice -n 10 prlimit --core=0 --cpu=4 --data=536870912 -- valhalla_service \"${ROUTING_VALHALLA_URL#file://}\" route \"$req\")\nrm -f \"$req\"\nelapsed=$(($(date +%s%3N)-t))\nshape=$(printf '%s' \"$route\" | sed -n 's/.*\"shape\":\"\\([^\"]*\\)\".*/\\1/p')\ntest -n \"$shape\"\ndigest=$(printf '[\"%s\"]' \"$shape\" | sha256sum | cut -d' ' -f1)\ntest \"$digest\" = c996c8adc0f5a693d4c2a13c0942c759683fa2ca2a89fde6e2b803482e1bc113\nprintf '%s' \"$route\" | grep -q '\"has_ferry\":false'\nprintf '%s' \"$route\" | grep -q '\"length\":4.487'\nprintf '%s' \"$route\" | grep -q '\"time\":987.796'\necho \"ROAD_CHECK KR-11 CAR shape=$digest ms=$elapsed 4.487km 987.796s\"\nunset route shape\ntrap 'rm -f \"$req\"' EXIT\nreq=$(mktemp)\nprintf '%s' '{\"locations\":[{\"lat\":35.1796,\"lon\":129.0756},{\"lat\":35.1846,\"lon\":129.0826}],\"costing\":\"auto\",\"units\":\"kilometers\",\"date_time\":{\"type\":1,\"value\":\"2026-12-09T09:00\"},\"directions_type\":\"maneuvers\"}' > \"$req\"\nt=$(date +%s%3N)\nroute=$(timeout 4 nice -n 10 prlimit --core=0 --cpu=4 --data=536870912 -- valhalla_service \"${ROUTING_VALHALLA_URL#file://}\" route \"$req\")\nprintf '%s' \"$route\" | grep -q '\"has_ferry\":false' \nprintf '%s' \"$route\" | grep -Fq '\"length\":1.166' \nprintf '%s' \"$route\" | grep -Fq '\"time\":249.023' \nshape=$(printf '%s' \"$route\" | sed -n 's/.*\"shape\":\"\\([^\"]*\\)\".*/\\1/p')\ntest -n \"$shape\"\necho \"ROAD_NATIONAL KR auto 1.166km 249.023s ms=$(($(date +%s%3N)-t)) shape_bytes=${#shape}\"\nunset route shape\nprintf '%s' '{\"locations\":[{\"lat\":35.1796,\"lon\":129.0756},{\"lat\":35.1846,\"lon\":129.0826}],\"costing\":\"pedestrian\",\"units\":\"kilometers\",\"date_time\":{\"type\":1,\"value\":\"2026-12-09T09:00\"},\"directions_type\":\"maneuvers\"}' > \"$req\"\nt=$(date +%s%3N)\nroute=$(timeout 4 nice -n 10 prlimit --core=0 --cpu=4 --data=536870912 -- valhalla_service \"${ROUTING_VALHALLA_URL#file://}\" route \"$req\")\nprintf '%s' \"$route\" | grep -q '\"has_ferry\":false' \nprintf '%s' \"$route\" | grep -Fq '\"length\":1.255' \nprintf '%s' \"$route\" | grep -Fq '\"time\":894.958' \nshape=$(printf '%s' \"$route\" | sed -n 's/.*\"shape\":\"\\([^\"]*\\)\".*/\\1/p')\ntest -n \"$shape\"\necho \"ROAD_NATIONAL KR pedestrian 1.255km 894.958s ms=$(($(date +%s%3N)-t)) shape_bytes=${#shape}\"\nunset route shape\nprintf '%s' '{\"locations\":[{\"lat\":35.6896,\"lon\":139.7006},{\"lat\":35.6946,\"lon\":139.7076}],\"costing\":\"auto\",\"units\":\"kilometers\",\"date_time\":{\"type\":1,\"value\":\"2026-12-09T09:00\"},\"directions_type\":\"maneuvers\"}' > \"$req\"\nt=$(date +%s%3N)\nroute=$(timeout 4 nice -n 10 prlimit --core=0 --cpu=4 --data=536870912 -- valhalla_service \"${ROUTING_VALHALLA_URL#file://}\" route \"$req\")\nprintf '%s' \"$route\" | grep -q '\"has_ferry\":false' \nprintf '%s' \"$route\" | grep -Fq '\"length\":1.141' \nprintf '%s' \"$route\" | grep -Fq '\"time\":201.875' \nshape=$(printf '%s' \"$route\" | sed -n 's/.*\"shape\":\"\\([^\"]*\\)\".*/\\1/p')\ntest -n \"$shape\"\necho \"ROAD_NATIONAL JP auto 1.141km 201.875s ms=$(($(date +%s%3N)-t)) shape_bytes=${#shape}\"\nunset route shape\nprintf '%s' '{\"locations\":[{\"lat\":35.6896,\"lon\":139.7006},{\"lat\":35.6946,\"lon\":139.7076}],\"costing\":\"pedestrian\",\"units\":\"kilometers\",\"date_time\":{\"type\":1,\"value\":\"2026-12-09T09:00\"},\"directions_type\":\"maneuvers\"}' > \"$req\"\nt=$(date +%s%3N)\nroute=$(timeout 4 nice -n 10 prlimit --core=0 --cpu=4 --data=536870912 -- valhalla_service \"${ROUTING_VALHALLA_URL#file://}\" route \"$req\")\nprintf '%s' \"$route\" | grep -q '\"has_ferry\":false' \nprintf '%s' \"$route\" | grep -Fq '\"length\":1.122' \nprintf '%s' \"$route\" | grep -Fq '\"time\":828.262' \nshape=$(printf '%s' \"$route\" | sed -n 's/.*\"shape\":\"\\([^\"]*\\)\".*/\\1/p')\ntest -n \"$shape\"\necho \"ROAD_NATIONAL JP pedestrian 1.122km 828.262s ms=$(($(date +%s%3N)-t)) shape_bytes=${#shape}\"\nunset route shape\nrm -f \"$req\"\ntrap - EXIT\n\n(\n  for i in $(seq 1 90); do\n    if test -r /sys/fs/cgroup/memory.current; then\n      cd /sys/fs/cgroup\n      echo \"ROAD_MEM current=$(cat memory.current) $(awk '/^(anon|file|inactive_file|workingset_refault_file) /{printf \"%s=%s \",$1,$2}' memory.stat) $(tr '\\n' ' ' < memory.events) $(grep throttled_usec cpu.stat) diskKiB=$(df -k /routing | awk 'END{print $3}')\"\n    elif test -r /sys/fs/cgroup/memory/memory.usage_in_bytes; then\n      cd /sys/fs/cgroup/memory\n      echo \"ROAD_MEM current=$(cat memory.usage_in_bytes) $(awk '/^total_(rss|cache|inactive_file) /{printf \"%s=%s \",$1,$2}' memory.stat) failcnt=$(cat memory.failcnt) diskKiB=$(df -k /routing | awk 'END{print $3}')\"\n    fi\n    sleep 30\n  done\n) &\nexec java -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Dspring.jmx.enabled=false -jar /shg-app.jar --routing.area-buffer-km=0\n"
+    ],
+    "environment": [
+      {
+        "name": "S3_BUCKET",
+        "value": "shgtrip-data-136497099467"
+      },
+      {
+        "name": "AWS_REGION",
+        "value": "ap-northeast-2"
+      },
+      {
+        "name": "ROUTING_VALHALLA_MODES",
+        "value": "CAR,WALK"
+      },
+      {
+        "name": "CLOUDFRONT_DOMAIN",
+        "value": "d8j0xn1ecs8d0.cloudfront.net"
+      },
+      {
+        "name": "PLANNING_ENABLED_COUNTRIES",
+        "value": "KR,JP,CN,VN,TW"
+      },
+      {
+        "name": "ROUTING_VALHALLA_TILES_SHA256",
+        "value": "524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6"
+      },
+      {
+        "name": "SPRING_PROFILES_ACTIVE",
+        "value": "prod,routing-road"
+      },
+      {
+        "name": "ROUTING_VALHALLA_MAX_CONCURRENT",
+        "value": "1"
+      },
+      {
+        "name": "ROUTING_VALHALLA_COVERAGE_AREAS",
+        "value": "KR,JP"
+      },
+      {
+        "name": "ROUTING_VALHALLA_TYPE",
+        "value": "valhalla-cli"
+      },
+      {
+        "name": "ROUTING_ROAD_ENABLED",
+        "value": "true"
+      },
+      {
+        "name": "ROUTING_VALHALLA_URL",
+        "value": "file:///routing/road/524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6/road.json"
+      },
+      {
+        "name": "ROUTING_DIRECT_ENABLED",
+        "value": "true"
+      },
+      {
+        "name": "ROUTING_DIRECT_INDEX_URI",
+        "value": "s3://shgtrip-data-136497099467/routing/direct/kr-tago-land/current.json"
+      },
+      {
+        "name": "ROUTING_DIRECT_COVERAGE_AREAS",
+        "value": "KR"
+      },
+      {
+        "name": "ROUTING_DIRECT_COMMERCIAL_USE",
+        "value": "true"
+      },
+      {
+        "name": "ROUTING_DIRECT_REFRESH_ENABLED",
+        "value": "true"
+      },
+      {
+        "name": "ROUTING_DIRECT_REFRESH_BUCKET",
+        "value": "shgtrip-data-136497099467"
+      },
+      {
+        "name": "SPRING_APPLICATION_JSON",
+        "value": "{\"routing\":{\"providers\":{\"direct-gtfs\":{\"enabled\":false},\"kr-tago-rail\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-rail/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-express\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-express/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-intercity\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-intercity/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"jp-hiroshima-hiroden-bus\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/jp-hiroshima-hiroden-bus/current.json\",\"coverage-areas\":[\"JP-34\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"official-data\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"}}}}"
+      }
+    ],
+    "mountPoints": [
+      {
+        "sourceVolume": "road",
+        "containerPath": "/routing",
+        "readOnly": true
+      }
+    ],
+    "volumesFrom": [],
+    "dependsOn": [
+      {
+        "containerName": "road-stage",
+        "condition": "SUCCESS"
+      }
+    ],
+    "startTimeout": 120,
+    "user": "999:999",
+    "logConfiguration": {
+      "logDriver": "awslogs",
+      "options": {
+        "awslogs-group": "/shgtrip/app",
+        "awslogs-region": "ap-northeast-2",
+        "awslogs-stream-prefix": "ecs"
+      }
+    },
+    "healthCheck": {
+      "command": [
+        "CMD-SHELL",
+        "curl -f http://localhost:8080/actuator/health || exit 1"
+      ],
+      "interval": 15,
+      "timeout": 10,
+      "retries": 2,
+      "startPeriod": 160
+    },
+    "systemControls": []
+  }
+]

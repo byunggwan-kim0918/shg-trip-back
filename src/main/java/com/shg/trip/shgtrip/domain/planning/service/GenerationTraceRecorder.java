@@ -10,8 +10,10 @@ import com.shg.trip.shgtrip.domain.itinerary.repository.GenerationTraceRepositor
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
-import lombok.RequiredArgsConstructor;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmPrompts;
+import com.shg.trip.shgtrip.global.llm.LlmRoute;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -24,18 +26,35 @@ import java.util.Map;
 /** 측정용 기록이라 저장에 실패해도 생성은 그대로 성공시킨다. */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class GenerationTraceRecorder {
 
     /** 필드 의미가 바뀔 때만 올린다. */
-    static final int TRIP_TRACE_VERSION = 2;
+    static final int TRIP_TRACE_VERSION = 3;
     static final String TRIP_PIPELINE = "trip";
+
+    private static final List<LlmTask> TRIP_TASKS =
+            List.of(LlmTask.ENRICH_INPUT, LlmTask.DRAFT_ITINERARY, LlmTask.EDIT_ITINERARY, LlmTask.TRIP_STORY);
+    private static final List<String> TRIP_PROMPTS =
+            List.of("prompts/enrich-input.txt", "prompts/draft-itinerary.txt", "prompts/assemble-itinerary.txt");
 
     private final GenerationTraceRepository traceRepository;
     private final ObjectMapper objectMapper;
-    private final AnthropicProperties anthropicProperties;
+    private final LlmClient llm;
     private final ActiveUserGuard activeUserGuard;
     private final TransactionTemplate transactionTemplate;
+    private final Map<String, String> promptVersions;
+
+    public GenerationTraceRecorder(GenerationTraceRepository traceRepository, ObjectMapper objectMapper, LlmClient llm,
+                                   ActiveUserGuard activeUserGuard, TransactionTemplate transactionTemplate) {
+        this.traceRepository = traceRepository;
+        this.objectMapper = objectMapper;
+        this.llm = llm;
+        this.activeUserGuard = activeUserGuard;
+        this.transactionTemplate = transactionTemplate;
+        Map<String, String> versions = new LinkedHashMap<>();
+        TRIP_PROMPTS.forEach(path -> versions.put(path, LlmPrompts.versionOf(path)));
+        this.promptVersions = versions;
+    }
 
     /**
      * @param draft   모델 초안
@@ -69,10 +88,10 @@ public class GenerationTraceRecorder {
             args.put("mustDo", r.mustDo());
             args.put("prompt", run.prompt());
             Map<String, Object> models = new LinkedHashMap<>();
-            models.put("haiku", anthropicProperties.haiku());
-            models.put("sonnet", anthropicProperties.sonnet());
-            models.put("sonnetInputTokens", p == null ? null : p.inputTokens());
-            models.put("sonnetOutputTokens", p == null ? null : p.outputTokens());
+            models.put("routes", routes());
+            models.put("prompts", promptVersions);
+            models.put("draftInputTokens", p == null ? null : p.inputTokens());
+            models.put("draftOutputTokens", p == null ? null : p.outputTokens());
             GenerationTrace trace = GenerationTrace.builder()
                     .itineraryId(saved == null ? null : saved.getId())
                     .userId(userId)
@@ -100,6 +119,16 @@ public class GenerationTraceRecorder {
         } catch (Exception e) {
             log.warn("생성 기록 저장 실패 (jobId={}): {}", jobId, e.getMessage());
         }
+    }
+
+    private Map<String, Object> routes() {
+        Map<String, Object> routes = new LinkedHashMap<>();
+        for (LlmTask task : TRIP_TASKS) {
+            LlmRoute route = llm.route(task);
+            routes.put(task.key, Map.of("provider", route.provider().key, "model", route.model(),
+                    "effort", route.effort()));
+        }
+        return routes;
     }
 
     /** 판정 결과만 실패해도 나머지 기록은 남긴다. */

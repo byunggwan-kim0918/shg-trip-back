@@ -54,7 +54,7 @@ def conn():
              source text,fsq_place_id text UNIQUE,tourapi_content_id text,wikidata_id text,wikidata_sitelinks int,
              place_role text,cuisine text,tags text[],active boolean NOT NULL DEFAULT true,
              merged_into_id bigint REFERENCES places(id),merge_relation text,deactivated_at timestamptz,deactivated_reason text,
-             image_url text, image_credit text, enrich_input_fp text
+             image_url text, image_credit text, enrich_input_fp text, created_at timestamptz DEFAULT now()
            );
            CREATE TABLE place_enrich_requests(
              place_id bigint PRIMARY KEY REFERENCES places(id) ON DELETE CASCADE,
@@ -156,6 +156,50 @@ def test_physical_apply_and_rollback_with_new_user_reference(conn, tmp_path):
         False, "newly verified credit", "post-release input"
     )
     assert conn.execute("SELECT country,generation FROM place_catalog_releases").fetchall() == [("JP", 1)]
+
+
+def test_reviewed_mapping_preserves_ambiguous_rows_and_reuses_exact_tourapi_id(conn, tmp_path):
+    catalog, selection, spec = input_files(tmp_path)
+    conn.execute("""
+        INSERT INTO places(id,name,address,latitude,longitude,category,region,country,source,active,image_credit)
+        VALUES (11,'Known core','address',37.1,127.1,'Park','Seoul','KR','legacy',false,'kept alternate'),
+               (50,'New core','address',37.1,127.1,'Park','Seoul','KR','legacy',true,'kept active'),
+               (51,'New core','address',37.1,127.1,'Park','Seoul','KR','legacy',false,'kept inactive');
+        INSERT INTO itinerary_steps VALUES(9,51,NULL);
+        INSERT INTO place_images VALUES(9,51,'https://example.invalid/held','CC BY 4.0');
+    """)
+    with pytest.raises(physical.PhysicalIdentityMismatch, match="ambiguous_place_match") as error:
+        physical.prepare(conn, spec, catalog, selection, tmp_path / "blocked")
+    assert error.value.conflicts["conflicting_edges"] == 4
+    assert error.value.conflicts["user_referenced_existing_rows"] == 1
+    spec["mapping_resolutions"] = [
+        dict(archive_id=41,source_ref="tourapi:41",candidate_ids=[10,11],keep_id=10),
+        dict(archive_id=42,source_ref="pg-place:42",candidate_ids=[50,51],keep_id=None),
+    ]
+    drifted = [spec["mapping_resolutions"][0] | {"candidate_ids": [10,12]}, spec["mapping_resolutions"][1]]
+    with pytest.raises(physical.PhysicalIdentityMismatch, match="mapping_review_drift"):
+        physical.prepare(conn, spec | {"mapping_resolutions": drifted}, catalog, selection, tmp_path / "drifted")
+    artifacts = tmp_path / "reviewed"
+    spec.update(physical.prepare(conn, spec, catalog, selection, artifacts), **policy_fields(),
+                mode="physical", generation=2, catalog_version="catalog-v2", selection_version="selection-v2",
+                archive_version="archive-v2", physical_logic_sha256=core.file_hash(Path(physical.__file__)),
+                previous_pin=None)
+    undo = json.loads((artifacts / "undo.json").read_bytes())
+    before = conn.execute("SELECT id,xmin::text,active,image_credit FROM places WHERE id IN (11,50,51) ORDER BY id").fetchall()
+    key = "f"*64
+    assert spec["physical_counts"]["retained_core"] == 1
+    assert spec["physical_counts"]["inserted"] == 0
+    assert physical.install(conn, spec, catalog, selection, undo, key) == "APPLIED"
+    assert physical.install(conn, spec, catalog, selection, undo, key) == "UNCHANGED"
+    assert conn.execute("SELECT id FROM places WHERE country='KR' AND active ORDER BY id").fetchall() == [(10,), (50,)]
+    receipt = conn.execute("SELECT physical_receipt FROM place_catalog_releases WHERE country='KR'").fetchone()[0]
+    assert receipt["mapping_held_ids"] == [11,50,51]
+    assert receipt["mapping_held_source_refs"] == ["pg-place:42"]
+    assert receipt["mapping_resolved_refs"] == {"tourapi:41": 10}
+    physical.rollback(conn, spec, artifacts / "archive.csv.gz", undo, key)
+    assert conn.execute("SELECT id,xmin::text,active,image_credit FROM places WHERE id IN (11,50,51) ORDER BY id").fetchall() == before
+    assert conn.execute("SELECT place_id FROM itinerary_steps WHERE id=9").fetchone() == (51,)
+    assert conn.execute("SELECT place_id FROM place_images WHERE id=9").fetchone() == (51,)
 
 
 def test_worker_fetches_pinned_physical_artifacts(tmp_path):

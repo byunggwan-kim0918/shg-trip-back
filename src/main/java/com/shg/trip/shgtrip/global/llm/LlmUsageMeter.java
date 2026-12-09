@@ -1,7 +1,5 @@
 package com.shg.trip.shgtrip.global.llm;
 
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.Usage;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.exception.RateLimitedException;
 import lombok.extern.slf4j.Slf4j;
@@ -18,7 +16,7 @@ import java.time.ZonedDateTime;
 
 /**
  * 모든 LLM 응답의 토큰 사용량을 비용(마이크로 USD)으로 바꿔 Valkey 일일 카운터에 더한다. 여러 서버가 같은 합계를 본다.
- * 호출 지점마다 세지 않도록 {@code AnthropicClient} 한 곳에서 응답을 받을 때 센다.
+ * 호출 지점마다 세지 않도록 {@link LlmGateway} 한 곳에서 응답을 받을 때 센다.
  */
 @Slf4j
 @Component
@@ -43,10 +41,10 @@ public class LlmUsageMeter {
     }
 
     /** 응답 하나의 비용을 더한다. 세지 못해도 이미 받은 응답은 그대로 쓴다. */
-    public void record(Message message) {
-        if (message == null) return;
+    public void record(LlmUsage usage) {
+        if (usage == null) return;
         try {
-            long micros = costMicros(message.model().asString(), message.usage());
+            long micros = costMicros(usage);
             if (micros <= 0) return;
             String key = costKey();
             Long total = redis.opsForValue().increment(key, micros);
@@ -57,12 +55,13 @@ public class LlmUsageMeter {
         }
     }
 
-    long costMicros(String model, Usage usage) {
-        LlmBudgetProperties.Price p = properties.priceOf(model);
+    /** 추론 토큰은 출력에 이미 들어 있어 따로 더하지 않는다. */
+    long costMicros(LlmUsage usage) {
+        LlmBudgetProperties.Price p = properties.priceOf(usage.model());
         BigDecimal usd = p.input().multiply(BigDecimal.valueOf(usage.inputTokens()))
                 .add(p.output().multiply(BigDecimal.valueOf(usage.outputTokens())))
-                .add(p.cacheRead().multiply(BigDecimal.valueOf(usage.cacheReadInputTokens().orElse(0L))))
-                .add(p.cacheWrite().multiply(BigDecimal.valueOf(usage.cacheCreationInputTokens().orElse(0L))))
+                .add(p.cacheRead().multiply(BigDecimal.valueOf(usage.cacheReadTokens())))
+                .add(p.cacheWrite().multiply(BigDecimal.valueOf(usage.cacheWriteTokens() + usage.longCacheWriteTokens())))
                 .divide(TOKENS_PER_PRICE_UNIT, 9, RoundingMode.HALF_UP);
         return usd.multiply(MICROS_PER_USD).setScale(0, RoundingMode.CEILING).longValueExact();
     }

@@ -28,7 +28,20 @@ PREVIEW_LICENSE = "공식 사이트 미리보기"
 GEO_RADIUS_METERS = 300
 PROBE_BYTES = 65536
 PROBE_DEADLINE_SECONDS = 20
-_FREE_LICENSE = re.compile(r"^(?:CC0|CC BY|CC-BY|Public domain|PD|Attribution|GFDL|FAL|KOGL)", re.I)
+_FREE_LICENSE = re.compile(r"(?:CC0(?: 1[.]0)?|Public domain|PD|CC[ -]BY(?:-SA)? [1-4][.][05](?: [a-z]{2})?|KOGL Type [13])", re.I)
+
+
+def reusable(info):
+    meta = info.get("extmetadata", {})
+    license_name = _plain(meta.get("LicenseShortName", {}).get("value", ""))
+    author = _plain(meta.get("Artist", {}).get("value", ""))
+    return bool(_FREE_LICENSE.fullmatch(license_name)
+                and (author or license_name.lower().startswith(("cc0", "public domain", "pd")))
+                and (info.get("descriptionurl") or "").startswith("https://commons.wikimedia.org/wiki/File:")
+                and (info.get("thumburl") or info.get("url") or "").startswith(
+                    ("https://upload.wikimedia.org/", "https://thumb.wikimedia.org/")))
+
+
 _LOGO = re.compile(r"logo|icon|favicon|banner|sprite|button|btn|arrow|spacer|blank|loading|noimage|no_image|qr", re.I)
 
 
@@ -95,6 +108,54 @@ def from_page(page, page_url, kind, names):
     return out
 
 
+def photo_key(url):
+    """같은 Commons 파일의 원본·다른 폭·다른 서버 주소를 한 키로 본다."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    path = urllib.parse.unquote(parts.path)
+    if parts.hostname in ("upload.wikimedia.org", "thumb.wikimedia.org") and path.startswith("/wikipedia/commons/"):
+        return "commons:" + path.split("/")[-2 if "/thumb/" in path else -1].replace(" ", "_")
+    return url.split("#")[0]
+
+
+def commons_depicts(qid, names, fetch_json=None):
+    """구조화된 피사체 QID와 파일명에 든 장소명이 모두 맞는 사진만 쓴다."""
+    if not re.fullmatch(r"Q[1-9][0-9]{0,13}", qid or ""):
+        return []
+    keys = name_keys(names)
+    if not keys:
+        return []
+    data = (fetch_json or _get_json)({
+        "action": "query", "generator": "search", "gsrsearch": "haswbstatement:P180=" + qid,
+        "gsrnamespace": 6, "gsrlimit": 5, "prop": "imageinfo", "iiprop": "url|size|extmetadata",
+        "iiurlwidth": THUMB_WIDTH, "iiextmetadatafilter": "Artist|LicenseShortName",
+        "format": "json", "formatversion": 2})
+    if "error" in data:
+        raise ValueError("Commons search unavailable")
+    found, seen = [], set()
+    for page in sorted(data.get("query", {}).get("pages", []), key=lambda p: p.get("index", 0)):
+        title = page.get("title", "").removeprefix("File:")
+        if not re.search(r"[.](jpg|jpeg|png|webp)$", title, re.I) or _NOT_PHOTO.search(title):
+            continue
+        stem = title.rsplit(".", 1)[0]
+        if not any(k in (exact_key(stem) or "") for k in keys):
+            continue
+        series = re.sub(r"[-_ ]+[0-9]{4,}$", "", stem)
+        for ii in page.get("imageinfo", [])[:1]:
+            url = ii.get("thumburl")
+            if not url or not reusable(ii) or (ii.get("thumbwidth") or 0) < MIN_WIDTH or series in seen:
+                continue
+            seen.add(series)
+            meta = ii["extmetadata"]
+            found.append(ImageCandidate(url.split("?")[0], "commons", "SERVE", "depicts:" + qid,
+                                        ii["descriptionurl"], _plain(meta["LicenseShortName"]["value"]),
+                                        _plain(meta.get("Artist", {}).get("value", ""))[:200],
+                                        ii["thumbwidth"], ii.get("thumbheight"), 0.85))
+    return found[:4]
+
+
 def commons_nearby(lat, lon, names, fetch_json=None):
     """좌표 반경 안 공용 파일 중 파일 이름에 장소 이름이 든 것. 자유 라이선스만 SERVE."""
     fetch_json = fetch_json or _get_json
@@ -104,7 +165,7 @@ def commons_nearby(lat, lon, names, fetch_json=None):
     geo = fetch_json({"action": "query", "list": "geosearch", "gscoord": f"{lat}|{lon}", "gsradius": GEO_RADIUS_METERS,
                       "gsnamespace": 6, "gslimit": 50, "format": "json", "formatversion": 2})
     titles = [g["title"] for g in geo.get("query", {}).get("geosearch", [])
-              if any(k in (exact_key(g["title"].removeprefix("File:").rsplit(".", 1)[0]) or "") for k in keys)
+              if not _NOT_PHOTO.search(g["title"]) and any(len(k) >= 3 and k in (exact_key(g["title"].removeprefix("File:").rsplit(".", 1)[0]) or "") for k in keys)
               and re.search(r"\.(jpe?g|png|webp)$", g["title"], re.I)]
     if not titles:
         return []
@@ -119,7 +180,7 @@ def commons_nearby(lat, lon, names, fetch_json=None):
             thumb = ii.get("thumburl") or ii.get("url")
             if not thumb or not license_name or (ii.get("width") or 0) < MIN_WIDTH:
                 continue
-            usage = "SERVE" if _FREE_LICENSE.search(license_name) else "CANDIDATE"
+            usage = "SERVE" if reusable(ii) else "CANDIDATE"
             out.append(ImageCandidate(thumb.split("?")[0], "commons", usage, "commons_geo", ii.get("descriptionurl"),
                                       license_name, _plain(meta.get("Artist", {}).get("value", ""))[:200],
                                       ii.get("thumbwidth") or ii.get("width"), ii.get("thumbheight") or ii.get("height"),
@@ -163,7 +224,7 @@ def wikipedia_lead_images(titles_by_place, lang, fetch_json=None):
             for ii in page.get("imageinfo", [])[:1]:
                 license_name = _plain(ii.get("extmetadata", {}).get("LicenseShortName", {}).get("value", ""))[:64]
                 thumb = ii.get("thumburl") or ii.get("url")
-                if thumb and _FREE_LICENSE.search(license_name) and (ii.get("width") or 0) >= MIN_WIDTH:
+                if thumb and reusable(ii) and (ii.get("width") or 0) >= MIN_WIDTH:
                     info[page["title"].removeprefix("File:").replace(" ", "_")] = ImageCandidate(
                         thumb.split("?")[0], "wikipedia", "SERVE", "wikipedia_lead", ii.get("descriptionurl"), license_name,
                         _plain(ii.get("extmetadata", {}).get("Artist", {}).get("value", ""))[:200],
@@ -180,16 +241,28 @@ class _PublicRedirects(urllib.request.HTTPRedirectHandler):
     """크롤한 페이지가 준 사진 주소가 리다이렉트로 사설망을 가리키지 못하게 한다."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urllib.parse.urlsplit(newurl)
+        if parts.username is not None or parts.password is not None or parts.port not in (None, 80, 443):
+            raise BlockedHost("invalid redirect authority")
+        if req.type == "https" and parts.scheme != "https":
+            raise BlockedHost("HTTPS downgrade")
         check_public(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def transient(status, error):
+    return status == "BROKEN" and not (error or "").startswith(("HTTP Error 404:", "HTTP Error 410:"))
 
 
 def probe(url, opener=None, resolve=check_public, fetcher=None):
     """(상태, 형식, 폭, 높이, 받은 바이트, 오류). 앞부분만 받아 머리 정보로 크기를 읽는다. 사설망 주소는 BROKEN.
     fetcher를 주면 그 사이트 robots.txt와 호스트 간격도 따른다(금지면 ROBOTS)."""
     try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.username is not None or parts.password is not None or parts.port not in (None, 80, 443):
+            raise BlockedHost("invalid image authority")
         resolve(url)
-    except (BlockedHost, UnknownHost) as e:
+    except (BlockedHost, UnknownHost, ValueError) as e:
         return "BROKEN", None, None, None, None, str(e)[:120]
     if fetcher is not None:
         if not fetcher.allowed(url):
@@ -211,8 +284,10 @@ def probe(url, opener=None, resolve=check_public, fetcher=None):
     if not content_type.startswith("image/"):
         return "NOT_IMAGE", content_type, None, None, None, None
     width, height = dimensions(head)
+    if not width or not height or width * height > 80_000_000:
+        return "NOT_IMAGE", content_type, None, None, None, "unverified raster"
     size = int(length) if length and str(length).isdigit() else None
-    if width and width < MIN_WIDTH:
+    if width < MIN_WIDTH or height < 160 or max(width, height) > 3 * min(width, height):
         return "TOO_SMALL", content_type, width, height, size, None
     return "OK", content_type, width, height, size, None
 
@@ -256,5 +331,5 @@ def _plain(html_text):
 
 def _get_json(params, api=COMMONS_API):
     url = api + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as r:
-        return json.loads(r.read())
+    with pinned_opener(_PublicRedirects()).open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as r:
+        return json.loads(r.read(4 * 1024 * 1024))

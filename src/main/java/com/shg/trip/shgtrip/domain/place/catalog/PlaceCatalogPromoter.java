@@ -33,7 +33,7 @@ public class PlaceCatalogPromoter {
     private static final String STALE = "stale";
     /** 카탈로그 태그와 같은 구분자다. 원천 id에는 쓰이지 않는다. */
     private static final String REF_SEPARATOR = "\u001f";
-    /** existing의 순위. 0 이 행의 원천 id, 1 fsq id, 2 구성원 원천 id, 3 이름·주소·좌표다. */
+    /** existing의 순위. -1 검증된 전환 연결, 0 이 행의 원천 id, 1 fsq id, 2 구성원 원천 id, 3 이름·주소·좌표다. */
     private static final int MEMBER_REF_RANK = 2;
 
     private final java.util.Set<String> mappedCountries = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -52,10 +52,19 @@ public class PlaceCatalogPromoter {
                 Map.of("cycle", "place-cycle:" + c.country()), Boolean.class))
                 || !catalog.current(c.country())) return Optional.empty();
         lockPromotion(c);
+        if (!c.sourceRefs().isEmpty() && Boolean.TRUE.equals(named.queryForObject("""
+                SELECT EXISTS(SELECT FROM place_catalog_releases r WHERE r.country=:country
+                  AND jsonb_exists_any(to_jsonb(r)->'physical_receipt'->'mapping_held_source_refs',
+                                       string_to_array(:refs,:separator)))
+                """, Map.of("country", c.country(), "refs", String.join(REF_SEPARATOR, c.sourceRefs()),
+                      "separator", REF_SEPARATOR), Boolean.class))) return Optional.empty();
         List<Map<String, Object>> hits = existing(c);
         Map<String, Object> row = hits.isEmpty() ? null : hits.get(0);
         long id;
         if (row == null) {
+            if (!c.sourceRefs().isEmpty() && TourApiSourceHolds.containsRef(named, c.sourceRefs().get(0))) {
+                return Optional.empty();
+            }
             if (c.sourceRefs().size() > 1 && !refsLoaded(c.country())) {
                 log.warn("원천 id 매핑 전이라 합쳐진 대표 행을 올리지 않음: {} ({})", c.name(), c.country());
                 return Optional.empty();
@@ -64,6 +73,11 @@ public class PlaceCatalogPromoter {
             for (String ref : c.sourceRefs()) recordSourceRef(ref, id);
         } else {
             id = ((Number) row.get("id")).longValue();
+            if (Boolean.TRUE.equals(named.queryForObject("""
+                    SELECT EXISTS(SELECT FROM place_catalog_releases r WHERE r.country=:country
+                      AND to_jsonb(r)->'physical_receipt'->'mapping_held_ids' @>
+                          jsonb_build_array(CAST(:id AS bigint)))
+                    """, Map.of("country", c.country(), "id", id), Boolean.class))) return Optional.empty();
             if (!Boolean.TRUE.equals(row.get("active"))) {
                 Object reason = row.get("deactivated_reason");
                 if (!STALE.equals(reason) && !"catalog".equals(reason)) return Optional.empty();
@@ -99,7 +113,7 @@ public class PlaceCatalogPromoter {
         MapSqlParameterSource p = new MapSqlParameterSource().addValue("fsq", c.fsqPlaceId()).addValue("name", c.name())
                 .addValue("address", address(c)).addValue("source", c.source()).addValue("lat", c.latitude())
                 .addValue("lon", c.longitude()).addValue("eps", SAME_COORDINATE)
-                .addValue("refs", String.join(REF_SEPARATOR, c.sourceRefs()));
+                .addValue("refs", String.join(REF_SEPARATOR, c.sourceRefs())).addValue("country", c.country());
         List<Map<String, Object>> rows = named.queryForList("""
                 WITH refs AS (
                     SELECT split_part(ref, ':', 1) AS source, substr(ref, strpos(ref, ':') + 1) AS record,
@@ -107,6 +121,13 @@ public class PlaceCatalogPromoter {
                     FROM unnest(string_to_array(:refs, chr(31))) WITH ORDINALITY AS x(ref, ord)
                 ),
                 hits AS (
+                    SELECT p.id, -1 AS rank FROM refs r
+                    JOIN place_catalog_releases v ON v.country = :country
+                    JOIN places p ON p.id = CAST(to_jsonb(v)->'physical_receipt'->'mapping_resolved_refs'
+                                         ->>(r.source || ':' || r.record) AS bigint)
+                    WHERE r.rank = 0 AND r.source = 'tourapi' AND p.country = :country
+                      AND p.tourapi_content_id = r.record AND p.merged_into_id IS NULL
+                    UNION ALL
                     SELECT s.place_id AS id, r.rank FROM refs r
                     JOIN place_source_refs s ON s.source = r.source AND s.source_record_id = r.record
                     UNION ALL
@@ -154,6 +175,7 @@ public class PlaceCatalogPromoter {
 
     /** 이 행의 원천 id가 아직 어느 장소에도 없으면 이 장소에 잇는다. 다른 장소에 이어진 원천 id는 옮기지 않는다. */
     private void recordSourceRef(String ref, long id) {
+        if (TourApiSourceHolds.containsRef(named, ref)) return;
         int colon = ref.indexOf(':');
         if (colon <= 0 || colon == ref.length() - 1) return;
         named.update("""

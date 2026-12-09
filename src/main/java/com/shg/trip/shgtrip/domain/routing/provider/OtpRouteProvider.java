@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.shg.trip.shgtrip.domain.routing.FeedCoverage;
 import com.shg.trip.shgtrip.domain.routing.GeoPoint;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
+import com.shg.trip.shgtrip.domain.routing.BoardingConditions;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
 import com.shg.trip.shgtrip.domain.routing.RouteItinerary;
 import com.shg.trip.shgtrip.domain.routing.RouteLeg;
@@ -57,6 +58,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                   start end duration numberOfTransfers
                   legs {
                     mode duration distance realTime transitLeg headsign serviceDate
+                    legGeometry { points length }
                     start { scheduledTime estimated { time } }
                     end { scheduledTime estimated { time } }
                     from { name lat lon stop { gtfsId platformCode } }
@@ -105,6 +107,23 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private static final Duration SERVICE_RANGE_RETRY = Duration.ofMinutes(1);
 
     private final FeedCoverage.File feedCoverage;
+    private volatile java.util.function.Supplier<Optional<String>> managedHost;
+
+    public void useManagedHost(java.util.function.Supplier<Optional<String>> managedHost) {
+        this.managedHost = java.util.Objects.requireNonNull(managedHost);
+    }
+
+    private String baseUrl() {
+        var resolver = managedHost;
+        if (resolver == null) return settings.baseUrl();
+        String host = resolver.get().orElseThrow(() -> new RoutingHttp.CallFailed("OTP task address not ready"));
+        var base = java.net.URI.create(settings.baseUrl());
+        try {
+            return new java.net.URI(base.getScheme(), null, host, base.getPort(), base.getPath(), null, null).toString();
+        } catch (java.net.URISyntaxException invalid) {
+            throw new RoutingHttp.CallFailed("invalid OTP task address");
+        }
+    }
 
     public OtpRouteProvider(String id, ProviderSettings settings, RoutingHttp http, ObjectMapper mapper, Clock clock) {
         this(id, settings, http, mapper, clock, null);
@@ -132,6 +151,26 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private final AtomicReference<ServiceRange> serviceRange = new AtomicReference<>();
     private final AtomicReference<Instant> serviceRangeFailedAt = new AtomicReference<>();
     private final ThreadLocal<Instant> deadline = new ThreadLocal<>();
+    private Instant nextReadinessProbe = Instant.MIN;
+    private boolean lastReadiness;
+
+    /** 같은 권역이 준비되기를 기다리는 생성들이 짧은 확인 응답을 공유한다. */
+    public synchronized boolean graphReady() {
+        Instant now = clock.instant();
+        if (now.isBefore(nextReadinessProbe)) return lastReadiness;
+        nextReadinessProbe = now.plusSeconds(2);
+        lastReadiness = false;
+        try {
+            var response = http.postJson(RoutingHttp.uri(baseUrl(), PATH, Map.of()),
+                    mapper.createObjectNode().put("query", SERVICE_RANGE).toString(), Map.of(), Duration.ofSeconds(1));
+            Optional<ServiceRange> range = readRange(response);
+            range.ifPresent(serviceRange::set);
+            lastReadiness = range.isPresent();
+            return lastReadiness;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
 
     @Override
     public boolean supportsArriveBy() {
@@ -160,7 +199,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private RoutingHttp.Response post(ObjectNode body) throws IOException {
         Instant until = deadline.get();
         if (until != null && clock.instant().isAfter(until)) throw new RoutingHttp.CallFailed("call deadline exceeded");
-        return http.postJson(RoutingHttp.uri(settings.baseUrl(), PATH, Map.of()), mapper.writeValueAsString(body),
+        return http.postJson(RoutingHttp.uri(baseUrl(), PATH, Map.of()), mapper.writeValueAsString(body),
                 Map.of(), settings.timeout());
     }
 
@@ -256,19 +295,27 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         if (failed != null && failed.plus(SERVICE_RANGE_RETRY).isAfter(now)) return Optional.ofNullable(cached);
         try {
             RoutingHttp.Response r = post(mapper.createObjectNode().put("query", SERVICE_RANGE));
-            JsonNode range = r.ok() ? json(r.body()).path("data").path("serviceTimeRange") : null;
-            if (range == null || !range.path("end").isNumber()) {
+            var fresh = readRange(r);
+            if (fresh.isEmpty()) {
                 serviceRangeFailedAt.set(now);
                 return Optional.ofNullable(cached);
             }
-            ServiceRange fresh = new ServiceRange(Instant.ofEpochSecond(range.path("start").asLong()),
-                    Instant.ofEpochSecond(range.path("end").asLong()), clock.instant());
-            serviceRange.set(fresh);
-            return Optional.of(fresh);
+            fresh.ifPresent(serviceRange::set);
+            return fresh;
         } catch (IOException | RuntimeException e) {
             serviceRangeFailedAt.set(now);
             return Optional.ofNullable(cached);
         }
+    }
+
+    private Optional<ServiceRange> readRange(RoutingHttp.Response response) throws IOException {
+        JsonNode range = response.ok() ? json(response.body()).path("data").path("serviceTimeRange") : null;
+        if (range == null || !range.path("start").isIntegralNumber() || !range.path("end").isIntegralNumber()) {
+            return Optional.empty();
+        }
+        Instant start = Instant.ofEpochSecond(range.path("start").asLong());
+        Instant end = Instant.ofEpochSecond(range.path("end").asLong());
+        return start.isBefore(end) ? Optional.of(new ServiceRange(start, end, clock.instant())) : Optional.empty();
     }
 
     /** 시간표만 넣은 그래프는 좌표를 길에 붙일 수 없어 양 끝을 가까운 정류장으로 바꿔 묻는다. */
@@ -579,7 +626,12 @@ public class OtpRouteProvider extends AbstractRouteProvider {
             transit |= transitLeg;
             JsonNode route = l.path("route");
             String operator = route.isMissingNode() || route.isNull() ? null : text(route.path("agency").path("name"));
-            legs.add(new RouteLeg(mode(l.path("mode").asText()),
+            LegMode mode = mode(l.path("mode").asText());
+            String geometry = switch (mode) {
+                case WALK, BICYCLE, BUS, RAIL, TRAM, SUBWAY, CABLE -> polyline6(l.path("legGeometry"));
+                default -> null;
+            };
+            legs.add(new RouteLeg(mode,
                     text(l.path("from").path("name")), text(l.path("to").path("name")),
                     point(l.path("from")), point(l.path("to")),
                     time(l.path("start")), time(l.path("end")),
@@ -588,7 +640,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                     route.isMissingNode() || route.isNull() ? null
                             : firstNonBlank(text(route.path("shortName")), text(route.path("longName"))),
                     operator, rt, transitLeg && unverified(route.path("gtfsId").asText(""), operator),
-                    transitLeg ? boarding(l) : null, null));
+                    transitLeg ? boarding(l) : null, null, detail(l.path("mode").asText()), geometry));
         }
         legs = withLegFares(legs, n.path("legs"));
         RouteBasis basis = realtime ? RouteBasis.REALTIME : transit ? RouteBasis.GTFS_SCHEDULE : RouteBasis.ROAD_NETWORK;
@@ -596,6 +648,42 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         return new RouteItinerary(OffsetDateTime.parse(n.path("start").asText()),
                 OffsetDateTime.parse(n.path("end").asText()), n.path("duration").asInt(),
                 n.path("numberOfTransfers").asInt(0), legs, List.of(), source(basis));
+    }
+
+    /**
+     * OTP의 Google polyline5 델타를 저장 계약의 polyline6으로 바꾼다.
+     * 큰 응답과 범위를 벗어난 좌표는 경로선을 저장하지 않는다.
+     */
+    static String polyline6(JsonNode geometry) {
+        String points = geometry.path("points").asText(null);
+        int coordinates = geometry.path("length").asInt(0);
+        if (points == null || points.length() > 24_000 || coordinates < 2 || coordinates > 6000) return null;
+        var encoded = new StringBuilder(points.length());
+        int cursor = 0;
+        long latitude = 0;
+        long longitude = 0;
+        for (int component = 0; component < coordinates * 2; component++) {
+            int shift = 0;
+            long value = 0;
+            int v;
+            do {
+                if (shift > 25 || cursor == points.length()) return null;
+                v = points.charAt(cursor++) - 63;
+                if (v < 0 || v > 63) return null;
+                value |= (long) (v & 31) << shift;
+                shift += 5;
+            } while (v >= 32);
+            long delta = (value & 1) == 0 ? value >> 1 : ~(value >> 1);
+            if (component % 2 == 0) latitude += delta; else longitude += delta;
+            if (Math.abs(latitude) > 9_000_000 || Math.abs(longitude) > 18_000_000) return null;
+            value = delta < 0 ? ~(delta * 20) : delta * 20;
+            while (value >= 32) {
+                encoded.append((char) ((value & 31) + 95));
+                value >>= 5;
+            }
+            encoded.append((char) (value + 63));
+        }
+        return cursor == points.length() && encoded.length() <= 32_000 ? encoded.toString() : null;
     }
 
     static RouteLeg.Boarding boarding(JsonNode l) {
@@ -677,6 +765,16 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     private static GeoPoint point(JsonNode place) {
         return new GeoPoint(place.path("lat").asDouble(), place.path("lon").asDouble());
+    }
+
+    static BoardingConditions detail(String otp) {
+        return switch (otp) {
+            case "MONORAIL" -> BoardingConditions.service(BoardingConditions.Service.MONORAIL);
+            case "FUNICULAR" -> BoardingConditions.service(BoardingConditions.Service.FUNICULAR);
+            case "GONDOLA", "CABLE_CAR" -> BoardingConditions.service(BoardingConditions.Service.CABLE_CAR);
+            case "COACH" -> BoardingConditions.service(BoardingConditions.Service.INTERCITY_BUS);
+            default -> null;
+        };
     }
 
     static LegMode mode(String otp) {

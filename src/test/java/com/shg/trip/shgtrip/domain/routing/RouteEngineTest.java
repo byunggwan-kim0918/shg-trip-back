@@ -42,6 +42,103 @@ class RouteEngineTest {
     }
 
     @Test
+    void 일정의_정확한_승강장_쌍은_직통편을_사용하고_운행일이_다르면_다음_공급자를_확인한다(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+        var q = query(TravelMode.TRANSIT);
+        var dep = q.departAt().plusMinutes(5);
+        byte[] payload = """
+                {"feed":"rail","sha256":"%s","attribution":"fixture","serviceDate":"%s","zone":"Asia/Tokyo",
+                "stops":{"from":{"lat":43.0687,"lng":141.3508},"to":{"lat":43.1990,"lng":141.0020}},
+                "walkStops":["from","to"],"boardingPlaces":{"from":101,"to":102},
+                "services":[{"origin":"from","destination":"to","trip":"trip","route":"line","type":2,
+                "start":%d,"end":%d},
+                {"origin":"from","destination":"to","trip":"boat","route":"ferry","type":4,"service":"PASSENGER_BOAT",
+                "start":%d,"end":%d},
+                {"origin":"from","destination":"to","trip":"flight","route":"air","type":1100,"service":"DOMESTIC_FLIGHT",
+                "start":%d,"end":%d}]}
+                """.formatted("b".repeat(64), dep.toLocalDate(), dep.toEpochSecond(),
+                dep.plusMinutes(35).toEpochSecond(), dep.plusHours(2).toEpochSecond(),
+                dep.plusHours(3).toEpochSecond(), dep.plusHours(4).toEpochSecond(),
+                dep.plusHours(5).toEpochSecond()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(payload));
+        var path = java.nio.file.Files.write(folder.resolve(digest + ".json"), payload);
+        var settings = new RoutingProperties.ProviderSettings("direct-gtfs", true, 1, path.toUri().toString(), null,
+                Set.of(TravelMode.TRANSIT), List.of(RoutingTestSettings.HOKKAIDO), null, Duration.ofSeconds(1), 0, 0,
+                Duration.ofHours(1), Duration.ofSeconds(1), Duration.ofMinutes(1), true, "fixture", "Asia/Tokyo",
+                0, false, null, null, 3, 0, true, false, null, null, null);
+        var clock = java.time.Clock.fixed(q.departAt().minusHours(1).toInstant(), java.time.ZoneOffset.UTC);
+        var direct = new com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider("direct", settings,
+                new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(), clock);
+        var unavailable = new Fake("otp", 2, RouteResult.of(RouteStatus.UNAVAILABLE, "otp", "not ready"));
+        var ready = new Fake("otp", 2, found("otp", q));
+        var props = new RoutingProperties(true, 4, Map.of(), null, null, null, null, null, false, null, null, null);
+        var beanFactory = new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        var meters = beanFactory.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class);
+        var first = new RouteEngine(new RouteProviderRegistry(List.of(direct, ready)), cache, budget, props,
+                meters, clock, List.of());
+        assertThat(first.route(q).providerId()).isEqualTo("direct");
+        assertThat(ready.calls.get()).isZero();
+
+        var fallback = new RouteEngine(new RouteProviderRegistry(List.of(direct, unavailable)), cache, budget, props,
+                meters, clock, List.of());
+        var result = fallback.route(q);
+        assertThat(result.providerId()).isEqualTo("direct");
+        assertThat(result.earliestArrival().orElseThrow().legs().getFirst().boarding().serviceDate())
+                .isEqualTo(dep.toLocalDate().toString());
+        var nearby = new RouteQuery(new GeoPoint(q.origin().lat() + 0.001, q.origin().lng()), q.destination(),
+                q.departAt(), q.mode());
+        assertThat(fallback.route(nearby).status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        var differentDay = new RouteQuery(q.origin(), q.destination(), q.departAt().plusDays(1), q.mode());
+        assertThat(fallback.route(differentDay).status()).isEqualTo(RouteStatus.UNAVAILABLE);
+
+        var walker = new Fake("walk", 1, RouteResult.of(RouteStatus.UNAVAILABLE, "walk", "test")) {
+            @Override public RoutingProperties.ProviderSettings settings() {
+                return RoutingTestSettings.settings("valhalla-cli", Set.of(TravelMode.WALK), 1, null, 0, "Asia/Tokyo");
+            }
+
+            @Override public RouteResult route(RouteQuery walk) {
+                var start = walk.departAt().toOffsetDateTime();
+                var end = start.plusMinutes(2);
+                var leg = new RouteLeg(LegMode.WALK, null, null, walk.origin(), walk.destination(),
+                        start, end, 120, 120, null, null, false);
+                return RouteResult.found(id(), List.of(new RouteItinerary(start, end, 120, 0, List.of(leg), List.of(),
+                        new RouteSource(id(), RouteBasis.ROAD_NETWORK, true, null, clock.instant(), null))));
+            }
+        };
+        var withWalk = new RouteEngine(new RouteProviderRegistry(List.of(direct, walker, ready)), cache, budget, props,
+                meters, clock, List.of());
+        var allowedWalk = new JourneyConstraints(Set.of(), Set.of(), 240, 0, false, false, false, false, false);
+        var endNear = new GeoPoint(q.destination().lat() + 0.001, q.destination().lng());
+        var withAccess = new RouteQuery(nearby.origin(), endNear, q.departAt(), q.mode(), false, allowedWalk);
+        var connected = withWalk.route(withAccess);
+        assertThat(connected.earliestArrival().orElseThrow().legs()).extracting(RouteLeg::mode)
+                .containsExactly(LegMode.WALK, LegMode.RAIL, LegMode.WALK);
+        var planning = new RouteQuery(nearby.origin(), endNear, q.departAt(), q.mode());
+        assertThat(withWalk.route(planning).earliestArrival().orElseThrow().legs()).extracting(RouteLeg::mode)
+                .containsExactly(LegMode.WALK, LegMode.RAIL, LegMode.WALK);
+        assertThat(connected.attempts()).extracting(ProviderAttempt::dataVersion).containsExactly(digest);
+        for (LegMode mode : List.of(LegMode.AIR, LegMode.FERRY)) {
+            var scheduled = withWalk.boardingRoute(nearby.origin(), endNear, 101L, 102L, q.departAt(), mode,
+                    CallAllowance.unlimited());
+            var legs = scheduled.earliestArrival().orElseThrow().legs();
+            assertThat(legs).extracting(RouteLeg::mode).containsExactly(LegMode.WALK, mode, LegMode.WALK);
+            assertThat(legs.get(1).conditions().operationVerified()).isNull();
+            assertThat(legs.get(1).conditions().bookable()).isNull();
+            assertThat(scheduled.attempts()).extracting(ProviderAttempt::dataVersion).containsExactly(digest);
+            assertThat(withWalk.boardingRoute(nearby.origin(), endNear, 101L, 999L, q.departAt(), mode,
+                    CallAllowance.unlimited()).status()).isEqualTo(RouteStatus.NOT_COVERED);
+            assertThat(withWalk.boardingRoute(nearby.origin(), endNear, 101L, 102L, q.departAt().plusDays(1), mode,
+                    CallAllowance.unlimited()).status()).isEqualTo(RouteStatus.NOT_COVERED);
+        }
+        assertThat(ready.calls.get()).isZero();
+
+        var restrictWalk = new JourneyConstraints(Set.of(), Set.of(), 200, null, false, false, false, false, false);
+        var restricted = new RouteQuery(nearby.origin(), endNear, q.departAt(), q.mode(), false, restrictWalk);
+        assertThat(withWalk.route(restricted).providerId()).isEqualTo("otp");
+        assertThat(ready.calls.get()).isOne();
+    }
+
+    @Test
     void 우선순위가_높은_공급자가_찾으면_그_결과를_쓴다() {
         Fake first = new Fake("a", 1, found("a"));
         Fake second = new Fake("b", 2, found("b"));
@@ -52,6 +149,95 @@ class RouteEngineTest {
         assertThat(r.providerId()).isEqualTo("a");
         assertThat(second.calls.get()).isZero();
         verify(cache).put(any(), any(), any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "Asia/Seoul, 37.5559, 126.9716, 35.1166, 129.0414, 2, RAIL",
+            "Asia/Tokyo, 35.6812, 139.7671, 34.7025, 135.4959, 3, BUS"
+    })
+    void 장거리_편집은_공식_운행일과_검증된_접근점이_있는_철도와_버스만_조회한다(
+            String zone, double aLat, double aLng, double bLat, double bLng, int type, LegMode ride,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+        var departAt = query(TravelMode.TRANSIT).departAt().withZoneSameInstant(java.time.ZoneId.of(zone));
+        var requested = new RouteQuery(new GeoPoint(aLat, aLng), new GeoPoint(bLat, bLng), departAt, TravelMode.TRANSIT);
+        var clock = java.time.Clock.fixed(departAt.minusHours(1).toInstant(), java.time.ZoneOffset.UTC);
+        assertThat(com.shg.trip.shgtrip.global.util.GeoUtils.haversine(aLat, aLng, bLat, bLng)).isGreaterThan(200);
+        var board = departAt.plusMinutes(8);
+        var payload = """
+                {"feed":"direct-edit","sha256":"%s","attribution":"operator fixture","serviceDate":"%s","zone":"%s",
+                "basis":"OFFICIAL_SCHEDULE","capturedAt":"%s","validUntil":"%s",
+                "stops":{"from":{"lat":%s,"lng":%s},"to":{"lat":%s,"lng":%s}},
+                "walkStops":["from","to"],
+                "services":[{"origin":"from","destination":"to","trip":"ride","route":"operator","type":%d,
+                "start":%d,"end":%d}]}
+                """.formatted("a".repeat(64), departAt.toLocalDate(), zone, clock.instant(),
+                board.plusHours(6).toInstant(), aLat - .001, aLng, bLat - .001, bLng, type,
+                board.toEpochSecond(), board.plusHours(3).toEpochSecond()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(payload));
+        var path = java.nio.file.Files.write(folder.resolve(digest + ".json"), payload);
+        var area = List.of(new RoutingProperties.Area(30, 120, 45, 145));
+        var direct = new com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider("direct",
+                new RoutingProperties.ProviderSettings("direct-gtfs", true, 1, path.toUri().toString(), null,
+                        Set.of(TravelMode.TRANSIT), area, null, Duration.ofSeconds(1), 0, 0,
+                        Duration.ofHours(1), Duration.ZERO, Duration.ofMinutes(20), true, "operator", zone,
+                        0, false, null, null, 3, 0, true, false, null, null, null),
+                new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(), clock);
+        var walk = new Fake("local-walk", 1, null) {
+            @Override public RoutingProperties.ProviderSettings settings() {
+                return new RoutingProperties.ProviderSettings("valhalla-cli", true, 1, "http://localhost", null,
+                        Set.of(TravelMode.WALK), area, null, Duration.ofSeconds(1), 0, 0,
+                        Duration.ofHours(1), Duration.ZERO, Duration.ofMinutes(1), false, "road", zone,
+                        0, false, null, null, 0, 0, true, false, null, null, null);
+            }
+            @Override public RouteResult route(RouteQuery q) {
+                calls.incrementAndGet();
+                var start = q.departAt().toOffsetDateTime();
+                var end = start.plusMinutes(1);
+                var leg = new RouteLeg(LegMode.WALK, null, null, q.origin(), q.destination(),
+                        start, end, 60, 130, null, null, false);
+                return RouteResult.found(id(), List.of(new RouteItinerary(start, end, 60, 0, List.of(leg), List.of(),
+                        new RouteSource(id(), RouteBasis.ROAD_NETWORK, true, null, clock.instant(), null))));
+            }
+        };
+        var otp = new Fake("otp", 2, found("otp", requested)) {
+            @Override public RoutingProperties.ProviderSettings settings() {
+                return new RoutingProperties.ProviderSettings("otp", true, 2, "http://localhost", null,
+                        Set.of(TravelMode.TRANSIT), area, null, Duration.ofSeconds(1), 0, 0,
+                        Duration.ofHours(1), Duration.ZERO, Duration.ofMinutes(1), false, "OTP", zone,
+                        0, false, null, null, 0, 0, true, false, null, null, null);
+            }
+        };
+        var paid = new Fake("paid-walk", 0, null) {
+            @Override public RoutingProperties.ProviderSettings settings() {
+                return RoutingTestSettings.external(walk.settings(), true);
+            }
+        };
+        var meters = new org.springframework.beans.factory.support.DefaultListableBeanFactory()
+                .getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class);
+        var props = new RoutingProperties(true, 4, Map.of(), null, null, null, null, null, false, null, null, null);
+        var engine = new RouteEngine(new RouteProviderRegistry(List.of(direct, otp, paid, walk)), cache, budget, props,
+                meters, clock, List.of());
+
+        assertThat(engine.hasOfficialRailOrBusAccess(requested)).isTrue();
+        assertThat(walk.calls.get()).isZero();
+        var result = engine.officialRailOrBus(requested, CallAllowance.unlimited());
+        assertThat(result.attempts()).extracting(ProviderAttempt::dataVersion).containsExactly(digest);
+        var itinerary = result.earliestArrival().orElseThrow();
+        assertThat(itinerary.source().basis()).isEqualTo(RouteBasis.OFFICIAL_SCHEDULE);
+        assertThat(itinerary.legs()).extracting(RouteLeg::mode).containsExactly(LegMode.WALK, ride, LegMode.WALK);
+        assertThat(itinerary.legs().get(1).departure().toInstant()).isEqualTo(board.toInstant());
+
+        for (var missed : List.of(
+                new RouteQuery(requested.origin(), requested.destination(), departAt.plusDays(1), TravelMode.TRANSIT),
+                new RouteQuery(requested.origin(), requested.destination(), board.plusMinutes(1), TravelMode.TRANSIT),
+                new RouteQuery(requested.origin(), new GeoPoint(bLat + .05, bLng), departAt, TravelMode.TRANSIT))) {
+            assertThat(engine.hasOfficialRailOrBusAccess(missed)).isFalse();
+            assertThat(engine.officialRailOrBus(missed, CallAllowance.unlimited()).status()).isEqualTo(RouteStatus.NOT_COVERED);
+        }
+        assertThat(walk.calls.get()).isEqualTo(2);
+        assertThat(otp.calls.get()).isZero();
+        assertThat(paid.calls.get()).isZero();
     }
 
     @Test
@@ -99,6 +285,47 @@ class RouteEngineTest {
         RouteResult r = engine(true, first, second).route(query(TravelMode.TRANSIT));
 
         assertThat(r.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+    }
+
+    @Test
+    void 준비되지_않은_환승_공급자가_응답하기_시작하면_같은_요청을_검증한다() {
+        var q = query(TravelMode.TRANSIT);
+        Fake direct = new Fake("direct", 1,
+                RouteResult.of(RouteStatus.NOT_COVERED, "direct", "no matching direct service"));
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        Fake otp = new Fake("otp-kr", 2, twoLegs(RouteBasis.GTFS_SCHEDULE, "코레일")) {
+            @Override
+            public RouteResult route(RouteQuery query) {
+                return ready.get() ? super.route(query)
+                        : RouteResult.of(RouteStatus.UNAVAILABLE, id(), "graph is loading");
+            }
+        };
+        RouteEngine routing = engine(true, direct, otp);
+
+        RouteResult pending = routing.route(q);
+        assertThat(pending.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(pending.itineraries()).isEmpty();
+
+        ready.set(true);
+        RouteResult resolved = routing.route(q);
+        assertThat(resolved.status()).isEqualTo(RouteStatus.FOUND);
+        assertThat(resolved.itineraries()).singleElement().satisfies(it -> assertThat(it.legs()).hasSize(2));
+        assertThat(resolved.attempts().getLast().fromCache()).isFalse();
+        assertThat(resolved.attempts()).extracting(ProviderAttempt::status)
+                .containsExactly(RouteStatus.NOT_COVERED, RouteStatus.FOUND);
+    }
+
+    @Test
+    void 공급자_준비는_일시_차단만_해제하고_경로_성공으로_집계하지_않는다() {
+        var health = new ProviderHealth(1, Duration.ofMinutes(2), java.time.Clock.systemUTC());
+        health.record("otp-kr", RouteStatus.UNAVAILABLE, "http 503");
+        health.reopenAfterReadiness("otp-kr");
+        assertThat(health.allows("otp-kr")).isTrue();
+        assertThat(health.snapshot("otp-kr").successes()).isZero();
+
+        health.record("otp-kr", RouteStatus.UNAVAILABLE, "http 429");
+        health.reopenAfterReadiness("otp-kr");
+        assertThat(health.allows("otp-kr")).isFalse();
     }
 
     @Test
@@ -524,6 +751,15 @@ class RouteEngineTest {
     }
 
     @Test
+    void 이미_출발한_편은_한_구간이어도_다음_공급자로_넘긴다() {
+        var q = query(TravelMode.TRANSIT);
+        var late = new RouteQuery(q.origin(), q.destination(), q.departAt().plusSeconds(1), q.mode());
+        var result = engine(true, new Fake("past", 1, found("past")), new Fake("next", 2, found("next", late))).route(late);
+        assertThat(result.providerId()).isEqualTo("next");
+        assertThat(result.attempts().getFirst().status()).isEqualTo(RouteStatus.NOT_COVERED);
+    }
+
+    @Test
     void 동시_질의_상한을_둔_공급자에는_그_수만큼만_동시에_묻는다() throws Exception {
         java.util.concurrent.atomic.AtomicInteger running = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger peak = new java.util.concurrent.atomic.AtomicInteger();
@@ -544,7 +780,8 @@ class RouteEngineTest {
                     Thread.currentThread().interrupt();
                 }
                 running.decrementAndGet();
-                return super.route(q);
+                calls.incrementAndGet();
+                return found(id, q);
             }
         };
         RouteEngine e = engine(true, slow);
@@ -612,7 +849,7 @@ class RouteEngineTest {
     }
 
     @Test
-    void 조회하는_동안_그래프_판이_바뀌면_캐시에_넣지_않고_판을_남기지_않는다() {
+    void 조회하는_동안_그래프_판이_바뀌면_경로를_확정하거나_캐시에_넣지_않는다() {
         java.util.concurrent.atomic.AtomicReference<String> version = new java.util.concurrent.atomic.AtomicReference<>("v1");
         Fake p = new Fake("a", 1, found("a")) {
             @Override
@@ -629,9 +866,34 @@ class RouteEngineTest {
 
         RouteResult r = engine(true, p).route(query(TravelMode.TRANSIT));
 
-        assertThat(r.status()).isEqualTo(RouteStatus.FOUND);
+        assertThat(r.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(r.itineraries()).isEmpty();
         assertThat(r.attempts().getFirst().dataVersion()).isNull();
         verify(cache, never()).put(any(), any(), any(), any());
+    }
+
+    @Test
+    void 캐시를_읽다가_판이_바뀌면_다음_공급자의_경로를_쓴다() {
+        var version = new java.util.concurrent.atomic.AtomicReference<>("v1");
+        Fake first = new Fake("a", 1, found("a")) {
+            @Override
+            public String dataVersion() {
+                return version.get();
+            }
+        };
+        Fake second = new Fake("b", 2, found("b"));
+        when(cache.get(org.mockito.ArgumentMatchers.eq(first), any(), org.mockito.ArgumentMatchers.eq("v1")))
+                .thenAnswer(inv -> {
+                    version.set("v2");
+                    return Optional.of(found("a"));
+                });
+
+        RouteResult result = engine(true, first, second).route(query(TravelMode.TRANSIT));
+
+        assertThat(result.providerId()).isEqualTo("b");
+        assertThat(result.attempts()).extracting(ProviderAttempt::status)
+                .containsExactly(RouteStatus.UNAVAILABLE, RouteStatus.FOUND);
+        assertThat(first.calls.get()).isZero();
     }
 
     @Test
@@ -664,7 +926,10 @@ class RouteEngineTest {
     }
 
     static RouteResult found(String id) {
-        RouteQuery q = query(TravelMode.TRANSIT);
+        return found(id, query(TravelMode.TRANSIT));
+    }
+
+    static RouteResult found(String id, RouteQuery q) {
         var dep = q.departAt().toOffsetDateTime();
         RouteLeg leg = new RouteLeg(LegMode.RAIL, "札幌", "小樽", q.origin(), q.destination(), dep, dep.plusMinutes(35),
                 2100, null, "エアポート", null, false);

@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.routing;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.KakaoCarRouteProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.OrsRouteProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider;
@@ -29,15 +30,29 @@ public class RouteProviderRegistry {
     private final AdminAreas areas;
     private final TransitFareTable transitFares;
 
-    @Autowired
     public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock) {
+        this(properties, http, mapper, clock, "");
+    }
+
+    public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock,
+                                 String tilesDigest) {
+        this(properties, http, mapper, clock, tilesDigest, "", "");
+    }
+
+    @Autowired
+    public RouteProviderRegistry(RoutingProperties properties, RoutingHttp http, ObjectMapper mapper, Clock clock,
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-tiles-sha256:}") String tilesDigest,
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-previous-config:}") String previousConfig,
+            @org.springframework.beans.factory.annotation.Value("${routing.valhalla-previous-sha256:}") String previousDigest) {
         TaxiFareTable taxiFares = taxiFares(properties);
         this.areas = adminAreas(properties, mapper);
         this.transitFares = transitFares(areas);
         this.providers = properties.providers().entrySet().stream()
                 .filter(e -> e.getValue().enabled())
+                .filter(e -> properties.enabled() || !"valhalla-cli".equals(e.getValue().type()))
                 .filter(e -> e.getValue().commercialUse() || properties.allowNonCommercial())
-                .map(e -> create(e.getKey(), e.getValue(), http, mapper, clock, taxiFares, areas, properties.otpCoverageDir()))
+                .map(e -> create(e.getKey(), e.getValue(), http, mapper, clock, taxiFares, areas,
+                        properties.otpCoverageDir(), tilesDigest, previousConfig, previousDigest))
                 .sorted(Comparator.comparingInt((RouteProvider p) -> p.settings().priority()).thenComparing(RouteProvider::id))
                 .toList();
     }
@@ -95,13 +110,23 @@ public class RouteProviderRegistry {
 
     public List<RouteProvider> providersFor(RouteQuery q) {
         return providers.stream().filter(p -> !q.arriveBy() || p.supportsArriveBy())
+                .filter(p -> !(p instanceof DirectTimetableProvider direct) || direct.matchesQuery(q))
+                .filter(p -> p.settings().covers(q, areas))
+                .toList();
+    }
+
+    List<DirectTimetableProvider> directProvidersCovering(RouteQuery q) {
+        return providers.stream().filter(DirectTimetableProvider.class::isInstance).map(DirectTimetableProvider.class::cast)
                 .filter(p -> p.settings().covers(q, areas)).toList();
     }
 
     private static RouteProvider create(String id, RoutingProperties.ProviderSettings s, RoutingHttp http,
                                         ObjectMapper mapper, Clock clock, TaxiFareTable taxiFares,
-                                        AdminAreas areas, String coverageDir) {
-        RoutingHttp.requireSafeBaseUrl(id, s.baseUrl());
+                                        AdminAreas areas, String coverageDir, String tilesDigest,
+                                        String previousConfig, String previousDigest) {
+        if (!"valhalla-cli".equals(s.type()) && !"direct-gtfs".equals(s.type())) {
+            RoutingHttp.requireSafeBaseUrl(id, s.baseUrl());
+        }
         if ((s.coverage().isEmpty() && s.coverageAreas().isEmpty()) || s.modes().isEmpty()) {
             throw new IllegalStateException(id + ": coverage 또는 coverage-areas와 modes를 적어야 한다");
         }
@@ -115,10 +140,13 @@ public class RouteProviderRegistry {
             log.warn("route budget monthly limit not set provider={} daily={}", id, s.dailyLimit());
         }
         Map<String, java.util.function.Supplier<RouteProvider>> factories = Map.of(
+                "direct-gtfs", () -> new DirectTimetableProvider(id, s, mapper, clock),
                 "otp", () -> new OtpRouteProvider(id, s, http, mapper, clock, coverageDir),
                 "tfl", () -> new TflRouteProvider(id, s, http, mapper, clock),
                 "kakao-car", () -> new KakaoCarRouteProvider(id, s, http, mapper, clock),
-                "valhalla", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares),
+                "valhalla-cli", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares,
+                        tilesDigest, previousConfig, previousDigest),
+                "valhalla", () -> new ValhallaRouteProvider(id, s, http, mapper, clock, taxiFares, tilesDigest),
                 "ors", () -> new OrsRouteProvider(id, s, http, mapper, clock));
         var factory = factories.get(s.type());
         if (factory == null) throw new IllegalStateException(id + ": 모르는 공급자 종류 " + s.type());

@@ -61,7 +61,7 @@ class GenerationTraceRecorderTest {
         }).when(tx).executeWithoutResult(any());
         GenerationTraceRecorder recorder = new GenerationTraceRecorder(repository,
                 com.fasterxml.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(),
-                new com.shg.trip.shgtrip.global.config.AnthropicProperties("haiku", "sonnet", 1000), guard, tx);
+                llm(), guard, tx);
         ItineraryRules.Verdict hard = new ItineraryRules.Verdict(ItineraryRules.VERSION, List.of(
                 new ItineraryRules.Violation(ItineraryRules.Rule.DAY_MISSING, 2, "day2 일정 없음")), 0, 0);
 
@@ -85,5 +85,23 @@ class GenerationTraceRecorderTest {
         assertThat(saved.getAllValues().get(1).getScore()).isEqualTo("{\"rejectReason\":\"구조 검증: 시각 겹침\"}");
         assertThat(saved.getAllValues().get(2).getScore())
                 .contains("\"rule\":\"DAY_MISSING\"", "\"rejectReason\":\"구조 검증: 시각 겹침\"");
+        assertThat(byRules.getTraceVersion()).isEqualTo(GenerationTraceRecorder.TRIP_TRACE_VERSION);
+        assertThat(byRules.getModels())
+                .contains("\"draft-itinerary\":{", "\"provider\":\"openai\"", "\"model\":\"gpt-6.2-sol\"",
+                        "\"model\":\"gpt-6-luna\"", "\"prompts/draft-itinerary.txt\":\"")
+                .doesNotContain("claude", "\"prompts/draft-itinerary.txt\":null");
+    }
+
+    private static com.shg.trip.shgtrip.global.llm.LlmClient llm() {
+        var llm = mock(com.shg.trip.shgtrip.global.llm.LlmClient.class);
+        org.mockito.Mockito.when(llm.route(any())).thenAnswer(inv -> {
+            var task = inv.<com.shg.trip.shgtrip.global.llm.LlmTask>getArgument(0);
+            boolean itinerary = task == com.shg.trip.shgtrip.global.llm.LlmTask.DRAFT_ITINERARY
+                    || task == com.shg.trip.shgtrip.global.llm.LlmTask.EDIT_ITINERARY;
+            return new com.shg.trip.shgtrip.global.llm.LlmRoute(task, com.shg.trip.shgtrip.global.llm.LlmProvider.OPENAI,
+                    itinerary ? "gpt-6.2-sol" : "gpt-6-luna", itinerary ? "low" : "none", 128000,
+                    java.time.Duration.ofMinutes(1), 1, false, 0, "30m", true);
+        });
+        return llm;
     }
 }

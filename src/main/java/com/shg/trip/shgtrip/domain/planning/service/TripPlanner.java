@@ -14,6 +14,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -106,6 +107,29 @@ public class TripPlanner {
         Built built = optimize(skeleton, first);
         if (edits == null || edits.isEmpty() || editProblems(built).isEmpty()) return built;
         return better(built, assemble(skeleton, planner.applyEdits(skeleton.request(), built.result(), edits)));
+    }
+
+    Planned resumeTransfers(Planned prior, Set<LocalDate> dates) {
+        var built = prior.built();
+        var updated = planner.recheckConnections(built.result(), dates);
+        var checked = assemble(built.skeleton(), updated, built.facts());
+        return new Planned(prior.draft(), prior.problems(), prior.edits(), checked,
+                prior.inputTokens(), prior.outputTokens());
+    }
+
+    Planned recover(TransferRecovery.Snapshot s, TripRoutes routes) {
+        var prior = s.result();
+        var request = s.skeleton().request();
+        var input = request.input();
+        int count = prior.frames().size();
+        if (count == 0) throw new IllegalArgumentException("missing days");
+        var session = routes.resumeSession(request.country(), input.budget() == null ? null
+                : input.budget().divide(BigDecimal.valueOf(count), java.math.RoundingMode.HALF_UP), count, input.partySize(), s.remainingMs());
+        var restored = new DraftItineraryPlanner.Result(prior.steps(), prior.candidates(), prior.notes(), prior.frames(),
+                prior.placed(), prior.reasons(), prior.omissions(), session);
+        var result = planner.recheckConnections(restored, s.dates());
+        return new Planned(s.draft().plan(), s.problems(), s.edits(), assemble(s.skeleton(), result),
+                s.inputTokens(), s.outputTokens());
     }
 
     private Built optimize(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result first) {

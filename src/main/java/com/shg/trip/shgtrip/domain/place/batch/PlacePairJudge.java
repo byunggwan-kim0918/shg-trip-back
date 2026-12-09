@@ -1,6 +1,10 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 
 import java.util.Arrays;
 import java.util.List;
@@ -15,7 +19,7 @@ final class PlacePairJudge {
     private PlacePairJudge() {}
 
     static final String TOOL_NAME = "record_place_relation";
-    /** 프롬프트·도구·모델을 바꾸면 올린다. 입력 지문에 들어가 남은 판정을 모두 다시 묻게 한다. */
+    /** 프롬프트·도구를 바꾸면 올린다. 입력 지문에 들어가 남은 판정을 모두 다시 묻게 해, 공급자·모델 전환만으로는 올리지 않는다. */
     static final int VERSION = 1;
     private static final int MAX_TOKENS = 60;
     private static final Map<String, String> SOURCE_LABELS = Map.of(
@@ -54,11 +58,8 @@ final class PlacePairJudge {
                      String wikidataId) {
     }
 
-    static Map<String, Object> toolDefinition() {
-        return Map.of(
-                "name", TOOL_NAME,
-                "description", "두 장소 기록의 관계를 기록한다.",
-                "input_schema", Map.of(
+    static LlmSchema toolDefinition() {
+        return LlmSchema.tool(TOOL_NAME, "두 장소 기록의 관계를 기록한다.", Map.of(
                         "type", "object",
                         "properties", Map.of("relation", Map.of(
                                 "type", "string",
@@ -67,8 +68,8 @@ final class PlacePairJudge {
                         "additionalProperties", false));
     }
 
-    static Map<String, Object> requestParams(PairPlace low, PairPlace high, int distanceMeters, String model) {
-        return ForcedToolCall.params(model, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(),
+    static LlmRequest request(PairPlace low, PairPlace high, int distanceMeters) {
+        return ForcedToolCall.request(LlmTask.PLACE_LINK_BATCH, MAX_TOKENS, SYSTEM_PROMPT, toolDefinition(),
                 userMessage(low, high, distanceMeters));
     }
 
@@ -82,8 +83,8 @@ final class PlacePairJudge {
     }
 
     /** 도구 호출이 없거나 잘렸거나 허용 값이 아니면 null이다. */
-    static Relation interpret(JsonNode message) {
-        JsonNode input = ForcedToolCall.input(message, TOOL_NAME);
+    static Relation interpret(LlmResponse response) {
+        JsonNode input = ForcedToolCall.input(response);
         if (input == null) return null;
         String value = input.path("relation").asText("");
         return Arrays.stream(Answer.values()).filter(a -> a.name().equals(value)).map(a -> a.relation)

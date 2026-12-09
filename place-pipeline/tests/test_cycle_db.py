@@ -296,3 +296,31 @@ def test_nul_from_json_ld_is_dropped_instead_of_failing_the_page(conn):
     store.save_search("ddg", "nul-query", [{"title": "a\x00b"}], "OK")
     value = conn.execute("SELECT value FROM place_fact_claims WHERE place_id = %s", (a,)).fetchone()[0]
     assert value["items"][1]["name"] == "オイル" and page_id
+
+
+def test_photo_recheck_timeout_and_recovery(conn, monkeypatch):
+    from collections import Counter
+    from pipeline.web.run import _refresh_images
+    pid = place(conn, "photo-recheck")
+    url = "https://example.org/cover.jpg"
+    conn.execute("UPDATE places SET image_url=%s WHERE id=%s", (url, pid))
+    store = Store(conn)
+    targets = [{"id": pid, "image_url": url}]
+    stats = Counter()
+    for msg in ("timeout", "HTTP Error 404: Not Found"):
+        monkeypatch.setattr(images, "probe", lambda *args, **kwargs: ("BROKEN", None, None, None, None, msg))
+        _refresh_images(store, targets, None, stats)
+        assert conn.execute("SELECT count(*) FROM place_images WHERE place_id=%s", (pid,)).fetchone() == (1,)
+    assert stats["image.retry"] == 1 and stats["image.rechecked.BROKEN"] == 1
+    assert not targets[0]["image_url"] and not targets[0]["photo_count"]
+    assert "image" not in store.place_progress([pid], [])[pid][0]
+
+
+def test_unverified_candidate_cannot_overwrite_licensed_image(conn):
+    pid = place(conn, "photo-rights")
+    store = Store(conn)
+    url = "https://example.org/photo.jpg"
+    store.add_image(pid, images.ImageCandidate(url, "commons", "SERVE", "depicts:Q1", license="CC0"), "OK")
+    store.add_image(pid, images.ImageCandidate(url, "official_site", "PREVIEW", "og_official"), "BROKEN")
+    assert conn.execute("SELECT status,license,source FROM place_images WHERE place_id=%s",
+                        (pid,)).fetchone() == ("OK", "CC0", "commons")

@@ -45,7 +45,7 @@
 | `crawl` | 증분 대기열에서 장소를 맡아 주소 모으기(원천·OSM·Wikidata) → 검색(빠진 사실만) → 받기·하위 페이지·렌더링 → 추출 → 장소 상태. 실행당 `limits.places_per_run`곳(2,000)이라 한 실행이 몇 시간 안에 끝나고, 다음 호출이 이어 맡는다 | 1시간 |
 | `phones` | 전화번호 없는 장소를 공개 API에. 못 찾은 장소는 90일 뒤 다시 묻는다 | 1일 |
 | `sites` | 전문 사이트 지역 목록. 지역 커서(`batch_cursors site:<이름>`)로 실행마다 limits.site_areas_per_run곳씩 이어서 돌아 한 바퀴에 약 일주일 | 일본 1일(300곳) |
-| `apply` | 배치 jar: 사실·사진 반영, 공용 사진, 역할, 보강(Haiku), 임베딩. 반영한 장소에 `applied_at` | 1일 |
+| `apply` | 배치 jar: 사실·사진 반영, 공용 사진, 역할, 보강(LLM 배치), 임베딩. 반영한 장소에 `applied_at` | 1일 |
 
 작업마다 배치 실행 이력 `batch_runs`(stage `cycle:<작업>`, `country`)에 RUNNING → SUCCESS·FAILED·SKIPPED를 남긴다. 주기가 지나지 않은 작업은 건너뛰고, FAILED는 다음
 실행이 다시 돈다. 나라마다 advisory lock(`place-cycle:<코드>`)을 잡아 같은 나라를 두 프로세스가 함께 돌리지 않고, 잠금을 잡으면

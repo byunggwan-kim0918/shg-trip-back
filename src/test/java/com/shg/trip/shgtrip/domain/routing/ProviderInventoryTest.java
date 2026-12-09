@@ -3,9 +3,9 @@ package com.shg.trip.shgtrip.domain.routing;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;
-import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcessor;
 import org.springframework.core.env.StandardEnvironment;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.env.MapPropertySource;
 
 import java.io.IOException;
 import java.util.List;
@@ -20,8 +20,9 @@ class ProviderInventoryTest {
 
     private static Map<String, RoutingProperties.ProviderSettings> configured() throws IOException {
         var env = new StandardEnvironment();
-        new YamlPropertySourceLoader().load("routing", new ClassPathResource("application-routing.yml"))
-                .forEach(env.getPropertySources()::addFirst);
+        env.getPropertySources().addFirst(new MapPropertySource("routing-inventory-test",
+                Map.of("spring.config.location", "classpath:application-routing.yml")));
+        ConfigDataEnvironmentPostProcessor.applyTo(env);
         return Binder.get(env).bind("routing", RoutingProperties.class).get().providers();
     }
 

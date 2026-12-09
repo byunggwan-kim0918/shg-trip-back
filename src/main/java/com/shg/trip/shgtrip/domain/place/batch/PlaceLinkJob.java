@@ -1,7 +1,11 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchPoll;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import com.shg.trip.shgtrip.domain.place.batch.PlaceLinkResolver.Link;
 import com.shg.trip.shgtrip.domain.place.batch.PlaceLinkResolver.LinkFacts;
 import com.shg.trip.shgtrip.domain.place.batch.PlaceLinkResolver.Verdict;
@@ -56,11 +60,8 @@ public class PlaceLinkJob {
 
 
     private final PlaceLinkRepository links;
-    private final AnthropicBatchClient batchClient;
+    private final LlmBatchClient batchClient;
     private final ObjectMapper objectMapper;
-
-    @Value("${anthropic.batch.model:claude-haiku-5-5}")
-    private String model;
 
     @Value("${batch.place-links.regions:}")
     private String regionsCsv;
@@ -79,7 +80,7 @@ public class PlaceLinkJob {
     record Candidate(PairPlace low, PairPlace high, int distanceMeters, String inputKey, boolean sameName) {
     }
 
-    PlaceLinkJob(PlaceLinkRepository links, AnthropicBatchClient batchClient, ObjectMapper objectMapper) {
+    PlaceLinkJob(PlaceLinkRepository links, LlmBatchClient batchClient, ObjectMapper objectMapper) {
         this.links = links;
         this.batchClient = batchClient;
         this.objectMapper = objectMapper;
@@ -90,8 +91,8 @@ public class PlaceLinkJob {
         long deadline = System.currentTimeMillis() + maxDuration.toMillis();
         List<String> regions = regionsCsv == null || regionsCsv.isBlank() ? links.findActiveRegions()
                 : Arrays.stream(regionsCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
-        boolean canAsk = batchClient.hasApiKey();
-        if (!canAsk) log.warn("Anthropic API key가 없어 새 쌍은 묻지 않고 남은 판정으로 대표 행만 다시 계산합니다.");
+        boolean canAsk = batchClient.available(LlmTask.PLACE_LINK_BATCH);
+        if (!canAsk) log.warn("판정 경로의 공급자가 꺼져 있거나 API 키가 없어 새 쌍은 묻지 않고 남은 판정으로 대표 행만 다시 계산합니다.");
 
         Map<String, List<Candidate>> candidatesByRegion = new LinkedHashMap<>();
         List<Candidate> toAsk = new ArrayList<>();
@@ -232,14 +233,13 @@ public class PlaceLinkJob {
         List<String> customIds = List.copyOf(byCustomId.keySet());
         List<String> batchIds = new ArrayList<>();
         for (int i = 0; i < customIds.size(); i += chunkSize) {
-            List<Map<String, Object>> requests = customIds.subList(i, Math.min(i + chunkSize, customIds.size())).stream()
+            List<LlmBatchItem> requests = customIds.subList(i, Math.min(i + chunkSize, customIds.size())).stream()
                     .map(id -> {
                         Candidate c = byCustomId.get(id);
-                        return Map.<String, Object>of("custom_id", id,
-                                "params", PlacePairJudge.requestParams(c.low(), c.high(), c.distanceMeters(), model));
+                        return new LlmBatchItem(id, PlacePairJudge.request(c.low(), c.high(), c.distanceMeters()));
                     })
                     .toList();
-            String batchId = batchClient.submit(requests);
+            String batchId = batchClient.submit(LlmTask.PLACE_LINK_BATCH, requests);
             if (batchId == null) {
                 log.error("같은 장소 판정 묶음 제출 실패 - {}쌍", requests.size());
                 continue;
@@ -248,13 +248,13 @@ public class PlaceLinkJob {
         }
         int answered = 0;
         for (String batchId : batchIds) {
-            AnthropicBatchClient.PollResult poll = batchClient.poll(batchId, deadline);
-            String jsonl = poll.resultsUrl() == null ? null : batchClient.download(poll.resultsUrl());
-            if (jsonl == null) {
+            LlmBatchPoll poll = batchClient.poll(batchId, deadline);
+            List<LlmBatchResult> results = poll.ready() ? batchClient.download(poll) : null;
+            if (results == null) {
                 log.error("같은 장소 판정 결과를 받지 못함 - batchId={}, 시간 초과={}", batchId, poll.timedOut());
                 continue;
             }
-            answered += apply(jsonl, byCustomId);
+            answered += apply(results, byCustomId);
         }
         log.info("같은 장소 판정 - 물은 쌍 {}개, 묶음 {}개, 답 {}개", pairs.size(), batchIds.size(), answered);
         return answered;
@@ -265,16 +265,14 @@ public class PlaceLinkJob {
         return "pair_" + c.low().id() + "_" + c.high().id() + "_" + c.inputKey();
     }
 
-    int apply(String jsonl, Map<String, Candidate> byCustomId) {
+    int apply(List<LlmBatchResult> results, Map<String, Candidate> byCustomId) {
         List<VerdictRow> verdicts = new ArrayList<>();
         Map<Relation, Integer> counts = new EnumMap<>(Relation.class);
-        for (String line : jsonl.split("\n")) {
-            if (line.isBlank()) continue;
+        for (LlmBatchResult row : results) {
             try {
-                JsonNode row = objectMapper.readTree(line);
-                Candidate c = byCustomId.get(row.path("custom_id").asText(""));
-                if (c == null || !"succeeded".equals(row.path("result").path("type").asText())) continue;
-                Relation relation = PlacePairJudge.interpret(row.path("result").path("message"));
+                Candidate c = byCustomId.get(row.customId());
+                if (c == null || !row.succeeded() || !PlacePairJudge.TOOL_NAME.equals(row.schemaName())) continue;
+                Relation relation = PlacePairJudge.interpret(row.response());
                 if (relation == null) continue;
                 counts.merge(relation, 1, Integer::sum);
                 verdicts.add(new VerdictRow(c.low().id(), c.high().id(), relation.name(), BASIS_LLM, c.inputKey()));

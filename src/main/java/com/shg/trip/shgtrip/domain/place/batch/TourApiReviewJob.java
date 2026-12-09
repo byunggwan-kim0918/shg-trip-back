@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shg.trip.shgtrip.domain.place.catalog.TourApiSourceHolds;
 import com.shg.trip.shgtrip.domain.place.web.AccessibilityFacts;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -93,6 +94,7 @@ public class TourApiReviewJob {
             return false;
         }
         return Boolean.TRUE.equals(tx.execute(status -> {
+            if (TourApiSourceHolds.contains(jdbc, review.contentId())) return false;
             var args = new MapSqlParameterSource("pid", review.placeId()).addValue("id", review.contentId())
                     .addValue("type", review.contentType());
             Boolean eligible = jdbc.query("""
@@ -226,6 +228,7 @@ public class TourApiReviewJob {
 
     private int storeAccess(TourApiIdentity.Source source, long placeId, AccessibilityFacts normalized) {
         return Objects.requireNonNull(tx.execute(status -> {
+            if (TourApiSourceHolds.contains(jdbc, source.id())) return 0;
             var args = new MapSqlParameterSource("pid", placeId).addValue("id", source.id())
                     .addValue("ref", "tourapi-with:" + source.id());
             Boolean active = jdbc.query("SELECT active AND merged_into_id IS NULL FROM places WHERE id = :pid FOR UPDATE",

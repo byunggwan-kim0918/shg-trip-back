@@ -44,6 +44,7 @@ dependencies {
     implementation 'com.anthropic:anthropic-java:2.15.0'
     implementation 'io.awspring.cloud:spring-cloud-aws-starter-secrets-manager:3.3.0'
     implementation 'io.awspring.cloud:spring-cloud-aws-starter-s3:3.3.0'
+    implementation 'software.amazon.awssdk:ecs:2.29.52'
     implementation 'org.springframework.retry:spring-retry'
     implementation 'org.springframework.boot:spring-boot-starter-aop'
     implementation 'org.duckdb:duckdb_jdbc:1.2.2.0'

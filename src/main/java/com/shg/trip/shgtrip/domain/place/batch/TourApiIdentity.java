@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.shg.trip.shgtrip.domain.place.catalog.TourApiSourceHolds;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -65,6 +66,9 @@ final class TourApiIdentity {
         if (!source.listed()) return new Decision(Status.SOURCE_HIDDEN, null, List.of(), "provider_showflag_0");
         if (!source.id().matches("[0-9]{1,20}") || !source.geocoded() || PlaceNames.exactKey(source.name()).length() < 2) {
             return new Decision(Status.HOLD, null, List.of(), "insufficient_identity");
+        }
+        if (TourApiSourceHolds.contains(jdbc, source.id())) {
+            return new Decision(Status.HOLD, null, List.of(), "catalog_source_hold");
         }
         var strong = new ArrayList<Candidate>();
         var seen = new ArrayList<Long>();

@@ -110,13 +110,13 @@ def _stream_spelling_keys(con):
         path = Path(work) / "keys.csv"
         rows = con.execute("SELECT DISTINCT value FROM dd_spellings")
         with path.open("w", encoding="utf-8", newline="") as out:
-            writer = csv.writer(out, quoting=csv.QUOTE_ALL)
+            writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator="\n")
             while batch := rows.fetchmany(16384):
                 writer.writerows((value, key) for (value,) in batch if len(key := exact_key(value)) >= 2)
-        con.execute("""
+        con.execute(r"""
             CREATE TEMP TABLE dd_spelling_keys AS
             SELECT * FROM read_csv(?, header=false, auto_detect=false, delim=',',
-                                   quote='"', escape='"', columns={'value':'VARCHAR', 'k':'VARCHAR'})
+                                   new_line='\n', quote='"', escape='"', columns={'value':'VARCHAR', 'k':'VARCHAR'})
         """, [str(path)])
 
 

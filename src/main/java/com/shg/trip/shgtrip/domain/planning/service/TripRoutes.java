@@ -7,6 +7,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.domain.routing.CallAllowance;
 import com.shg.trip.shgtrip.domain.routing.Fare;
 import com.shg.trip.shgtrip.domain.routing.GeoPoint;
+import com.shg.trip.shgtrip.domain.routing.JourneyConstraints;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
 import com.shg.trip.shgtrip.domain.routing.ProviderAttempt;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
@@ -34,12 +35,14 @@ import java.time.temporal.ChronoUnit;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +52,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * 일정에 들어간 이동만 경로 엔진에 묻고, 받은 이동 시간으로 그날 시각을 다시 맞춘다. 후보를 고르는 단계는 거리 추정을
@@ -140,6 +144,52 @@ public class TripRoutes {
         return engine.enabled();
     }
 
+    /** 추정할 수 없는 편집 구간도 출발일의 확인된 철도·버스 승하차점이 있으면 경로 조회 대상으로 둔다. */
+    public boolean canQueryOfficialRailOrBus(LocalDate date, PlaceCandidate from, PlaceCandidate to,
+                                            String preference, String modeHint) {
+        if (preference != null && !"any".equals(preference) && !"transit".equals(preference)) return false;
+        if (modeHint != null && !"TRAIN".equals(modeHint) && !"BUS".equals(modeHint)) return false;
+        RouteQuery query = officialRailOrBusQuery(date, 0, from, to, modeHint);
+        return query != null && engine.hasOfficialRailOrBusAccess(query);
+    }
+
+    private static RouteQuery officialRailOrBusQuery(LocalDate date, int minute, PlaceCandidate from,
+                                                     PlaceCandidate to, String modeHint) {
+        double[] origin = CandidateGeo.coordsOf(from);
+        double[] destination = CandidateGeo.coordsOf(to);
+        if (date == null || !validCoordinates(origin) || !validCoordinates(destination)) return null;
+        ZonedDateTime departAt = TripCalendar.atLocalMinute(date, minute, TripCalendar.zoneOf(from.country()));
+        if (departAt == null) return null;
+        Set<LegMode> excluded = "TRAIN".equals(modeHint) ? Set.of(LegMode.BUS)
+                : "BUS".equals(modeHint) ? Set.of(LegMode.RAIL) : Set.of();
+        var constraints = new JourneyConstraints(excluded, Set.of(), null, 0, false, false, false, false, false);
+        return new RouteQuery(new GeoPoint(origin[0], origin[1]), new GeoPoint(destination[0], destination[1]),
+                departAt, TravelMode.TRANSIT, false, constraints);
+    }
+
+    private static boolean validCoordinates(double[] point) {
+        return point != null && Math.abs(point[0]) <= 90 && Math.abs(point[1]) <= 180;
+    }
+
+    /** 기존 저장본에 판 정보가 없으면 호환하고, 현재 공급자 판이 확인된 경우에만 대조한다. */
+    private boolean isRouteVersionOutdated(TransportRoute route) {
+        if (route.provider() == null || route.dataVersion() == null) return false;
+        String active = engine.dataVersion(route.provider());
+        return active != null && !active.equals(route.dataVersion());
+    }
+
+    public boolean isRouteEvidenceOutdated(TransportRoute route) {
+        if (route == null) return false;
+        if (isRouteVersionOutdated(route) || route.legs().stream().anyMatch(l ->
+                Boolean.TRUE.equals(l.realtime()) || l.conditions() != null && l.conditions().live())) return true;
+        if (route.validUntil() == null) return false;
+        try {
+            return !Instant.parse(route.validUntil()).isAfter(clock.instant());
+        } catch (java.time.format.DateTimeParseException e) {
+            return true;
+        }
+    }
+
     public static TransportRoute reuseWalkingRoute(TransportRoute route, LocalDate date, String time, String country) {
         Integer minute = ScheduleTimes.toMinutesOrNull(time);
         return route == null || minute == null ? null
@@ -158,6 +208,15 @@ public class TripRoutes {
                 ? new Session(this, country, TRIP_BUDGET, EXTERNAL_CALLS, taxiCap(dayBudgetWon), dayBudgetWon, dayCount,
                 partySize)
                 : estimatesOnly(country);
+    }
+
+    /** 재시작은 이미 소비한 시간과 외부 API 한도를 되돌리지 않는다. */
+    Session resumeSession(String country, BigDecimal dayBudgetWon, int dayCount, Integer partySize, long remainingMs) {
+        if (!engine.enabled() || remainingMs <= 0 || remainingMs > TRIP_BUDGET.toMillis() || dayCount <= 0) {
+            throw new IllegalStateException("invalid transfer budget");
+        }
+        return new Session(this, country, Duration.ofMillis(remainingMs), 0, taxiCap(dayBudgetWon),
+                dayBudgetWon, dayCount, partySize);
     }
 
     public Session session(String country) {
@@ -241,6 +300,7 @@ public class TripRoutes {
         private final Integer partySize;
         private final java.util.concurrent.atomic.AtomicInteger daysRouted = new java.util.concurrent.atomic.AtomicInteger();
         private final Map<String, CompletableFuture<TransportLeg>> memo = new ConcurrentHashMap<>();
+        private final Map<DeadlineQuery, DayBuilder.DeadlineLeg> deadlineMemo = new ConcurrentHashMap<>();
         /** 구간마다 처음 본 거리 추정. 앞 라운드 답으로 지은 구간도 이 수단으로 다시 묻는다. */
         private final Map<String, TransportLeg> estimates = new ConcurrentHashMap<>();
         private final Stats stats = new Stats();
@@ -270,6 +330,14 @@ public class TripRoutes {
             deadline = now.plus(share.compareTo(left) < 0 ? share : left);
             batch = new Batch(deadline, allowance.until(deadline));
             return now;
+        }
+
+        boolean canRecheck() {
+            return enabled() && !remaining().isNegative() && !remaining().isZero();
+        }
+
+        long remainingMillis() {
+            return remaining().toMillis();
         }
 
         private Duration remaining() {
@@ -364,6 +432,8 @@ public class TripRoutes {
 
         private record DepartureProbe(DayBuilder.DeadlineLeg arrival, TransportLeg forward) {}
 
+        private record DeadlineQuery(RouteQuery query, Long fromId, Long toId) {}
+
         private void primeDeparture(DayBuilder.Frame f, PlaceCandidate from,
                                     Map<String, CompletableFuture<TransportLeg>> pending,
                                     Map<String, CompletableFuture<DepartureProbe>> arrivals) {
@@ -375,7 +445,7 @@ public class TripRoutes {
             if (estimate == null) return;
             int departure = TripHubs.latestLeaveOn(f.hubDeadline(), estimate);
             Need need = new Need(f.modeFrom(from), true, true, true);
-            if (travelMode(estimate.mode()) == TravelMode.TRANSIT) {
+            if (travelMode(estimate.mode()) == TravelMode.TRANSIT && boardingMode(estimate.mode()) == null) {
                 estimates.putIfAbsent(key, estimate);
                 Batch issued = batch;
                 arrivals.put(key, CompletableFuture.supplyAsync(() -> arriveBy(f, from, to, estimate, issued), owner.executor)
@@ -413,7 +483,14 @@ public class TripRoutes {
             if (f.hubDeadline() <= 0) return null;
             ZonedDateTime limit = TripCalendar.atLocalMinute(f.date(), f.hubDeadline(), zone);
             if (limit == null) return null;
-            RouteResult result = call(new RouteQuery(point(from), point(to), limit, TravelMode.TRANSIT, true), issued);
+            RouteQuery query = new RouteQuery(point(from), point(to), limit, TravelMode.TRANSIT, true);
+            var key = new DeadlineQuery(query, from.placeId(), to.placeId());
+            var memoized = deadlineMemo.get(key);
+            if (memoized != null && canReuseDeadline(memoized.leg().route())) {
+                stats.memoHits.incrementAndGet();
+                return memoized;
+            }
+            RouteResult result = call(query, issued);
             RouteItinerary best = result.itineraries().stream().filter(RouteItinerary::usesTransit)
                     .filter(it -> it.endpointGapMeters() == 0 && !it.arrival().toInstant().isAfter(limit.toInstant()))
                     .filter(it -> it.source().validity() != null && it.source().validity().requestedDateCovered()
@@ -424,8 +501,15 @@ public class TripRoutes {
             if (!departure.toLocalDate().equals(f.date())) return null;
             RouteResult selected = new RouteResult(result.status(), List.of(best), result.providerId(), result.reason(), result.attempts());
             TransportLeg leg = found(selected, estimate, TravelMode.TRANSIT, from.placeId(), to.placeId(), departure);
-            return leg.route().estimated() ? null
-                    : new DayBuilder.DeadlineLeg(departure.getHour() * 60 + departure.getMinute(), leg);
+            if (leg.route().estimated()) return null;
+            var deadlineLeg = new DayBuilder.DeadlineLeg(departure.getHour() * 60 + departure.getMinute(), leg);
+            if (canReuseDeadline(leg.route())) deadlineMemo.put(key, deadlineLeg);
+            return deadlineLeg;
+        }
+
+        private boolean canReuseDeadline(TransportRoute route) {
+            return route.validUntil() != null && !"REALTIME".equals(route.basis())
+                    && !owner.isRouteEvidenceOutdated(route);
         }
 
         /**
@@ -603,12 +687,15 @@ public class TripRoutes {
             return betweenAll(List.of(new EditLeg(date, departTime, from, to, estimate, modeHint, false)), false).getFirst();
         }
 
+        /** 추정이 없는 구간은 확인된 철도·버스만 받은 경우에 결과를 둔다. */
         public record EditLeg(LocalDate date, String departTime, PlaceCandidate from, PlaceCandidate to,
                               GeoUtils.TransportLeg estimate, String modeHint, boolean retry) {}
 
         /** 한 번의 편집에서 독립적인 구간은 같은 기한으로 보내고 재배치에 쓸 시간을 남긴다. */
         public List<TransportLeg> betweenAll(List<EditLeg> edits, boolean reserveForRetime) {
-            if (!enabled()) return edits.stream().map(Session::editEstimate).toList();
+            if (owner == null || (zone == null && edits.stream().noneMatch(edit -> edit.estimate() == null))) {
+                return edits.stream().map(Session::editEstimate).toList();
+            }
             Duration left = remaining();
             Instant began = begin(left);
             // 먼저 받은 결과로 재배치를 시작하되, 아직 필요한 동일 구간의 공급자 조회는 전체 기한까지 재사용한다.
@@ -623,15 +710,15 @@ public class TripRoutes {
                 }
                 // 이전 실패 복구는 변경 구간의 공급자 자리와 재배치용 몫을 먼저 쓰지 않는다.
                 for (int i = 0; i < edits.size(); i++) {
-                    if (answers[i] != null) continue;
                     EditLeg edit = edits.get(i);
+                    if (!edit.retry()) continue;
                     boolean timeLeft = !Thread.currentThread().isInterrupted() && owner.clock.instant().isBefore(collectUntil);
                     answers[i] = editAnswer(edit, timeLeft ? await(startEditLeg(edit), collectUntil) : null);
                 }
                 if (reserveForRetime && !Thread.currentThread().isInterrupted() && owner.clock.instant().isBefore(deadline)) {
                     recoverChangedEdits(edits, queries, answers);
                 }
-                return List.of(answers);
+                return Arrays.stream(answers).toList();
             } finally {
                 end(began);
             }
@@ -644,7 +731,7 @@ public class TripRoutes {
             for (int i = 0; i < answers.length; i++) {
                 if (edits.get(i).retry()) continue;
                 if (hasRoute(answers[i])) return;
-                if (priority < 0 && unanswered(answers[i])) priority = i;
+                if (priority < 0 && (answers[i] == null || unanswered(answers[i]))) priority = i;
             }
             if (priority < 0) return;
             // 세션 메모가 진행 중인 요청을 재사용한다. 이미 실패한 요청만 한 번 더 부른다.
@@ -653,7 +740,7 @@ public class TripRoutes {
             boolean canRetime = hasRoute(recovered);
             for (int i = 0; i < answers.length; i++) {
                 var query = queries.get(i);
-                if (i == priority || query == null || !unanswered(answers[i])) continue;
+                if (i == priority || query == null || (answers[i] != null && !unanswered(answers[i]))) continue;
                 if (canRetime && !query.isDone()) continue;
                 TransportLeg ready = await(query);
                 if (ready != null) {
@@ -670,6 +757,7 @@ public class TripRoutes {
         private TransportLeg editAnswer(EditLeg edit, TransportLeg answer) {
             if (answer != null) return answer;
             TransportLeg estimate = editEstimate(edit);
+            if (estimate == null) return null;
             Integer departure = ScheduleTimes.toMinutesOrNull(edit.departTime());
             ZonedDateTime departAt = departure == null ? null : TripCalendar.atLocalMinute(edit.date(), departure, zone);
             return departAt == null ? estimate
@@ -681,6 +769,8 @@ public class TripRoutes {
             TransportLeg estimate = editEstimate(edit);
             Integer departure = ScheduleTimes.toMinutesOrNull(edit.departTime());
             if (edit.date() == null || departure == null) return CompletableFuture.completedFuture(estimate);
+            if (estimate == null) return startOfficialRailOrBus(edit, departure);
+            if (!enabled()) return CompletableFuture.completedFuture(estimate);
             String hint = edit.modeHint();
             TravelMode mode = travelMode(hint != null && !ScheduleTuning.INTERCITY_LEG_MODES.contains(hint)
                     ? hint : estimate.mode());
@@ -690,7 +780,25 @@ public class TripRoutes {
 
         private static TransportLeg editEstimate(EditLeg edit) {
             GeoUtils.TransportLeg estimate = edit.estimate();
-            return new TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(), estimate.cost());
+            return estimate == null ? null
+                    : new TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(), estimate.cost());
+        }
+
+        private CompletableFuture<TransportLeg> startOfficialRailOrBus(EditLeg edit, int departure) {
+            RouteQuery query = officialRailOrBusQuery(edit.date(), departure, edit.from(), edit.to(), edit.modeHint());
+            if (query == null) return CompletableFuture.completedFuture(null);
+            Batch issued = batch;
+            String key = "official-rail-or-bus|" + DayBuilder.hopKey(edit.from(), edit.to()) + "|"
+                    + query.departAt() + "|" + edit.modeHint();
+            var known = memo.get(key);
+            if (known != null && known.isDone() && !known.isCompletedExceptionally()
+                    && discardMemo(known.getNow(null))) memo.remove(key, known);
+            return memo.computeIfAbsent(key, ignored -> CompletableFuture.supplyAsync(() -> {
+                RouteResult route = call(issued, () -> owner.engine.officialRailOrBus(query, issued.calls()));
+                return route.status() == RouteStatus.FOUND
+                        ? found(route, null, TravelMode.TRANSIT, edit.from().placeId(), edit.to().placeId(), query.departAt())
+                        : null;
+            }, owner.executor));
         }
 
         /** 일정기가 한 구간을 고르는 방식 그대로 묻는다. 비교 러너가 쓴다. */
@@ -711,7 +819,7 @@ public class TripRoutes {
         }
 
         private <T> T await(CompletableFuture<T> future, Instant until) {
-            if (!enabled()) return future.getNow(null);
+            if (owner == null) return future.getNow(null);
             long left = Duration.between(owner.clock.instant(), until).toMillis();
             try {
                 return future.get(Math.max(1, left), TimeUnit.MILLISECONDS);
@@ -733,7 +841,7 @@ public class TripRoutes {
          * @param estimate    거리 추정. 경로를 받지 못하면 이것을 근거와 함께 돌려준다. null이면 앞서 본 추정을 쓴다
          * @param askAs       물을 수단. null이면 거리 추정의 수단이다
          * @param need        수단을 견줄지와 그 조건
-         * @return 묻지 않는 구간(좌표 없음·비행기)이면 null
+         * @return 좌표나 교통수단이 없는 구간이면 null
          */
         private CompletableFuture<TransportLeg> leg(int dayNumber, LocalDate date, PlaceCandidate from,
                                                     PlaceCandidate to, int departMin, TransportLeg estimate,
@@ -749,7 +857,7 @@ public class TripRoutes {
             if (departAt == null) return CompletableFuture.completedFuture(null);
             CompletableFuture<TransportLeg> known = memo.get(memoKey);
             if (known != null && known.isDone() && !known.isCompletedExceptionally()
-                    && unanswered(known.getNow(null))) {
+                    && discardMemo(known.getNow(null))) {
                 memo.remove(memoKey, known);
                 known = null;
             }
@@ -763,13 +871,21 @@ public class TripRoutes {
             Long toId = to.placeId();
             String where = (dayNumber > 0 ? dayNumber + "일차 " : "") + from.name() + " → " + to.name();
             Batch issued = batch;
+            if (!owner.clock.instant().isBefore(issued.until())) {
+                return CompletableFuture.completedFuture(skippedForBudget(base, fromId, toId, departAt));
+            }
             CompletableFuture<TransportLeg> asked = memo.computeIfAbsent(memoKey, k -> CompletableFuture.supplyAsync(
                     () -> ask(a, b, fromId, toId, departAt, mode, base, where, need, issued), owner.executor));
-            // 상한·공급자 장애로 받지 못한 답은 기억하지 않아 다음 묶음(뒷날 몫·편집 뒤 다시 짓기)에서 다시 묻는다.
+            // 다음 묶음에서 조회 상한과 공급자 교체 이전의 응답을 다시 확인한다.
             asked.thenAccept(l -> {
-                if (unanswered(l)) memo.remove(memoKey, asked);
+                if (discardMemo(l)) memo.remove(memoKey, asked);
             });
             return mode == TravelMode.TRANSIT ? asked : asked.thenApply(l -> restamped(l, departAt, true));
+        }
+
+        private TransportLeg skippedForBudget(TransportLeg estimate, Long fromId, Long toId, ZonedDateTime departAt) {
+            stats.budgetSkips.incrementAndGet();
+            return unconfirmed(estimate, RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED, fromId, toId, departAt);
         }
 
         /**
@@ -783,6 +899,10 @@ public class TripRoutes {
             if (r == null || r.departAt() == null) return leg;
             Duration shift = Duration.between(OffsetDateTime.parse(r.departAt()), departAt.toOffsetDateTime());
             if (shift.isZero()) return leg;
+            if (r.legs().stream().anyMatch(TransportRoute.Leg::requiresBoardingCheck)) {
+                return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(),
+                        r.downgraded("boarding time changed"));
+            }
             String arrive = departAt.plusMinutes(leg.durationMin()).toOffsetDateTime().toString();
             List<TransportRoute.Leg> moved = !legs ? r.legs() : r.legs().stream()
                     .map(l -> l.movedTo(plus(l.departAt(), shift, departAt.getZone()),
@@ -799,12 +919,20 @@ public class TripRoutes {
             return l != null && l.route() != null && RouteStatus.UNAVAILABLE.name().equals(l.route().status());
         }
 
+        private boolean discardMemo(TransportLeg leg) {
+            return unanswered(leg) || leg != null && owner.isRouteEvidenceOutdated(leg.route());
+        }
+
         private TransportLeg ask(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
                                  TravelMode mode, TransportLeg estimate, String where, Need need,
                                  Batch issued) {
-            if (owner.clock.instant().isAfter(issued.until())) {
-                stats.budgetSkips.incrementAndGet();
-                return unconfirmed(estimate, RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED, fromId, toId, departAt);
+            if (!owner.clock.instant().isBefore(issued.until())) return skippedForBudget(estimate, fromId, toId, departAt);
+            LegMode boarding = mode == TravelMode.TRANSIT ? boardingMode(estimate.mode()) : null;
+            if (boarding != null) {
+                RouteResult route = call(issued,
+                        () -> owner.engine.boardingRoute(a, b, fromId, toId, departAt, boarding, issued.calls()));
+                return route.status() == RouteStatus.FOUND ? found(route, estimate, mode, fromId, toId, departAt)
+                        : unconfirmed(estimate, route.status(), route.providerId(), route.reason(), fromId, toId, departAt);
             }
             RouteResult r = call(new RouteQuery(a, b, departAt, mode), issued);
             boolean intercity = ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode());
@@ -835,6 +963,18 @@ public class TripRoutes {
                 }
                 if (mode != TravelMode.TRANSIT) return leg;
                 return chosen(leg, a, b, fromId, toId, departAt, estimate, need, taxiInCity, issued);
+            }
+            if (r.status() == RouteStatus.NOT_COVERED && mode == TravelMode.TRANSIT && "BUS".equals(estimate.mode())
+                    && !intercity && need.walkAllowed() && !need.burdened() && !need.timeCritical()
+                    && GeoUtils.haversine(a.lat(), a.lng(), b.lat(), b.lng()) <= WALK_CANDIDATE_KM) {
+                TransportLeg walk = onFoot(a, b, fromId, toId, departAt, estimate, issued);
+                if (walk != null && RouteBasis.ROAD_NETWORK.name().equals(walk.route().basis())
+                        && walk.durationMin() <= Math.min(25, estimate.durationMin() + ModeChooser.MIN_ADVANTAGE_MINUTES)) {
+                    stats.walkAlternatives.incrementAndGet();
+                    List<String> reasons = List.of("TRANSIT_TIMETABLE_UNVERIFIED");
+                    return new TransportLeg(walk.mode(), walk.durationMin(), walk.distanceKm(), walk.cost(),
+                            walk.route().withChoice(new TransportRoute.Choice(reasons, List.of())));
+                }
             }
             if (r.status() == RouteStatus.NO_CONNECTION && mode == TravelMode.TRANSIT) {
                 return noTransit(a, b, fromId, toId, departAt, estimate, where, r.providerId(),
@@ -1004,6 +1144,10 @@ public class TripRoutes {
 
         /** 차례를 기다리는 동안 그 조회를 낸 묶음의 기한이 지나면 묻지 않는다. 버려진 조회가 다음 날 몫을 쓰지 않게 한다. */
         private RouteResult call(RouteQuery q, Batch issued) {
+            return call(issued, () -> owner.engine.route(q, issued.calls()));
+        }
+
+        private RouteResult call(Batch issued, Supplier<RouteResult> lookup) {
             long waitMs = Duration.between(owner.clock.instant(), issued.until()).toMillis();
             try {
                 if (waitMs <= 0 || !owner.parallel.tryAcquire(waitMs, TimeUnit.MILLISECONDS)) {
@@ -1019,7 +1163,7 @@ public class TripRoutes {
                     stats.budgetSkips.incrementAndGet();
                     return RouteResult.of(RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED);
                 }
-                RouteResult r = owner.engine.route(q, issued.calls());
+                RouteResult r = lookup.get();
                 stats.record(r);
                 return r;
             } catch (RuntimeException e) {
@@ -1046,7 +1190,7 @@ public class TripRoutes {
                     ? src.validity().until().toString()
                     : src.expiresAt() == null ? null : src.expiresAt().toString();
             String checkedAt = owner.clock.instant().toString();
-            String mode = modeOf(estimate.mode(), asked, best);
+            String mode = modeOf(estimate == null ? null : estimate.mode(), asked, best);
             TransportRoute.Fare fare = fareOf(best, estimate, asked, mode, departAt, r.providerId(), checkedAt);
             TransportRoute route = new TransportRoute(RouteConfidence.of(r).name(), src.basis().name(),
                     RouteStatus.FOUND.name(), r.providerId(), answeredVersion(r), fromId, toId,
@@ -1069,11 +1213,13 @@ public class TripRoutes {
         private TransportLeg unconfirmed(TransportLeg estimate, RouteStatus status, String provider, String reason,
                                          Long fromId, Long toId, ZonedDateTime departAt) {
             String checkedAt = owner.clock.instant().toString();
+            TransportRoute.Fare fare = "BUS".equals(estimate.mode()) || boardingMode(estimate.mode()) != null
+                    ? TransportRoute.Fare.unknown(TransportRoute.Fare.PERSON, provider, checkedAt)
+                    : estimatedFare(estimate, checkedAt);
             TransportRoute route = new TransportRoute(RouteConfidence.UNAVAILABLE.name(), null, status.name(), provider,
                     null, fromId, toId, departAt.toOffsetDateTime().toString(), null, null, null, List.of(),
-                    estimatedFare(estimate, checkedAt), checkedAt, null, clip(reason));
-            return new TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(), estimate.cost(),
-                    route);
+                    fare, checkedAt, null, clip(reason));
+            return new TransportLeg(estimate.mode(), estimate.durationMin(), estimate.distanceKm(), fare.totalWon(), route);
         }
 
         /**
@@ -1113,7 +1259,9 @@ public class TripRoutes {
                 TransportRoute.Fare rides = rideFares(best, provider, checkedAt, validUntil);
                 if (rides != null) return rides;
                 // 도시 간 이동은 대표 요금표 추정(IntercityLegs)이 있어 그 근거로 남긴다.
-                if (ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode()) && estimate.cost() != null) {
+                if (estimate != null && ScheduleTuning.INTERCITY_LEG_MODES.contains(estimate.mode())
+                        && boardingMode(estimate.mode()) == null
+                        && estimate.cost() != null) {
                     return estimatedFare(estimate, checkedAt);
                 }
                 return TransportRoute.Fare.unknown(TransportRoute.Fare.PERSON, provider, checkedAt);
@@ -1189,14 +1337,14 @@ public class TripRoutes {
             return new TransportRoute.Leg(l.mode().name(), l.line(), l.operator(), l.fromName(), l.toName(),
                     l.departure() == null ? null : l.departure().toString(),
                     l.arrival() == null ? null : l.arrival().toString(),
-                    (int) Math.round(l.durationSeconds() / 60.0),
+                    (int) Math.ceil(l.durationSeconds() / 60.0),
                     b == null ? null : b.headsign(), b == null ? null : b.routeId(), b == null ? null : b.tripId(),
                     b == null ? null : b.agencyId(), b == null ? null : b.agencyUrl(),
                     b == null ? null : b.fromStopId(), b == null ? null : b.toStopId(),
                     b == null ? null : b.fromPlatform(), b == null ? null : b.serviceDate(),
                     b == null ? null : b.trainNumber(), l.distanceMeters(),
                     f == null ? null : f.amount(), f == null ? null : f.currency(), f == null ? null : basisOf(f.kind()),
-                    l.routeType());
+                    l.routeType(), l.conditions(), l.durationSeconds(), l.realtime(), b == null ? null : b.toPlatform(), l.polyline6());
         }
 
         /** 승차권 종류를 요금 근거 이름으로. 여러 토막이면 가장 약한 근거가 경로 전체 근거다. */
@@ -1226,8 +1374,14 @@ public class TripRoutes {
         }
     }
 
+    private static LegMode boardingMode(String plannerMode) {
+        if ("FLIGHT".equals(plannerMode)) return LegMode.AIR;
+        if ("FERRY".equals(plannerMode)) return LegMode.FERRY;
+        return null;
+    }
+
     /**
-     * 플래너 수단 이름을 경로 엔진 수단으로 바꾼다. 비행기는 묻지 않는다(항공 공급자가 없다).
+     * 플래너 수단 이름을 경로 엔진 수단으로 바꾼다.
      *
      * @return 묻지 않는 수단이면 null
      */
@@ -1238,7 +1392,6 @@ public class TripRoutes {
             case "CAR", "DRIVE" -> TravelMode.CAR;
             case "TAXI" -> TravelMode.TAXI;
             case "BIKE" -> TravelMode.BICYCLE;
-            case "FLIGHT" -> null;
             default -> TravelMode.TRANSIT;
         };
     }
@@ -1249,7 +1402,7 @@ public class TripRoutes {
      * 오래 탄 수단이고, 걷기만 하면 도보다.
      */
     static String modeOf(String plannerMode, TravelMode asked, RouteItinerary it) {
-        if (ScheduleTuning.INTERCITY_LEG_MODES.contains(plannerMode)) return plannerMode;
+        if (plannerMode != null && ScheduleTuning.INTERCITY_LEG_MODES.contains(plannerMode)) return plannerMode;
         switch (asked) {
             case TAXI -> {
                 return "TAXI";
@@ -1281,7 +1434,7 @@ public class TripRoutes {
 
     private static BigDecimal distanceKm(RouteItinerary it, TransportLeg estimate) {
         if (it.legs().isEmpty() || it.legs().stream().anyMatch(l -> l.distanceMeters() == null)) {
-            return estimate.distanceKm();
+            return estimate == null ? null : estimate.distanceKm();
         }
         int meters = it.legs().stream().mapToInt(RouteLeg::distanceMeters).sum();
         return BigDecimal.valueOf(meters / 1000.0).setScale(2, RoundingMode.HALF_UP);

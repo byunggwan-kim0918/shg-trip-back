@@ -34,9 +34,9 @@ class BatchEnrichSchedulerPropertyTest {
         PlaceRepository mockRepo = Mockito.mock(PlaceRepository.class);
         ObjectMapper objectMapper = new ObjectMapper();
         BatchEnrichScheduler scheduler = new BatchEnrichScheduler(mockRepo, objectMapper, Mockito.mock(EmbeddingBatchJob.class),
-                Mockito.mock(AnthropicBatchClient.class));
+                Mockito.mock(com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient.class),
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
-        ReflectionTestUtils.setField(scheduler, "enrichModel", "claude-haiku-5-5");
 
         // Act
         List<List<Place>> chunks = scheduler.splitIntoChunks(places);
@@ -75,7 +75,8 @@ class BatchEnrichSchedulerPropertyTest {
         PlaceRepository mockRepo = Mockito.mock(PlaceRepository.class);
         ObjectMapper objectMapper = new ObjectMapper();
         BatchEnrichScheduler scheduler = new BatchEnrichScheduler(mockRepo, objectMapper, Mockito.mock(EmbeddingBatchJob.class),
-                Mockito.mock(AnthropicBatchClient.class));
+                Mockito.mock(com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient.class),
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
 
         // Act
@@ -161,7 +162,8 @@ class BatchEnrichSchedulerPropertyTest {
         PlaceRepository mockRepo = Mockito.mock(PlaceRepository.class);
         ObjectMapper objectMapper = new ObjectMapper();
         BatchEnrichScheduler scheduler = new BatchEnrichScheduler(mockRepo, objectMapper, Mockito.mock(EmbeddingBatchJob.class),
-                Mockito.mock(AnthropicBatchClient.class));
+                Mockito.mock(com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient.class),
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
 
         // Precondition: enriched_at is null before processing
         assertThat(place.getEnrichedAt()).isNull();

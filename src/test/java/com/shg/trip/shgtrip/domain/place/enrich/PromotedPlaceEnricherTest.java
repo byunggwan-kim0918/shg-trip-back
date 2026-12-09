@@ -1,16 +1,15 @@
 package com.shg.trip.shgtrip.domain.place.enrich;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.core.RequestOptions;
-import com.anthropic.errors.BadRequestException;
-import com.anthropic.models.messages.ContentBlock;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.TextBlock;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.batch.PlaceEmbedder;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmException;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -26,12 +25,12 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -51,7 +50,7 @@ class PromotedPlaceEnricherTest {
     private final PlaceEnrichBudget budget = mock(PlaceEnrichBudget.class);
     private final PlaceRepository placeRepository = mock(PlaceRepository.class);
     private final PlaceEmbedder embedder = mock(PlaceEmbedder.class);
-    private final AnthropicClient client = mock(AnthropicClient.class, RETURNS_DEEP_STUBS);
+    private final LlmClient client = mock(LlmClient.class);
     private final List<Runnable> queued = new ArrayList<>();
     private final Executor manualExecutor = queued::add;
 
@@ -60,7 +59,6 @@ class PromotedPlaceEnricherTest {
     @BeforeEach
     void setUp() {
         enricher = enricher(true, manualExecutor);
-        when(client.withOptions(any())).thenReturn(client);
         when(requests.add(ID)).thenReturn(true);
         when(requests.dispatch(eq(ID), anyInt())).thenReturn(true);
         when(budget.tryAcquire()).thenReturn(true);
@@ -74,7 +72,7 @@ class PromotedPlaceEnricherTest {
 
     private PromotedPlaceEnricher enricher(boolean enabled, boolean sweepEnabled, Executor executor) {
         return new PromotedPlaceEnricher(requests, budget, placeRepository, embedder, client, new ObjectMapper(),
-                executor, enabled, sweepEnabled, "claude-haiku-5-5");
+                executor, enabled, sweepEnabled);
     }
 
     private static Place osu() {
@@ -89,17 +87,15 @@ class PromotedPlaceEnricherTest {
     }
 
     private void haikuReturns(String text, long delayMs) {
-        Message message = mock(Message.class);
-        ContentBlock block = mock(ContentBlock.class);
-        TextBlock textBlock = mock(TextBlock.class);
-        when(block.isText()).thenReturn(true);
-        when(block.asText()).thenReturn(textBlock);
-        when(textBlock.text()).thenReturn(text);
-        when(message.content()).thenReturn(List.of(block));
-        when(client.messages().create(any(MessageCreateParams.class), any(RequestOptions.class))).thenAnswer(inv -> {
+        LlmResponse response = LlmFixtures.text(text);
+        when(client.call(any(LlmRequest.class))).thenAnswer(inv -> {
             if (delayMs > 0) Thread.sleep(delayMs);
-            return message;
+            return response;
         });
+    }
+
+    private void callFails(LlmException.Kind kind) {
+        when(client.call(any(LlmRequest.class))).thenThrow(new LlmException(kind, kind.name(), null, null));
     }
 
     private void claimed(int attempt, Place place) {
@@ -124,10 +120,10 @@ class PromotedPlaceEnricherTest {
         verify(requests).writeAndBeginEmbedding(place, 1);
         verify(embedder).embed(List.of(place));
         verify(requests).remove(ID, 1);
-        ArgumentCaptor<MessageCreateParams> params = ArgumentCaptor.forClass(MessageCreateParams.class);
-        verify(client.messages()).create(params.capture(), any(RequestOptions.class));
-        assertThat(params.getValue().model().asString()).isEqualTo("claude-haiku-5-5");
-        assertThat(params.getValue().maxTokens()).isEqualTo(1024);
+        ArgumentCaptor<LlmRequest> sent = ArgumentCaptor.forClass(LlmRequest.class);
+        verify(client).call(sent.capture());
+        assertThat(sent.getValue().task()).isEqualTo(LlmTask.PLACE_ENRICH);
+        assertThat(sent.getValue().maxOutputTokens()).isEqualTo(1024);
     }
 
     @Test
@@ -137,7 +133,7 @@ class PromotedPlaceEnricherTest {
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_CLAIMED);
 
-        verify(client, never()).messages();
+        verify(client, never()).call(any());
         verify(placeRepository, never()).findById(anyLong());
     }
 
@@ -151,7 +147,7 @@ class PromotedPlaceEnricherTest {
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_NEEDED);
 
         verify(requests).remove(ID, 1);
-        verify(client, never()).messages();
+        verify(client, never()).call(any());
     }
 
     @Test
@@ -163,7 +159,7 @@ class PromotedPlaceEnricherTest {
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.BUDGET_EXHAUSTED);
 
         verify(requests).postpone(ID, 1, PromotedPlaceEnricher.BUDGET_RETRY);
-        verify(client, never()).messages();
+        verify(client, never()).call(any());
         verify(requests, never()).remove(anyLong(), anyInt());
     }
 
@@ -171,8 +167,7 @@ class PromotedPlaceEnricherTest {
     @DisplayName("호출이 실패하면 장소 실패로 세지 않고 1분 뒤 다시 맡는다")
     void callFailureRetriesWithoutCountingPlaceFault() {
         claimed(1, osu());
-        when(client.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
-                .thenThrow(mock(com.anthropic.errors.RateLimitException.class));
+        callFails(LlmException.Kind.RATE_LIMITED);
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.CALL_FAILED);
 
@@ -186,8 +181,7 @@ class PromotedPlaceEnricherTest {
     @DisplayName("응답 타임아웃은 자동 재시도 대신 공급자 대조 대기로 남긴다")
     void timeoutIsHeldForReconciliation() {
         claimed(10, osu());
-        when(client.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
-                .thenThrow(new RuntimeException("timeout"));
+        callFails(LlmException.Kind.TIMEOUT);
 
         enricher.process(ID);
 
@@ -269,7 +263,7 @@ class PromotedPlaceEnricherTest {
         Set<Long> enriched = enricher.awaitEnriched(List.of(ID, 99L), Duration.ofSeconds(5));
 
         assertThat(enriched).containsExactly(ID);
-        verify(client.messages(), times(1)).create(any(MessageCreateParams.class), any(RequestOptions.class));
+        verify(client, times(1)).call(any());
     }
 
     @Test
@@ -315,7 +309,7 @@ class PromotedPlaceEnricherTest {
         claimed(1, place);
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.NOT_NEEDED);
-        verify(client, never()).messages();
+        verify(client, never()).call(any());
     }
 
     @Test
@@ -356,8 +350,7 @@ class PromotedPlaceEnricherTest {
     @DisplayName("400 거절은 배치와 같이 장소 탓 실패로 센다")
     void badRequestCountsPlaceFault() {
         claimed(1, osu());
-        when(client.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
-                .thenThrow(mock(BadRequestException.class));
+        callFails(LlmException.Kind.INVALID_REQUEST);
 
         assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.REJECTED);
 
@@ -374,18 +367,38 @@ class PromotedPlaceEnricherTest {
     }
 
     @Test
-    @DisplayName("SDK 재시도를 끈 클라이언트로 부른다")
-    void callsWithoutSdkRetries() {
+    @DisplayName("경로 시한이 한 차례가 맡은 시한보다 짧아, 시도를 늘려 시한을 넘기면 기동하지 않는다")
+    void routeFitsInLease() {
+        var yml = com.shg.trip.shgtrip.global.llm.LlmRoutingFixtures.applicationYml();
+
+        assertThat(yml.tasks().get(LlmTask.PLACE_ENRICH.key).maxTotal()).isLessThan(PromotedPlaceEnricher.LEASE);
+        assertThatThrownBy(() -> new com.shg.trip.shgtrip.global.llm.LlmRoutes(com.shg.trip.shgtrip.global.llm
+                .LlmRoutingFixtures.applicationYml(java.util.Map.of("llm.routing.tasks.place-enrich.max-attempts", "3"))))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("place-enrich");
+    }
+
+    @Test
+    @DisplayName("모델·주소를 찾지 못한 404는 장소 탓으로 세지 않고 다음 차례로 넘긴다")
+    void notFoundIsNotPlaceFault() {
         claimed(1, osu());
-        haikuReturns(OSU_RESPONSE);
-        ArgumentCaptor<java.util.function.Consumer<com.anthropic.core.ClientOptions.Builder>> options =
-                ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        callFails(LlmException.Kind.NOT_FOUND);
 
-        enricher.process(ID);
+        assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.CALL_FAILED);
 
-        verify(client).withOptions(options.capture());
-        com.anthropic.core.ClientOptions.Builder builder = mock(com.anthropic.core.ClientOptions.Builder.class);
-        options.getValue().accept(builder);
-        verify(builder).maxRetries(0);
+        verify(placeRepository, never()).incrementEnrichAttempts(any());
+        verify(requests).release(eq(ID), anyInt(), eq("NOT_FOUND"));
+    }
+
+    @Test
+    @DisplayName("거절·잘린 응답은 글로 쓰지 않고 장소 실패로 센다")
+    void refusedOrTruncatedIsUnreadable() {
+        claimed(1, osu());
+        when(client.call(any(LlmRequest.class))).thenReturn(
+                LlmFixtures.response(LlmResponse.Status.TRUNCATED, null));
+
+        assertThat(enricher.process(ID)).isEqualTo(PromotedPlaceEnricher.Outcome.UNREADABLE);
+
+        verify(placeRepository).incrementEnrichAttempts(List.of(ID));
+        verify(requests, never()).writeAndBeginEmbedding(any(), anyInt());
     }
 }

@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
@@ -13,7 +14,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.ai.DraftCallGenerator;
-import com.shg.trip.shgtrip.domain.planning.service.ai.OptimizedClaudeAIService;
+import com.shg.trip.shgtrip.domain.planning.service.ai.EnrichCallGenerator;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,6 +36,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -53,7 +56,7 @@ import static org.mockito.Mockito.when;
 @MockitoSettings(strictness = Strictness.LENIENT)
 class TripGenerationExecutorTest {
 
-    @Mock private OptimizedClaudeAIService enrichService;
+    @Mock private EnrichCallGenerator enrichService;
     @Mock private DraftRequestFactory requestFactory;
     @Mock private TripPlanner tripPlanner;
     @Mock private ItinerarySaveHelper saveHelper;
@@ -64,6 +67,7 @@ class TripGenerationExecutorTest {
     @Mock private PlaceRepository placeRepository;
     @Mock private GenerationTraceRecorder traceRecorder;
     @Mock private PlanningCountries planningCountries;
+    @Mock private TransferReadiness transferReadiness;
 
     @InjectMocks
     private TripGenerationExecutor executor;
@@ -296,6 +300,144 @@ class TripGenerationExecutorTest {
         verifyNoInteractions(tripPlanner);
     }
 
+    @Test
+    void 공급자_준비_후_같은_작업의_초안과_지정_날짜만_이어가고_중복_실행을_막는다() {
+        var review = pendingReview();
+        var prior = pendingPlan(review);
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenAnswer(call -> {
+            assertThat(lastEvent()).contains("conditionalConnections", "LOOKUP_INCOMPLETE", "WAITING");
+            call.<Runnable>getArgument(2).run();
+            assertThat(lastEvent()).contains("DEFERRED", "같은 초안");
+            verifyNoInteractions(resultStore);
+            return true;
+        });
+        when(tripPlanner.resumeTransfers(prior, Set.of(review.date()))).thenReturn(defaultPlanned);
+        var saved = savedItinerary();
+        when(saveHelper.saveResumed(any(), any(), eq(1L), any(), any(), isNull(), eq("job"), any()))
+                .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
+
+        executor.execute("job", request, 1L, stream);
+        executor.execute("job", request, 1L, stream);
+
+        verify(tripPlanner).draft(eq(base), anyString());
+        verify(tripPlanner).finish(eq(base), anyString(), eq(drafted));
+        verify(tripPlanner).resumeTransfers(prior, Set.of(review.date()));
+        verify(saveHelper).saveResumed(any(), any(), eq(1L), any(), any(), isNull(), eq("job"), any());
+        verify(resultStore).save("job", 7L, 1L);
+        assertThat(lastEvent()).contains("event:complete");
+    }
+
+    @Test
+    void 준비를_기다리는_동안_교체된_작업은_재조회와_저장을_하지_않는다() {
+        var review = pendingReview();
+        pendingPlan(review);
+        var active = new AtomicBoolean(true);
+        when(cancellationRegistry.isCurrent("job", 1L)).thenAnswer(call -> active.get());
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenAnswer(call -> {
+            active.set(false);
+            BooleanSupplier guard = call.getArgument(1);
+            return guard.getAsBoolean();
+        });
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(stream.isFinished()).isTrue();
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verify(saveHelper, never()).saveResumed(any(), any(), anyLong(), any(), any(), any(), anyString(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 최신_일정_버전이_달라지면_준비가_끝나도_재개하지_않는다() {
+        var review = pendingReview();
+        pendingPlan(review);
+        var revision = new SavedTripRevision(7L, 2, List.of(), Map.of());
+        var revising = mock(ItineraryGenerateRequest.class);
+        when(revising.revision()).thenReturn(revision);
+        when(saveHelper.save(any(), any(), eq(1L), any(), any(), eq(revision))).thenThrow(rejection(review));
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenReturn(true);
+        org.mockito.Mockito.doThrow(new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT))
+                .when(saveHelper).requireCurrentRevision(1L, revision);
+
+        executor.execute("job", revising, 1L, stream);
+
+        assertThat(lastEvent()).contains(ErrorCode.TRIP_CHAT_CONFLICT.getCode());
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 기한_안에_준비되지_않으면_검토를_유지하고_완료나_차감을_하지_않는다() {
+        var review = pendingReview();
+        pendingPlan(review);
+        when(transferReadiness.await(eq(List.of(review)), any(), any())).thenReturn(false);
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(lastEvent()).contains("event:error", "conditionalConnections", "LOOKUP_INCOMPLETE");
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 대기_용량이_없으면_검토로_닫고_재시도를_안내한다() {
+        pendingPlan(pendingReview());
+        org.mockito.Mockito.doReturn(false).when(transferReadiness).submit(any());
+        executor.execute("job", request, 1L, stream);
+        assertThat(lastEvent()).contains("LOOKUP_INCOMPLETE", "다시 시도");
+        verify(generationPolicyService).recordUnbilled(1L);
+        verify(traceRecorder).recordTrip(isNull(), eq(1L), eq("job"), eq(request), eq(input), any(), any(), isNull());
+        assertThat(stream.isFinished()).isTrue();
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    @Test
+    void 작업자_반환_후_취소된_초안은_다시_계산하지_않는다() {
+        pendingPlan(pendingReview());
+        var task = ArgumentCaptor.forClass(Runnable.class);
+        org.mockito.Mockito.doReturn(true).when(transferReadiness).submit(task.capture());
+        executor.execute("job", request, 1L, stream);
+        assertThat(stream.isFinished()).isFalse();
+        when(cancellationRegistry.isCurrent("job", 1L)).thenReturn(false);
+        task.getValue().run();
+        assertThat(stream.isFinished()).isTrue();
+        verify(tripPlanner, never()).resumeTransfers(any(), any());
+        verifyNoInteractions(resultStore);
+    }
+
+    private CriticalConnectionReview pendingReview() {
+        return new CriticalConnectionReview(CriticalConnectionReview.Evidence.LOOKUP_INCOMPLETE,
+                request.endDate(), "해운대", "부산역", "14:20", "14:40", true, "otp-kr");
+    }
+
+    private TripPlanner.Planned pendingPlan(CriticalConnectionReview review) {
+        var b = defaultPlanned.built();
+        var r = b.result();
+        var routes = mock(TripRoutes.Session.class);
+        when(routes.canRecheck()).thenReturn(true);
+        var result = new DraftItineraryPlanner.Result(r.steps(), r.candidates(), r.notes(), r.frames(), r.placed(),
+                r.reasons(), r.omissions(), routes);
+        var planned = new TripPlanner.Planned(drafted.plan(), List.of(), List.of(),
+                new TripPlanner.Built(b.skeleton(), result, b.context(), b.facts(), b.violations(), b.dayNotes(),
+                        b.tripNotes()), 100, 50);
+        when(tripPlanner.finish(any(), anyString(), any())).thenReturn(planned);
+        when(saveHelper.save(any(), any(), anyLong(), any(), any())).thenThrow(rejection(review));
+        when(transferReadiness.submit(any())).thenAnswer(call -> {
+            call.<Runnable>getArgument(0).run();
+            return true;
+        });
+        when(transferReadiness.pending(List.of(review))).thenReturn(List.of(review));
+        when(cancellationRegistry.isCurrent("job", 1L)).thenReturn(true);
+        return planned;
+    }
+
+    private static QualityGate.Rejected rejection(CriticalConnectionReview review) {
+        return new QualityGate.Rejected(new ItineraryRules.Verdict(ItineraryRules.VERSION, List.of(), 0, 0),
+                new QualityNotices.Rejection("교통편을 확인하지 못했어요.", "교통편을 확인해 주세요."), List.of(review));
+    }
+
     private TripPlanner.Planned planned(List<StepData> steps) {
         List<PlaceCandidate> candidates = List.of(candidate(1, 11L, "해운대 횟집", "Dining and Drinking > Restaurant", "MEAL"),
                 candidate(2, 12L, "부산역", "Travel and Transportation > Rail Station", "TRANSIT"));
@@ -349,5 +491,52 @@ class TripGenerationExecutorTest {
 
     private String lastEvent() {
         return events.isEmpty() ? "" : events.get(events.size() - 1);
+    }
+
+    private TransferRecovery.Snapshot checkpoint() {
+        var city = new com.shg.trip.shgtrip.domain.place.destination.Destination(
+                "JP", "Tokyo", "도쿄", 35.68, 139.69, 15, "city", null, List.of(), List.of());
+        var layout = new DraftItineraryPlanner.Layout(List.of(city), Map.of(1,city), Map.of(city,"TRANSIT"));
+        var frame = new DayBuilder.Frame(1,input.startDate(),480,1200,1260,null,null,null,null,null,
+                false,false,null,false,"TRANSIT",List.of(),List.of(),4,1.0,null,"JP",0,layout,Map.of(),Map.of(),null);
+        var r = defaultPlanned.built().result();
+        var frozen = new TransferRecovery.Frozen(r.steps(),r.candidates(),r.notes(),List.of(frame),List.of(List.of()),
+                r.reasons(),r.omissions());
+        return new TransferRecovery.Snapshot("job",1L,java.time.Instant.now(),request,
+                new com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision(42L, 7, List.of(), Map.of(42L,"제외")),
+                null, defaultPlanned.built().skeleton(),frozen,List.of(),drafted,
+                List.of(),List.of(),100,50, Map.of("otp-a","a".repeat(64)), Set.of(input.startDate()), 8900);
+    }
+
+    @Test void 환승_초안의_원본_버전과_사용자_제약을_복구한다() throws Exception {
+        var codec = TransferRecovery.codec(new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules());
+        var prior = checkpoint();
+        var restored = codec.readValue(codec.writeValueAsBytes(prior), TransferRecovery.Snapshot.class);
+        assertThat(restored.revision()).isEqualTo(prior.revision());
+        assertThat(restored.dates()).isEqualTo(prior.dates());
+        assertThat(restored.skeleton().conditions()).isEqualTo(prior.skeleton().conditions());
+        assertThat(restored.result().steps()).isEqualTo(prior.result().steps());
+        assertThat(restored.result().frames()).isEqualTo(prior.result().frames());
+        assertThat(codec.readTree(codec.writeValueAsBytes(restored))).isEqualTo(codec.readTree(codec.writeValueAsBytes(prior)));
+        assertThat(restored.draft()).isEqualTo(prior.draft());
+    }
+
+    @Test void 재시작한_작업은_원본을_대조한_뒤_모델_호출_없이_한번만_저장한다() {
+        var prior = checkpoint();
+        when(resultStore.ownerOf("job")).thenReturn(null);
+        var routes = org.mockito.Mockito.mock(TripRoutes.class);
+        executor.configureRecovery(org.mockito.Mockito.mock(TransferRecovery.class), routes);
+        when(transferReadiness.recoveredReady(any(),any())).thenReturn(true);
+        when(transferReadiness.version("otp-a")).thenReturn("a".repeat(64));
+        when(cancellationRegistry.isCurrent("job",1L)).thenReturn(true);
+        when(tripPlanner.recover(prior,routes)).thenReturn(defaultPlanned);
+        var saved = savedItinerary();
+        when(saveHelper.saveResumed(any(),any(),eq(1L),any(),any(),eq(prior.revision()),eq("job"),any()))
+                .thenReturn(new ItinerarySaveHelper.Saved(saved,null));
+        executor.recoverTransfer(prior, stream, () -> true);
+        verify(saveHelper).requireCurrentRevision(1L,prior.revision());
+        verify(resultStore).save("job",7L,1L);
+        verify(tripPlanner, never()).draft(any(),any());
+        org.mockito.Mockito.verifyNoInteractions(storyGenerationService, enrichService);
     }
 }

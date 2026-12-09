@@ -3,6 +3,12 @@ package com.shg.trip.shgtrip.domain.place.batch;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchPoll;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -14,7 +20,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,18 +43,18 @@ class BatchEnrichSafeguardTest {
 
     @BeforeEach
     void setUp() {
-        scheduler = scheduler(mock(AnthropicBatchClient.class));
+        scheduler = scheduler(mock(LlmBatchClient.class));
         lenient().when(placeRepository.writeEnrichment(any(Place.class))).thenReturn(1);
     }
 
-    private BatchEnrichScheduler scheduler(AnthropicBatchClient client) {
+    private BatchEnrichScheduler scheduler(LlmBatchClient client) {
+        lenient().when(client.available(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(true);
         BatchEnrichScheduler scheduler = new BatchEnrichScheduler(placeRepository, new ObjectMapper(), embeddingBatchJob,
-                client);
+                client,
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "maxDuration", java.time.Duration.ofHours(1));
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
         ReflectionTestUtils.setField(scheduler, "parallelChunks", 1);
-        ReflectionTestUtils.setField(scheduler, "anthropicApiKey", "test-api-key");
-        ReflectionTestUtils.setField(scheduler, "enrichModel", "claude-haiku-5-5");
         ReflectionTestUtils.setField(scheduler, "rewriteDescriptionsAfterV1", false);
         return scheduler;
     }
@@ -59,18 +64,8 @@ class BatchEnrichSafeguardTest {
                 .longitude(BigDecimal.ONE).category(category).region(region).country("KR").active(true).build();
     }
 
-    private static String textLine(Place p, String json) {
-        return """
-                {"custom_id":"%s","result":{"type":"succeeded","message":{"content":[{"type":"text","text":%s}]}}}"""
-                .formatted(BatchEnrichScheduler.customId(p, BatchEnrichScheduler.Mode.V1), quote(json));
-    }
-
-    private static String quote(String s) {
-        try {
-            return new ObjectMapper().writeValueAsString(s);
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
+    private static LlmBatchResult textLine(Place p, String json) {
+        return LlmFixtures.succeededText(BatchEnrichScheduler.customId(p, BatchEnrichScheduler.Mode.V1), json);
     }
 
     @Test
@@ -80,8 +75,8 @@ class BatchEnrichSafeguardTest {
         Place b = place(2L, "메가MGC커피", CAFE, "Seoul");
         Place other = place(3L, "테라로사", CAFE, "Seoul");
 
-        List<Map<String, Object>> requests = scheduler.buildBatchRequests(List.of(a, b, other));
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(String.join("\n",
+        List<LlmBatchItem> requests = scheduler.buildBatchRequests(List.of(a, b, other));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(List.of(
                 textLine(a, "{\"tags\":[\"커피\"],\"recommended_time_slots\":[\"afternoon\"]}"),
                 textLine(other, "{\"tags\":[\"커피\"],\"recommended_time_slots\":[\"afternoon\"]}")),
                 List.of(a, b, other));
@@ -99,12 +94,10 @@ class BatchEnrichSafeguardTest {
         Place a = place(1L, "메가MGC커피", CAFE, "Seoul");
         Place b = place(2L, "메가MGC커피", CAFE, "Seoul");
         Place ok = place(3L, "테라로사", CAFE, "Seoul");
-        String broken = """
-                {"custom_id":"%s","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"JSON 아님"}]}}}"""
-                .formatted(BatchEnrichScheduler.customId(a, BatchEnrichScheduler.Mode.V1));
+        LlmBatchResult broken = textLine(a, "JSON 아님");
 
         BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(
-                String.join("\n", broken, textLine(ok, "{\"tags\":[\"커피\"]}")), List.of(a, b, ok));
+                List.of(broken, textLine(ok, "{\"tags\":[\"커피\"]}")), List.of(a, b, ok));
 
         assertThat(result.failedIds()).containsExactly(1L, 2L);
         verify(placeRepository).incrementEnrichAttempts(java.util.Set.of(1L, 2L));
@@ -130,8 +123,8 @@ class BatchEnrichSafeguardTest {
         Place p = place(1L, "새별오름", PARK, "Jeju");
         when(placeRepository.writeEnrichment(p)).thenReturn(0);
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(textLine(p,
-                "{\"tags\":[\"오름\"],\"place_role\":\"SIGHT\"}"), List.of(p));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(List.of(textLine(p,
+                "{\"tags\":[\"오름\"],\"place_role\":\"SIGHT\"}")), List.of(p));
 
         assertThat(result.success()).isZero();
         assertThat(result.failed()).isZero();
@@ -144,10 +137,10 @@ class BatchEnrichSafeguardTest {
     @DisplayName("재반영: 요청 뒤 이름이 바뀐 장소에는 옛 이름으로 받은 v1 결과를 쓰지 않는다")
     void resumeRejectsResultForChangedInput() {
         Place requested = place(7L, "옛 이름", PARK, "Jeju");
-        String line = textLine(requested, "{\"tags\":[\"공원\"],\"place_role\":\"SIGHT\"}");
+        List<LlmBatchResult> results = List.of(textLine(requested, "{\"tags\":[\"공원\"],\"place_role\":\"SIGHT\"}"));
         Place renamed = place(7L, "새 이름", PARK, "Jeju");
         BatchEnrichScheduler spied = spy(scheduler);
-        doReturn(line).when(spied).fetchResults("b1");
+        doReturn(results).when(spied).fetchResults("b1");
         when(placeRepository.findAllById(List.of(7L))).thenReturn(List.of(renamed));
 
         spied.resume(List.of("b1"));
@@ -194,7 +187,7 @@ class BatchEnrichSafeguardTest {
     @Test
     @DisplayName("패스당 요청 상한에 닿으면 남은 장소를 다음 실행으로 넘긴다")
     void requestCapStopsTheRun() {
-        AnthropicBatchClient client = mock(AnthropicBatchClient.class);
+        LlmBatchClient client = mock(LlmBatchClient.class);
         BatchEnrichScheduler capped = scheduler(client);
         ReflectionTestUtils.setField(capped, "maxRequests", 3L);
         ReflectionTestUtils.setField(capped, "chunkSize", 2);
@@ -205,13 +198,14 @@ class BatchEnrichSafeguardTest {
                     return java.util.stream.LongStream.range(0, page.getPageSize())
                             .mapToObj(i -> place(nextId.incrementAndGet(), "장소" + nextId.get(), PARK, "Jeju")).toList();
                 });
-        when(client.submit(anyList())).thenReturn("b");
-        when(client.poll(eq("b"), anyLong())).thenReturn(new AnthropicBatchClient.PollResult("u", false));
-        when(client.download("u")).thenReturn("");
+        when(client.submit(eq(LlmTask.PLACE_ENRICH_BATCH), anyList())).thenReturn("b");
+        LlmBatchPoll ready = new LlmBatchPoll("b", List.of("u"), false);
+        when(client.poll(eq("b"), anyLong())).thenReturn(ready);
+        when(client.download(ready)).thenReturn(List.of());
 
         org.assertj.core.api.Assertions.assertThatThrownBy(capped::enrich).isInstanceOf(BatchStageFailed.class);
 
-        verify(client, atMost(2)).submit(anyList());
+        verify(client, atMost(2)).submit(eq(LlmTask.PLACE_ENRICH_BATCH), anyList());
         // 상한까지 3곳을 읽고, 남은 대상이 있는지 한 곳을 더 본다
         assertThat(nextId.get()).isEqualTo(4);
     }
@@ -259,7 +253,7 @@ class BatchEnrichSafeguardTest {
     void resumeAppliesOnlyAnsweredPlaces() {
         Place rep = place(1L, "메가MGC커피", CAFE, "Seoul");
         BatchEnrichScheduler spied = spy(scheduler);
-        doReturn(textLine(rep, "{\"tags\":[\"커피\"]}")).when(spied).fetchResults("b1");
+        doReturn(List.of(textLine(rep, "{\"tags\":[\"커피\"]}"))).when(spied).fetchResults("b1");
         when(placeRepository.findAllById(List.of(1L))).thenReturn(List.of(rep));
 
         spied.resume(List.of("b1"));
@@ -284,7 +278,8 @@ class BatchEnrichSafeguardTest {
     @DisplayName("견적은 규칙을 캐시 단가로 셈하고 요청 상한을 넘겨 세지 않는다")
     void estimateUsesCachedRulesAndCap() {
         EnrichEstimate.Total total = EnrichEstimate.of(List.of(
-                new EnrichEstimate.Line("KR", false, 1_000), new EnrichEstimate.Line("JP", true, 1_000)), 1_500);
+                new EnrichEstimate.Line("KR", false, 1_000), new EnrichEstimate.Line("JP", true, 1_000)), 1_500,
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults().batchPriceOf("gpt-6-luna"));
 
         assertThat(total.requests()).isEqualTo(1_500);
         assertThat(total.outputTokens()).isEqualTo(1_000L * 240 + 500L * 70);

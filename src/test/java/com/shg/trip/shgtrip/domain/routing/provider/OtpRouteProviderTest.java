@@ -5,6 +5,7 @@ import com.shg.trip.shgtrip.domain.routing.GeoPoint;
 import com.shg.trip.shgtrip.domain.routing.LegMode;
 import com.shg.trip.shgtrip.domain.routing.RouteBasis;
 import com.shg.trip.shgtrip.domain.routing.RouteItinerary;
+import com.shg.trip.shgtrip.domain.routing.RouteLeg;
 import com.shg.trip.shgtrip.domain.routing.RouteQuery;
 import com.shg.trip.shgtrip.domain.routing.RouteResult;
 import com.shg.trip.shgtrip.domain.routing.RouteStatus;
@@ -29,6 +30,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class OtpRouteProviderTest {
@@ -43,6 +45,43 @@ class OtpRouteProviderTest {
     }
 
     @Test
+    void 운행범위_준비_응답을_같은_권역에서_공유한다() {
+        when(http.postJson(any(), any(), anyMap(), any())).thenReturn(
+                new RoutingHttp.Response(200, "{\"data\":{\"serviceTimeRange\":{\"start\":100,\"end\":200}}}"));
+        var otp = provider(0);
+
+        assertThat(otp.graphReady()).isTrue();
+        assertThat(otp.graphReady()).isTrue();
+        verify(http).postJson(any(), argThat(body -> body.contains("serviceTimeRange")), anyMap(), any());
+    }
+
+    @Test
+    void 주문형_주소가_없으면_고정_URL로_보내지_않는다() {
+        var otp = provider(0);
+        otp.useManagedHost(java.util.Optional::empty);
+
+        assertThat(otp.graphReady()).isFalse();
+        org.mockito.Mockito.verifyNoInteractions(http);
+    }
+
+    @Test
+    void 확인된_주문형_주소로만_운행_범위를_확인한다() {
+        var otp = provider(0);
+        otp.useManagedHost(() -> java.util.Optional.of("10.200.1.8"));
+        when(http.postJson(any(), any(), anyMap(), any())).thenReturn(
+                new RoutingHttp.Response(200, "{\"data\":{\"serviceTimeRange\":{\"start\":100,\"end\":200}}}"));
+
+        assertThat(otp.graphReady()).isTrue();
+        verify(http).postJson(argThat(uri -> "10.200.1.8".equals(uri.getHost())), any(), anyMap(), any());
+    }
+
+    @Test
+    void 교통_연결_판정과_별개로_준비_확인에_실패할_수_있다() {
+        when(http.postJson(any(), any(), anyMap(), any())).thenReturn(new RoutingHttp.Response(503, ""));
+        assertThat(provider(0).graphReady()).isFalse();
+    }
+
+    @Test
     void 시간표_경로를_공통_모델로_바꾼다() throws IOException {
         RouteResult r = provider(0).parse(mapper.readTree(fixture("otp-sapporo-otaru.json")), query(TravelMode.TRANSIT));
 
@@ -54,6 +93,24 @@ class OtpRouteProviderTest {
         assertThat(it.source().officialData()).isFalse();
         assertThat(it.departure().getOffset()).isEqualTo(ZoneOffset.ofHours(9));
         assertThat(it.transfers()).isZero();
+    }
+
+    @Test
+    void 복합_경로의_도보와_철도_형상을_일정_저장_형식으로_변환한다() throws IOException {
+        var root = mapper.readTree(fixture("otp-sapporo-otaru.json"));
+        var raw = root.path("data").path("planConnection").path("edges").get(0).path("node").path("legs");
+        for (var leg : raw) ((com.fasterxml.jackson.databind.node.ObjectNode) leg)
+                .putObject("legGeometry").put("points", "??SS").put("length", 2);
+        var result = provider(0).parse(root, query(TravelMode.TRANSIT));
+        var legs = result.earliestArrival().orElseThrow().legs();
+        assertThat(legs).extracting(RouteLeg::mode).containsExactly(LegMode.WALK, LegMode.RAIL, LegMode.WALK);
+        assertThat(legs).allSatisfy(leg -> {
+            assertThat(ValhallaRouteProvider.decode(leg.polyline6()))
+                    .containsExactly(new GeoPoint(0, 0), new GeoPoint(.0001, .0001));
+            assertThat(leg.withFare(null).polyline6()).isEqualTo(leg.polyline6());
+        });
+        assertThat(OtpRouteProvider.polyline6(mapper.createObjectNode().put("points", "??S").put("length", 2))).isNull();
+        assertThat(OtpRouteProvider.polyline6(mapper.createObjectNode().put("points", "??SS").put("length", 99))).isNull();
     }
 
     @Test

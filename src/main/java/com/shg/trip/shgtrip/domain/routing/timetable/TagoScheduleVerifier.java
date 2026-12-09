@@ -48,18 +48,15 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
     private static final Pattern CITY_TAG = Pattern.compile("\\[[^\\]]*\\]|<[^>]*>");
     /** 공항 이름은 TAGO가 "김포국제공항", KTDB가 "김포[국제]"·"포항.경주"로 적는다. */
     private static final Pattern AIRPORT_WORDS = Pattern.compile("국제공항|공항|국제|[.·]");
-    /** 국내선 도착 시각은 시간표 판마다 몇 분씩 다르다. */
-    private static final long FLIGHT_ARRIVAL_TOLERANCE_MINUTES = 15;
     /** 시외버스 시각표를 오늘부터 이 날수만큼 본다. 그 뒤는 운임만 쓴다. */
     private static final int SUBURB_HORIZON_DAYS = 2;
-    /** 열차 도착 시각은 시간표 반올림 차이로 1분 어긋날 수 있다. */
-    private static final long ARRIVAL_TOLERANCE_MINUTES = 2;
     private static final Duration CACHE_TTL = Duration.ofHours(6);
     /** 역·터미널 목록을 다 받지 못했을 때 다시 받기까지의 시간. TAGO 장애 중 구간마다 목록을 다시 부르지 않게 한다. */
     private static final Duration LIST_RETRY = Duration.ofMinutes(10);
     /** 시간표 캐시가 이만큼 차면 만료된 항목을 지운다. */
     private static final int TIMETABLE_CACHE_SWEEP = 5_000;
     private static final int LIST_ROWS = 1000;
+    private static final String SHIP_API = "/1613000/DmstcShipNvgInfo";
 
     private record Cached<T>(T value, Instant expiresAt) {}
 
@@ -75,6 +72,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
     private final Map<String, Cached<List<String[]>>> timetables = new ConcurrentHashMap<>();
     private final Map<String, Cached<List<String[]>>> suburbTimetables = new ConcurrentHashMap<>();
     private final Map<String, Cached<List<String[]>>> flightTimetables = new ConcurrentHashMap<>();
+    private final Map<String, Cached<List<String[]>>> shipTimetables = new ConcurrentHashMap<>();
     private final Map<String, Cached<TagoTrainTimetable.Result>> trainTimetables = new ConcurrentHashMap<>();
 
     public TagoScheduleVerifier(RoutingProperties properties, TagoTrainTimetable trains, RoutingHttp http,
@@ -113,6 +111,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
             return suburb.verdict() != Verdict.UNKNOWN || suburb.fare() != null ? suburb : express;
         }
         if (leg.mode() == LegMode.AIR) return verifyFlight(leg);
+        if (leg.mode() == LegMode.FERRY && settings.shipEnabled()) return verifyShip(leg);
         return UNKNOWN;
     }
 
@@ -126,14 +125,24 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         TagoTrainTimetable.Result r = trains(from.get(), to.get(), day);
         // 두 역 사이 운행이 아예 없으면 다른 운영사 노선이거나 역 이름이 어긋난 것이라 확인하지 못한 것으로 둔다.
         if (r.status() != RouteStatus.FOUND) return UNKNOWN;
-        return r.trains().stream().filter(t -> sameMinute(t.departure(), leg.departure())
-                        && Math.abs(Duration.between(t.arrival(), leg.arrival()).toMinutes()) <= ARRIVAL_TOLERANCE_MINUTES)
+        return r.trains().stream().filter(t -> t.departure().isEqual(leg.departure())
+                        && t.arrival().isEqual(leg.arrival()))
                 .findFirst()
                 .map(t -> new Check(Verdict.CONFIRMED, won(t.adultFare())))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
     }
 
-    /** 고속버스 도착 시각은 TAGO도 예정값이라 출발 시각만 맞춘다. 고속버스 노선이 아니면(시외버스) 확인하지 못한다. */
+    private static boolean sameSchedule(String[] row, RouteLeg leg) {
+        return matches(row[0], leg.departure()) && matches(row[1], leg.arrival());
+    }
+
+    private static boolean matches(String stamp, OffsetDateTime time) {
+        var local = time.atZoneSameInstant(KOREA);
+        String minute = local.format(MINUTE);
+        return local.getNano() == 0 && (local.getSecond() == 0 && stamp.equals(minute)
+                || stamp.equals(minute + String.format(java.util.Locale.ROOT, "%02d", local.getSecond())));
+    }
+
     private Check verifyExpressBus(RouteLeg leg) {
         Optional<String> from = id("express", normalize(leg.fromName()));
         Optional<String> to = id("express", normalize(leg.toName()));
@@ -141,8 +150,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         String day = leg.departure().atZoneSameInstant(KOREA).format(DAY);
         Optional<List<String[]>> rows = expressRows(from.get(), to.get(), day);
         if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
-        String dep = leg.departure().atZoneSameInstant(KOREA).format(MINUTE);
-        return rows.get().stream().filter(r -> r[0].equals(dep)).findFirst()
+        return rows.get().stream().filter(r -> sameSchedule(r, leg)).findFirst()
                 .map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
     }
@@ -175,7 +183,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         Optional<String[]> same = rows.get().stream().filter(r -> r[0].length() >= 12 && r[0].substring(8, 12)
                 .equals(minute)).findFirst();
         if (inHorizon) {
-            return same.map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
+            return rows.get().stream().filter(r -> sameSchedule(r, leg)).findFirst().map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]))))
                     .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
         }
         if (same.isPresent()) {
@@ -196,23 +204,39 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         String day = leg.departure().atZoneSameInstant(KOREA).format(DAY);
         Optional<List<String[]>> rows = flightRows(from.get(), to.get(), day);
         if (rows.isEmpty() || rows.get().isEmpty()) return UNKNOWN;
-        String dep = leg.departure().atZoneSameInstant(KOREA).format(MINUTE);
-        String arr = leg.arrival().atZoneSameInstant(KOREA).format(MINUTE);
-        return rows.get().stream().filter(r -> r[0].equals(dep) && minutesApart(r[1], arr) <= FLIGHT_ARRIVAL_TOLERANCE_MINUTES)
+        return rows.get().stream().filter(r -> sameSchedule(r, leg))
                 .findFirst()
                 .map(r -> new Check(Verdict.CONFIRMED, won(decimal(r[2]),
                         com.shg.trip.shgtrip.domain.routing.Fare.Kind.TICKET_TABLE), r[3].isBlank() ? null : r[3]))
                 .orElse(new Check(Verdict.NOT_IN_OFFICIAL, null));
     }
 
-    private static long minutesApart(String a, String b) {
-        try {
-            var x = java.time.LocalDateTime.parse(a, MINUTE);
-            var y = java.time.LocalDateTime.parse(b, MINUTE);
-            return Math.abs(Duration.between(x, y).toMinutes());
-        } catch (java.time.format.DateTimeParseException e) {
-            return Long.MAX_VALUE;
-        }
+    private Check verifyShip(RouteLeg leg) {
+        String origin = port(leg.fromName());
+        String destination = port(leg.toName());
+        if (origin.isBlank() || destination.isBlank() || origin.equals(destination)) return UNKNOWN;
+        Optional<String> from = id("port", origin);
+        Optional<String> to = id("port", destination);
+        if (from.isEmpty() || to.isEmpty() || from.equals(to)) return UNKNOWN;
+
+        var departure = leg.departure().atZoneSameInstant(KOREA);
+        var arrival = leg.arrival().atZoneSameInstant(KOREA);
+        if (!arrival.isAfter(departure)) return UNKNOWN;
+        String day = departure.format(DAY);
+        String fromTime = departure.format(MINUTE);
+        String toTime = arrival.format(MINUTE);
+        var rows = rows(shipTimetables, from.get() + ":" + day, SHIP_API + "/GetShipOpratInfoList",
+                Map.of("depNodeId", from.get(), "depPlandTime", day),
+                r -> new String[]{port(r.path("depPlaceNm").asText()), port(r.path("arrPlaceNm").asText()),
+                        r.path("depPlandTime").asText(), r.path("arrPlandTime").asText()});
+        // 이 응답은 운항 예정 시각을 제공한다. 탑승·예약·선적 조건과 운임을 채우지 않는다.
+        return rows.orElse(List.of()).stream().anyMatch(row -> row[0].equals(origin) && row[1].equals(destination)
+                && row[2].equals(fromTime) && row[3].equals(toTime))
+                ? new Check(Verdict.CONFIRMED, null) : UNKNOWN;
+    }
+
+    private static String port(String name) {
+        return name == null ? "" : name.strip();
     }
 
     private static java.math.BigDecimal decimal(String s) {
@@ -234,10 +258,6 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         return CITY_TAG.matcher(stopName).replaceAll("").replaceAll("역$", "").trim();
     }
 
-    private static boolean sameMinute(OffsetDateTime a, OffsetDateTime b) {
-        return a.toInstant().getEpochSecond() / 60 == b.toInstant().getEpochSecond() / 60;
-    }
-
     /** 동시에 처음 쓰여도 목록은 한 번만 받는다. */
     private synchronized Optional<String> id(String kind, String name) {
         Cached<Map<String, String>> c = names.get(kind);
@@ -247,6 +267,7 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
                 case "train" -> loadStations();
                 case "suburb" -> loadSuburbTerminals();
                 case "airport" -> loadAirports();
+                case "port" -> loadPorts();
                 default -> loadTerminals();
             };
             c = new Cached<>(loaded.ids(), now.plus(loaded.complete() ? CACHE_TTL : LIST_RETRY));
@@ -294,6 +315,25 @@ public class TagoScheduleVerifier implements ScheduleVerifier {
         if (j.isEmpty()) return new Names(new HashMap<>(), false);
         Map<String, String> out = new HashMap<>();
         items(j.get()).forEach(a -> out.putIfAbsent(airport(a.path("airportNm").asText()), a.path("airportId").asText()));
+        return new Names(out, !out.isEmpty());
+    }
+
+    private Names loadPorts() {
+        var response = call(SHIP_API + "/GetPortList", Map.of());
+        Map<String, String> out = new HashMap<>();
+        if (response.isEmpty()) return new Names(out, false);
+        List<JsonNode> ports = items(response.get());
+        int total = response.get().path("response").path("body").path("totalCount").asInt(-1);
+        if (total < 1 || ports.size() != total) return new Names(out, false);
+        var ambiguous = new java.util.HashSet<String>();
+        for (var node : ports) {
+            String name = port(node.path("nodeNm").asText());
+            String id = node.path("nodeId").asText();
+            if (name.isBlank() || !id.matches("SEA[0-9]+")) continue;
+            String previous = out.putIfAbsent(name, id);
+            if (previous != null && !previous.equals(id)) ambiguous.add(name);
+        }
+        ambiguous.forEach(out::remove);
         return new Names(out, !out.isEmpty());
     }
 

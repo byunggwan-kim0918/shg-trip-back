@@ -1,15 +1,15 @@
 package com.shg.trip.shgtrip.domain.planning.service.ai;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.models.messages.*;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.shg.trip.shgtrip.domain.planning.dto.AssemblyItineraryOutput;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.PlaceCategoryConstants;
-import com.shg.trip.shgtrip.global.config.AnthropicProperties;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
@@ -17,7 +17,6 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.function.Supplier;
 
 /**
  * 코드가 확정한 일정 위에 concept을 반영한 story 텍스트만 생성한다.
@@ -27,16 +26,11 @@ import java.util.function.Supplier;
 @Service
 public class AssemblyCallGenerator {
 
-    private static final int MAX_RETRIES = 2;
-
-    private final AnthropicClient anthropicClient;
-    private final AnthropicProperties anthropicProperties;
+    private final LlmClient llm;
     private final String systemPrompt;
 
-    public AssemblyCallGenerator(AnthropicClient anthropicClient,
-                                 AnthropicProperties anthropicProperties) {
-        this.anthropicClient = anthropicClient;
-        this.anthropicProperties = anthropicProperties;
+    public AssemblyCallGenerator(LlmClient llm) {
+        this.llm = llm;
         this.systemPrompt = loadPromptTemplate("prompts/assemble-itinerary.txt");
     }
 
@@ -52,80 +46,43 @@ public class AssemblyCallGenerator {
 
         String userMessage = buildUserMessage(fixedSteps, concept, input);
 
-        Tool assemblyTool = AssemblyToolSchema.buildAssemblyTool();
+        LlmRequest request = LlmRequest.of(LlmTask.TRIP_STORY, systemPrompt, userMessage, maxTokens)
+                .withSchema(AssemblyToolSchema.buildAssemblyTool());
+        LlmResponse message = llm.call(request);
 
-        Message message = callHaiku(userMessage, assemblyTool, maxTokens);
-
-        if (isTruncated(message)) {
+        if (message.status() == LlmResponse.Status.TRUNCATED) {
             int retryMaxTokens = (int) (maxTokens * 1.5);
-            retryMaxTokens = Math.min(retryMaxTokens, anthropicProperties.maxOutputTokens());
             log.warn("스토리 응답 truncated (max_tokens={}). 50% 증가하여 재시도: retryMaxTokens={}",
                     maxTokens, retryMaxTokens);
 
-            message = callHaiku(userMessage, assemblyTool, retryMaxTokens);
+            message = llm.call(request.withMaxOutputTokens(retryMaxTokens));
 
-            if (isTruncated(message)) {
+            if (message.status() == LlmResponse.Status.TRUNCATED) {
                 log.error("스토리 재시도 후에도 truncated (retryMaxTokens={})", retryMaxTokens);
                 throw new BusinessException(ErrorCode.AI_SERVICE_ERROR,
                         "일정 설명 응답이 토큰 한도로 잘렸습니다.");
             }
         }
 
-        AssemblyItineraryOutput result = message.content().stream()
-                .filter(ContentBlock::isToolUse)
-                .findFirst()
-                .map(block -> AssemblyItineraryOutput.fromToolInput(
-                        block.asToolUse()._input().convert(JsonNode.class)))
-                .orElseThrow(() -> new BusinessException(ErrorCode.AI_SERVICE_ERROR,
-                        "생성 응답에서 스토리 데이터를 추출할 수 없습니다."));
+        if (message.completedStructured() == null) {
+            throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, "생성 응답에서 스토리 데이터를 추출할 수 없습니다.");
+        }
+        AssemblyItineraryOutput result = AssemblyItineraryOutput.fromToolInput(message.completedStructured());
 
-        log.info("AssemblyCallGenerator 완료: title='{}', steps={}, inputTokens={}, outputTokens={}, 캐시읽음/쓰기={}",
+        // 적중 없는 캐시는 쓰기 단가만 더 내서 읽음과 쓰기를 함께 남긴다.
+        log.info("AssemblyCallGenerator 완료: title='{}', steps={}, inputTokens={}, outputTokens={}, 캐시읽음/쓰기={}/{}",
                 result.title(),
                 result.steps() != null ? result.steps().size() : 0,
-                message.usage().inputTokens(),
+                message.usage().totalInputTokens(),
                 message.usage().outputTokens(),
-                cacheInfo(message));
+                message.usage().cacheReadTokens(), message.usage().cacheWriteTokens());
 
         return result;
     }
 
-    /**
-     * 적중 없는 캐시는 쓰기 프리미엄(1.25배)만 낸다. 읽음이 계속 0이면 캐시를 떼야 한다.
-     */
-    private String cacheInfo(Message message) {
-        long read = message.usage().cacheReadInputTokens().orElse(0L);
-        long write = message.usage().cacheCreationInputTokens().orElse(0L);
-        return read + "/" + write;
-    }
-
-    /** step당 약 110토큰. Haiku 5.5 토크나이저는 같은 한국어 문장을 이전 모델보다 30%가량 더 센다. */
+    /** step당 약 110토큰. 한국어를 가장 많이 세는 토크나이저(Haiku 5.5) 기준이라 다른 모델엔 여유가 남는다. */
     int calculateMaxTokens(int stepCount) {
-        int estimated = stepCount * 110 + 300;
-        return Math.min(estimated, anthropicProperties.maxOutputTokens());
-    }
-
-    private Message callHaiku(String userMessage, Tool tool, int maxTokens) {
-        TextBlockParam systemBlock = TextBlockParam.builder()
-                .text(systemPrompt)
-                .cacheControl(CacheControlEphemeral.builder().build())
-                .build();
-
-        MessageCreateParams params = MessageCreateParams.builder()
-                .model(anthropicProperties.haiku())
-                .thinking(ModelRequestPolicy.HAIKU_THINKING)
-                .maxTokens((long) maxTokens)
-                .systemOfTextBlockParams(List.of(systemBlock))
-                .addUserMessage(userMessage)
-                .addTool(tool)
-                .toolToolChoice("assemble_itinerary")
-                .build();
-
-        return executeWithRetry(() -> anthropicClient.messages().create(params), MAX_RETRIES);
-    }
-
-    private boolean isTruncated(Message message) {
-        return message.stopReason().isPresent()
-                && String.valueOf(message.stopReason().get()).contains("max_tokens");
+        return stepCount * 110 + 300;
     }
 
     String buildUserMessage(List<StepData> fixedSteps, String concept, VectorEnrichedInput input) {
@@ -269,29 +226,6 @@ public class AssemblyCallGenerator {
             return resource.getContentAsString(StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new IllegalStateException("프롬프트 템플릿 로드 실패: " + path, e);
-        }
-    }
-
-    private <T> T executeWithRetry(Supplier<T> action, int maxRetries) {
-        int attempt = 0;
-        while (true) {
-            try {
-                return action.get();
-            } catch (com.anthropic.errors.InternalServerException e) {
-                attempt++;
-                if (attempt > maxRetries) {
-                    throw e;
-                }
-                long waitMs = 1000L * attempt;
-                log.warn("Anthropic API 일시 오류 (시도 {}/{}), {}ms 후 재시도: {}",
-                        attempt, maxRetries, waitMs, e.getMessage());
-                try {
-                    Thread.sleep(waitMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw e;
-                }
-            }
         }
     }
 }

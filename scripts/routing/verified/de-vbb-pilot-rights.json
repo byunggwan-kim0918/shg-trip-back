@@ -1,0 +1,9 @@
+{
+  "de-vbb": {
+    "sha256": "f06fdfa49a894fd72048d64c3fee2637c0aa7e2a424397cc39b45263f2f57c08",
+    "license": "CC BY 4.0",
+    "attribution": "Verkehrsverbund Berlin-Brandenburg GmbH (VBB)",
+    "evidence": "https://unternehmen.vbb.de/digitale-services/datensaetze/",
+    "uses": ["fetch", "store", "derive", "serve"]
+  }
+}

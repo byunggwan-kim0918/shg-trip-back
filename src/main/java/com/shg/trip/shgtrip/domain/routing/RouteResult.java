@@ -45,7 +45,7 @@ public record RouteResult(
 
     /** 가장 일찍 도착하는 경로. 같으면 덜 갈아타는 쪽. */
     public Optional<RouteItinerary> earliestArrival() {
-        return itineraries.stream().min(Comparator.comparing(RouteItinerary::arrival)
+        return itineraries.stream().min(Comparator.comparing((RouteItinerary it) -> it.arrival().toInstant())
                 .thenComparingInt(RouteItinerary::transfers));
     }
 }

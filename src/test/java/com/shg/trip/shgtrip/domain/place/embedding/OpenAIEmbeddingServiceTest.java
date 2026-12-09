@@ -29,7 +29,7 @@ class OpenAIEmbeddingServiceTest {
     @SuppressWarnings("unchecked")
     @BeforeEach
     void setUp() throws Exception {
-        properties = new OpenAIProperties("test-api-key", "text-embedding-3-small", 1536);
+        properties = new OpenAIProperties("test-api-key", "text-embedding-3-small", 1536, null);
         objectMapper = new ObjectMapper();
         mockHttpClient = mock(HttpClient.class);
 

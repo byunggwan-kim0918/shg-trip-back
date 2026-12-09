@@ -56,6 +56,14 @@ public class ProviderHealth {
         return breakers.replace(providerId, s, new Breaker(s.failures(), now.plus(openFor)));
     }
 
+    /** 준비 확인은 경로 조회 성공 횟수에 넣지 않는다. */
+    void reopenAfterReadiness(String providerId) {
+        breakers.computeIfPresent(providerId, (id, breaker) -> {
+            FailureKind failure = stats.getOrDefault(id, Stats.EMPTY).lastFailure();
+            return failure == FailureKind.AUTH || failure == FailureKind.RATE_LIMITED ? breaker : null;
+        });
+    }
+
     public void record(String providerId, RouteStatus status) {
         record(providerId, status, null);
     }

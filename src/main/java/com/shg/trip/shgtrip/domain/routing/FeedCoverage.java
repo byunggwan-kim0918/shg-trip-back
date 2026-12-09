@@ -53,14 +53,16 @@ public final class FeedCoverage {
 
     private final List<Feed> feeds;
     private final String builtAt;
+    private final String graphSha256;
 
     FeedCoverage(List<Feed> feeds) {
-        this(feeds, null);
+        this(feeds, null, null);
     }
 
-    FeedCoverage(List<Feed> feeds, String builtAt) {
+    private FeedCoverage(List<Feed> feeds, String builtAt, String graphSha256) {
         this.feeds = List.copyOf(feeds);
         this.builtAt = builtAt;
+        this.graphSha256 = graphSha256;
     }
 
     public static FeedCoverage empty() {
@@ -87,7 +89,12 @@ public final class FeedCoverage {
                     box.get(2).asDouble(), box.get(3).asDouble(), periods));
         }
         String builtAt = root.path("builtAt").asText(null);
-        return new FeedCoverage(out, builtAt == null || builtAt.isBlank() ? null : builtAt);
+        return new FeedCoverage(out, builtAt == null || builtAt.isBlank() ? null : builtAt, graphDigest(root));
+    }
+
+    private static String graphDigest(JsonNode root) {
+        String digest = root.path("graphSha256").asText("");
+        return digest.matches("[a-f0-9]{64}") ? digest : null;
     }
 
     /** 출발지나 도착지 근처 피드 중 그날 운행 기간 밖인 것. */
@@ -117,7 +124,7 @@ public final class FeedCoverage {
         private volatile FeedCoverage current = empty();
         private volatile Instant checkedAt = Instant.MIN;
         private volatile long modifiedAt = -1;
-        private volatile String graphBuiltAt;
+        private volatile String graphVersion;
         private volatile Instant graphCheckedAt = Instant.MIN;
 
         public File(Path path, ObjectMapper mapper, Clock clock) {
@@ -144,20 +151,24 @@ public final class FeedCoverage {
             return current;
         }
 
-        /** 서빙 중인 그래프의 판. 범위 파일의 빌드 시각, 없으면 graph.json의 빌드 시각이다. 둘 다 없으면 null이다. */
+        /** 서빙 중인 그래프의 SHA-256. 이전 메타데이터는 빌드 시각을 사용한다. */
         public String version() {
             FeedCoverage c = get();
+            if (c.graphSha256 != null) return c.graphSha256;
             if (c.builtAt() != null) return c.builtAt();
             Instant now = clock.instant();
-            if (graphCheckedAt.plus(RECHECK).isAfter(now)) return graphBuiltAt;
+            if (graphCheckedAt.plus(RECHECK).isAfter(now)) return graphVersion;
             graphCheckedAt = now;
             try {
-                String built = mapper.readTree(path.resolveSibling(GRAPH_FILE).toFile()).path("builtAt").asText(null);
-                graphBuiltAt = built == null || built.isBlank() ? null : built;
+                JsonNode graph = mapper.readTree(path.resolveSibling(GRAPH_FILE).toFile());
+                String digest = graphDigest(graph);
+                String built = graph.path("builtAt").asText("");
+                if (digest == null && !built.isBlank()) digest = built;
+                graphVersion = digest;
             } catch (IOException | RuntimeException e) {
-                graphBuiltAt = null;
+                graphVersion = null;
             }
-            return graphBuiltAt;
+            return graphVersion;
         }
     }
 }

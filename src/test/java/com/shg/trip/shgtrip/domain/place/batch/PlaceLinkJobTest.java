@@ -8,6 +8,13 @@ import com.shg.trip.shgtrip.domain.place.repository.PlaceLinkRepository.PairClas
 import com.shg.trip.shgtrip.domain.place.repository.PlaceLinkRepository.PairRow;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceLinkRepository.PlaceRow;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceLinkRepository.VerdictRow;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchPoll;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -38,16 +45,15 @@ import static org.mockito.Mockito.when;
 class PlaceLinkJobTest {
 
     private final PlaceLinkRepository links = mock(PlaceLinkRepository.class);
-    private final AnthropicBatchClient client = mock(AnthropicBatchClient.class);
+    private final LlmBatchClient client = mock(LlmBatchClient.class);
     private PlaceLinkJob job;
 
     @BeforeEach
     void setUp() {
         job = new PlaceLinkJob(links, client, new ObjectMapper());
-        ReflectionTestUtils.setField(job, "model", "claude-haiku-5-5");
         ReflectionTestUtils.setField(job, "regionsCsv", "Busan");
         ReflectionTestUtils.setField(job, "maxPairs", 100_000);
-        when(client.hasApiKey()).thenReturn(true);
+        when(client.available(LlmTask.PLACE_LINK_BATCH)).thenReturn(true);
         when(links.findNearPairs(anyString(), any(PairClass.class), anyInt())).thenReturn(List.of());
         when(links.findPlaceRows(anyCollection())).thenAnswer(inv -> rows((Collection<Long>) inv.getArgument(0)));
     }
@@ -80,15 +86,14 @@ class PlaceLinkJobTest {
         when(links.findNearPairs(region, PairClass.ATTRACTION, PlaceLinkJob.MAX_PAIR_METERS)).thenReturn(List.of(pairs));
     }
 
-    private void answers(String batchId, String... lines) {
-        when(client.poll(eq(batchId), anyLong())).thenReturn(new AnthropicBatchClient.PollResult("https://" + batchId, false));
-        when(client.download("https://" + batchId)).thenReturn(String.join("\n", lines));
+    private void answers(String batchId, LlmBatchResult... results) {
+        LlmBatchPoll poll = new LlmBatchPoll(batchId, List.of("file-" + batchId), false);
+        when(client.poll(eq(batchId), anyLong())).thenReturn(poll);
+        when(client.download(poll)).thenReturn(List.of(results));
     }
 
-    private static String result(String customId, String relation) {
-        return """
-                {"custom_id":"%s","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","name":"record_place_relation","input":{"relation":"%s"}}]}}}"""
-                .formatted(customId, relation);
+    private static LlmBatchResult result(String customId, String relation) {
+        return LlmFixtures.succeeded(customId, PlacePairJudge.TOOL_NAME, "{\"relation\":\"" + relation + "\"}");
     }
 
     @Test
@@ -132,7 +137,7 @@ class PlaceLinkJobTest {
             assertThat(v.lowId()).isEqualTo(1);
             assertThat(v.highId()).isEqualTo(12);
         });
-        verify(client, never()).submit(anyList());
+        verify(client, never()).submit(any(), anyList());
     }
 
     @Test
@@ -146,15 +151,15 @@ class PlaceLinkJobTest {
         Candidate temple = job.candidates("Gyeongju").get(0);
         when(links.findVerdicts("Busan")).thenReturn(List.of(new VerdictRow(3, 4, "SAME", "LLM", unchanged.inputKey())));
         when(links.findVerdicts("Gyeongju")).thenReturn(List.of(new VerdictRow(5, 6, "SAME", "LLM", "old-key")));
-        when(client.submit(anyList())).thenReturn("b1");
+        when(client.submit(eq(LlmTask.PLACE_LINK_BATCH), anyList())).thenReturn("b1");
         answers("b1", result(PlaceLinkJob.customId(tower), "SAME"), result(PlaceLinkJob.customId(temple), "SAME"),
                 result("pair_1_2_stale", "DIFFERENT"));
 
         job.run();
 
-        ArgumentCaptor<List<Map<String, Object>>> requests = ArgumentCaptor.forClass(List.class);
-        verify(client).submit(requests.capture());
-        assertThat(requests.getValue()).extracting(r -> r.get("custom_id"))
+        ArgumentCaptor<List<LlmBatchItem>> requests = ArgumentCaptor.forClass(List.class);
+        verify(client).submit(eq(LlmTask.PLACE_LINK_BATCH), requests.capture());
+        assertThat(requests.getValue()).extracting(LlmBatchItem::customId)
                 .containsExactly(PlaceLinkJob.customId(tower), PlaceLinkJob.customId(temple));
         ArgumentCaptor<List<VerdictRow>> written = ArgumentCaptor.forClass(List.class);
         verify(links).upsertVerdicts(written.capture());
@@ -168,20 +173,20 @@ class PlaceLinkJobTest {
     void respectsCapFailureAndMissingKey() {
         attractionPairs("Busan", new PairRow(1, 2, 17), new PairRow(3, 4, 39));
         ReflectionTestUtils.setField(job, "maxPairs", 1);
-        when(client.submit(anyList())).thenReturn("b");
-        when(client.poll(eq("b"), anyLong())).thenReturn(new AnthropicBatchClient.PollResult(null, true));
+        when(client.submit(eq(LlmTask.PLACE_LINK_BATCH), anyList())).thenReturn("b");
+        when(client.poll(eq("b"), anyLong())).thenReturn(LlmBatchPoll.timedOut("b"));
 
         assertThatThrownBy(job::run).isInstanceOf(BatchStageFailed.class);
-        ArgumentCaptor<List<Map<String, Object>>> requests = ArgumentCaptor.forClass(List.class);
-        verify(client).submit(requests.capture());
+        ArgumentCaptor<List<LlmBatchItem>> requests = ArgumentCaptor.forClass(List.class);
+        verify(client).submit(eq(LlmTask.PLACE_LINK_BATCH), requests.capture());
         assertThat(requests.getValue()).hasSize(1);
 
-        AnthropicBatchClient noKey = mock(AnthropicBatchClient.class);
+        LlmBatchClient noKey = mock(LlmBatchClient.class);
         PlaceLinkJob withoutKey = new PlaceLinkJob(links, noKey, new ObjectMapper());
         ReflectionTestUtils.setField(withoutKey, "regionsCsv", "Busan");
         ReflectionTestUtils.setField(withoutKey, "maxPairs", 100_000);
         withoutKey.run();
-        verify(noKey, never()).submit(anyList());
+        verify(noKey, never()).submit(any(), anyList());
         verify(links, atLeastOnce()).replaceLinks(eq("Busan"), anyCollection());
     }
 
@@ -219,7 +224,7 @@ class PlaceLinkJobTest {
 
         job.run();
 
-        verify(client, never()).submit(anyList());
+        verify(client, never()).submit(any(), anyList());
         verify(links, never()).upsertVerdicts(anyList());
         ArgumentCaptor<Collection<LinkRow>> written = ArgumentCaptor.forClass(Collection.class);
         verify(links).replaceLinks(eq("Busan"), written.capture());
@@ -238,7 +243,7 @@ class PlaceLinkJobTest {
     @DisplayName("판정 요청·반영 중 예외가 나도 모든 지역의 대표 행은 다시 계산하고 단계는 실패로 끝난다")
     void askFailureStillResolves() {
         attractionPairs("Busan", new PairRow(1, 2, 17));
-        when(client.submit(anyList())).thenThrow(new IllegalStateException("network"));
+        when(client.submit(eq(LlmTask.PLACE_LINK_BATCH), anyList())).thenThrow(new IllegalStateException("network"));
 
         assertThatThrownBy(job::run).isInstanceOf(BatchStageFailed.class);
 
@@ -270,16 +275,18 @@ class PlaceLinkJobTest {
     }
 
     @Test
-    @DisplayName("결과의 실패·모르는 쌍·잘린 답은 남기지 않는다")
+    @DisplayName("결과의 실패·만료·모르는 쌍·잘린 답·다른 도구의 답은 남기지 않는다")
     void applySkipsUnusableRows() {
         attractionPairs("Busan", new PairRow(1, 2, 17));
         Candidate c = job.candidates("Busan").get(0);
         String id = PlaceLinkJob.customId(c);
 
-        int kept = job.apply(String.join("\n",
-                "{\"custom_id\":\"" + id + "\",\"result\":{\"type\":\"errored\"}}",
+        int kept = job.apply(List.of(
+                LlmFixtures.failed(id, LlmBatchResult.Outcome.ERROR),
+                LlmFixtures.failed(id, LlmBatchResult.Outcome.EXPIRED),
                 result("pair_9_10_x", "SAME"),
-                "{\"custom_id\":\"" + id + "\",\"result\":{\"type\":\"succeeded\",\"message\":{\"stop_reason\":\"max_tokens\",\"content\":[]}}}"),
+                LlmFixtures.withStatus(id, PlacePairJudge.TOOL_NAME, LlmResponse.Status.TRUNCATED, null),
+                LlmFixtures.succeeded(id, IngredientEnrichment.TOOL_NAME, "{\"relation\":\"SAME\"}")),
                 Map.of(id, c));
 
         assertThat(kept).isZero();

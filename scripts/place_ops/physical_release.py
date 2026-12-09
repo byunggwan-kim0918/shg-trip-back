@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from apply_release import country_baseline, digest_records, lock_writers, membership, require_idle_queue
 from physical_handoff import catalog_counts, validate_fields
+import physical_tourapi
 from report_worker import SHA, encode, report_bundle, require
 
 # 공급자 원문과 대기열은 보관 기한과 상태를 유지한다. 참조 대상은 삭제 후보에서 제외한다.
@@ -83,7 +84,9 @@ def validate_spec(spec):
     counts = spec["physical_counts"]
     require(set(counts) == {"inserted", "retained_core", "retained_user_references", "retained_dependency_references", "deleted", "changed"})
     require(all(type(n) is int and n >= 0 for n in counts.values()))
-    require(counts["inserted"] + counts["retained_core"] == spec["selected"])
+    resolutions = mapping_resolutions(spec)
+    held = sum(row["keep_id"] is None for row in resolutions)
+    require(counts["inserted"] + counts["retained_core"] + held == spec["selected"])
 
 
 def load_selection(conn, spec, catalog, selection):
@@ -224,6 +227,10 @@ def protect(conn, tables, country):
 class PhysicalIdentityMismatch(ValueError):
     """A pinned place cannot be linked to exactly one compatible production row."""
 
+    def __init__(self, reason, *, conflicts=None):
+        super().__init__(reason)
+        self.conflicts = conflicts
+
 
 def build_delete_set(conn, country):
     conn.execute("""
@@ -235,7 +242,7 @@ def build_delete_set(conn, country):
     conn.execute("ALTER TABLE physical_delete ADD PRIMARY KEY(id)")
 
 
-def plan(conn, code, tables):
+def build_candidates(conn, code, tables):
     # 이름·좌표·출처가 일치하고 공급자 ID가 같으면 주소 갱신만으로 기존 ID 연결을 끊지 않는다.
     linked_identity = sql.SQL("")
     if "place_source_refs" in tables:
@@ -257,11 +264,103 @@ def plan(conn, code, tables):
         WHERE p.country=%s AND p.merged_into_id IS NULL
           AND (s.fsq IS NULL OR p.fsq_place_id IS NULL OR s.fsq=p.fsq_place_id)
     """).format(linked_identity), (code,))
+
+
+def mapping_conflicts(conn, *, limit=200):
+    """Report both directions of the conflict before any place writes."""
+    return conn.execute("""
+        WITH seed_conflict AS (
+            SELECT archive_id FROM physical_candidates GROUP BY archive_id HAVING count(*) > 1
+        ), existing_conflict AS (
+            SELECT id FROM physical_candidates GROUP BY id HAVING count(*) > 1
+        ), edges AS (
+            SELECT m.archive_id, m.id AS existing_id,
+                   u.id IS NOT NULL AS user_reference, r.id IS NOT NULL AS protected_reference,
+                   s.archive_id IS NOT NULL AS selection_has_multiple_matches,
+                   e.id IS NOT NULL AS existing_has_multiple_matches
+            FROM physical_candidates m
+            LEFT JOIN seed_conflict s USING (archive_id)
+            LEFT JOIN existing_conflict e USING (id)
+            LEFT JOIN physical_user_refs u USING (id)
+            LEFT JOIN physical_refs r USING (id)
+            WHERE s.archive_id IS NOT NULL OR e.id IS NOT NULL
+        )
+        SELECT jsonb_build_object(
+            'selection_with_multiple_matches', (SELECT count(*) FROM seed_conflict),
+            'existing_with_multiple_matches', (SELECT count(*) FROM existing_conflict),
+            'affected_selection_rows', count(DISTINCT archive_id),
+            'affected_existing_rows', count(DISTINCT existing_id),
+            'user_referenced_existing_rows', count(DISTINCT existing_id) FILTER (WHERE user_reference),
+            'protected_existing_rows', count(DISTINCT existing_id) FILTER (WHERE protected_reference),
+            'conflicting_edges', count(*),
+            'edges', (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.archive_id,a.existing_id),'[]'::jsonb)
+                      FROM (SELECT * FROM edges ORDER BY archive_id,existing_id LIMIT %s) a)
+        ) FROM edges
+    """, (limit,)).fetchone()[0]
+
+
+def mapping_resolutions(spec):
+    resolutions = spec.get("mapping_resolutions", [])
+    require(isinstance(resolutions, list))
+    require(all(
+        set(row) == {"archive_id", "source_ref", "candidate_ids", "keep_id"}
+        and type(row["archive_id"]) is int and row["archive_id"] > 0
+        and isinstance(row["source_ref"], str) and 1 < len(row["source_ref"]) <= 200
+        and isinstance(row["candidate_ids"], list) and len(row["candidate_ids"]) >= 2
+        and all(type(i) is int and i > 0 for i in row["candidate_ids"])
+        and sorted(set(row["candidate_ids"])) == row["candidate_ids"]
+        and (row["keep_id"] is None or
+             (type(row["keep_id"]) is int and row["keep_id"] in row["candidate_ids"]))
+        for row in resolutions
+    ))
+    require(len({row["archive_id"] for row in resolutions}) == len(resolutions))
+    return resolutions
+
+
+def apply_mapping_resolutions(conn, spec):
+    decisions = mapping_resolutions(spec)
+    conn.execute("CREATE TEMP TABLE physical_mapping_held(id bigint PRIMARY KEY) ON COMMIT DROP")
+    for row in decisions:
+        matches = conn.execute("""
+            SELECT c.id, s.source_ref, p.tourapi_content_id
+            FROM physical_candidates c JOIN physical_seed s USING(archive_id)
+            JOIN public.places p ON p.id=c.id
+            WHERE c.archive_id=%s ORDER BY c.id
+        """, (row["archive_id"],)).fetchall()
+        if ([m[0] for m in matches] != row["candidate_ids"]
+                or any(m[1] != row["source_ref"] for m in matches)):
+            raise PhysicalIdentityMismatch("mapping_review_drift")
+        target = row["keep_id"]
+        if target is not None:
+            strong = [i for i, ref, content in matches
+                      if content is not None and ref == "tourapi:" + content]
+            if strong != [target]:
+                raise PhysicalIdentityMismatch("mapping_review_tourapi_mismatch")
+        held = [i for i, _, _ in matches if i != target]
+        conn.execute("INSERT INTO physical_mapping_held SELECT unnest(%s::bigint[]) ON CONFLICT DO NOTHING", (held,))
+        conn.execute("DELETE FROM physical_candidates WHERE archive_id=%s AND id IS DISTINCT FROM %s",
+                     (row["archive_id"], target))
+        if target is None:
+            conn.execute("DELETE FROM physical_seed WHERE archive_id=%s", (row["archive_id"],))
+    if conn.execute("""
+        SELECT EXISTS(SELECT FROM physical_candidates JOIN physical_mapping_held USING(id))
+    """).fetchone()[0]:
+        raise PhysicalIdentityMismatch("mapping_hold_also_selected")
+    conn.execute("INSERT INTO physical_refs SELECT id FROM physical_mapping_held ON CONFLICT DO NOTHING")
+    if decisions:
+        protect_merged_targets(conn)
+    return decisions
+
+
+def plan(conn, spec, tables):
+    code = spec["country"]
+    build_candidates(conn, code, tables)
+    decisions = apply_mapping_resolutions(conn, spec)
     if conn.execute("""
         SELECT EXISTS(SELECT 1 FROM physical_candidates GROUP BY archive_id HAVING count(*)>1
           UNION ALL SELECT 1 FROM physical_candidates GROUP BY id HAVING count(*)>1)
     """).fetchone()[0]:
-        raise PhysicalIdentityMismatch("ambiguous_place_match")
+        raise PhysicalIdentityMismatch("ambiguous_place_match", conflicts=mapping_conflicts(conn))
     conn.execute("ALTER TABLE physical_candidates ADD PRIMARY KEY(archive_id)")
     conn.execute("CREATE UNIQUE INDEX ON physical_candidates(id)")
     if conn.execute("""
@@ -271,6 +370,15 @@ def plan(conn, code, tables):
     """).fetchone()[0]:
         raise PhysicalIdentityMismatch("foursquare_place_mismatch")
     build_delete_set(conn, code)
+    quarantine = physical_tourapi.capture(conn, spec)
+    held = [row[0] for row in conn.execute("SELECT id FROM physical_mapping_held ORDER BY id")]
+    if set(held).intersection(change["id"] for change in quarantine if change["table"] == "places"):
+        raise PhysicalIdentityMismatch("mapping_hold_conflicts_with_source_review")
+    conn.execute("CREATE TEMP TABLE physical_tourapi_hold(id bigint PRIMARY KEY, content_id text) ON COMMIT DROP")
+    conn.cursor().executemany("INSERT INTO physical_tourapi_hold VALUES(%s,%s)", [
+        (change["id"], change["before"]["tourapi_content_id"])
+        for change in quarantine if change["table"] == "places"
+    ])
     # 삭제 후보는 아카이브로만 옮긴다. 남는 두 대표나 등록 원천의 소유권은 바꾸지 않는다.
     if conn.execute("""
         SELECT EXISTS(SELECT 1 FROM physical_seed s JOIN public.places p
@@ -279,6 +387,8 @@ def plan(conn, code, tables):
              m.id=p.id OR (p.country=%s AND p.merge_relation='SAME' AND m.id=p.merged_into_id)
            )
            WHERE m.id IS NULL AND NOT EXISTS (
+             SELECT FROM physical_tourapi_hold h WHERE h.id=p.id AND h.content_id=p.tourapi_content_id
+           ) AND NOT EXISTS (
              SELECT FROM physical_delete d JOIN physical_candidates keep ON keep.archive_id=s.archive_id
              JOIN public.places representative ON representative.id=keep.id
              WHERE d.id=p.id AND representative.tourapi_content_id=p.tourapi_content_id
@@ -295,9 +405,13 @@ def plan(conn, code, tables):
             raise PhysicalIdentityMismatch("linked_source_place_mismatch")
     conn.execute("""
         CREATE TEMP TABLE physical_flags ON COMMIT DROP AS
-        SELECT p.id,p.active,p.deactivated_at,p.deactivated_reason,m.id IS NOT NULL AS selected
+        SELECT p.id,p.active,p.deactivated_at,p.deactivated_reason,m.id IS NOT NULL AS selected,
+               CASE WHEN m.id IS NULL AND h.id IS NOT NULL THEN 'policy'
+                    WHEN m.id IS NULL THEN 'catalog' END AS release_reason
         FROM public.places p LEFT JOIN physical_candidates m USING(id)
+        LEFT JOIN physical_tourapi_hold h USING(id)
         WHERE p.country=%s AND (m.id IS NOT NULL OR EXISTS(SELECT FROM physical_refs r WHERE r.id=p.id))
+          AND NOT EXISTS(SELECT FROM physical_mapping_held h WHERE h.id=p.id)
           AND ((m.id IS NOT NULL AND NOT p.active) OR (m.id IS NULL AND p.active))
     """, (code,))
     values = conn.execute("""
@@ -308,8 +422,9 @@ def plan(conn, code, tables):
         FROM public.places p JOIN physical_refs r USING(id) LEFT JOIN physical_user_refs u USING(id)
         WHERE p.country=%s AND NOT EXISTS(SELECT FROM physical_candidates c WHERE c.id=p.id)
     """, (code,)).fetchone()
-    return dict(zip(("inserted", "retained_core", "retained_user_references",
-                     "retained_dependency_references", "deleted", "changed"), values))
+    counts = dict(zip(("inserted", "retained_core", "retained_user_references",
+                       "retained_dependency_references", "deleted", "changed"), values))
+    return counts, quarantine, decisions, held
 
 
 def child_match(columns):
@@ -321,13 +436,22 @@ def child_match(columns):
 def capture_archive(conn, code, archived, write):
     """영구 카탈로그 아카이브. 장소 ID와 원천 연결, 사진·권리 및 보강 행을 함께 보관한다."""
     write(encode({"format": 1, "country": code}) + b"\n")
-    for table, columns in (("places", ("id",)), *sorted(archived.items())):
+    # Sort IDs before serializing wide rows, including embeddings, as JSON.
+    with conn.cursor().copy("""
+        COPY (
+            SELECT jsonb_build_array('places',to_jsonb((SELECT p FROM public.places p WHERE p.id=ids.id)))::text COLLATE "C"
+            FROM (SELECT id FROM physical_delete ORDER BY id OFFSET 0) ids
+            ORDER BY ids.id
+        ) TO STDOUT WITH CSV
+    """) as data:
+        for block in data:
+            write(block)
+    for table, columns in sorted(archived.items()):
         query = sql.SQL("""
             COPY (SELECT jsonb_build_array({name},to_jsonb(t))::text COLLATE "C" AS row
             FROM public.{t} t WHERE EXISTS(SELECT FROM physical_delete d WHERE {match})
-            ORDER BY {order}) TO STDOUT WITH CSV
-        """).format(name=sql.Literal(table), t=sql.Identifier(table), match=child_match(columns),
-                    order=sql.SQL("t.id" if table == "places" else "1"))
+            ORDER BY 1) TO STDOUT WITH CSV
+        """).format(name=sql.Literal(table), t=sql.Identifier(table), match=child_match(columns))
         with conn.cursor().copy(query) as data:
             for block in data:
                 write(block)
@@ -339,7 +463,7 @@ def build(conn, spec, catalog, selection, write_archive):
     code = spec["country"]
     load_selection(conn, spec, catalog, selection)
     references = protect(conn, tables, code)
-    counts = plan(conn, code, tables)
+    counts, quarantine, decisions, held = plan(conn, spec, tables)
     conn.execute("SET LOCAL TIME ZONE 'UTC'")
     flags = conn.execute("""
         SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY f.id),'[]'::jsonb) FROM physical_flags f
@@ -350,6 +474,11 @@ def build(conn, spec, catalog, selection, write_archive):
     capture_archive(conn, code, archived, write_archive)
     receipt = dict(flags=flags, prior_receipt=current[3] if current else None,
                    prior_pin=list(current[:3]) if current else None)
+    if quarantine:
+        receipt["tourapi_quarantine"] = quarantine
+    if decisions:
+        receipt["mapping_resolutions"] = decisions
+        receipt["mapping_held_ids"] = held
     return counts, digest_records(references), receipt, archived
 
 
@@ -496,28 +625,39 @@ def install(conn, spec, catalog, selection, undo, release):
         delete_archived(conn, archived)
         conn.execute("""
             UPDATE public.places p SET active=f.selected,deactivated_at=CASE WHEN f.selected THEN NULL ELSE now() END,
-              deactivated_reason=CASE WHEN f.selected THEN NULL ELSE 'catalog' END
+              deactivated_reason=f.release_reason
             FROM physical_flags f WHERE p.id=f.id
         """)
+        physical_tourapi.patch(conn, undo.get("tourapi_quarantine", []),
+                               conn.execute("SELECT to_jsonb(now())").fetchone()[0])
         load_new_places(conn, code, tables)
         actual = active_ids_digest(conn, code)
-        expected = conn.execute("""
-            SELECT count(*),md5(string_agg(id::text,',' ORDER BY id)) FROM physical_targets
-        """).fetchone()
-        differences = conn.execute("""
-            SELECT EXISTS(
-              (SELECT id FROM physical_targets EXCEPT SELECT id FROM public.places
-                WHERE country=%s AND active AND merged_into_id IS NULL)
-              UNION ALL
-              (SELECT id FROM public.places WHERE country=%s AND active AND merged_into_id IS NULL
-                EXCEPT SELECT id FROM physical_targets))
-        """, (code, code)).fetchone()[0]
-        require(not differences and actual == expected and actual[0] == spec["selected"])
+        expected_count, expected_sha, differences = conn.execute("""
+            WITH wanted AS (
+                SELECT id FROM physical_targets
+                UNION ALL SELECT p.id FROM physical_mapping_held h JOIN places p USING(id)
+                          WHERE p.country=%s AND p.active AND p.merged_into_id IS NULL
+            ), active AS (
+                SELECT id FROM places WHERE country=%s AND active AND merged_into_id IS NULL
+            )
+            SELECT count(*),md5(string_agg(id::text,',' ORDER BY id)),
+                EXISTS((SELECT id FROM wanted EXCEPT SELECT id FROM active)
+                       UNION ALL (SELECT id FROM active EXCEPT SELECT id FROM wanted))
+            FROM wanted
+        """, (code, code)).fetchone()
+        require(not differences and actual == (expected_count, expected_sha))
         require(core.user_ref_counts(conn) == before)
         inserted = [row[0] for row in conn.execute("SELECT id FROM physical_targets WHERE new ORDER BY id")]
         require(len(inserted) == counts["inserted"])
+        reviews = mapping_resolutions(spec)
+        withheld = sorted(row["source_ref"] for row in reviews if row["keep_id"] is None)
+        resolved = {row["source_ref"]: row["keep_id"] for row in reviews if row["keep_id"] is not None}
         set_pin(conn, code, pin, dict(release=release, archive=spec["archive"],
-                archive_version=spec["archive_version"], active_ids=list(actual), inserted=inserted))
+                archive_version=spec["archive_version"], active_ids=list(actual), inserted=inserted,
+                mapping_held_ids=undo.get("mapping_held_ids", []), mapping_held_source_refs=withheld,
+                mapping_resolved_refs=resolved,
+                held_tourapi_keys=sorted(row["content_id"] for row in spec.get("tourapi_quarantine", [])
+                                         if row["disposition"] == "unresolved_binding")))
     return "APPLIED"
 
 
@@ -552,10 +692,50 @@ def read_archive(conn, path, code, archived):
 def restore_archived(conn, archived):
     for table in ("places", *sorted(archived)):
         conn.execute(sql.SQL("""
-            INSERT INTO public.{t}
-            SELECT (jsonb_populate_record(NULL::public.{t},entry->1)).*
-            FROM physical_archive WHERE entry->>0=%s
+            INSERT INTO public.{t} OVERRIDING SYSTEM VALUE
+            SELECT restored.*
+            FROM physical_archive AS archive
+            CROSS JOIN LATERAL jsonb_populate_record(NULL::public.{t},archive.entry->1) AS restored
+            WHERE archive.entry->>0=%s
         """).format(t=sql.Identifier(table)), (table,))
+
+
+def release_promoted_fsq_keys(conn, country):
+    conn.execute("""
+        CREATE TEMP TABLE physical_promoted_aliases ON COMMIT DROP AS
+        SELECT p.id AS new_id,(a.entry->1->>'id')::bigint AS archive_id,p.fsq_place_id AS source_key,
+               (p.country=%s AND p.active AND p.merged_into_id IS NULL
+                 AND p.created_at>=r.changed_at AND p.xmin::text<>r.xmin::text
+                 AND p.source IN ('fsq','foursquare') AND a.entry->1->>'source' IN ('fsq','foursquare')
+                 AND a.entry->1->>'merged_into_id' IS NULL AND (a.entry->1->>'active')::boolean
+                 AND p.name=a.entry->1->>'name' AND p.category=a.entry->1->>'category'
+                 AND p.latitude=(a.entry->1->>'latitude')::numeric AND p.longitude=(a.entry->1->>'longitude')::numeric
+                 AND EXISTS (SELECT FROM place_source_refs s WHERE s.place_id=p.id
+                              AND s.source IN ('fsq','foursquare') AND s.source_record_id=p.fsq_place_id)
+                 AND NOT EXISTS (SELECT FROM places child WHERE child.merged_into_id=p.id)) AS same_place
+        FROM physical_archive a JOIN places p ON p.fsq_place_id=a.entry->1->>'fsq_place_id'
+        JOIN place_catalog_releases r ON r.country=%s WHERE a.entry->>0='places'
+    """,(country,country))
+    if conn.execute("SELECT EXISTS (SELECT FROM physical_promoted_aliases WHERE same_place IS DISTINCT FROM true)").fetchone()[0]:
+        raise PhysicalIdentityMismatch('unproven_fsq_identity_during_rollback')
+    if conn.execute("""
+        SELECT EXISTS (SELECT FROM physical_archive a JOIN place_source_refs s
+          ON s.source=a.entry->1->>'source' AND s.source_record_id=a.entry->1->>'source_record_id'
+          WHERE a.entry->>0='place_source_refs')
+    """).fetchone()[0]:
+        raise PhysicalIdentityMismatch('occupied_source_reference_during_rollback')
+    conn.execute("""
+        UPDATE places p SET fsq_place_id=NULL FROM physical_promoted_aliases a
+        WHERE p.id=a.new_id AND p.fsq_place_id=a.source_key
+    """)
+
+
+def link_promoted_aliases(conn):
+    return conn.execute("""
+        UPDATE places p SET active=false,merged_into_id=a.archive_id,merge_relation='SAME',
+          deactivated_at=now(),deactivated_reason='catalog'
+        FROM physical_promoted_aliases a WHERE p.id=a.new_id
+    """).rowcount
 
 
 def preserve_new_references(conn, archived, txid):
@@ -579,7 +759,7 @@ def preserve_new_references(conn, archived, txid):
     """)
 
 
-def rollback(conn, spec, archive, undo, release):
+def rollback(conn, spec, archive, undo, release, *, isolated_statement_timeout_ms=None):
     from pipeline import core_rebuild as core
 
     validate_spec(spec)
@@ -588,8 +768,15 @@ def rollback(conn, spec, archive, undo, release):
     require(archive_content(archive) == spec["archive_content"])
     require(undo["prior_pin"] == spec["previous_pin"])
     country = spec["country"]
+    # On the full fixture the set-based place insert took 266 seconds with HNSW maintained.
+    # Keep the lock and other SQL limits; widen only archive inserts within the rollback allowance.
+    archive_insert_timeout_ms = 480_000
     with conn.transaction():
         tables = lock_physical(conn, country)
+        if isolated_statement_timeout_ms is not None:
+            require(type(isolated_statement_timeout_ms) is int and 0 < isolated_statement_timeout_ms <= 600_000)
+            require(conn.info.host.startswith('shg-p6-review-') and conn.info.dbname == 'trip')
+            archive_insert_timeout_ms = min(archive_insert_timeout_ms, isolated_statement_timeout_ms)
         archived = protection_scope(conn, tables)
         current = current_pin(conn, country)
         require(current is not None and current[:3] == (spec["generation"], spec["catalog"], spec["catalog_version"]))
@@ -612,16 +799,27 @@ def rollback(conn, spec, archive, undo, release):
             conn.execute("""DELETE FROM public.place_source_refs r USING physical_new n
                 WHERE r.place_id=n.id AND r.xmin::text=%s""", (txid,))
         conn.execute("DELETE FROM public.places p USING physical_new n WHERE p.id=n.id")
+        if 'place_source_refs' in archived:
+            release_promoted_fsq_keys(conn,country)
+        regular_timeout = conn.execute("SHOW statement_timeout").fetchone()[0]
+        conn.execute("SELECT set_config('statement_timeout',%s,true)", (f"{archive_insert_timeout_ms}ms",))
         restore_archived(conn, archived)
+        conn.execute("SELECT set_config('statement_timeout',%s,true)", (regular_timeout,))
+        if 'place_source_refs' in archived:
+            link_promoted_aliases(conn)
+        release_time = conn.execute("SELECT to_jsonb(changed_at) FROM public.place_catalog_releases WHERE country=%s",
+                                    (country,)).fetchone()[0]
+        physical_tourapi.patch(conn, undo.get("tourapi_quarantine", []), release_time, rollback=True)
         touched = conn.execute("""
             UPDATE public.places p SET active=f.active,deactivated_at=f.deactivated_at,deactivated_reason=f.deactivated_reason
             FROM jsonb_to_recordset(%s) AS f(id bigint,active boolean,deactivated_at timestamptz,
-                   deactivated_reason text,selected boolean)
+                   deactivated_reason text,selected boolean,release_reason text)
             CROSS JOIN public.place_catalog_releases r
             WHERE p.id=f.id AND p.country=%s AND r.country=p.country
               AND p.active=f.selected
               AND p.deactivated_at IS NOT DISTINCT FROM CASE WHEN f.selected THEN NULL ELSE r.changed_at END
-              AND p.deactivated_reason IS NOT DISTINCT FROM CASE WHEN f.selected THEN NULL ELSE 'catalog' END
+              AND p.deactivated_reason IS NOT DISTINCT FROM CASE WHEN f.selected THEN NULL
+                 ELSE coalesce(f.release_reason,'catalog') END
         """, (Jsonb(undo["flags"]), country)).rowcount
         require(touched == spec["physical_counts"]["changed"])
         require(core.user_ref_counts(conn) == before)

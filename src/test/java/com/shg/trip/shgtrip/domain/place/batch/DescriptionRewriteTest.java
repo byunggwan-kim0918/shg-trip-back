@@ -1,9 +1,14 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchItem;
+import com.shg.trip.shgtrip.global.llm.batch.LlmBatchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -16,7 +21,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,10 +49,11 @@ class DescriptionRewriteTest {
 
     @BeforeEach
     void setUp() {
-        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, mock(AnthropicBatchClient.class));
+        LlmBatchClient batchClient = mock(LlmBatchClient.class);
+        lenient().when(batchClient.available(LlmTask.PLACE_ENRICH_BATCH)).thenReturn(true);
+        scheduler = new BatchEnrichScheduler(placeRepository, objectMapper, embeddingBatchJob, batchClient,
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
         ReflectionTestUtils.setField(scheduler, "chunkSize", 1000);
-        ReflectionTestUtils.setField(scheduler, "anthropicApiKey", "test-api-key");
-        ReflectionTestUtils.setField(scheduler, "enrichModel", "claude-haiku-5-5");
         ReflectionTestUtils.setField(scheduler, "mode", "descriptions");
         ReflectionTestUtils.setField(scheduler, "maxDuration", java.time.Duration.ofHours(1));
     }
@@ -60,17 +65,17 @@ class DescriptionRewriteTest {
                 .description(description).build();
     }
 
-    private JsonNode message(String description) throws Exception {
-        return objectMapper.readTree("""
-                {"content":[{"type":"tool_use","name":"rewrite_description","input":{"description":%s}}]}"""
-                .formatted(objectMapper.writeValueAsString(description)));
+    private LlmResponse message(String description) throws Exception {
+        return LlmFixtures.structured(toolInput(description));
     }
 
-    private String line(Place place, String description) throws Exception {
-        return """
-                {"custom_id":"%s","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","name":"rewrite_description","input":{"description":%s}}],"usage":{"input_tokens":300,"output_tokens":80}}}}"""
-                .formatted(BatchEnrichScheduler.customId(place, BatchEnrichScheduler.Mode.DESCRIPTIONS),
-                        objectMapper.writeValueAsString(description));
+    private LlmBatchResult line(Place place, String description) throws Exception {
+        return LlmFixtures.succeeded(BatchEnrichScheduler.customId(place, BatchEnrichScheduler.Mode.DESCRIPTIONS),
+                DescriptionRewrite.TOOL_NAME, toolInput(description));
+    }
+
+    private String toolInput(String description) throws Exception {
+        return "{\"description\":" + objectMapper.writeValueAsString(description) + "}";
     }
 
     private static boolean reputation(String text) {
@@ -134,10 +139,8 @@ class DescriptionRewriteTest {
         assertThat(DescriptionRewrite.interpret(message("야경 명소로 사랑받는 해변입니다."), kr)).isNull();
         assertThat(DescriptionRewrite.interpret(message("산책하기 适합한 해변입니다."), kr)).isNull();
         assertThat(DescriptionRewrite.interpret(message(" "), kr)).isNull();
-        assertThat(DescriptionRewrite.interpret(objectMapper.readTree("""
-                {"stop_reason":"max_tokens","content":[]}"""), kr)).isNull();
-        assertThat(DescriptionRewrite.interpret(objectMapper.readTree("""
-                {"content":[{"type":"text","text":"광안대교가 보이는 해변입니다."}]}"""), kr)).isNull();
+        assertThat(DescriptionRewrite.interpret(LlmFixtures.response(LlmResponse.Status.TRUNCATED, null), kr)).isNull();
+        assertThat(DescriptionRewrite.interpret(LlmFixtures.text("광안대교가 보이는 해변입니다."), kr)).isNull();
         assertThat(DescriptionRewrite.interpret(message("鹿苑寺라고도 부르는 절입니다."), place(4, "金閣寺", "JP", "교토의 대표적인 절")))
                 .isEqualTo("鹿苑寺라고도 부르는 절입니다.");
     }
@@ -168,18 +171,17 @@ class DescriptionRewriteTest {
     }
 
     @Test
-    @DisplayName("요청은 소개 도구를 강제로 부르고 thinking을 끄며, 입력 지문은 소개가 바뀌면 달라진다")
-    @SuppressWarnings("unchecked")
+    @DisplayName("요청은 배치 보강 경로로 소개 도구를 싣고, 입력 지문은 소개가 바뀌면 달라진다")
     void buildBatchRequests() {
         Place before = place(7, "광안리", "KR", "야경 명소로 인기입니다.");
 
-        List<Map<String, Object>> requests = scheduler.buildBatchRequests(List.of(before));
+        List<LlmBatchItem> requests = scheduler.buildBatchRequests(List.of(before));
 
         assertThat(requests).singleElement().satisfies(r -> {
-            assertThat(r.get("custom_id")).isEqualTo("place_7_" + DescriptionRewrite.inputKey(before));
-            Map<String, Object> params = (Map<String, Object>) r.get("params");
-            assertThat(params.get("tool_choice")).isEqualTo(Map.of("type", "tool", "name", DescriptionRewrite.TOOL_NAME));
-            assertThat(params.get("thinking")).isEqualTo(Map.of("type", "disabled"));
+            assertThat(r.customId()).isEqualTo("place_7_" + DescriptionRewrite.inputKey(before));
+            assertThat(r.request().task()).isEqualTo(LlmTask.PLACE_ENRICH_BATCH);
+            assertThat(r.request().schema().name()).isEqualTo(DescriptionRewrite.TOOL_NAME);
+            assertThat(r.request().schema().tool()).isTrue();
         });
         assertThat(DescriptionRewrite.userMessage(before)).contains("- 기존 설명: 야경 명소로 인기입니다.");
         assertThat(DescriptionRewrite.inputKey(place(7, "광안리", "KR", "다른 소개입니다.")))
@@ -196,12 +198,12 @@ class DescriptionRewriteTest {
         when(placeRepository.writeDescription(1L, "광안대교가 보이는 해변입니다.", "야경 명소로 인기입니다.")).thenReturn(1);
         when(placeRepository.writeDescription(2L, "모래사장이 넓은 해변입니다.", "가장 유명한 해변입니다.")).thenReturn(0);
         when(embeddingBatchJob.reembed(anyList())).thenReturn(List.of());
-        String jsonl = String.join("\n",
+        List<LlmBatchResult> results = List.of(
                 line(ok, "광안대교가 보이는 해변입니다."),
                 line(changed, "모래사장이 넓은 해변입니다."),
                 line(stillBad, "서퍼들에게 사랑받는 해변입니다."));
 
-        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(jsonl, List.of(ok, changed, stillBad));
+        BatchEnrichScheduler.ChunkResult result = scheduler.applyResults(results, List.of(ok, changed, stillBad));
 
         assertThat(result.success()).isEqualTo(1);
         assertThat(result.failed()).isEqualTo(1);
@@ -222,7 +224,7 @@ class DescriptionRewriteTest {
         when(placeRepository.writeDescription(1L, "광안대교가 보이는 해변입니다.", "야경 명소로 인기입니다.")).thenReturn(1);
         when(embeddingBatchJob.reembed(List.of(ok))).thenReturn(List.of(1L));
 
-        scheduler.applyResults(line(ok, "광안대교가 보이는 해변입니다."), List.of(ok));
+        scheduler.applyResults(List.of(line(ok, "광안대교가 보이는 해변입니다.")), List.of(ok));
 
         verify(placeRepository).resetEmbeddings(List.of(1L));
     }
@@ -257,17 +259,17 @@ class DescriptionRewriteTest {
     void resume_usesNeedsRewriteAsPending() throws Exception {
         Place done = place(5, "해운대", "KR", "모래사장이 넓은 해변입니다.");
         Place pending = place(6, "광안리", "KR", "야경 명소로 인기입니다.");
-        String jsonl = line(pending, "광안대교가 보이는 해변입니다.");
+        List<LlmBatchResult> results = List.of(line(pending, "광안대교가 보이는 해변입니다."));
         BatchEnrichScheduler spied = spy(scheduler);
-        doReturn(jsonl).when(spied).fetchResults("b1");
+        doReturn(results).when(spied).fetchResults("b1");
         when(placeRepository.findAllById(List.of(6L))).thenReturn(List.of(done, pending));
         when(placeRepository.writeDescription(6L, "광안대교가 보이는 해변입니다.", "야경 명소로 인기입니다.")).thenReturn(1);
         when(embeddingBatchJob.reembed(anyList())).thenReturn(List.of());
 
         spied.resume(List.of("b1"));
 
-        assertThat(scheduler.modeOf(jsonl)).isEqualTo(BatchEnrichScheduler.Mode.DESCRIPTIONS);
-        verify(spied).applyResults(eq(jsonl), argThat((List<Place> l) -> l.equals(List.of(pending))), eq(false));
+        assertThat(scheduler.modeOf(results)).isEqualTo(BatchEnrichScheduler.Mode.DESCRIPTIONS);
+        verify(spied).applyResults(eq(results), argThat((List<Place> l) -> l.equals(List.of(pending))), eq(false));
     }
 
     @Test

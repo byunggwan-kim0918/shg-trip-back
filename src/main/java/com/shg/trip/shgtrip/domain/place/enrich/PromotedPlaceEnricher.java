@@ -1,17 +1,5 @@
 package com.shg.trip.shgtrip.domain.place.enrich;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.core.RequestOptions;
-import com.anthropic.errors.BadRequestException;
-import com.anthropic.errors.RateLimitException;
-import com.anthropic.errors.UnprocessableEntityException;
-import com.anthropic.models.messages.CacheControlEphemeral;
-import com.anthropic.models.messages.ContentBlock;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.TextBlockParam;
-import com.anthropic.models.messages.ThinkingConfigDisabled;
-import com.anthropic.models.messages.Usage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.batch.EnrichPrompt;
@@ -20,6 +8,11 @@ import com.shg.trip.shgtrip.domain.place.batch.PlaceEnrichment;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.integrity.PlaceFingerprints;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmException;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
+import com.shg.trip.shgtrip.global.llm.LlmUsage;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -52,9 +45,11 @@ import java.util.stream.Collectors;
 @Component
 public class PromotedPlaceEnricher {
 
-    /** 재시도 없는 호출 한 번(30초)과 재임베딩을 넉넉히 덮는다. 발송 표시 전 중단된 차례는 시한이 지나면 다시 맡는다. */
+    /**
+     * 재시도 없는 호출 한 번(경로 place-enrich의 시간 제한 30초)과 재임베딩을 넉넉히 덮는다. 발송 표시 전 중단된 차례는 시한이
+     * 지나면 다시 맡는다.
+     */
     static final Duration LEASE = Duration.ofMinutes(2);
-    static final Duration CALL_TIMEOUT = Duration.ofSeconds(30);
     /**
      * n번째 차례 뒤 기다리는 시간. 횟수가 목록보다 많으면 마지막 값을 쓴다. 일시 오류로는 요청을 지우지 않는다. 월간 배치는
      * Wikidata 매칭 시각이 찍힌 행만 보강해, 그 밖의 행은 이 요청이 유일한 경로다.
@@ -71,31 +66,28 @@ public class PromotedPlaceEnricher {
     private final PlaceEnrichBudget budget;
     private final PlaceRepository placeRepository;
     private final PlaceEmbedder embedder;
-    private final AnthropicClient client;
+    private final LlmClient llm;
     private final ObjectMapper objectMapper;
     private final Executor executor;
     private final boolean enabled;
     private final boolean sweepEnabled;
-    private final String model;
     /** 이 인스턴스에서 시작했거나 기다리는 보강. 이야기 단계가 끝나기를 기다린다. */
     private final Map<Long, CompletableFuture<Outcome>> inFlight = new ConcurrentHashMap<>();
 
     public PromotedPlaceEnricher(PlaceEnrichRequests requests, PlaceEnrichBudget budget, PlaceRepository placeRepository,
-                                 PlaceEmbedder embedder, AnthropicClient client, ObjectMapper objectMapper,
+                                 PlaceEmbedder embedder, LlmClient llm, ObjectMapper objectMapper,
                                  @Qualifier("placeEnrichExecutor") Executor executor,
                                  @Value("${place.promote-enrich.enabled:false}") boolean enabled,
-                                 @Value("${place.promote-enrich.sweep-enabled:false}") boolean sweepEnabled,
-                                 @Value("${anthropic.batch.model:claude-haiku-5-5}") String model) {
+                                 @Value("${place.promote-enrich.sweep-enabled:false}") boolean sweepEnabled) {
         this.requests = requests;
         this.budget = budget;
         this.placeRepository = placeRepository;
         this.embedder = embedder;
-        this.client = client;
+        this.llm = llm;
         this.objectMapper = objectMapper;
         this.executor = executor;
         this.enabled = enabled;
         this.sweepEnabled = sweepEnabled;
-        this.model = model;
     }
 
     /**
@@ -235,15 +227,20 @@ public class PromotedPlaceEnricher {
         Answer answer;
         try {
             answer = ask(PlaceEnrichment.prompt(place));
-        } catch (BadRequestException | UnprocessableEntityException e) {
-            // 배치가 invalid_request_error를 장소 탓으로 세듯 같은 요청은 다시 보내도 거절돼, 상한에 닿으면 요청을 지운다.
-            log.warn("승격 장소 보강 요청 거절 - placeId={}, 시도 {}: {}", placeId, attempt, e.getMessage());
-            placeRepository.incrementEnrichAttempts(List.of(placeId));
-            requests.release(placeId, attempt, e.getClass().getSimpleName());
-            return Outcome.REJECTED;
-        } catch (RateLimitException e) {
-            requests.release(placeId, attempt, "HTTP 429");
-            return Outcome.CALL_FAILED;
+        } catch (LlmException e) {
+            if (e.kind() == LlmException.Kind.INVALID_REQUEST) {
+                // 배치가 invalid_request_error를 장소 탓으로 세듯 같은 요청은 다시 보내도 거절돼, 상한에 닿으면 요청을 지운다.
+                log.warn("승격 장소 보강 요청 거절 - placeId={}, 시도 {}: {}", placeId, attempt, e.getMessage());
+                placeRepository.incrementEnrichAttempts(List.of(placeId));
+                requests.release(placeId, attempt, e.kind().name());
+                return Outcome.REJECTED;
+            }
+            if (!e.maybeBilled()) {
+                requests.release(placeId, attempt, e.kind().name());
+                return Outcome.CALL_FAILED;
+            }
+            requests.reconcile(placeId, "공급자 응답 대조 필요");
+            return Outcome.RECONCILE;
         } catch (RuntimeException e) {
             requests.reconcile(placeId, "공급자 응답 대조 필요");
             return Outcome.RECONCILE;
@@ -294,29 +291,12 @@ public class PromotedPlaceEnricher {
                   long cacheWriteTokens) {
     }
 
-    /** 배치 요청({@link EnrichPrompt#requestParams})과 같은 모델·system 캐시·thinking 설정으로 한 번 묻는다. */
+    /** 배치 요청과 같은 지침·출력 상한으로 한 번 묻는다. 한 차례가 맡은 시한을 넘기지 않게 경로가 재시도하지 않는다. */
     Answer ask(EnrichPrompt prompt) {
-        MessageCreateParams params = MessageCreateParams.builder()
-                .model(model)
-                .maxTokens(EnrichPrompt.MAX_TOKENS)
-                .thinking(ThinkingConfigDisabled.builder().build())
-                .systemOfTextBlockParams(List.of(TextBlockParam.builder()
-                        .text(prompt.system())
-                        .cacheControl(CacheControlEphemeral.builder().build())
-                        .build()))
-                .addUserMessage(prompt.user())
-                .build();
-        // SDK 기본 재시도(2회)가 돌면 한 차례가 맡은 시한을 넘겨 다른 작업자가 같은 장소를 또 부르고, 상한도 실제 호출보다 적게 센다.
-        Message message = client.withOptions(o -> o.maxRetries(0)).messages()
-                .create(params, RequestOptions.builder().timeout(CALL_TIMEOUT).build());
-        String text = message.content().stream()
-                .filter(ContentBlock::isText)
-                .map(b -> b.asText().text())
-                .collect(Collectors.joining());
-        Usage usage = message.usage();
-        String answered = message.model() == null ? null : message.model().asString();
-        return usage == null ? new Answer(text.isEmpty() ? null : text, answered, 0, 0, 0, 0)
-                : new Answer(text.isEmpty() ? null : text, answered, usage.inputTokens(), usage.outputTokens(),
-                usage.cacheReadInputTokens().orElse(0L), usage.cacheCreationInputTokens().orElse(0L));
+        LlmResponse response = llm.call(prompt.request(LlmTask.PLACE_ENRICH));
+        String text = response.completed() && response.text() != null && !response.text().isEmpty()
+                ? response.text() : null;
+        LlmUsage u = response.usage();
+        return new Answer(text, u.model(), u.inputTokens(), u.outputTokens(), u.cacheReadTokens(), u.cacheWriteTokens());
     }
 }

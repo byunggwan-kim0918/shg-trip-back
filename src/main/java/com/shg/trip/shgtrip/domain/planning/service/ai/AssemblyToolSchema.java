@@ -1,7 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service.ai;
 
-import com.anthropic.core.JsonValue;
-import com.anthropic.models.messages.Tool;
+import com.shg.trip.shgtrip.global.llm.LlmSchema;
 
 import java.util.List;
 import java.util.Map;
@@ -13,7 +12,7 @@ public final class AssemblyToolSchema {
 
     private AssemblyToolSchema() {}
 
-    public static Tool buildAssemblyTool() {
+    public static LlmSchema buildAssemblyTool() {
         Map<String, Object> stepSchema = Map.ofEntries(
                 Map.entry("type", "object"),
                 Map.entry("additionalProperties", false),
@@ -26,31 +25,21 @@ public final class AssemblyToolSchema {
                 Map.entry("required", List.of("stepOrder", "story"))
         );
 
-        Tool.InputSchema.Properties properties = Tool.InputSchema.Properties.builder()
-                .putAdditionalProperty("title", JsonValue.from(Map.of(
-                        "type", "string",
-                        "description", "일정 목록에서 이 여행을 알아볼 이름. 12~30자, 명사로 끝남. "
-                                + "여행지 + 이 여행만의 특징. '~하는 여행' 같은 설명문과 부제 금지. "
-                                + "일수는 여행 기간과 같게. 예: '제주 오름과 흑돼지'")))
-                .putAdditionalProperty("tags", JsonValue.from(Map.of(
-                        "type", "array",
-                        "items", Map.of("type", "string"),
-                        "description", "여행 테마 태그")))
-                .putAdditionalProperty("steps", JsonValue.from(Map.of(
-                        "type", "array",
-                        "items", stepSchema,
-                        "description", "stepOrder별 story 텍스트 목록")))
-                .build();
-
-        Tool.InputSchema inputSchema = Tool.InputSchema.builder()
-                .properties(properties)
-                .required(List.of("title", "tags", "steps"))
-                .build();
-
-        return Tool.builder()
-                .name("assemble_itinerary")
-                .description("확정된 일정 위에 concept을 반영한 story 텍스트만 생성 (구조 변경 불가)")
-                .inputSchema(inputSchema)
-                .build();
+        Map<String, Object> properties = new java.util.LinkedHashMap<>();
+        properties.put("title", Map.of(
+                "type", "string",
+                "description", "일정 목록에서 이 여행을 알아볼 이름. 12~30자, 명사로 끝남. "
+                        + "여행지 + 이 여행만의 특징. '~하는 여행' 같은 설명문과 부제 금지. "
+                        + "일수는 여행 기간과 같게. 예: '제주 오름과 흑돼지'"));
+        properties.put("tags", Map.of(
+                "type", "array",
+                "items", Map.of("type", "string"),
+                "description", "여행 테마 태그"));
+        properties.put("steps", Map.of(
+                "type", "array",
+                "items", stepSchema,
+                "description", "stepOrder별 story 텍스트 목록"));
+        return LlmSchema.tool("assemble_itinerary", "확정된 일정 위에 concept을 반영한 story 텍스트만 생성 (구조 변경 불가)",
+                Map.of("type", "object", "properties", properties, "required", List.of("title", "tags", "steps")));
     }
 }

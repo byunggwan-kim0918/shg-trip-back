@@ -26,6 +26,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -36,6 +38,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.List;
@@ -46,6 +49,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verify;
 
@@ -137,6 +141,53 @@ class ItineraryEditIntegrationTest {
         assertThat(day1.get(0).startTime()).isEqualTo("10:00");
         assertThat(day1.get(0).endTime()).isEqualTo("11:30");
         assertThat(itineraryRepository.findById(itineraryId).orElseThrow().getVersion()).isGreaterThan(version);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RAIL", "BUS"})
+    void 검증된_서울_부산_철도와_버스는_200km를_넘어도_편집_후_원본_시간표_근거를_저장한다(String rideMode) {
+        Long busan = stepIdOf("edit-it-a");
+        Long seoul = stepIdOf("edit-it-b");
+        jdbc.update("DELETE FROM itinerary_steps WHERE id = ?", stepIdOf("edit-it-c"));
+        jdbc.update("UPDATE places SET latitude = ?, longitude = ? WHERE name = 'edit-it-b'", 37.5559, 126.9716);
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.officialRailOrBus(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var board = depart.plusMinutes(12);
+            var arrive = depart.plusMinutes(160);
+            var leg = new RouteLeg(LegMode.valueOf(rideMode), "서울", "부산", query.origin(), query.destination(),
+                    board, arrive, 148 * 60, null, null, null, false);
+            var source = new RouteSource("direct-gtfs", RouteBasis.OFFICIAL_SCHEDULE, true, "operator fixture", null, null);
+            return RouteResult.found("direct-gtfs", List.of(new RouteItinerary(depart, arrive, 160 * 60, 0,
+                    List.of(leg), List.of(), source))).withAttempts(List.of(
+                    new com.shg.trip.shgtrip.domain.routing.ProviderAttempt("direct-gtfs",
+                            com.shg.trip.shgtrip.domain.routing.RouteStatus.FOUND, null, false, "schedule-edition")));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(true).when(tripRoutes).canQueryOfficialRailOrBus(any(), any(), any(), any(), any());
+        var routes = new TripRoutes(engine, Clock.systemUTC());
+        try {
+            doReturn(routes.editSession("KR")).when(tripRoutes).editSession("KR");
+            var edited = itineraryService.reorderSteps(itineraryId, userId, 1, List.of(seoul, busan));
+            var saved = itineraryService.getItinerary(itineraryId, userId).steps().stream()
+                    .filter(step -> busan.equals(step.id())).findFirst().orElseThrow();
+            assertThat(edited.steps().stream().filter(step -> busan.equals(step.id())).findFirst().orElseThrow())
+                    .isEqualTo(saved);
+            assertThat(saved.transportationRoute().basis()).isEqualTo("OFFICIAL_SCHEDULE");
+            assertThat(saved.transportationRoute().dataVersion()).isEqualTo("schedule-edition");
+            assertThat(saved.transportationRoute().legs()).extracting(TransportRoute.Leg::mode).containsExactly(rideMode);
+            assertThat(saved.transportationDuration()).isEqualTo(160);
+            assertThat(saved.transportationDistance()).isNull();
+            assertThat(saved.travelEstimated()).isFalse();
+            verify(engine).officialRailOrBus(any(), any());
+            verify(engine, org.mockito.Mockito.never()).route(any(), any());
+            assertThat(events()).containsExactly("REORDER");
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(routes, "close");
+        }
     }
 
     @Test
@@ -241,6 +292,141 @@ class ItineraryEditIntegrationTest {
         });
         verify(engine).route(any(), any());
         assertThat(events()).containsExactly("DELETE_STEP");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"CAR", "WALK"})
+    void 편집_후_도로_형상과_거리와_소요시간을_다시_읽는다(String mode) {
+        // 부산 고정 좌표의 Valhalla 3.9.3 응답 재생
+        boolean car = mode.equals("CAR");
+        String shape = car ? "{zj}aAcjmbuFh@fOyEb@iq@rFyq@pCmd@H~@_t@J}Ht@uk@p@ch@`@uZGiC[gP[qNc@uTsQY}M[{\\cBwAGqBc@eO}Cu]_B_M{@YmF"
+                : "irk}aA}robuFsCrA}ByLMeBzC}EbMoIdEeCfA}HqE}OoDsS_CgT_Ei\\uDwSio@bM_V`Cmc@`CsQY}M[{\\cBwAGqBc@eO}Cu]_B_M{@YmF";
+        int seconds = car ? 210 : 513;
+        int meters = car ? 871 : 713;
+        Long destination = stepIdOf("edit-it-b");
+        Long from = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-a'", Long.class);
+        Long to = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-b'", Long.class);
+        var failed = new TransportRoute("ESTIMATED", "DISTANCE_ESTIMATE", "UNAVAILABLE", "otp-kr", null,
+                from, to, "2027-03-02T11:00+09:00", null, null, null, List.of(), null, null, null, "timeout");
+        jdbc.update("UPDATE itinerary_steps SET transportation_mode = ?, transportation_duration = 15,"
+                + " transportation_route = CAST(? AS jsonb) WHERE id = ?", mode, failed.toJson(), destination);
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.route(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var arrive = depart.plusSeconds(seconds);
+            var leg = new RouteLeg(LegMode.valueOf(mode), "A", "B", query.origin(), query.destination(), depart, arrive,
+                    seconds, meters, null, null, false, false, null, null, null, shape);
+            var source = new RouteSource("test-road", RouteBasis.ROAD_NETWORK, false, null, null, null);
+            return RouteResult.found("test-road", List.of(new RouteItinerary(depart, arrive, seconds, 0,
+                    List.of(leg), List.of(), source)));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(new TripRoutes(engine, Clock.systemUTC()).editSession("KR")).when(tripRoutes).editSession("KR");
+
+        var result = itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-c"));
+
+        assertThat(result.steps()).filteredOn(step -> destination.equals(step.id())).singleElement().satisfies(step -> {
+            assertThat(step.transportationRoute().status()).isEqualTo("FOUND");
+            assertThat(step.transportationRoute().departAt()).startsWith("2027-03-02T11:00");
+        });
+        var reloaded = itineraryService.getItinerary(itineraryId, userId).steps().stream()
+                .filter(step -> destination.equals(step.id())).findFirst().orElseThrow();
+        var stored = reloaded.transportationRoute().legs().getFirst();
+        assertThat(stored.polyline6()).isEqualTo(shape);
+        assertThat(stored.distanceMeters()).isEqualTo(meters);
+        assertThat(stored.durationSeconds()).isEqualTo(seconds);
+        assertThat(reloaded.transportationDuration()).isEqualTo((seconds + 59) / 60);
+        assertThat(reloaded.transportationDistance()).isEqualByComparingTo(car ? "0.87" : "0.71");
+        verify(engine).route(any(), any());
+        assertThat(events()).containsExactly("DELETE_STEP");
+    }
+
+    @Test
+    void 환승_편집_후_도보와_전철_형상이_같은_순서로_저장된다() {
+        Long destination = stepIdOf("edit-it-b");
+        Long from = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-a'", Long.class);
+        Long to = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-b'", Long.class);
+        var failed = new TransportRoute("ESTIMATED", null, "UNAVAILABLE", "otp-kr", null,
+                from, to, "2027-03-02T11:00+09:00", null, null, null, List.of(), null, null, null, "timeout");
+        jdbc.update("UPDATE itinerary_steps SET transportation_mode = 'SUBWAY', transportation_duration = 15,"
+                + " transportation_route = CAST(? AS jsonb) WHERE id = ?", failed.toJson(), destination);
+        RouteEngine engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.route(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var arrive = depart.plusMinutes(7);
+            var p = new com.shg.trip.shgtrip.domain.routing.GeoPoint(35.102, 129.033);
+            var q = new com.shg.trip.shgtrip.domain.routing.GeoPoint(35.104, 129.034);
+            var shape = "??gEgE";
+            var access = new RouteLeg(LegMode.WALK, "출발", "역 A", query.origin(), p, depart, depart.plusMinutes(1),
+                    60, 120, null, null, false, false, null, null, null, shape);
+            var line = new RouteLeg(LegMode.SUBWAY, "역 A", "역 B", p, q, depart.plusMinutes(2), depart.plusMinutes(6),
+                    240, 450, "1호선", "운영기관", false, false, null, null, null, shape);
+            var egress = new RouteLeg(LegMode.WALK, "역 B", "도착", q, query.destination(), depart.plusMinutes(6), arrive,
+                    60, 80, null, null, false, false, null, null, null, shape);
+            var source = new RouteSource("otp-kr", RouteBasis.GTFS_SCHEDULE, true, "fixture", null, null);
+            return RouteResult.found("otp-kr", List.of(new RouteItinerary(depart, arrive, 420, 0,
+                    List.of(access, line, egress), List.of(), source)));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        doReturn(new TripRoutes(engine, Clock.systemUTC()).editSession("KR")).when(tripRoutes).editSession("KR");
+        itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-c"));
+        var reloaded = itineraryService.getItinerary(itineraryId, userId).steps().stream()
+                .filter(step -> destination.equals(step.id())).findFirst().orElseThrow();
+        assertThat(reloaded.transportationRoute().basis()).isEqualTo("GTFS_SCHEDULE");
+        assertThat(reloaded.transportationRoute().legs()).extracting(TransportRoute.Leg::mode)
+                .containsExactly("WALK", "SUBWAY", "WALK");
+        assertThat(reloaded.transportationRoute().legs()).extracting(TransportRoute.Leg::polyline6)
+                .containsOnly("??gEgE");
+        assertThat(reloaded.transportationDuration()).isEqualTo(7);
+        assertThat(reloaded.transportationDistance()).isEqualByComparingTo("0.65");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void 앞_구간을_유지하는_편집은_만료된_근거만_다시_조회한다(boolean expired) {
+        Long destination = stepIdOf("edit-it-b");
+        Long from = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-a'", Long.class);
+        Long to = jdbc.queryForObject("SELECT id FROM places WHERE name = 'edit-it-b'", Long.class);
+        var saved = new TransportRoute("ESTIMATED", "ROAD_NETWORK", "FOUND", "test-road", null,
+                from, to, "2027-03-02T11:00+09:00", "2027-03-02T11:15+09:00", null, 0, List.of(), null,
+                null, Instant.now().plusSeconds(expired ? -60 : 600).toString(), "saved road");
+        jdbc.update("UPDATE itinerary_steps SET transportation_mode = 'WALK', transportation_duration = 15,"
+                + " transportation_route = CAST(? AS jsonb) WHERE id = ?", saved.toJson(), destination);
+        Long nextDay = stepIdOf("edit-it-d");
+        var engine = mock(RouteEngine.class);
+        when(engine.enabled()).thenReturn(true);
+        when(engine.route(any(), any())).thenAnswer(call -> {
+            RouteQuery query = call.getArgument(0);
+            var depart = query.departAt().toOffsetDateTime();
+            var arrive = depart.plusMinutes(15);
+            var leg = new RouteLeg(LegMode.WALK, null, null, query.origin(), query.destination(), depart, arrive,
+                    900, 650, null, null, false);
+            var source = new RouteSource("test-road", RouteBasis.ROAD_NETWORK, false, null, null, null);
+            return RouteResult.found("test-road", List.of(new RouteItinerary(depart, arrive, 900, 0,
+                    List.of(leg), List.of(), source)));
+        });
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doReturn(true).when(tripRoutes).editRoutingAllowed(userId);
+        var router = new TripRoutes(engine, Clock.systemUTC());
+        try {
+            doReturn(router.editSession("KR")).when(tripRoutes).editSession("KR");
+
+            var result = itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-c"));
+
+            assertThat(result.steps()).filteredOn(step -> destination.equals(step.id())).singleElement()
+                    .satisfies(step -> assertThat(step.transportationRoute().status()).isEqualTo("FOUND"));
+            verify(engine, times(expired ? 1 : 0)).route(any(), any());
+            assertThat(jdbc.queryForMap("SELECT day_number, start_time FROM itinerary_steps WHERE id = ?", nextDay))
+                    .containsEntry("day_number", 2).containsEntry("start_time", "10:00");
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(router, "close");
+        }
     }
 
     @Test

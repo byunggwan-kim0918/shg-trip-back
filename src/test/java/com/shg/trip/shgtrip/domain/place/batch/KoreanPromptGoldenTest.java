@@ -9,7 +9,6 @@ import org.springframework.core.io.ClassPathResource;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -20,7 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class KoreanPromptGoldenTest {
 
     private final BatchEnrichScheduler scheduler = new BatchEnrichScheduler(null, new ObjectMapper(), null,
-            org.mockito.Mockito.mock(AnthropicBatchClient.class));
+            org.mockito.Mockito.mock(com.shg.trip.shgtrip.global.llm.batch.LlmBatchClient.class),
+                com.shg.trip.shgtrip.global.llm.LlmBudgetProperties.defaults());
 
     private static String golden(String name) throws Exception {
         try (var in = new ClassPathResource("enrich-prompt/" + name).getInputStream()) {
@@ -86,9 +86,10 @@ class KoreanPromptGoldenTest {
         assertThat(scheduler.buildEnrichPrompt(dining("하동관", "Dining and Drinking > Bar > Pub", null)).system())
                 .isEqualTo(scheduler.buildEnrichPrompt(dining("을지로 포차", "Dining and Drinking > Bar > Pub", null)).system());
 
-        @SuppressWarnings("unchecked")
-        Map<String, Object> system = ((List<Map<String, Object>>) first.requestParams("m").get("system")).get(0);
-        assertThat(system).containsEntry("text", first.system()).containsEntry("cache_control", Map.of("type", "ephemeral"));
+        com.shg.trip.shgtrip.global.llm.LlmRequest request =
+                first.request(com.shg.trip.shgtrip.global.llm.LlmTask.PLACE_ENRICH_BATCH);
+        assertThat(request.system()).isEqualTo(first.system());
+        assertThat(request.user()).isEqualTo(first.user());
     }
 
     @Test

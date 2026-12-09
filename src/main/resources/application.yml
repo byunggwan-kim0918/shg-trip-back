@@ -51,3 +51,80 @@ llm:
   budget:
     daily-usd-limit: ${LLM_DAILY_USD_LIMIT:10}
     guest-share: ${LLM_GUEST_SHARE:0.5}
+  # 작업 목적별 공급자·모델. 공급자를 바꾸려면 이 값을 고쳐 다시 배포한다. 끈 공급자로 가는 경로가 있으면 기동하지 않는다
+  routing:
+    enabled-providers: ${LLM_ENABLED_PROVIDERS:openai}
+    models:
+      gpt-6-luna:
+        provider: openai
+        efforts: [none, low, medium, high, xhigh, max]
+        max-output-tokens: 128000
+      "[gpt-6.1-terra]":
+        provider: openai
+        efforts: [none, low, medium, high, xhigh, max]
+        max-output-tokens: 128000
+      "[gpt-6.2-sol]":
+        provider: openai
+        efforts: [low, medium, high, xhigh, max]
+        max-output-tokens: 128000
+      claude-haiku-5-5:
+        provider: anthropic
+        efforts: [none]
+        max-output-tokens: 64000
+      # 강제 tool_choice를 400으로 거부하고 thinking을 끌 수 없다
+      claude-sonnet-5-5:
+        provider: anthropic
+        efforts: [low, medium, high]
+        max-output-tokens: 64000
+        forced-tool-choice: false
+    tasks:
+      enrich-input:
+        model: ${LLM_MODEL_ENRICH_INPUT:gpt-6-luna}
+        effort: none
+        timeout: PT60S
+        max-attempts: 3
+      draft-itinerary:
+        model: ${LLM_MODEL_DRAFT:gpt-6.2-sol}
+        effort: low
+        timeout: PT5M
+        max-attempts: 3
+        reasoning-headroom: 4000
+      edit-itinerary:
+        model: ${LLM_MODEL_EDIT:gpt-6.2-sol}
+        effort: low
+        timeout: PT3M
+        max-attempts: 3
+        reasoning-headroom: 4000
+      trip-story:
+        model: ${LLM_MODEL_STORY:gpt-6-luna}
+        effort: none
+        timeout: PT2M
+        max-attempts: 3
+      # 사용자가 기다리는 호출이라 한 번만 다시 묻고, 시한은 대화 대기 상한(TripChatInterpreter.LONGEST_CALL)과 같다
+      trip-chat-turn:
+        model: ${LLM_MODEL_CHAT:gpt-6-luna}
+        effort: none
+        timeout: PT30S
+        max-attempts: 2
+        retry-timeouts: true
+        max-total: PT80S
+      destination-recommend:
+        model: ${LLM_MODEL_CHAT:gpt-6-luna}
+        effort: none
+        timeout: PT10S
+        max-attempts: 1
+      # 한 차례가 맡은 시한(PromotedPlaceEnricher.LEASE) 안에 끝나야 다른 작업자가 같은 장소를 다시 부르지 않는다
+      place-enrich:
+        model: ${LLM_MODEL_PLACE_ENRICH:gpt-6-luna}
+        effort: none
+        timeout: PT30S
+        max-attempts: 1
+        max-total: PT90S
+      place-enrich-batch:
+        model: ${LLM_MODEL_PLACE_ENRICH:gpt-6-luna}
+        effort: none
+        timeout: PT60S
+      place-link-batch:
+        model: ${LLM_MODEL_PLACE_ENRICH:gpt-6-luna}
+        effort: none
+        timeout: PT60S

@@ -1,5 +1,9 @@
 package com.shg.trip.shgtrip.domain.place.batch;
 
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
+import com.shg.trip.shgtrip.global.llm.LlmTask;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.place.batch.PlacePairJudge.PairPlace;
 import com.shg.trip.shgtrip.domain.place.batch.PlacePairJudge.Relation;
@@ -60,17 +64,18 @@ class PlacePairJudgeTest {
     }
 
     @Test
-    @DisplayName("요청은 도구 강제 호출 + thinking 끔 + system 캐시, 고를 수 있는 관계는 넷이다")
+    @DisplayName("요청은 같은 장소 판정 경로로 고정 지침과 판정 도구를 싣고, 고를 수 있는 관계는 넷이다")
     @SuppressWarnings("unchecked")
-    void requestParams() {
-        Map<String, Object> params = PlacePairJudge.requestParams(TOWER, DIAMOND, 33, "claude-haiku-5-5");
+    void request() {
+        LlmRequest request = PlacePairJudge.request(TOWER, DIAMOND, 33);
 
-        assertThat(params.get("tool_choice")).isEqualTo(Map.of("type", "tool", "name", PlacePairJudge.TOOL_NAME));
-        assertThat(params.get("thinking")).isEqualTo(Map.of("type", "disabled"));
-        assertThat(((List<Map<String, Object>>) params.get("system")).get(0).get("text"))
-                .isEqualTo(PlacePairJudge.SYSTEM_PROMPT);
+        assertThat(request.task()).isEqualTo(LlmTask.PLACE_LINK_BATCH);
+        assertThat(request.schema().tool()).isTrue();
+        assertThat(request.schema().name()).isEqualTo(PlacePairJudge.TOOL_NAME);
+        assertThat(request.system()).isEqualTo(PlacePairJudge.SYSTEM_PROMPT);
+        assertThat(request.user()).isEqualTo(PlacePairJudge.userMessage(TOWER, DIAMOND, 33));
         assertThat(PlacePairJudge.SYSTEM_PROMPT).contains(PlacePairJudge.TOOL_NAME).doesNotContain("%s");
-        Map<String, Object> schema = (Map<String, Object>) PlacePairJudge.toolDefinition().get("input_schema");
+        Map<String, Object> schema = PlacePairJudge.toolDefinition().schema();
         Map<String, Object> relation = (Map<String, Object>) ((Map<String, Object>) schema.get("properties")).get("relation");
         assertThat((List<String>) relation.get("enum"))
                 .containsExactly("SAME", "A_PART_OF_B", "B_PART_OF_A", "DIFFERENT");
@@ -78,23 +83,18 @@ class PlacePairJudgeTest {
 
     @Test
     @DisplayName("A는 id가 작은 쪽이라 A_PART_OF_B는 낮은 id가 높은 id에 딸린 것이고, 잘렸거나 모르는 값은 실패(null)")
-    void interpret() throws Exception {
+    void interpret() {
         assertThat(PlacePairJudge.interpret(answer("SAME"))).isEqualTo(Relation.SAME);
         assertThat(PlacePairJudge.interpret(answer("A_PART_OF_B"))).isEqualTo(Relation.LOW_IN_HIGH);
         assertThat(PlacePairJudge.interpret(answer("B_PART_OF_A"))).isEqualTo(Relation.HIGH_IN_LOW);
         assertThat(PlacePairJudge.interpret(answer("DIFFERENT"))).isEqualTo(Relation.DIFFERENT);
         assertThat(PlacePairJudge.interpret(answer("MAYBE"))).isNull();
-        assertThat(PlacePairJudge.interpret(objectMapper.readTree("""
-                {"stop_reason":"max_tokens","content":[{"type":"tool_use","name":"record_place_relation","input":{"relation":"SAME"}}]}""")))
-                .isNull();
-        assertThat(PlacePairJudge.interpret(objectMapper.readTree("""
-                {"content":[{"type":"tool_use","name":"record_main_ingredients","input":{"relation":"SAME"}}]}""")))
-                .isNull();
+        assertThat(PlacePairJudge.interpret(LlmFixtures.response(LlmResponse.Status.TRUNCATED, """
+                {"relation":"SAME"}"""))).isNull();
+        assertThat(PlacePairJudge.interpret(LlmFixtures.response(LlmResponse.Status.REFUSED, null))).isNull();
     }
 
-    private com.fasterxml.jackson.databind.JsonNode answer(String relation) throws Exception {
-        return objectMapper.readTree("""
-                {"content":[{"type":"tool_use","name":"record_place_relation","input":{"relation":"%s"}}]}"""
-                .formatted(relation));
+    private static LlmResponse answer(String relation) {
+        return LlmFixtures.structured("{\"relation\":\"" + relation + "\"}");
     }
 }

@@ -43,6 +43,11 @@ public class CancellationRegistry {
         return cancelled;
     }
 
+    boolean isCurrent(String jobId, Long userId) {
+        return !isCancelled(jobId) && jobId.equals(
+                redisTemplate.opsForValue().get(GenerationAdmission.ACTIVE_USER_KEY + userId));
+    }
+
     public void remove(String jobId) {
         localCache.remove(jobId);
         redisTemplate.delete(KEY_PREFIX + jobId);

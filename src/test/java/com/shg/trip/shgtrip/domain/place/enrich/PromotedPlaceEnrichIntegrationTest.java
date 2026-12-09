@@ -1,12 +1,5 @@
 package com.shg.trip.shgtrip.domain.place.enrich;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.core.RequestOptions;
-import com.anthropic.errors.RateLimitException;
-import com.anthropic.models.messages.ContentBlock;
-import com.anthropic.models.messages.Message;
-import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.TextBlock;
 import com.shg.trip.shgtrip.domain.place.catalog.CatalogPlace;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
@@ -16,13 +9,17 @@ import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.vector.PlaceVectorSearchService;
 import com.shg.trip.shgtrip.domain.place.vector.VectorSearchRequest;
 import com.shg.trip.shgtrip.domain.planning.service.DraftPlaceResolver;
+import com.shg.trip.shgtrip.global.llm.LlmClient;
+import com.shg.trip.shgtrip.global.llm.LlmException;
+import com.shg.trip.shgtrip.global.llm.LlmFixtures;
+import com.shg.trip.shgtrip.global.llm.LlmRequest;
+import com.shg.trip.shgtrip.global.llm.LlmResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.mockito.Answers;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -58,7 +55,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -88,8 +84,8 @@ class PromotedPlaceEnrichIntegrationTest {
     @MockBean
     S3Client s3Client;
 
-    @MockBean(answer = Answers.RETURNS_DEEP_STUBS)
-    AnthropicClient anthropicClient;
+    @MockBean
+    LlmClient llmClient;
 
     @MockBean
     EmbeddingService embeddingService;
@@ -137,12 +133,11 @@ class PromotedPlaceEnrichIntegrationTest {
             for (int i = 0; i < texts.size(); i++) out.add(fixtureVector());
             return out;
         });
-        when(anthropicClient.withOptions(any())).thenReturn(anthropicClient);
-        when(anthropicClient.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
+        when(llmClient.call(any(LlmRequest.class)))
                 .thenAnswer(inv -> {
                     haikuCalls.incrementAndGet();
                     Thread.sleep(HAIKU_LATENCY.toMillis());
-                    if (haikuFails) throw mock(RateLimitException.class);
+                    if (haikuFails) throw new LlmException(LlmException.Kind.RATE_LIMITED, "429", null, null);
                     return message(haikuResponse);
                 });
     }
@@ -199,9 +194,10 @@ class PromotedPlaceEnrichIntegrationTest {
 
     @Test
     void lostSuccessfulResponseIsNotBoughtAgainByEitherWorker() {
-        when(anthropicClient.messages().create(any(MessageCreateParams.class), any(RequestOptions.class))).thenAnswer(inv -> {
+        when(llmClient.call(any(LlmRequest.class))).thenAnswer(inv -> {
             haikuCalls.incrementAndGet();
-            throw new UncheckedIOException(new SocketTimeoutException("fixture reply lost"));
+            throw new LlmException(LlmException.Kind.UNKNOWN_OUTCOME, "fixture reply lost", null,
+                    new UncheckedIOException(new SocketTimeoutException("fixture reply lost")));
         });
         long id = promoter.promote(catalog("검증응답유실", null, "Arts and Entertainment > Museum")).orElseThrow().getId();
         enricher.awaitEnriched(List.of(id), Duration.ofSeconds(10));
@@ -272,15 +268,8 @@ class PromotedPlaceEnrichIntegrationTest {
         return "place-enrich:calls:h:" + ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.ofPattern("yyyyMMddHH"));
     }
 
-    private static Message message(String text) {
-        Message message = mock(Message.class);
-        ContentBlock block = mock(ContentBlock.class);
-        TextBlock textBlock = mock(TextBlock.class);
-        when(block.isText()).thenReturn(true);
-        when(block.asText()).thenReturn(textBlock);
-        when(textBlock.text()).thenReturn(text);
-        when(message.content()).thenReturn(List.of(block));
-        return message;
+    private static LlmResponse message(String text) {
+        return LlmFixtures.text(text);
     }
 
     private static CatalogPlace catalog(String name, String nameKo, String category) {
@@ -477,7 +466,7 @@ class PromotedPlaceEnrichIntegrationTest {
 
         for (int restart = 0; restart < 2; restart++) {
             var deployed = new PromotedPlaceEnricher(requests, budget, placeRepository, embedder,
-                    anthropicClient, objectMapper, Runnable::run, true, false, "claude-haiku-5-5");
+                    llmClient, objectMapper, Runnable::run, true, false);
             deployed.sweep();
         }
 
@@ -495,7 +484,7 @@ class PromotedPlaceEnrichIntegrationTest {
                 RETURNING id""", Long.class, SOURCE);
         jdbc.update("INSERT INTO place_enrich_requests (place_id) VALUES (?)", id);
         PromotedPlaceEnricher other = new PromotedPlaceEnricher(requests, budget, placeRepository, embedder,
-                anthropicClient, objectMapper, Runnable::run, true, true, "claude-haiku-5-5");
+                llmClient, objectMapper, Runnable::run, true, true);
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         CountDownLatch go = new CountDownLatch(1);
@@ -587,7 +576,7 @@ class PromotedPlaceEnrichIntegrationTest {
     @Test
     @DisplayName("7. 장소 탓 실패가 배치 상한(3회)에 닿으면 즉시 보강도 요청을 지우고, 월간 배치도 다시 묻지 않는다")
     void placeFaultsStopBothPaths() {
-        when(anthropicClient.messages().create(any(MessageCreateParams.class), any(RequestOptions.class)))
+        when(llmClient.call(any(LlmRequest.class)))
                 .thenAnswer(inv -> {
                     haikuCalls.incrementAndGet();
                     return message("{\"tags\": [], \"description\": null}");
