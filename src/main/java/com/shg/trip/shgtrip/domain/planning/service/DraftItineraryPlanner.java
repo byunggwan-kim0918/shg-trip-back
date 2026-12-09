@@ -1089,7 +1089,7 @@ public class DraftItineraryPlanner {
      * @param named    그 음식으로 이름난 식당. 메뉴가 맞을 때만 쓴다
      * @param aliases  같은 음식의 다른 표기(현지어·한국에서 부르는 이름)
      */
-    private record Dish(String text, boolean wanted, boolean required, List<String> named, List<String> aliases) {
+    record Dish(String text, boolean wanted, boolean required, List<String> named, List<String> aliases) {
         static final Dish NONE = new Dish("", false, false, List.of(), List.of());
     }
 
@@ -2413,6 +2413,7 @@ public class DraftItineraryPlanner {
         double maxDishKm = dishRadius(dish, radius, widen);
         List<PlaceCandidate> pool = new ArrayList<>(dishPool.stream().filter(c -> kmTo(c, near) <= maxDishKm).toList());
         SearchRole role = cafe ? SearchRole.CAFE : SearchRole.RESTAURANT;
+        Predicate<PlaceCandidate> likeDish = cafe ? c -> matchesDish(c, tokens) : dishRanking(dish, tokens, pool, near);
         List<PlaceCandidate> nearby = Objects.equals(regions, input.regions())
                 ? registry.around(role, near, radius, SEARCH_LIMIT)
                 : registry.near.search(role, near, radius, SEARCH_LIMIT, 1, regions);
@@ -2442,7 +2443,7 @@ public class DraftItineraryPlanner {
                         // 소개 글이 다른 가게 것으로 잘못 붙은 카페가 요청 음식으로 맞아도 끼니 칸에는 식당이 먼저다.
                         .thenComparing(c -> !cafe && CandidatePolicy.roleOf(c) == CandidatePolicy.Role.CAFE)
                         .thenComparing(used::likelySameVenue)
-                        .thenComparing(c -> !matchesDish(c, tokens))
+                        .thenComparing(c -> !likeDish.test(c))
                         .thenComparing(used::repeats)
                         // 저녁에 도보권에서 영업 구간까지 확인된 후보가 있으면 시간이 불명인 후보보다 먼저 견준다.
                         .thenComparing(c -> "dinner".equals(slot) && used.date != null
@@ -2916,6 +2917,27 @@ public class DraftItineraryPlanner {
             if (t.codePointCount(0, t.length()) >= 4) out.add(t.substring(0, t.offsetByCodePoints(0, 2)));
         }
         return out;
+    }
+
+    /** 음식 종류를 가르지 못하는 식당 리프. 나라 단위 리프("Chinese Restaurant")는 같은 종류로 본다. */
+    private static final Set<String> GENERIC_DINING_LEAVES = Set.of("restaurant", "dining and drinking");
+
+    /**
+     * 끼니 순위에서 음식 일치로 앞세울 후보. 초안이 제안한 음식은 걸어갈 거리에 일치하는 곳이 없으면 같은 카테고리 리프의
+     * 식당을 앞세워, 태그가 붙은 먼 식당 하나가 동네 식당을 밀어내지 않게 한다.
+     */
+    static Predicate<PlaceCandidate> dishRanking(Dish dish, List<String> tokens, List<PlaceCandidate> pool,
+                                                 double[] near) {
+        if (dish.wanted()) return c -> matchesDish(c, tokens);
+        if (pool.stream().anyMatch(c -> matchesDish(c, tokens) && kmTo(c, near) <= WALK_SEARCH_KM)) {
+            return c -> matchesDish(c, tokens) && kmTo(c, near) <= WALK_SEARCH_KM;
+        }
+        String leaf = pool.stream().filter(c -> matchesDish(c, tokens))
+                .map(c -> PlaceCategoryConstants.leafCategory(c.category()))
+                .filter(l -> !l.isBlank() && !GENERIC_DINING_LEAVES.contains(l))
+                .collect(Collectors.groupingBy(l -> l, Collectors.counting())).entrySet().stream()
+                .max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse(null);
+        return c -> leaf != null && leaf.equals(PlaceCategoryConstants.leafCategory(c.category()));
     }
 
     private static boolean matchesDish(PlaceCandidate c, List<String> tokens) {
