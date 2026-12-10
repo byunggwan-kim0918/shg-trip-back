@@ -73,12 +73,20 @@ def build(source, approval, *, allow_no_sailings=False, skip_invalid_rail_times=
     services = {}
     rejected_rail_times = 0
     quarantine = kind == 'rail' and skip_invalid_rail_times
+    intercity_pair_confirmed = (kind == 'intercity'
+                                and snapshot.get('requestedTerminals') == {
+                                    'origin': origin['id'], 'destination': destination['id']})
+    intercity_name_fields = {dep_name, arr_name, 'depTerminalNm', 'arrTerminalNm', 'depplacenm', 'arrplacenm',
+                             'depterminalnm', 'arrterminalnm'}
     for row in rows:
         try:
-            if dep_name and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
+            # The point-to-point TAGO response can omit both names while retaining its route ID.
+            names_omitted = (intercity_pair_confirmed and row.keys().isdisjoint(intercity_name_fields)
+                             and isinstance(row.get('routeId'), str) and bool(row['routeId'].strip()))
+            if dep_name and not names_omitted and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
                 raise ValueError('TAGO origin differs from reviewed boarding point')
             actual_destination = row.get(arr_name, row.get('arrTerminalNm'))
-            if arr_name and actual_destination != destination['name']:
+            if arr_name and not names_omitted and actual_destination != destination['name']:
                 if kind == 'ship' and actual_destination:
                     continue  # 선박은 출발항으로 조회하므로 서로 다른 도착항이 섞인다.
                 raise ValueError('TAGO destination differs from reviewed boarding point')

@@ -76,6 +76,33 @@ class DirectPublishTest(TestCase):
             with self.assertRaisesRegex(ValueError, 'same-day'):
                 compile_scope({'tago': [dict(spec, days=2)]}, Path(tmp), now, None, timetable)
 
+    def test_nameless_tago_intercity_requires_the_exact_requested_pair_and_route_id(self):
+        now = datetime(2026, 12, 10, 6, tzinfo=ZoneInfo('Asia/Seoul'))
+        spec = {'mode': 'intercity', 'feed': 'tago-intercity-tested', 'days': 1,
+                'origin': {'id': 'A', 'name': '서울남부', 'lat': 37.484, 'lng': 127.014},
+                'destination': {'id': 'B', 'name': '태안', 'lat': 36.749, 'lng': 126.301},
+                'rights': {'evidence': 'https://www.data.go.kr/data/15098541/openapi.do',
+                           'attribution': 'TAGO', 'license': 'portal',
+                           'uses': ['fetch', 'store', 'derive', 'serve']}}
+        row = {'depPlandTime': '20261210115000', 'arrPlandTime': '20261210143100', 'routeId': 'NAI0'}
+        pair = {'origin': 'A', 'destination': 'B'}
+
+        def compile_capture(directory, schedule, requested):
+            capture = {'date': '20261210', 'total': 1, 'rows': [schedule], 'requestedTerminals': requested}
+            result = compile_scope({'tago': [spec]}, Path(directory), now, None, lambda *_: capture)
+            return json.loads(result.read_bytes())[0]['services']
+
+        with TemporaryDirectory() as tmp:
+            service, = compile_capture(tmp, row, pair)
+            self.assertEqual((service['origin'], service['destination']), ('A', 'B'))
+            for schedule, requested in [(row, None), (row, {'origin': 'B', 'destination': 'A'}),
+                                        (dict(row, routeId=''), pair), (dict(row, depPlaceNm='다른 터미널'), pair),
+                                        (dict(row, arrPlaceNm='다른 터미널'), pair)]:
+                with self.subTest(schedule=schedule, requested=requested), self.assertRaisesRegex(ValueError, 'boarding'):
+                    compile_capture(tmp, schedule, requested)
+            with self.assertRaisesRegex(ValueError, 'invalid service day'):
+                compile_capture(tmp, dict(row, depPlandTime='20261209115000'), pair)
+
     def test_rail_rows_with_unordered_times_do_not_discard_valid_services(self):
         now = datetime(2026, 12, 8, 10, tzinfo=ZoneInfo('Asia/Seoul'))
         spec = {

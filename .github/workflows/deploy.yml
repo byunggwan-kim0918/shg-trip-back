@@ -12,6 +12,7 @@ on:
       - '.github/workflows/terraform.yml'
       - 'scripts/routing/direct_index.py'
       - 'scripts/routing/publish_direct.py'
+      - 'scripts/routing/tago_direct_index.py'
       - 'scripts/routing/test_direct_index.py'
       - 'scripts/routing/test_publish_direct.py'
       - 'place-pipeline/pipeline/dedup.py'
