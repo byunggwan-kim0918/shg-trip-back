@@ -46,6 +46,7 @@ class StoryGenerationServiceTest {
 
     private StoryGenerationService service;
     private GenerationStream emitter;
+    @Mock private StorySaveHelper.Snapshot snapshot;
     private List<StepData> fixedSteps;
     private VectorEnrichedInput enrichedInput;
 
@@ -54,6 +55,7 @@ class StoryGenerationServiceTest {
         service = new StoryGenerationService(assemblyCallGenerator, storySaveHelper, cancellationRegistry,
                 placeEnricher, placeRepository, WAIT);
         emitter = mock(GenerationStream.class);
+        lenient().when(snapshot.matches(anyList())).thenReturn(true);
         fixedSteps = List.of(new StepData(1, 1, "09:00", "11:00",
                 new PlaceData("센소지", null, "관광", "아사쿠사", "일본"),
                 List.of(), "WALK", 10, BigDecimal.ONE, BigDecimal.ZERO, null, BigDecimal.ZERO));
@@ -65,7 +67,7 @@ class StoryGenerationServiceTest {
     void generateAndAttach_cancelledJob_skipsLlmCallAndSave() {
         when(cancellationRegistry.isCancelled("job-1")).thenReturn(true);
 
-        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, "제주 3박 4일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, snapshot, "제주 3박 4일", enrichedInput, "concept");
 
         verifyNoInteractions(assemblyCallGenerator);
         verify(storySaveHelper).markFailed(42L);
@@ -78,17 +80,32 @@ class StoryGenerationServiceTest {
     void generateAndAttach_notCancelled_savesStoryAndSendsReady() throws java.io.IOException {
         when(cancellationRegistry.isCancelled("job-1")).thenReturn(false);
         AssemblyItineraryOutput storyOutput = new AssemblyItineraryOutput(
-                "제목", List.of("태그"), List.of(new AssemblyItineraryOutput.StoryStep(1, "이야기")));
+                "제목", List.of("태그"), List.of(new AssemblyItineraryOutput.StoryStep(1, 101L, "이야기")));
         when(assemblyCallGenerator.assembleItinerary(fixedSteps, "concept", enrichedInput))
                 .thenReturn(storyOutput);
 
-        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, "제주 3박 4일", enrichedInput, "concept");
+        when(storySaveHelper.saveStory(42L, snapshot, storyOutput, "제주 3박 4일")).thenReturn(true);
+
+        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, snapshot, "제주 3박 4일", enrichedInput, "concept");
 
         // concept은 구조 저장 시점의 임시 제목이므로 그대로 넘어가야 한다 (조건부 제목 교체의 기준값)
         // 교체 비교 기준은 실제 저장된 임시 제목이어야 한다(concept이 아니다)
-        verify(storySaveHelper).saveStory(42L, fixedSteps, storyOutput, "제주 3박 4일");
+        verify(storySaveHelper).saveStory(42L, snapshot, storyOutput, "제주 3박 4일");
         verify(storySaveHelper, never()).markFailed(any());
         verify(emitter).send(any(SseEmitter.SseEventBuilder.class));
+        verify(emitter).complete();
+    }
+
+    @Test
+    void discardedStorySendsFailedInsteadOfReady() throws java.io.IOException {
+        var output = new AssemblyItineraryOutput("제목", List.of(), List.of());
+        when(assemblyCallGenerator.assembleItinerary(fixedSteps, "concept", enrichedInput)).thenReturn(output);
+
+        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, snapshot, "제주 3박 4일", enrichedInput, "concept");
+
+        var event = org.mockito.ArgumentCaptor.forClass(SseEmitter.SseEventBuilder.class);
+        verify(emitter).send(event.capture());
+        assertThat(event.getValue().build()).anyMatch(part -> part.getData().toString().contains("event:story-failed"));
         verify(emitter).complete();
     }
 
@@ -99,7 +116,7 @@ class StoryGenerationServiceTest {
         when(assemblyCallGenerator.assembleItinerary(any(), any(), any()))
                 .thenThrow(new RuntimeException("Haiku 호출 실패"));
 
-        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, "제주 3박 4일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, snapshot, "제주 3박 4일", enrichedInput, "concept");
 
         verify(storySaveHelper).markFailed(42L);
         verifyNoMoreInteractions(storySaveHelper);
@@ -111,15 +128,15 @@ class StoryGenerationServiceTest {
     void generateAndAttach_saveRollsBack_marksFailedSeparately() throws java.io.IOException {
         when(cancellationRegistry.isCancelled("job-1")).thenReturn(false);
         AssemblyItineraryOutput storyOutput = new AssemblyItineraryOutput(
-                "제목", List.of(), List.of(new AssemblyItineraryOutput.StoryStep(1, "이야기")));
+                "제목", List.of(), List.of(new AssemblyItineraryOutput.StoryStep(1, 101L, "이야기")));
         when(assemblyCallGenerator.assembleItinerary(any(), any(), any())).thenReturn(storyOutput);
         doThrow(new org.springframework.dao.CannotAcquireLockException("lock timeout"))
-                .when(storySaveHelper).saveStory(42L, fixedSteps, storyOutput, "제주 3박 4일");
+                .when(storySaveHelper).saveStory(42L, snapshot, storyOutput, "제주 3박 4일");
 
-        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, "제주 3박 4일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, fixedSteps, snapshot, "제주 3박 4일", enrichedInput, "concept");
 
         var order = inOrder(storySaveHelper, emitter);
-        order.verify(storySaveHelper).saveStory(42L, fixedSteps, storyOutput, "제주 3박 4일");
+        order.verify(storySaveHelper).saveStory(42L, snapshot, storyOutput, "제주 3박 4일");
         order.verify(storySaveHelper).markFailed(42L);
         order.verify(emitter).send(argThat((SseEmitter.SseEventBuilder e) -> e.build().stream()
                 .anyMatch(d -> String.valueOf(d.getData()).contains("story-failed"))));
@@ -139,16 +156,16 @@ class StoryGenerationServiceTest {
                 .description("나고야 대표 상점가로 전자상가와 노포가 섞여 있다").enrichedAt(OffsetDateTime.now()).build();
         when(placeRepository.findAllById(Set.of(3050028L))).thenReturn(List.of(enriched));
         AssemblyItineraryOutput storyOutput = new AssemblyItineraryOutput(
-                "제목", List.of(), List.of(new AssemblyItineraryOutput.StoryStep(1, "이야기")));
+                "제목", List.of(), List.of(new AssemblyItineraryOutput.StoryStep(1, 101L, "이야기")));
         when(assemblyCallGenerator.assembleItinerary(any(), any(), any())).thenReturn(storyOutput);
 
-        service.generateAndAttach("job-1", emitter, 42L, List.of(promoted), "나고야 1박 2일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, List.of(promoted), snapshot, "나고야 1박 2일", enrichedInput, "concept");
 
         verify(assemblyCallGenerator).assembleItinerary(argThat(steps -> {
             PlaceData place = steps.get(0).place();
             return "오스 상점가".equals(place.displayName()) && place.description() != null;
         }), any(), any());
-        verify(storySaveHelper).saveStory(eq(42L), argThat(steps -> "오스 상점가".equals(steps.get(0).place().nameKo())),
+        verify(storySaveHelper).saveStory(eq(42L), eq(snapshot),
                 eq(storyOutput), eq("나고야 1박 2일"));
     }
 
@@ -163,7 +180,7 @@ class StoryGenerationServiceTest {
         when(assemblyCallGenerator.assembleItinerary(any(), any(), any())).thenReturn(new AssemblyItineraryOutput(
                 "제목", List.of(), List.of()));
 
-        service.generateAndAttach("job-1", emitter, 42L, List.of(promoted), "나고야 1박 2일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, List.of(promoted), snapshot, "나고야 1박 2일", enrichedInput, "concept");
 
         verify(assemblyCallGenerator).assembleItinerary(argThat(steps -> {
             assertThat(steps.get(0).place().displayName()).isEqualTo("大須商店街");
@@ -181,7 +198,7 @@ class StoryGenerationServiceTest {
         when(assemblyCallGenerator.assembleItinerary(any(), any(), any())).thenReturn(new AssemblyItineraryOutput(
                 "제목", List.of(), List.of()));
 
-        service.generateAndAttach("job-1", emitter, 42L, List.of(osuStep()), "나고야 1박 2일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, List.of(osuStep()), snapshot, "나고야 1박 2일", enrichedInput, "concept");
 
         verify(assemblyCallGenerator).assembleItinerary(
                 argThat(steps -> "오스 상점가".equals(steps.get(0).place().displayName())), any(), any());
@@ -194,7 +211,7 @@ class StoryGenerationServiceTest {
         when(placeEnricher.awaitEnriched(Set.of(3050028L), WAIT)).thenReturn(Set.of());
         when(placeRepository.findAllById(Set.of(3050028L))).thenReturn(List.of());
 
-        service.generateAndAttach("job-1", emitter, 42L, List.of(osuStep()), "나고야 1박 2일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, List.of(osuStep()), snapshot, "나고야 1박 2일", enrichedInput, "concept");
 
         verifyNoInteractions(assemblyCallGenerator);
         verify(storySaveHelper).markFailed(42L);
@@ -216,9 +233,9 @@ class StoryGenerationServiceTest {
         AssemblyItineraryOutput storyOutput = new AssemblyItineraryOutput("제목", List.of(), List.of());
         when(assemblyCallGenerator.assembleItinerary(steps, "concept", enrichedInput)).thenReturn(storyOutput);
 
-        service.generateAndAttach("job-1", emitter, 42L, steps, "제주 3박 4일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, steps, snapshot, "제주 3박 4일", enrichedInput, "concept");
 
-        verify(storySaveHelper).saveStory(42L, steps, storyOutput, "제주 3박 4일");
+        verify(storySaveHelper).saveStory(42L, snapshot, storyOutput, "제주 3박 4일");
     }
 
     @Test
@@ -232,7 +249,7 @@ class StoryGenerationServiceTest {
         when(placeRepository.findAllById(Set.of(3050028L))).thenReturn(List.of(
                 Place.builder().id(3050028L).name("大須商店街").nameKo("오스 상점가").enrichedAt(OffsetDateTime.now()).build()));
 
-        service.generateAndAttach("job-1", emitter, 42L, List.of(promoted), "나고야 1박 2일", enrichedInput, "concept");
+        service.generateAndAttach("job-1", emitter, 42L, List.of(promoted), snapshot, "나고야 1박 2일", enrichedInput, "concept");
 
         verifyNoInteractions(assemblyCallGenerator);
         verify(storySaveHelper).markFailed(42L);

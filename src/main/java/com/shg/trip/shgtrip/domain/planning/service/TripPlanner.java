@@ -430,7 +430,7 @@ public class TripPlanner {
         return out;
     }
 
-    /** 사용자가 요구했지만 일정에 없는 것과 그 이유. 요구를 조용히 빼지 않고 무엇을 바꾸면 되는지 알린다. */
+    /** 일정의 조건 검사만으로 다시 만들 수 없는 생성 안내. 요구 충족 여부는 QualityNotices가 판정 결과로 만든다. */
     private static List<String> tripNotes(TripSkeletonPlanner.Skeleton skeleton, DraftItineraryPlanner.Result result,
                                           List<ItineraryRules.Violation> violations) {
         List<String> out = new ArrayList<>(skeleton.conflicts());
@@ -444,28 +444,6 @@ public class TripPlanner {
                         + "분). 들르는 곳들이 서로 멀어 줄이지 못했어요.");
                 continue;
             }
-            switch (v.rule()) {
-                case WANT_NOT_FOUND -> {
-                    out.add("요청하신 '" + v.evidence().get(0) + "'은(는) 아직 업데이트가 되지 않아 일정에 넣지 못했어요.");
-                    continue;
-                }
-                case WANT_ACCEPTED_UNMET -> {
-                    out.add("그대로 두기로 하신 '" + v.evidence().get(0) + "'은(는) 일정에 넣지 못했어요.");
-                    continue;
-                }
-                case WANT_MISSING, WANT_FOOD_MISSING, REQUIRED_FOOD_MISSING -> {
-                }
-                default -> {
-                    continue;
-                }
-            }
-            TripConditions.Want want = skeleton.conditions().wants().stream()
-                    .filter(w -> v.message().contains("'" + w.text() + "'")).findFirst().orElse(null);
-            if (want == null) continue;
-            String noFood = want.food() == null ? null : "요청 음식 '" + want.food() + "'";
-            String why = noFood != null && result.notes().stream().anyMatch(n -> n.contains(noFood))
-                    ? " 여행지에서 그 음식을 낸다고 메뉴로 확인되는 식당을 찾지 못했어요." : missedWhy(want, result);
-            out.add("요청하신 '" + want.text() + "'은(는) 일정에 넣지 못했어요." + why);
         }
         return out;
     }
@@ -508,8 +486,11 @@ public class TripPlanner {
     static String missedWhy(TripConditions.Want want, DraftItineraryPlanner.Result result) {
         DraftItineraryPlanner.Omission o = result.omissions().stream()
                 .filter(x -> WantMatcher.matches(want, x.place())).reduce((a, b) -> b).orElse(null);
-        if (o == null) return "";
-        return switch (o.cause()) {
+        return o == null ? "" : missedWhy(o.cause());
+    }
+
+    static String missedWhy(DraftItineraryPlanner.MissCause cause) {
+        return switch (cause) {
             case DEPARTURE -> " 출발 시각에 맞춰 공항·역으로 가야 해서 들를 시간이 없었어요.";
             case CLOSED -> " 여행 날짜에 쉬는 곳이에요.";
             case HOURS -> " 영업시간에 맞춰 들를 수 있는 날이 없었어요.";

@@ -8,9 +8,9 @@ import java.time.OffsetDateTime;
  * @param limit           비회원 누적 한도. 회원은 null
  * @param remaining       비회원이 더 만들 수 있는 수(진행 중 예약 제외). 회원은 null
  * @param blockedUntil    입력 검증 반복 실패로 차단된 경우 해제 시각. 차단 아니면 null
- * @param unbilledUsed    24시간 창에서 횟수를 쓰지 않고 끝난 생성 수(판정 거부)
- * @param unbilledLimit   24시간 미차감 한도. 닿으면 창이 끝날 때까지 생성을 막는다
- * @param unbilledResetAt 미차감 창 리셋 시각. 사용 이력 없으면 null
+ * @param unbilledUsed    기존 클라이언트 호환용. 0
+ * @param unbilledLimit   기존 클라이언트 호환용. 0
+ * @param unbilledResetAt 기존 클라이언트 호환용. null
  * @param nextAllowedAt   연속 요청 간격 때문에 다음 생성을 요청할 수 있는 시각. 바로 가능하면 null
  */
 public record GenerationQuotaResponse(

@@ -81,7 +81,7 @@ class QualityNoticesTest {
         assertThat(QualityNotices.of(verdict, context(5, null))).containsExactly(
                 "1일차 '국립부산과학관'은(는) 휴무일이에요. 다른 곳으로 바꿔 주세요.",
                 "4일차 '타타스베이글'의 주소가 여행지와 달라요. 대안으로 바꾸거나 빼 주세요.",
-                "꼭 가고 싶다고 한 '광안리해수욕장'을(를) 일정에 넣지 못했어요.");
+                "여행 전체 · 꼭 가고 싶다고 한 '광안리해수욕장'을(를) 일정에 넣지 못했어요.");
     }
 
     @Test

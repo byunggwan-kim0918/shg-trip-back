@@ -17,7 +17,7 @@ class AssemblyItineraryOutputTest {
     private final ObjectMapper mapper = new ObjectMapper();
 
     @Test
-    @DisplayName("번호가 붙은 키나 문자열 번호로 온 스텝도 살리고, 번호나 이야기가 없는 스텝만 뺀다")
+    @DisplayName("숫자 표기는 읽고 잘못된 응답 행은 검증에서 찾을 수 있게 남긴다")
     void keepsStepsWithNumberedKeys() throws Exception {
         AssemblyItineraryOutput out = AssemblyItineraryOutput.fromToolInput(mapper.readTree("""
                 {"title": "서울 궁궐 여행", "tags": ["궁궐", 3],
@@ -35,7 +35,8 @@ class AssemblyItineraryOutputTest {
         assertThat(out.tags()).containsExactly("궁궐");
         assertThat(out.steps()).extracting(AssemblyItineraryOutput.StoryStep::stepOrder,
                 AssemblyItineraryOutput.StoryStep::story)
-                .containsExactly(tuple(1, "경복궁에서 시작해요."), tuple(4, "점심은 국밥이에요."), tuple(6, "저녁은 회예요."));
+                .containsExactly(tuple(1, "경복궁에서 시작해요."), tuple(4, "점심은 국밥이에요."), tuple(6, "저녁은 회예요."),
+                        tuple(0, "번호가 너무 길어요."), tuple(0, "번호가 없어요."), tuple(5, "  "));
     }
 
     @Test
@@ -57,5 +58,29 @@ class AssemblyItineraryOutputTest {
         AssemblyItineraryOutput out = AssemblyItineraryOutput.fromToolInput(input.convert(JsonNode.class));
 
         assertThat(out.steps()).extracting(AssemblyItineraryOutput.StoryStep::stepOrder).containsExactly(2);
+    }
+    @Test
+    void acceptsOnlyTheFullSetOfOrderAndPlacePairs() throws Exception {
+        var expected = Map.of(1, 100L, 2, 200L);
+        var first = new AssemblyItineraryOutput.StoryStep(1, 100L, "첫 곳");
+        var second = new AssemblyItineraryOutput.StoryStep(2, 200L, "다음 곳");
+        assertThat(new AssemblyItineraryOutput(null, null, List.of(second, first)).storiesFor(expected))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(1, "첫 곳", 2, "다음 곳"));
+        for (var steps : List.of(List.of(first), List.of(first, first),
+                List.of(first, new AssemblyItineraryOutput.StoryStep(1, 200L, "다음 날 번호를 다시 시작함")),
+                List.of(first, new AssemblyItineraryOutput.StoryStep(2, 100L, "다른 곳")),
+                List.of(first, new AssemblyItineraryOutput.StoryStep(2, 200L, null)))) {
+            assertThat(new AssemblyItineraryOutput(null, null, steps).storiesFor(expected)).isEmpty();
+        }
+    }
+    @Test
+    void storyMustBeAWholeSentenceFromTheCurrentPlace() {
+        String source = "산책로가 숲을 따라 이어집니다. 후문으로 나갈 수 있습니다.";
+        assertThat(AssemblyItineraryOutput.groundedStory("산책로가   숲을 따라 이어집니다.", source))
+                .isEqualTo("산책로가 숲을 따라 이어집니다.");
+        assertThat(AssemblyItineraryOutput.groundedStory("산책로가 이어집니다.", source)).isNull();
+        assertThat(AssemblyItineraryOutput.groundedStory("다음 장소에서 생선회를 먹어요.", source)).isNull();
+        assertThat(AssemblyItineraryOutput.evidenceSentences("다음 날은 강가에서 출발합니다.")).isEmpty();
+        assertThat(AssemblyItineraryOutput.groundedStory("예약이 필요해요.", null)).isNull();
     }
 }

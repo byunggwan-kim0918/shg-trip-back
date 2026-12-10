@@ -84,7 +84,9 @@ class QualityGateTest {
         assertThatThrownBy(() -> gate.admit(itinerary,
                 new QualityGate.PlanContext(base.rules(), base.fixedNotices(), 2, BudgetPolicy.CAP, null)))
                 .isInstanceOfSatisfying(QualityGate.Rejected.class,
-                        rejection -> assertThat(rejection.reason().cause()).contains("6000원", "36000원", "30000원"));
+                        rejection -> {
+                            assertThat(rejection.reason().cause()).contains("6000원", "36000원", "30000원");
+                        });
 
         gate.admit(itinerary, new QualityGate.PlanContext(base.rules(), base.fixedNotices(), 2, BudgetPolicy.TARGET, null));
         var budget = gate.budgetComparison(itinerary);
@@ -290,6 +292,29 @@ class QualityGateTest {
     }
 
     @Test
+    void legacyCafeNoticeIsReplacedByTheCurrentResultAfterAddingAndRemovingACafe() throws Exception {
+        String old = "요청하신 '카페 가기'은(는) 아직 업데이트가 되지 않아 일정에 넣지 못했어요.";
+        String retained = "요청하신 '별도 장소'은(는) 일정에 넣지 못했어요.";
+        var want = new TripConditions.Want("카페 가기", null, List.of(), null, TripConditions.Reach.NOT_FOUND, false, false);
+        var base = conditionsContext(want);
+        var json = objectMapper.valueToTree(new QualityGate.PlanContext(base.rules(), List.of(old, LICENSE_NOTICE, retained)));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) json).remove("separateWantNotices");
+        var trip = itinerary(legged(fullDay()), json.toString());
+
+        gate.reflectEdit(trip);
+        assertThat(trip.getQualityNotices()).doesNotContain(old)
+                .anyMatch(n -> n.contains("카페 가기"));
+        var cafe = step(5, "19:10", "19:40", place(71, "작은 쉼터", "Dining and Drinking > Cafe", "CAFE"));
+        trip.getSteps().add(cafe);
+        gate.reflectEdit(trip);
+        assertThat(trip.getQualityNotices()).contains(LICENSE_NOTICE, retained)
+                .noneMatch(n -> n.contains("카페 가기") && n.contains("충족하지 못했어요"));
+        trip.getSteps().remove(cafe);
+        gate.reflectEdit(trip);
+        assertThat(trip.getQualityNotices()).anyMatch(n -> n.contains("카페 가기") && n.contains("충족하지 못했어요"));
+    }
+
+    @Test
     @DisplayName("판정 입력이 없는 기존 일정은 편집 뒤에도 생성 때 안내를 그대로 둔다")
     void legacyItineraryIsNotRejudged() {
         Itinerary itinerary = itinerary(withoutLunch(), null);
@@ -324,11 +349,11 @@ class QualityGateTest {
     }
 
     @Test
-    @DisplayName("판정 밖의 거부 문구는 ErrorCode 기본 문구와 같고, 한도에 닿으면 다시 만들라는 말 대신 한도 안내를 쓴다")
+    @DisplayName("저장 거부는 횟수를 차감하지 않고 사유와 가능한 조치를 안내한다")
     void rejectionMessageMatchesDefault() {
-        assertThat(QualityGate.rejectionMessage(null, null)).isEqualTo(ErrorCode.QUALITY_GATE_FAILED.getMessage());
-        assertThat(QualityGate.rejectionMessage(new QualityNotices.Rejection("원인.", "할 일."), "한도 안내."))
-                .isEqualTo("원인. 한도 안내. 생성 횟수는 차감되지 않았어요.");
+        assertThat(QualityGate.rejectionMessage(null)).isEqualTo(ErrorCode.QUALITY_GATE_FAILED.getMessage());
+        assertThat(QualityGate.rejectionMessage(new QualityNotices.Rejection("원인.", "할 일.")))
+                .isEqualTo("원인. 할 일. 생성 횟수는 차감되지 않았어요.");
     }
 
     @Test
@@ -354,7 +379,9 @@ class QualityGateTest {
                 "lastDayHubDeadline":null,"requiredExperiences":{"1":"해운대해수욕장"}},"fixedNotices":["운전면허 안내"],
                 "poolLimits":[{"rule":"REQUIRED_EXPERIENCE_MISSING","day":1,"evidence":[]}]}""";
 
-        assertThat(objectMapper.readValue(stored, QualityGate.PlanContext.class)).isEqualTo(context(1));
+        var actual = objectMapper.readValue(stored, QualityGate.PlanContext.class);
+        assertThat(actual).usingRecursiveComparison().ignoringFields("separateWantNotices").isEqualTo(context(1));
+        assertThat(actual.separateWantNotices()).isFalse();
     }
 
     @Test
@@ -387,7 +414,7 @@ class QualityGateTest {
         Itinerary edited = itinerary(legged(withoutLunch()), saved.getPlanContext());
         gate.reflectEdit(edited);
         assertThat(edited.getQualityNotices()).contains(LICENSE_NOTICE)
-                .noneMatch(n -> n.contains("캐널시티 하카타"));
+                .anyMatch(n -> n.startsWith("여행 전체") && n.contains("캐널시티 하카타"));
 
         TripConditions.Want unasked = new TripConditions.Want("나카스 야타이", null, List.of(), null,
                 TripConditions.Reach.NOT_FOUND, true, false);
@@ -421,7 +448,7 @@ class QualityGateTest {
         gate.reflectEdit(itinerary);
 
         assertThat(itinerary.getQualityNotices())
-                .containsExactly("꼭 가고 싶다고 한 '광안리해수욕장'을(를) 일정에 넣지 못했어요.");
+                .containsExactly("여행 전체 · 꼭 가고 싶다고 한 '광안리해수욕장'을(를) 일정에 넣지 못했어요.");
     }
 
     @Test

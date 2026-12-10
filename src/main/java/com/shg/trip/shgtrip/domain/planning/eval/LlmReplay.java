@@ -168,7 +168,7 @@ final class LlmReplay {
         @Async("planningExecutor")
         @Override
         public void generateAndAttach(String jobId, GenerationStream emitter, Long itineraryId, List<StepData> fixedSteps,
-                                      String draftTitle, VectorEnrichedInput enrichedInput, String concept) {
+                                      StorySaveHelper.Snapshot snapshot, String draftTitle, VectorEnrichedInput enrichedInput, String concept) {
             storySaveHelper.markFailed(itineraryId);
             emitter.complete();
         }

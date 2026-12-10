@@ -6,7 +6,11 @@ import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -59,6 +63,160 @@ public final class WantMatcher {
     /** 음식 종류 전체를 가리키는 말. 다른 음식의 다른 표기로 오면 그 종류 식당이 모두 요청 음식을 내는 것이 된다. */
     private static final Set<String> DISH_CATEGORY = Set.of("해산물", "海鮮");
 
+    private static final Set<String> GENERIC_CAFE = Set.of("카페", "카페가기", "카페방문", "카페방문하기", "카페들르기",
+            "카페에가기", "카페에들르기", "카페에서쉬기", "카페투어", "카페를방문", "카페를방문하기");
+    private static final Pattern QUALIFIED_CAFE = Pattern.compile("^(.+?)\\s+카페(?:에|를)?(?:\\s+(?:방문|방문하기|가기|들르기))?$");
+    private static final Pattern DAY = Pattern.compile("(?<![0-9])([0-9]{1,2})\\s*일\\s*차");
+    private static final Pattern ISO_DATE = Pattern.compile("(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9])");
+    private static final Pattern MONTH_DAY = Pattern.compile("(?<![0-9])(?:([0-9]{4})\\s*년\\s*)?([0-9]{1,2})\\s*월\\s*([0-9]{1,2})\\s*일(?!\\s*차)");
+    private static final Pattern COUNT = Pattern.compile(
+            "(?<![0-9가-힣])(?:(딱|정확히|최소|최대)\\s*)?([0-9]{1,2}|한|두|세|네)\\s*(번|회|곳)(?![0-9])(?:\\s*(이상|이하))?");
+    private static final Pattern DAILY = Pattern.compile("(?<![가-힣])(?:매일|하루에)(?=\\s|$)|(?<![가-힣])하루\\s*(?=[0-9한두세네])");
+    private static final Pattern CLOCK = Pattern.compile(
+            "(?<![0-9])(?:(오전|오후)\\s*([0-9]{1,2})\\s*시(?!간)(?:\\s*([0-9]{1,2})\\s*분)?|([0-9]{1,2}):([0-9]{2}))(?![0-9])");
+    private static final Pattern ORDINAL_DAY = Pattern.compile("첫\\s*날|둘째\\s*날|셋째\\s*날|마지막\\s*날");
+    private static final Pattern PERIOD = Pattern.compile("(?:^|\\s)(오전|오후|아침)(?:에)?(?:\\s|$)");
+    private static final Pattern SCOPE_PARTICLE = Pattern.compile(
+            "(?:^|\\s)(?:에|와|과|및|또는|오전에?|오후에?|저녁에?|밤에?|아침에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
+
+
+    record VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
+                      Integer minute, String timeQualifier) {
+        boolean countMet(long visits) {
+            return visits >= minimum && (maximum == null || visits <= maximum);
+        }
+
+        boolean restricted() {
+            return !days.isEmpty() || daily || minimum > 1 || maximum != null || minute != null || !timeQualifier.isEmpty();
+        }
+
+        boolean includesTime(int start) {
+            if (minute == null) return switch (timeQualifier) {
+                case "오전", "아침" -> start < ScheduleTuning.LOCAL_NOON;
+                case "오후" -> start >= ScheduleTuning.LOCAL_NOON && start < 18 * 60;
+                default -> true;
+            };
+            return switch (timeQualifier) {
+                case "이후", "부터" -> start >= minute;
+                case "이전", "까지" -> start <= minute;
+                default -> minute == start;
+            };
+        }
+    }
+
+    static VisitScope visitScope(String text, LocalDate startDate, int dayCount) {
+        String value = Objects.toString(text, "");
+        var count = COUNT.matcher(value);
+        int minimum = 1;
+        Integer maximum = null;
+        boolean distinct = false;
+        if (count.find()) {
+            int requested = switch (count.group(2)) {
+                case "한" -> 1;
+                case "두" -> 2;
+                case "세" -> 3;
+                case "네" -> 4;
+                default -> Integer.parseInt(count.group(2));
+            };
+            String modifier = Objects.toString(count.group(1), "");
+            boolean upperOnly = "최대".equals(modifier) || "이하".equals(count.group(4));
+            boolean exact = "딱".equals(modifier) || "정확히".equals(modifier) || requested == 0;
+            minimum = upperOnly ? 0 : requested;
+            maximum = upperOnly || exact ? requested : null;
+            distinct = "곳".equals(count.group(3));
+        }
+        var time = CLOCK.matcher(value);
+        Integer minute = time.find() ? clock(time) : null;
+        String qualifier = minute == null ? "" : value.substring(time.end()).stripLeading().replaceFirst("^에", "").stripLeading();
+        String bound = qualifier.length() >= 2 ? qualifier.substring(0, 2) : "";
+        var period = PERIOD.matcher(value);
+        if (minute == null && period.find()) bound = period.group(1);
+        return new VisitScope(wantedDays(value, startDate, dayCount), DAILY.matcher(value).find(), minimum, maximum,
+                distinct, minute, bound);
+    }
+
+    private static Set<Integer> wantedDays(String text, LocalDate startDate, int dayCount) {
+        Set<Integer> out = new LinkedHashSet<>();
+        DAY.matcher(text).results().mapToInt(m -> Integer.parseInt(m.group(1))).forEach(out::add);
+        ORDINAL_DAY.matcher(text).results().map(m -> switch (m.group().replace(" ", "")) {
+            case "첫날" -> 1;
+            case "둘째날" -> 2;
+            case "셋째날" -> 3;
+            default -> dayCount;
+        }).forEach(out::add);
+        if (startDate == null) return out;
+        var iso = ISO_DATE.matcher(text);
+        while (iso.find()) {
+            try {
+                out.add(Math.toIntExact(ChronoUnit.DAYS.between(startDate, LocalDate.parse(iso.group(1))) + 1));
+            } catch (DateTimeException ignored) {
+                out.add(0);
+            }
+        }
+        var calendar = MONTH_DAY.matcher(text);
+        while (calendar.find()) {
+            try {
+                String year = calendar.group(1);
+                int month = Integer.parseInt(calendar.group(2));
+                int visitYear = year != null ? Integer.parseInt(year)
+                        : startDate.getYear() + (startDate.getMonthValue() == 12 && month == 1 ? 1 : 0);
+                LocalDate date = LocalDate.of(visitYear, month, Integer.parseInt(calendar.group(3)));
+                out.add(Math.toIntExact(ChronoUnit.DAYS.between(startDate, date) + 1));
+            } catch (DateTimeException ignored) {
+                out.add(0);
+            }
+        }
+        return out;
+    }
+
+    private static Integer clock(java.util.regex.Matcher time) {
+        if (time.group(1) == null) {
+            int h = Integer.parseInt(time.group(4));
+            int m = Integer.parseInt(time.group(5));
+            return h < 24 && m < 60 ? 60 * h + m : null;
+        }
+        int h = Integer.parseInt(time.group(2));
+        int m = time.group(3) == null ? 0 : Integer.parseInt(time.group(3));
+        return h >= 1 && h <= 12 && m < 60 ? 60 * (h % 12 + ("오후".equals(time.group(1)) ? 12 : 0)) + m : null;
+    }
+
+    private static String withoutVisitScope(String text) {
+        String result = Objects.toString(text, "");
+        for (Pattern scope : List.of(DAY, ORDINAL_DAY, ISO_DATE, MONTH_DAY, DAILY, COUNT, CLOCK)) {
+            result = scope.matcher(result).replaceAll(" ");
+        }
+        return result.strip();
+    }
+
+    private static String activityText(String text) {
+        return SCOPE_PARTICLE.matcher(withoutTimeWords(withoutVisitScope(text))).replaceAll(" ").strip();
+    }
+
+    static boolean roleBasedCafe(String text) {
+        return text != null && text.contains("카페") && (genericCafe(text) || QUALIFIED_CAFE.matcher(activityText(text)).matches());
+    }
+
+    static boolean genericCafe(String text) {
+        return text != null && text.contains("카페") && GENERIC_CAFE.contains(PlaceNames.exactKey(activityText(text)));
+    }
+
+    /** 쉬어 가는 역할에는 빵집과 디저트 매장도 들어오므로 카페 업종 근거를 함께 본다. */
+    private static boolean cafeVisit(PlaceCandidate place, CandidatePolicy.Role role) {
+        if (role != CandidatePolicy.Role.CAFE) return false;
+        String category = place.category();
+        String subtype = CandidateTraits.subTypeOf(place);
+        return "CAFE".equals(PlaceCategoryConstants.majorCategory(category))
+                || Set.of("cafe", "café", "tea room", "cafe_drink").contains(subtype);
+    }
+
+    private static boolean cafeFits(String requested, PlaceCandidate place) {
+        String facts = PlaceNames.exactKey(String.join(" ",
+                Objects.toString(place.displayName(), ""), Objects.toString(place.category(), ""),
+                Objects.toString(place.description(), ""), place.tags() == null ? "" : String.join(" ", place.tags())));
+        return Arrays.stream(requested.split("\\s+")).map(PlaceNames::exactKey)
+                .filter(word -> !word.isEmpty()).allMatch(facts::contains);
+    }
+
     private WantMatcher() {}
 
     static boolean matches(TripConditions.Want want, PlaceCandidate place) {
@@ -68,8 +226,14 @@ public final class WantMatcher {
                     || role == CandidatePolicy.Role.BAR;
             return eatery && serves(want.food(), want.foodAliases(), want.satisfy(), place);
         }
+        if (want.text() != null && want.text().contains("카페")) {
+            String activity = activityText(want.text());
+            if (GENERIC_CAFE.contains(PlaceNames.exactKey(activity))) return cafeVisit(place, role);
+            var cafe = QUALIFIED_CAFE.matcher(activity);
+            if (cafe.matches()) return cafeVisit(place, role) && cafeFits(cafe.group(1), place);
+        }
         if (place.placeId() != null && want.placeIds().contains(place.placeId())) return true;
-        if (matches(want.text(), place)) return true;
+        if (matches(withoutVisitScope(want.text()), place)) return true;
         for (String s : want.satisfy() == null ? List.<String>of() : want.satisfy()) {
             if (matches(s, place)) return true;
         }

@@ -77,6 +77,12 @@ public class AssemblyCallGenerator {
                 message.usage().outputTokens(),
                 message.usage().cacheReadTokens(), message.usage().cacheWriteTokens());
 
+        var expected = fixedSteps.stream().collect(java.util.stream.Collectors.toMap(
+                StepData::stepOrder, step -> step.place().placeId()));
+        if (result.storiesFor(expected).isEmpty()) {
+            throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, "일정 설명의 장소 식별자가 요청과 일치하지 않습니다.");
+        }
+
         return result;
     }
 
@@ -114,9 +120,9 @@ public class AssemblyCallGenerator {
         sb.append("\n");
 
         sb.append("## 확정된 일정 (순서·시간 변경 절대 불가, story만 작성)\n");
-        sb.append("형식: [stepOrder N] D일차(날짜, 요일) 시작-종료 장소명 (세부지역) · 역할 · 카테고리 · 설명 · 넣은 이유\n");
+        sb.append("형식: [stepOrder N, placeId P] D일차(날짜, 요일) 시작-종료 장소명 (세부지역) · 역할 · 카테고리 · 이 행의 장소 소개 후보\n");
         for (StepData step : fixedSteps) {
-            sb.append("[stepOrder ").append(step.stepOrder()).append("] ")
+            sb.append("[stepOrder ").append(step.stepOrder()).append(", placeId ").append(step.place().placeId()).append("] ")
                     .append(step.dayNumber()).append("일차");
             // 날짜·요일이 없으면 모델이 11:30 점심을 "아침을 깨우고"로 쓴다.
             appendDayDate(sb, input, step.dayNumber());
@@ -128,17 +134,14 @@ public class AssemblyCallGenerator {
             if (role != null) sb.append(" · ").append(role);
             String category = leafCategory(step.place().category());
             if (category != null) sb.append(" · ").append(category);
-            String description = shortDescription(step.place().description());
-            if (description != null) sb.append(" · ").append(description);
-            // 이야기가 스텝 메모를 덮으므로 일정을 짤 때 적은 이유를 이야기에 담아야 화면에 남는다.
-            if (step.notes() != null && !step.notes().isBlank()) sb.append(" · 넣은 이유: ").append(step.notes());
+            var evidence = AssemblyItineraryOutput.evidenceSentences(step.place().description());
+            sb.append(" · 장소 소개 후보: ").append(evidence.isEmpty() ? "없음" : String.join(" | ", evidence));
             sb.append("\n");
         }
 
         appendSunsetHint(sb, input);
-        sb.append("\n주어진 concept을 관통하는 하나의 여행 이야기로서, 각 stepOrder에 대해 ")
-                .append("장소 사이를 잇는 짧은 가이드북 문장(story)을 작성해 assemble_itinerary 도구를 호출하세요.\n")
-                .append("일반적인 감성 문구가 아니라, 위 concept에 종속된 narrative여야 합니다.\n");
+        sb.append("\n각 행의 장소 소개 후보에서 문장 하나를 그대로 선택하고 같은 행의 stepOrder와 placeId를 반환하세요.")
+                .append(" 후보가 부족하면 story는 빈 문자열입니다. 다른 행과 일정의 이웃 장소 정보는 가져오지 마세요.\n");
 
         return sb.toString();
     }
@@ -210,14 +213,6 @@ public class AssemblyCallGenerator {
         int lastArrow = category.lastIndexOf('>');
         String leaf = lastArrow >= 0 ? category.substring(lastArrow + 1).trim() : category.trim();
         return leaf.isEmpty() ? null : leaf;
-    }
-
-    /** 너무 길면 잘라 토큰을 아끼고, URL만 있는 값은 버린다. */
-    private String shortDescription(String description) {
-        if (description == null || description.isBlank()) return null;
-        String trimmed = description.trim().replaceAll("\\s+", " ");
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return null;
-        return trimmed.length() > 60 ? trimmed.substring(0, 60) + "…" : trimmed;
     }
 
     private String loadPromptTemplate(String path) {

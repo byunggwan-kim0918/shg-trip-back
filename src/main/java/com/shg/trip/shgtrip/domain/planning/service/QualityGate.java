@@ -41,7 +41,12 @@ public class QualityGate {
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize,
-                              BudgetPolicy budgetPolicy, BudgetComparison.Option budgetOption, SavedConsultation consultation) {
+                              BudgetPolicy budgetPolicy, BudgetComparison.Option budgetOption, SavedConsultation consultation,
+                              boolean separateWantNotices) {
+        public PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize,
+                           BudgetPolicy budgetPolicy, BudgetComparison.Option budgetOption, SavedConsultation consultation) {
+            this(rules, fixedNotices, partySize, budgetPolicy, budgetOption, consultation, true);
+        }
         public PlanContext(ItineraryRules.Context rules, List<String> fixedNotices, Integer partySize,
                            BudgetPolicy budgetPolicy, BudgetComparison.Option budgetOption) {
             this(rules, fixedNotices, partySize, budgetPolicy, budgetOption, null);
@@ -164,7 +169,7 @@ public class QualityGate {
         }
 
         Rejected(Verdict verdict, QualityNotices.Rejection reason, List<CriticalConnectionReview> review) {
-            super(ErrorCode.QUALITY_GATE_FAILED, rejectionMessage(reason, null));
+            super(ErrorCode.QUALITY_GATE_FAILED, rejectionMessage(reason));
             this.verdict = verdict;
             this.reason = reason;
             this.review = review;
@@ -186,12 +191,11 @@ public class QualityGate {
     /**
      * 저장하지 않은 생성의 사용자 문구. {@link ErrorCode#QUALITY_GATE_FAILED} 기본 문구와 같은 순서로 쓴다.
      *
-     * @param reason      판정 사유. 판정 밖의 거부(구조 검증)는 null
-     * @param limitNotice 미차감 한도에 닿아 지금 다시 만들 수 없을 때의 안내. 아니면 null
+     * @param reason 판정 사유. 판정 밖의 거부(구조 검증)는 null
      */
-    public static String rejectionMessage(QualityNotices.Rejection reason, String limitNotice) {
+    public static String rejectionMessage(QualityNotices.Rejection reason) {
         String cause = reason == null ? "이번에는 조건에 맞는 일정을 완성하지 못해 저장하지 않았어요." : reason.cause();
-        String next = limitNotice != null ? limitNotice : reason == null ? "다시 만들어 주세요." : reason.action();
+        String next = reason == null ? "다시 만들어 주세요." : reason.action();
         return cause + " " + next + " 생성 횟수는 차감되지 않았어요.";
     }
 
@@ -262,7 +266,7 @@ public class QualityGate {
             unreachableNotices(itinerary).stream().filter(n -> !notices.contains(n)).forEach(notices::add);
             if (ctx.budgetOption() == null) itinerary.reflectEdit(notices);
             else itinerary.applyQuality(notices, write(new PlanContext(ctx.rules(), ctx.fixedNotices(), ctx.partySize(),
-                    ctx.budgetPolicy(), null, ctx.consultation())));
+                    ctx.budgetPolicy(), null, ctx.consultation(), ctx.separateWantNotices())));
         } catch (RuntimeException e) {
             log.error("편집 뒤 판정 실패 itineraryId={}", itinerary.getId(), e);
         }
@@ -352,6 +356,7 @@ public class QualityGate {
     static List<String> mergedNotices(Verdict verdict, PlanContext ctx) {
         List<String> out = new ArrayList<>(QualityNotices.of(verdict, ctx.rules()));
         for (String n : ctx.fixedNotices()) {
+            if (!ctx.separateWantNotices() && QualityNotices.legacyWantNotice(ctx.rules(), n)) continue;
             if (!out.contains(n)) out.add(n);
         }
         return out;
