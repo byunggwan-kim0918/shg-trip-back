@@ -56,7 +56,7 @@ public class StoryGenerationService {
      * <p>
      * job 취소로 자동 중단되지 않으므로 LLM 호출 직전에 취소 여부를 다시 확인해 비용을 아낀다.
      */
-    @Async("planningExecutor")
+    @Async("storyExecutor")
     public void generateAndAttach(String jobId, GenerationStream emitter, Long itineraryId, List<StepData> fixedSteps,
                                    StorySaveHelper.Snapshot snapshot, String draftTitle, VectorEnrichedInput enrichedInput, String concept) {
         if (cancellationRegistry.isCancelled(jobId)) {
@@ -67,8 +67,7 @@ public class StoryGenerationService {
         }
         try {
             if (!snapshot.matches(fixedSteps)) {
-                storySaveHelper.markFailed(itineraryId);
-                sendStoryFailed(emitter, itineraryId);
+                failStory(emitter, itineraryId);
                 return;
             }
             List<StepData> steps = withEnrichedPlaces(fixedSteps);
@@ -90,9 +89,13 @@ public class StoryGenerationService {
             }
         } catch (Exception e) {
             log.error("비동기 story 생성 실패 (jobId={}, itineraryId={}): 구조 일정은 이미 저장됨", jobId, itineraryId, e);
-            storySaveHelper.markFailed(itineraryId);
-            sendStoryFailed(emitter, itineraryId);
+            failStory(emitter, itineraryId);
         }
+    }
+
+    void failStory(GenerationStream emitter, Long itineraryId) {
+        storySaveHelper.markFailed(itineraryId);
+        sendStoryFailed(emitter, itineraryId);
     }
 
     /**
