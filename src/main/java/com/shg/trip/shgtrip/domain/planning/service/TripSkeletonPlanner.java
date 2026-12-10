@@ -74,6 +74,14 @@ public class TripSkeletonPlanner {
                            TripConditions conditions) {
     }
 
+    private DraftItineraryPlanner.UserWant resolveRequiredVisit(DraftItineraryPlanner.UserWant want,
+                                                               DraftItineraryPlanner.Request base) {
+        if (!want.requiresIdentity() || want.pinned() != null || want.place() == null) return want;
+        Place place = resolver.requiredVisit(want.place(), want.dish() == null ? "sight" : "meal",
+                base.input().regions(), base.cityNames());
+        return place == null ? want : want.withPin(PlaceCandidates.of(place, 0));
+    }
+
     public Skeleton build(DraftItineraryPlanner.Request requested) {
         DraftItineraryPlanner.Request base = withNamedDayTrips(requested);
         VectorEnrichedInput input = base.input();
@@ -83,10 +91,25 @@ public class TripSkeletonPlanner {
         Map<String, PlaceCandidate> pinned = new HashMap<>(base.pinned());
         Set<String> infeasible = new HashSet<>();
         Map<String, DraftItineraryPlanner.UserWant> userById = new HashMap<>();
-        DraftPlan withUser = withUserWants(base.draft(), base.userWants(), pinned, userById, notes);
+        List<DraftItineraryPlanner.UserWant> authoritative = new ArrayList<>();
+        for (var want : requested.userWants()) {
+            var resolved = resolveRequiredVisit(want, requested);
+            List<String> names = resolved.exactPlace() && resolved.pinned() == null && resolved.dish() == null
+                    && resolved.time() == null && Objects.equals(resolved.text(), resolved.place())
+                    ? ExplicitWishScope.joinedNames(Objects.toString(resolved.place(), "")) : List.of();
+            if (names.size() < 2) {
+                authoritative.add(resolved);
+                continue;
+            }
+            for (String name : names) {
+                authoritative.add(resolveRequiredVisit(new DraftItineraryPlanner.UserWant(name, name, null, null,
+                        resolved.accepted(), true, null, null), requested));
+            }
+        }
+        DraftPlan withUser = withUserWants(base.draft(), authoritative, pinned, userById, notes);
         Map<String, double[]> spots = wantSpots(withUser, pinned, base);
         DraftPlan withWants = withAllWants(withUser, dayCount, base.cityNames(), notes, spots, dayAreas(base),
-                input.regionAllocation());
+                input.regionAllocation(), userById);
         DraftPlan draft = withTimedWantsOnFeasibleDays(withWants, base, dayCount, notes, conflicts, infeasible,
                 base.layout().nights().isEmpty() ? Map.of() : spots);
 
@@ -153,7 +176,9 @@ public class TripSkeletonPlanner {
             int at = sameWant(wants, u, pinned, userById);
             if (at >= 0) {
                 DraftPlan.Want w = wants.get(at);
-                if (u.time() != null && !sameTime(u.time(), w.time())) {
+                if (u.requiresIdentity()) {
+                    wants.set(at, exactWant(w.id(), u, w));
+                } else if (u.time() != null && !sameTime(u.time(), w.time())) {
                     wants.set(at, new DraftPlan.Want(w.id(), w.kind(), w.text(), w.place(), w.food(), u.time(),
                             w.satisfy(), w.localNames(), w.foodAliases()));
                 }
@@ -166,8 +191,8 @@ public class TripSkeletonPlanner {
                 id = "user" + ++next;
             } while (!ids.add(id));
             String kind = u.pinned() == null && u.time() != null ? "activity" : "place";
-            wants.add(new DraftPlan.Want(id, kind, u.text(), u.place(), null, u.time(),
-                    u.place() == null ? List.of() : List.of(u.place())));
+            wants.add(u.requiresIdentity() ? exactWant(id, u, null) : new DraftPlan.Want(id, kind, u.text(),
+                    u.place(), null, u.time(), u.place() == null ? List.of() : List.of(u.place())));
             if (u.pinned() != null) pinned.put(id, u.pinned());
             userById.put(id, u);
             notes.add("초안이 빠뜨린 요청 조건을 요구로 넣음: " + u.text());
@@ -175,7 +200,14 @@ public class TripSkeletonPlanner {
         return new DraftPlan(draft.concept(), wants, draft.days());
     }
 
-    /** 초안 요구 가운데 같은 것을 말하는 요구. 음식 요구는 장소 요청과 맞추지 않는다. */
+    private static DraftPlan.Want exactWant(String id, DraftItineraryPlanner.UserWant want, DraftPlan.Want draft) {
+        String name = Objects.toString(want.place(), want.text());
+        String time = want.time() != null || draft == null || want.meal() != null ? want.time() : draft.time();
+        return new DraftPlan.Want(id, want.dish() == null ? "place" : "food", want.text(), name,
+                want.dish(), time, List.of(name), List.of(), List.of());
+    }
+
+    /** 초안 요구 가운데 같은 것을 말하는 요구. 음식 종류만 같은 요구를 장소로 바꾸지 않는다. */
     private static int sameWant(List<DraftPlan.Want> wants, DraftItineraryPlanner.UserWant u,
                                 Map<String, PlaceCandidate> pinned, Map<String, DraftItineraryPlanner.UserWant> userById) {
         List<String> asked = new ArrayList<>();
@@ -192,8 +224,18 @@ public class TripSkeletonPlanner {
             PlaceCandidate existing = pinned.get(w.id());
             if (existing != null && u.pinned() != null && !Objects.equals(existing.placeId(), u.pinned().placeId())) continue;
             var claimed = userById.get(w.id());
+            if (claimed != null && (claimed.requiresIdentity() != u.requiresIdentity()
+                    || !Objects.equals(claimed.meal(), u.meal())
+                    || claimed.requiresIdentity() && !Objects.equals(claimed.text(), u.text()))) continue;
             if (claimed != null && (claimed.accepted() != u.accepted() ||
                     claimed.time() != null && u.time() != null && !sameTime(claimed.time(), u.time()))) continue;
+            if (u.requiresIdentity()) {
+                boolean matchesName = asked.contains(PlaceNames.exactKey(w.place()))
+                        || asked.contains(PlaceNames.exactKey(w.text()));
+                if (matchesName && (u.dish() != null || !"food".equals(w.kind()))
+                        && (claimed == null || Objects.equals(claimed.dish(), u.dish()))) return i;
+                continue;
+            }
             if ("food".equals(w.kind())) {
                 if (u.pinned() == null && u.time() == null && (asked.contains(PlaceNames.exactKey(w.food()))
                         || asked.contains(PlaceNames.exactKey(w.text())))) foodMatch = i;
@@ -245,6 +287,13 @@ public class TripSkeletonPlanner {
     static DraftPlan withAllWants(DraftPlan draft, int dayCount, List<String> cityNames, List<String> notes,
                                   Map<String, double[]> spots, List<Destination> dayAreas,
                                   Map<String, List<String>> allocation) {
+        return withAllWants(draft, dayCount, cityNames, notes, spots, dayAreas, allocation, Map.of());
+    }
+
+    private static DraftPlan withAllWants(DraftPlan draft, int dayCount, List<String> cityNames, List<String> notes,
+                                          Map<String, double[]> spots, List<Destination> dayAreas,
+                                          Map<String, List<String>> allocation,
+                                          Map<String, DraftItineraryPlanner.UserWant> userById) {
         Set<String> placed = new HashSet<>();
         for (DraftPlan.Day day : nz(draft.days())) {
             for (DraftPlan.Item item : nz(day.items())) if (item.want() != null) placed.add(item.want());
@@ -257,7 +306,7 @@ public class TripSkeletonPlanner {
             DraftPlan.Day day = days.stream().filter(x -> x.day() == at).findFirst().orElse(null);
             if (day == null) continue;
             List<DraftPlan.Item> items = new ArrayList<>(nz(day.items()));
-            items.add(itemFor(w, day.area()));
+            items.add(itemFor(w, day.area(), userById.get(w.id())));
             days.set(days.indexOf(day), new DraftPlan.Day(day.day(), day.area(), day.lodgingArea(), items,
                     day.spares()));
             notes.add(at + "일차에 초안이 빠뜨린 요구를 넣음: " + w.text());
@@ -433,12 +482,20 @@ public class TripSkeletonPlanner {
         return fallback;
     }
 
-    private static DraftPlan.Item itemFor(DraftPlan.Want w, String area) {
+    private static DraftPlan.Item itemFor(DraftPlan.Want w, String area, DraftItineraryPlanner.UserWant user) {
         String first = nz(w.satisfy()).stream().findFirst().orElse(null);
         boolean evening = "evening".equals(w.time()) || "night".equals(w.time());
         if ("food".equals(w.kind())) {
-            return new DraftPlan.Item(evening ? "dinner" : "lunch", "meal",
-                    w.food() != null ? w.food() : w.text(), area, false, w.id(), null, null);
+            boolean named = user != null && user.requiresIdentity();
+            String meal = user == null ? "" : Objects.toString(user.meal(), "");
+            String slot = switch (meal) {
+                case "아침" -> "morning";
+                case "점심" -> "lunch";
+                case "저녁" -> "dinner";
+                default -> evening ? "dinner" : "lunch";
+            };
+            String name = named ? w.place() : w.food() != null ? w.food() : w.text();
+            return new DraftPlan.Item(slot, "meal", name, area, named, w.id(), null, null);
         }
         String name = w.place() != null ? w.place() : first != null ? first : w.text();
         String slot = "sunrise".equals(w.time()) || "morning".equals(w.time()) ? "morning"
@@ -666,8 +723,12 @@ public class TripSkeletonPlanner {
                     && WantMatcher.areaMeal(w.text(), layout) != null;
             DraftItineraryPlanner.UserWant user = userById.get(w.id());
             String text = user == null ? w.text() : user.text();
+            boolean exactPlace = user != null && user.requiresIdentity();
             boolean genericCafe = food == null && WantMatcher.genericCafe(text);
-            if (food == null && !regionalMeal && (!genericCafe || pinned.containsKey(w.id()))) {
+            if (exactPlace) {
+                PlaceCandidate pin = pinned.get(w.id());
+                if (pin != null && pin.placeId() != null) placeIds.add(pin.placeId());
+            } else if (food == null && !regionalMeal && (!genericCafe || pinned.containsKey(w.id()))) {
                 PlaceCandidate pin = pinned.get(w.id());
                 if (pin != null && pin.placeId() != null) {
                     placeIds.add(pin.placeId());
@@ -680,7 +741,8 @@ public class TripSkeletonPlanner {
                     }
                 }
             }
-            TripConditions.Reach reach = infeasible.contains(w.id()) ? TripConditions.Reach.NO_SLOT
+            TripConditions.Reach reach = exactPlace && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
+                    : infeasible.contains(w.id()) ? TripConditions.Reach.NO_SLOT
                     : !regionalMeal && !genericCafe && food == null && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
                     : shortStay ? TripConditions.Reach.NO_SLOT
                     : TripConditions.Reach.PLACEABLE;
@@ -688,7 +750,8 @@ public class TripSkeletonPlanner {
             String visitTime = "morning".equals(time) || "afternoon".equals(time) ? time : timing(time);
             out.add(new TripConditions.Want(text, visitTime, satisfy, food, reach, user != null || explicitlyRequired.contains(w.id()),
                     user != null && user.accepted(), overseas ? w.localNames() : List.of(),
-                    food == null ? List.of() : w.foodAliases(), placeIds));
+                    food == null ? List.of() : w.foodAliases(), placeIds, exactPlace,
+                    user == null ? null : user.meal()));
         }
         VectorEnrichedInput input = base.input();
         var facts = factsReader.find(out.stream().flatMap(w -> w.placeIds().stream()).distinct().toList());
@@ -698,7 +761,8 @@ public class TripSkeletonPlanner {
                             f.visit().closures()))) return w;
             conflicts.add("'" + w.text() + "'은(는) 여행 기간 내내 휴무예요. 방문하려면 여행 날짜를 바꿔 주세요.");
             return new TripConditions.Want(w.text(), w.timing(), w.satisfy(), w.food(), TripConditions.Reach.NO_SLOT,
-                    w.required(), w.accepted(), w.localNames(), w.foodAliases(), w.placeIds());
+                    w.required(), w.accepted(), w.localNames(), w.foodAliases(), w.placeIds(),
+                    w.exactPlace(), w.meal());
         });
         boolean low = input.companionType() == VectorEnrichedInput.CompanionType.SENIOR
                 || LOW_WALKING.matcher(Objects.toString(input.description(), "")).find();

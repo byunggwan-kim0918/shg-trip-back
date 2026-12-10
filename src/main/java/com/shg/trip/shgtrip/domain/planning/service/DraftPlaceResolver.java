@@ -362,6 +362,11 @@ public class DraftPlaceResolver {
      */
     private Resolution resolveExact(Lookup lookup, String name, String kind, Collection<String> regions,
                                     Collection<String> cityNames, double[] anchor) {
+        return resolveExact(lookup, name, kind, regions, cityNames, anchor, false);
+    }
+
+    private Resolution resolveExact(Lookup lookup, String name, String kind, Collection<String> regions,
+                                    Collection<String> cityNames, double[] anchor, boolean rejectAmbiguous) {
         // 이름이 정확히 같으면 명소로 적은 카페·빵집도 받는 것은 resolveIn의 ANY_VISIT 단계와 같다.
         List<String> roles = new ArrayList<>(kind == null ? ROLES.get("sight") : ROLES.getOrDefault(kind, ROLES.get("sight")));
         ANY_VISIT.stream().filter(r -> !roles.contains(r)).forEach(roles::add);
@@ -369,10 +374,20 @@ public class DraftPlaceResolver {
         for (String query : new java.util.LinkedHashSet<>(List.of(PlaceNames.exactKey(trimmed(name)),
                 queryKey(name, cityNames)))) {
             if (query.length() < 2) continue;
-            Resolution hit = resolveKey(lookup, query, roles, regions, anchor, 0, fetched, p -> true);
-            if (strong(hit)) return hit;
+            Resolution hit = resolveKey(lookup, query, roles, regions, anchor, 0, fetched, p -> true, rejectAmbiguous);
+            if (strong(hit) || rejectAmbiguous && "ambiguous".equals(hit.status())) return hit;
         }
         return Resolution.miss("none");
+    }
+
+    /** 사용자가 지목한 방문지는 근사 결과나 모델이 낸 다른 이름으로 바꾸지 않는다. */
+    Place requiredVisit(String name, String kind, Collection<String> regions, Collection<String> cityNames) {
+        Resolution found = resolveExact(dbLookup(), name, kind, regions, cityNames, null, true);
+        if (strong(found)) return found.place();
+        if (!catalog.enabled() || "ambiguous".equals(found.status())) return null;
+        CatalogLookup lookup = new CatalogLookup(catalog);
+        Resolution fromCatalog = resolveExact(lookup, name, kind, regions, cityNames, null, true);
+        return strong(fromCatalog) ? promoted(lookup, fromCatalog, found).place() : null;
     }
 
     private static boolean strong(Resolution r) {
@@ -688,6 +703,12 @@ public class DraftPlaceResolver {
     private Resolution resolveKey(Lookup lookup, String query, List<String> roles, Collection<String> regions,
                                   double[] anchor, int maxTier, Map<String, List<Hit>> fetched,
                                   java.util.function.Predicate<Hit> accepts) {
+        return resolveKey(lookup, query, roles, regions, anchor, maxTier, fetched, accepts, false);
+    }
+
+    private Resolution resolveKey(Lookup lookup, String query, List<String> roles, Collection<String> regions,
+                                  double[] anchor, int maxTier, Map<String, List<Hit>> fetched,
+                                  java.util.function.Predicate<Hit> accepts, boolean rejectAmbiguous) {
         List<Hit> rows = maxTier == 0
                 ? fetched.computeIfAbsent("exact|" + roles + "|" + query,
                         k -> hits(lookup.byExactKey(query, regions, roles), roles))
@@ -724,10 +745,10 @@ public class DraftPlaceResolver {
         Hit best = ranked.get(0);
         Form bestForm = best.best(query);
         int bestTier = tier(bestForm.key(), query);
-        if (anchor == null && bestTier > 0) {
+        if (anchor == null && (bestTier > 0 || rejectAmbiguous)) {
             boolean ambiguous = ranked.stream().skip(1)
                     .filter(h -> tier(h.best(query).key(), query) == bestTier
-                            && sitelinks(h.place()) >= sitelinks(best.place()))
+                            && (rejectAmbiguous || sitelinks(h.place()) >= sitelinks(best.place())))
                     .anyMatch(h -> distanceKm(coords(best.place()), h.place()) > AMBIGUOUS_KM);
             if (ambiguous) return Resolution.miss("ambiguous");
         }

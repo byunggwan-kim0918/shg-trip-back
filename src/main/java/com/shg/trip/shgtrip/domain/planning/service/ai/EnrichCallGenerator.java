@@ -146,10 +146,14 @@ public class EnrichCallGenerator {
                 categorySearchQueries = (Map<String, String>) queriesObj;
             }
 
-            VectorEnrichedInput.CompanionType companionType =
-                    VectorEnrichedInput.CompanionType.parse(parsed.get("companionType"));
-            Integer partySize = parsed.get("partySize") instanceof Number n && n.intValue() > 0
-                    ? n.intValue() : null;
+            VectorEnrichedInput.CompanionType companionType = VectorEnrichedInput.companionOf(input.companion());
+            if (companionType == null) {
+                companionType = VectorEnrichedInput.CompanionType.parse(parsed.get("companionType"));
+            }
+            Integer partySize = input.partySize();
+            if (partySize == null && parsed.get("partySize") instanceof Number n && n.intValue() > 0) {
+                partySize = n.intValue();
+            }
             List<String> ferryOnlyAreas = getListOrDefault(parsed, "ferryOnlyAreas");
 
             VectorEnrichedInput vectorEnrichedInput = new VectorEnrichedInput(
@@ -200,7 +204,7 @@ public class EnrichCallGenerator {
         String formattedBudget = input.budget() != null
                 ? String.format("%,.0f원", input.budget())
                 : "선택 없음";
-        return enrichInputTemplate
+        String prompt = enrichInputTemplate
                 .replace("{destination}", input.destination())
                 .replace("{themes}", String.join(", ", input.themes()))
                 .replace("{categories}", String.join(", ", input.categories()))
@@ -210,6 +214,10 @@ public class EnrichCallGenerator {
                 .replace("{pace}", input.pace() != null ? input.pace() : "normal")
                 .replace("{transportPref}", input.transportPref() != null ? input.transportPref() : "any")
                 .replace("{description}", input.description() != null ? input.description() : "없음");
+        var companion = VectorEnrichedInput.companionOf(input.companion());
+        if (companion != null) prompt += "\n- 확정 동행: " + companion;
+        if (input.partySize() != null) prompt += "\n- 확정 인원: " + input.partySize();
+        return prompt;
     }
 
     /**
@@ -268,8 +276,7 @@ public class EnrichCallGenerator {
                   "searchTags": ["해운대 해수욕장", "마린시티", "동백섬", "해운대 맛집", "센텀시티"],
                   "budgetRange": "MEDIUM",
                   "seasonContext": "7월 여름 성수기",
-                  "regionAllocation": null,
-                  "enrichedContext": "기존 형식의 텍스트 컨텍스트"
+                  "regionAllocation": null
                 }
                 """;
     }

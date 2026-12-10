@@ -424,6 +424,35 @@ class QualityGateTest {
     }
 
     @Test
+    void namedMealCannotBeSavedAtAnotherBranchOrAnotherTime() throws Exception {
+        var wish = new TripConditions.Want("토속순두부에서 점심으로 순두부", null, List.of("토속순두부"), "순두부",
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(), java.util.Set.of(91L), true, "점심");
+        var ctx = conditionsContext(wish);
+        Itinerary wrongBranch = itinerary(legged(fullDay()), null);
+        assertThatThrownBy(() -> gate.admit(wrongBranch, ctx))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class,
+                        e -> assertThat(e.userMessage()).contains("토속순두부"));
+
+        var named = place(91, "토속순두부", KOREAN, "MEAL");
+        var correct = fullDay();
+        correct.set(1, step(2, "12:00", "13:00", named));
+        Itinerary saved = itinerary(legged(correct), null);
+        gate.admit(saved, ctx);
+        assertThat(objectMapper.readValue(saved.getPlanContext(), QualityGate.PlanContext.class)
+                .rules().conditions().wants()).containsExactly(wish);
+
+        correct.set(1, step(2, "12:00", "13:00", place(2, "토속순두부", KOREAN, "MEAL")));
+        Itinerary edited = itinerary(legged(correct), saved.getPlanContext());
+        gate.reflectEdit(edited);
+        assertThat(edited.getQualityNotices()).anyMatch(n -> n.contains("토속순두부"));
+
+        correct.set(3, step(4, "18:00", "19:00", named));
+        assertThatThrownBy(() -> gate.admit(itinerary(legged(correct), null), ctx))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class,
+                        e -> assertThat(e.userMessage()).contains("토속순두부"));
+    }
+
+    @Test
     @DisplayName("판정 입력의 제약 이름을 모르면 그 제약만 빼고 편집 뒤에도 다시 판정한다")
     void unknownRestrictionKeepsRejudging() throws Exception {
         String stored = """

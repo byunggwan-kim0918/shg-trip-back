@@ -150,13 +150,19 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
      */
     public record Want(String text, String timing, List<String> satisfy, String food, Reach reach,
                        boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
-                       Set<Long> placeIds) {
+                       Set<Long> placeIds, boolean exactPlace, String meal) {
 
         public Want {
             reach = reach == null ? Reach.PLACEABLE : reach;
             localNames = localNames == null ? List.of() : List.copyOf(localNames);
             foodAliases = foodAliases == null ? List.of() : List.copyOf(foodAliases);
             placeIds = placeIds == null ? Set.of() : Set.copyOf(placeIds);
+        }
+
+        public Want(String text, String timing, List<String> satisfy, String food, Reach reach,
+                    boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
+                    Set<Long> placeIds) {
+            this(text, timing, satisfy, food, reach, required, accepted, localNames, foodAliases, placeIds, false, null);
         }
 
         public Want(String text, String timing, List<String> satisfy, String food, Reach reach,

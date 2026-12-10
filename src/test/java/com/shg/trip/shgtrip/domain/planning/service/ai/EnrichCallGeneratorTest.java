@@ -93,6 +93,33 @@ class EnrichCallGeneratorTest {
     }
 
     @Test
+    @DisplayName("확정 동행과 인원을 다시 추론하지 않고, 실제 필요한 지역·검색어는 보강한다")
+    void enrichUsesExplicitCompanionAndPartySize() throws Exception {
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var request = mapper.readValue("""
+                {"mode":"AUTO","destination":"오사카","themes":["관광"],"categories":["cafe"],
+                 "startDate":"2027-02-17","endDate":"2027-02-18","companion":"family","partySize":3,
+                 "description":"난바에서 조용한 카페에 가고 싶어요."}
+                """, ItineraryGenerateRequest.class);
+        var response = """
+                {"valid":true,"normalizedDestination":"오사카","country":"JP","regions":["Osaka"],
+                 "companionType":"SOLO","partySize":1,"categorySearchQueries":{"cafe":"난바 조용한 카페"}}
+                """;
+        given(llm.call(any())).willReturn(LlmFixtures.text(response));
+        var result = service.enrichInput(request).enrichedInput();
+
+        assertThat(result.companionType()).isEqualTo(
+                com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput.CompanionType.FAMILY);
+        assertThat(result.partySize()).isEqualTo(3);
+        assertThat(result.regions()).containsExactly("Osaka");
+        assertThat(result.categorySearchQueries()).containsEntry("cafe", "난바 조용한 카페");
+        var call = ArgumentCaptor.forClass(LlmRequest.class);
+        verify(llm).call(call.capture());
+        assertThat(call.getValue().system()).doesNotContain("enrichedContext");
+        assertThat(call.getValue().user()).contains("확정 동행: FAMILY", "확정 인원: 3", "난바에서 조용한 카페");
+    }
+
+    @Test
     @DisplayName("비현실적 예산 시 에러 코드와 수정 제안을 반환한다")
     void parseEnrichResponse_unrealisticBudget_returnsError() {
         String responseJson = """

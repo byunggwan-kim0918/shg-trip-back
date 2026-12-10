@@ -627,6 +627,13 @@ class TripRequestMapperTest {
     }
 
     @Test
+    void keepsTheVenueFromTheOriginalMealRequest() {
+        String requested = "점심으로 새봄식당에서 칼국수를 먹고 싶어요.";
+        var trip = Events.busanTrip().user(DraftField.PRIORITIES, "칼국수", requested);
+        assertThat(map(trip).request().description()).contains("칼국수", requested);
+    }
+
+    @Test
     void keepsRequiredEveningWhenTheExtractorOnlyRecordedAPriority() {
         Events trip = Events.busanTrip()
                 .user(DraftField.PRIORITIES, "광안리 야경 보기", "광안리 야경은 필수고")

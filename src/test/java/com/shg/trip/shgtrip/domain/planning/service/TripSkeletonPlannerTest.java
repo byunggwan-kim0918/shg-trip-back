@@ -32,6 +32,52 @@ class TripSkeletonPlannerTest {
             com.shg.trip.shgtrip.domain.place.destination.Destinations.fromClasspath();
 
     @Test
+    void namedMealsKeepSeparatePeriodsAndIgnoreNegatedWishes() {
+        assertThat(ExplicitWishScope.namedPlaces("정원을 꼭 방문하지 않아도 돼요. 점심으로 새봄식당에서 국수를 먹고 싶지 않아요."))
+                .isEmpty();
+        var meals = ExplicitWishScope.namedPlaces("점심으로 새봄식당에서 국수를 먹고 저녁으로 새봄식당에서 국수를 먹고 싶어요.");
+        assertThat(meals).extracting(ExplicitWishScope.NamedPlace::meal).containsExactly("점심", "저녁");
+        var requested = meals.stream().map(m -> new DraftItineraryPlanner.UserWant(m.name(), m.name(), null,
+                null, false, true, m.dish(), m.meal())).toList();
+        var plan = TripSkeletonPlanner.withUserWants(new DraftPlan("", List.of(), List.of()), requested,
+                new HashMap<>(), new HashMap<>(), new ArrayList<>());
+        assertThat(plan.wants()).hasSize(2);
+    }
+
+    @Test
+    void rawRequestKeepsSpecificVisitsAndDoesNotTurnFoodPreferencesIntoVenues() {
+        String request = "우메다에서 그랑프론트 오사카 연못을 꼭 방문하고 점심으로 하나다코에서 타코야키를 먹고 싶어요."
+                + " 주변 카페를 추천해 주세요. 점심에 근처에서 라멘을 먹고 싶어요.";
+        assertThat(ExplicitWishScope.namedPlaces(request)).startsWith(
+                new ExplicitWishScope.NamedPlace("그랑프론트 오사카 연못", null, null),
+                new ExplicitWishScope.NamedPlace("하나다코", "점심", "타코야키"));
+        assertThat(ExplicitWishScope.namedPlaces("저녁에 국수 먹고 싶어요. 동네 미술관을 추천해 주세요.")).isEmpty();
+        assertThat(ExplicitWishScope.namedPlaces("한옥 카페를 꼭 방문하고 싶어요.")).isEmpty();
+        assertThat(ExplicitWishScope.namedPlaces("새봄식당에서 칼국수를 먹고 싶어요."))
+                .containsExactly(new ExplicitWishScope.NamedPlace("새봄식당", null, "칼국수"));
+        assertThat(ExplicitWishScope.namedPlaces("2일차에 오후 3시 이후 서쪽 연못을 꼭 방문하고 싶어요."))
+                .containsExactly(new ExplicitWishScope.NamedPlace("서쪽 연못", null, null, "2일차에 오후 3시 이후 서쪽 연못"));
+        assertThat(ExplicitWishScope.joinedNames("강변 연못과 미술관 별관"))
+                .containsExactly("강변 연못", "미술관 별관");
+    }
+
+    @Test
+    void authoritativeVisitSurvivesAnOmittedOrSubstitutedModelWant() {
+        var pond = new DraftItineraryPlanner.UserWant("연못", "연못", null, null, false, true, null, null);
+        var lunch = new DraftItineraryPlanner.UserWant("새봄식당에서 점심으로 칼국수", "새봄식당",
+                null, null, false, true, "칼국수", "점심");
+        var different = new DraftPlan.Want("food", "food", "칼국수", "다른식당", "칼국수", null, List.of("새봄식당"));
+        var broad = new DraftPlan.Want("park", "place", "공원", "공원", null, null, List.of("연못"));
+        var draft = new DraftPlan("", List.of(different, broad), List.of());
+        Map<String, DraftItineraryPlanner.UserWant> authoritative = new HashMap<>();
+        var result = TripSkeletonPlanner.withUserWants(draft, List.of(pond, lunch), new HashMap<>(),
+                authoritative, new ArrayList<>());
+        assertThat(authoritative.values()).containsExactlyInAnyOrder(pond, lunch);
+        assertThat(result.wants()).filteredOn(w -> authoritative.containsKey(w.id()))
+                .extracting(DraftPlan.Want::place).containsExactly("연못", "새봄식당");
+    }
+
+    @Test
     void distinctPinsAndApprovedOmissionsKeepTheirOwnIdentity() {
         var garden = mock(PlaceCandidate.class);
         var annex = mock(PlaceCandidate.class);
