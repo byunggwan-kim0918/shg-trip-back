@@ -135,7 +135,10 @@ def direct_rows(kind, a, b, day, token=None):
         page_rows = items.get('item', []) if isinstance(items, dict) else []
         rows.extend([page_rows] if isinstance(page_rows, dict) else page_rows)
         if len(rows) == total:
-            return {'date': day, 'total': total, 'rows': rows}
+            capture = {'date': day, 'total': total, 'rows': rows}
+            if kind == 'intercity':
+                capture['requestedTerminals'] = {'origin': a, 'destination': b}
+            return capture
         if not page_rows or len(rows) > total:
             break
     raise ValueError('incomplete TAGO pagination')
