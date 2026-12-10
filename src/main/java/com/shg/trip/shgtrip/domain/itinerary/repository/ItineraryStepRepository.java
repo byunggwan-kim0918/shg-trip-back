@@ -17,13 +17,10 @@ public interface ItineraryStepRepository extends JpaRepository<ItineraryStep, Lo
     @Modifying
     @Query("""
             UPDATE ItineraryStep s SET s.notes = :notes
-            WHERE s.itinerary.id = :itineraryId AND s.dayNumber = :dayNumber
-              AND s.place.id IN (SELECT p.id FROM Place p WHERE p.name = :placeName)
+            WHERE s.itinerary.id = :itineraryId AND s.id = :stepId AND s.place.id = :placeId
             """)
-    int updateNotesByDayAndPlace(@Param("itineraryId") Long itineraryId,
-                                 @Param("dayNumber") Integer dayNumber,
-                                 @Param("placeName") String placeName,
-                                 @Param("notes") String notes);
+    int updateNotesForPlace(@Param("itineraryId") Long itineraryId, @Param("stepId") Long stepId,
+                            @Param("placeId") Long placeId, @Param("notes") String notes);
 
     @Modifying
     @Query("DELETE FROM AlternativeOption a WHERE a.step.id IN "

@@ -52,13 +52,13 @@ public class StoryGenerationService {
 
     /**
      * notes·제목·이야기 상태만 직접 UPDATE해 Itinerary.@Version과 동시 편집이 충돌하지 않는다.
-     * 성공·실패 모두 story-ready를 보낸 뒤 emitter를 닫아야 누수가 없다.
+     * 이야기 저장 결과에 맞는 이벤트를 보낸 뒤 emitter를 닫는다.
      * <p>
      * job 취소로 자동 중단되지 않으므로 LLM 호출 직전에 취소 여부를 다시 확인해 비용을 아낀다.
      */
     @Async("planningExecutor")
     public void generateAndAttach(String jobId, GenerationStream emitter, Long itineraryId, List<StepData> fixedSteps,
-                                   String draftTitle, VectorEnrichedInput enrichedInput, String concept) {
+                                   StorySaveHelper.Snapshot snapshot, String draftTitle, VectorEnrichedInput enrichedInput, String concept) {
         if (cancellationRegistry.isCancelled(jobId)) {
             log.info("Story 생성 스킵 - 취소된 job (jobId={}, itineraryId={})", jobId, itineraryId);
             storySaveHelper.markFailed(itineraryId);
@@ -66,6 +66,11 @@ public class StoryGenerationService {
             return;
         }
         try {
+            if (!snapshot.matches(fixedSteps)) {
+                storySaveHelper.markFailed(itineraryId);
+                sendStoryFailed(emitter, itineraryId);
+                return;
+            }
             List<StepData> steps = withEnrichedPlaces(fixedSteps);
             if (cancellationRegistry.isCancelled(jobId)) {
                 log.info("Story 생성 스킵 - 보강을 기다리는 사이 취소됨 (jobId={}, itineraryId={})", jobId, itineraryId);
@@ -78,9 +83,11 @@ public class StoryGenerationService {
 
             // 교체 비교 기준은 실제로 저장된 임시 제목이어야 한다.
             // concept을 넘기면 0행 업데이트가 되어 제목이 임시값으로 굳는다.
-            storySaveHelper.saveStory(itineraryId, steps, storyOutput, draftTitle);
-
-            sendStoryReady(emitter, itineraryId);
+            if (storySaveHelper.saveStory(itineraryId, snapshot, storyOutput, draftTitle)) {
+                sendStoryReady(emitter, itineraryId);
+            } else {
+                sendStoryFailed(emitter, itineraryId);
+            }
         } catch (Exception e) {
             log.error("비동기 story 생성 실패 (jobId={}, itineraryId={}): 구조 일정은 이미 저장됨", jobId, itineraryId, e);
             storySaveHelper.markFailed(itineraryId);

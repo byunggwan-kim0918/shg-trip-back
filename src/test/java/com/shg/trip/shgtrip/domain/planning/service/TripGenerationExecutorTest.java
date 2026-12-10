@@ -130,8 +130,7 @@ class TripGenerationExecutorTest {
         assertThat(stepStream).isGreaterThan(indexOf("stage=OPTIMIZING")).isLessThan(indexOf("event:complete"));
         verify(resultStore).save("job", 7L, 1L);
         verify(generationPolicyService).recordSuccess(eq(1L), anyString());
-        verify(generationPolicyService, never()).recordUnbilled(anyLong());
-        verify(storyGenerationService).generateAndAttach(eq("job"), eq(stream), eq(7L), any(), eq("부산 1박 2일"),
+        verify(storyGenerationService).generateAndAttach(eq("job"), eq(stream), eq(7L), any(), any(), eq("부산 1박 2일"),
                 eq(input), eq("바다 여행"));
         verify(traceRecorder).recordTrip(eq(saved), eq(1L), eq("job"), eq(request), eq(input), any(), isNull(),
                 isNull());
@@ -152,7 +151,7 @@ class TripGenerationExecutorTest {
         verify(saveHelper).save(data.capture(), any(), eq(1L), any(), context.capture());
         StepData meal = data.getValue().steps().get(0);
         assertThat(meal.estimatedCost()).isEqualByComparingTo("30000");
-        assertThat(meal.notes()).isEqualTo("바다를 보며 먹을 수 있어요");
+        assertThat(meal.notes()).isNull();
         assertThat(context.getValue().rules()).isSameAs(defaultPlanned.built().context());
         assertThat(context.getValue().fixedNotices()).contains("고른 장소 중 1곳은 찾을 수 없어 일정에서 뺐어요.",
                 "요청하신 '야경'은(는) 일정에 넣지 못했어요.");
@@ -192,7 +191,6 @@ class TripGenerationExecutorTest {
 
         assertThat(lastEvent()).contains("event:error").contains(ErrorCode.AI_SERVICE_ERROR.getCode());
         verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
-        verify(generationPolicyService, never()).recordUnbilled(anyLong());
         verifyNoInteractions(saveHelper);
     }
 
@@ -213,7 +211,7 @@ class TripGenerationExecutorTest {
     }
 
     @Test
-    @DisplayName("저장 관문이 거부하면 관문 오류로 알리고 미차감 생성으로 센다")
+    @DisplayName("생성기가 날짜를 누락하면 관문 오류로 알리고 사용자 실패에 합산하지 않는다")
     void qualityGateRejected() {
         ItineraryRules.Verdict hard = new ItineraryRules.Verdict(ItineraryRules.VERSION, List.of(
                 new ItineraryRules.Violation(ItineraryRules.Rule.DAY_MISSING, 2, "day2 없음", List.of())), 0, 0);
@@ -223,7 +221,6 @@ class TripGenerationExecutorTest {
         executor.execute("job", request, 1L, stream);
 
         assertThat(lastEvent()).contains("event:error").contains(ErrorCode.QUALITY_GATE_FAILED.getCode());
-        verify(generationPolicyService).recordUnbilled(1L);
         verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
         verify(traceRecorder).recordTrip(isNull(), eq(1L), eq("job"), eq(request), eq(input), any(), eq(hard),
                 isNull());
@@ -243,7 +240,6 @@ class TripGenerationExecutorTest {
         executor.execute("job", request, 1L, stream);
 
         assertThat(lastEvent()).contains("event:error", "conditionalConnections", "NOT_COVERED", "08:20");
-        verify(generationPolicyService).recordUnbilled(1L);
         verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
         verifyNoInteractions(resultStore, storyGenerationService);
     }
@@ -272,7 +268,6 @@ class TripGenerationExecutorTest {
 
         assertThat(lastEvent()).contains(ErrorCode.QUALITY_GATE_FAILED.getCode());
         verifyNoInteractions(saveHelper);
-        verify(generationPolicyService).recordUnbilled(1L);
         verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
     }
 
@@ -410,7 +405,6 @@ class TripGenerationExecutorTest {
         org.mockito.Mockito.doReturn(false).when(transferReadiness).submit(any());
         executor.execute("job", request, 1L, stream);
         assertThat(lastEvent()).contains("LOOKUP_INCOMPLETE", "다시 시도");
-        verify(generationPolicyService).recordUnbilled(1L);
         verify(traceRecorder).recordTrip(isNull(), eq(1L), eq("job"), eq(request), eq(input), any(), any(), isNull());
         assertThat(stream.isFinished()).isTrue();
         verify(tripPlanner, never()).resumeTransfers(any(), any());

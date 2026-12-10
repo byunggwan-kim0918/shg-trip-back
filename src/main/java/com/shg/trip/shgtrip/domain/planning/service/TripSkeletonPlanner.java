@@ -664,7 +664,10 @@ public class TripSkeletonPlanner {
             Set<Long> placeIds = new HashSet<>();
             boolean regionalMeal = "activity".equals(w.kind()) && satisfy.isEmpty() && nz(w.localNames()).isEmpty()
                     && WantMatcher.areaMeal(w.text(), layout) != null;
-            if (food == null && !regionalMeal) {
+            DraftItineraryPlanner.UserWant user = userById.get(w.id());
+            String text = user == null ? w.text() : user.text();
+            boolean genericCafe = food == null && WantMatcher.genericCafe(text);
+            if (food == null && !regionalMeal && (!genericCafe || pinned.containsKey(w.id()))) {
                 PlaceCandidate pin = pinned.get(w.id());
                 if (pin != null && pin.placeId() != null) {
                     placeIds.add(pin.placeId());
@@ -678,12 +681,12 @@ public class TripSkeletonPlanner {
                 }
             }
             TripConditions.Reach reach = infeasible.contains(w.id()) ? TripConditions.Reach.NO_SLOT
-                    : !regionalMeal && food == null && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
+                    : !regionalMeal && !genericCafe && food == null && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
                     : shortStay ? TripConditions.Reach.NO_SLOT
                     : TripConditions.Reach.PLACEABLE;
-            DraftItineraryPlanner.UserWant user = userById.get(w.id());
-            String visitTime = food == null && user != null && "morning".equals(user.time()) ? "morning" : timing(w.time());
-            out.add(new TripConditions.Want(w.text(), visitTime, satisfy, food, reach, user != null || explicitlyRequired.contains(w.id()),
+            String time = user != null && user.time() != null ? user.time() : w.time();
+            String visitTime = "morning".equals(time) || "afternoon".equals(time) ? time : timing(time);
+            out.add(new TripConditions.Want(text, visitTime, satisfy, food, reach, user != null || explicitlyRequired.contains(w.id()),
                     user != null && user.accepted(), overseas ? w.localNames() : List.of(),
                     food == null ? List.of() : w.foodAliases(), placeIds));
         }

@@ -1188,20 +1188,6 @@ public class DraftItineraryPlanner {
         return out;
     }
 
-    /** 날마다 보일 이유({@link #travelerNotes})를 그 이유로 넣은 장소의 스텝 메모로 둔다. */
-    public static List<StepData> withReasonNotes(Result result) {
-        Map<Integer, List<String>> shown = travelerNotes(result);
-        Set<String> used = new HashSet<>();
-        List<StepData> out = new ArrayList<>(result.steps().size());
-        for (StepData s : result.steps()) {
-            String reason = s.place().placeId() == null ? null : result.reasons().get(s.place().placeId());
-            boolean show = reason != null && shown.getOrDefault(s.dayNumber(), List.of()).contains(reason)
-                    && used.add(s.dayNumber() + ":" + reason);
-            out.add(show ? s.withNotes(reason) : s);
-        }
-        return out;
-    }
-
     private static List<Placed> placedOf(DayBuilder.Built built) {
         Map<Long, Integer> startById = new HashMap<>();
         for (StepData s : built.steps()) {

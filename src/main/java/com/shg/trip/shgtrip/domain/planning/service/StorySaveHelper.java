@@ -10,10 +10,13 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,67 +35,70 @@ public class StorySaveHelper {
     private final ItineraryStepRepository itineraryStepRepository;
     private final ItineraryRepository itineraryRepository;
 
-    /**
-     * @param draftTitle 구조 저장 시점에 넣어둔 임시 제목("서울 1박 2일" 같은 결정론적 문구).
-     *                   제목이 아직 이 값과 같을 때만 story 단계의 제목으로 교체한다.
-     */
+    public record StoryStepRef(Long id, Long placeId, int order, int day, String start, String end, String notes) {
+        boolean matches(StepData step) {
+            return id != null && placeId != null && step.place() != null && placeId.equals(step.place().placeId())
+                    && order == step.stepOrder() && day == step.dayNumber()
+                    && Objects.equals(start, step.startTime()) && Objects.equals(end, step.endTime());
+        }
+    }
+
+    public record Snapshot(LocalDate startDate, LocalDate endDate, List<StoryStepRef> steps) {
+        public static Snapshot of(Itinerary itinerary) {
+            var steps = itinerary.getSteps().stream().map(step -> new StoryStepRef(step.getId(),
+                    step.getPlace() == null ? null : step.getPlace().getId(), step.getStepOrder(), step.getDayNumber(),
+                    step.getStartTime(), step.getEndTime(), step.getNotes()))
+                    .sorted(Comparator.comparingInt(StoryStepRef::order)).toList();
+            return new Snapshot(itinerary.getStartDate(), itinerary.getEndDate(), steps);
+        }
+
+        boolean matches(List<StepData> fixedSteps) {
+            if (steps.isEmpty() || steps.size() != fixedSteps.size()) return false;
+            var expected = fixedSteps.stream().sorted(Comparator.comparingInt(StepData::stepOrder)).toList();
+            for (int i = 0; i < steps.size(); i++) {
+                if (!steps.get(i).matches(expected.get(i))) return false;
+            }
+            return true;
+        }
+    }
+
+    /** 전체 구조가 그대로일 때만 설명과 제목을 같은 트랜잭션에 반영한다. */
     @Transactional
-    public void saveStory(Long itineraryId, List<StepData> fixedSteps, AssemblyItineraryOutput storyOutput,
-                          String draftTitle) {
-        // 편집(ItineraryService)과 같은 순서로 일정 행부터 잠가야 스텝·제목 갱신이 편집과 교착하지 않는다.
+    public boolean saveStory(Long itineraryId, Snapshot snapshot, AssemblyItineraryOutput storyOutput,
+                             String draftTitle) {
+        // 편집과 같은 순서로 일정을 먼저 잠근다. 다른 스텝에 의존하는 문맥도 함께 대조한다.
         Itinerary itinerary = itineraryRepository.findByIdForUpdate(itineraryId).orElse(null);
-        if (itinerary == null) {
-            log.info("story 저장 생략 - 일정이 삭제됨 (itineraryId={})", itineraryId);
-            return;
-        }
-        Map<Integer, String> storyByOrder = new HashMap<>();
-        if (storyOutput.steps() != null) {
-            for (AssemblyItineraryOutput.StoryStep s : storyOutput.steps()) {
-                storyByOrder.put(s.stepOrder(), s.story());
-            }
-        }
-        int days = itinerary.getStartDate() == null || itinerary.getEndDate() == null
-                ? fixedSteps.stream().mapToInt(StepData::dayNumber).max().orElse(0)
-                : (int) ChronoUnit.DAYS.between(itinerary.getStartDate(), itinerary.getEndDate()) + 1;
+        if (itinerary == null || itinerary.getStoryStatus() == Itinerary.StoryStatus.DONE) return false;
 
-        int expected = 0;
-        int updated = 0;
-        for (StepData step : fixedSteps) {
-            String raw = storyByOrder.get(step.stepOrder());
-            if (raw == null || step.place() == null) {
-                continue;
-            }
-            String story = StoryDayWords.fix(raw, step.dayNumber(), days);
-            if (!story.equals(raw)) {
-                log.info("story 일차 표현 교정 (itineraryId={}, day={}, stepOrder={})", itineraryId,
-                        step.dayNumber(), step.stepOrder());
-            }
-            expected++;
-            // story 도착 전에 순서 변경·삭제·대안 선택이 있으면 stepOrder가 다른 장소를 가리킨다.
-            int affected = itineraryStepRepository.updateNotesByDayAndPlace(
-                    itineraryId, step.dayNumber(), step.place().name(), story);
-            if (affected == 0) {
-                log.warn("story 업데이트가 0행에 적용됨 - 편집으로 빠진 장소 (itineraryId={}, stepOrder={})",
-                        itineraryId, step.stepOrder());
-            } else {
-                updated += affected;
-            }
-        }
-        if (updated < expected) {
-            log.warn("story 갱신 불일치 - 기대 {}건, 실제 적용 {}건 (itineraryId={})", expected, updated, itineraryId);
+        Map<Integer, Long> expected = new HashMap<>();
+        for (StoryStepRef step : snapshot.steps()) expected.put(step.order(), step.placeId());
+        Map<Integer, String> stories = storyOutput.storiesFor(expected);
+        if (stories.isEmpty() || expected.size() != snapshot.steps().size() || !snapshot.equals(Snapshot.of(itinerary))) {
+            itineraryRepository.updateStoryStatus(itineraryId, Itinerary.StoryStatus.FAILED);
+            return false;
         }
 
+        int written = 0;
+        for (var step : itinerary.getSteps()) {
+            String story = AssemblyItineraryOutput.groundedStory(stories.get(step.getStepOrder()),
+                    step.getPlace().getDescription());
+            if (story == null) continue;
+            if (itineraryStepRepository.updateNotesForPlace(itineraryId, step.getId(), step.getPlace().getId(), story) != 1) {
+                throw new IllegalStateException("잠근 일정의 설명 대상 스텝이 바뀌었습니다.");
+            }
+            written++;
+        }
+        if (written == 0) {
+            itineraryRepository.updateStoryStatus(itineraryId, Itinerary.StoryStatus.FAILED);
+            return false;
+        }
+
+        int days = snapshot.startDate() == null || snapshot.endDate() == null
+                ? snapshot.steps().stream().mapToInt(StoryStepRef::day).max().orElse(0)
+                : (int) ChronoUnit.DAYS.between(snapshot.startDate(), snapshot.endDate()) + 1;
         replaceTitleIfUntouched(itineraryId, storyOutput.title(), draftTitle, days);
-
-        // story 단계의 tags는 쓰지 않는다. 사용자가 자주 손대는 값이라 제목처럼 임시값 비교로
-        // 편집 여부를 판별하기 어렵다.
-
-        // 메모·제목과 같은 트랜잭션이라 저장이 롤백되면 DONE도 남지 않는다.
-        Itinerary.StoryStatus status = storyByOrder.isEmpty() ? Itinerary.StoryStatus.FAILED : Itinerary.StoryStatus.DONE;
-        if (status == Itinerary.StoryStatus.FAILED) {
-            log.warn("story 응답에 스텝 문장이 없음 (itineraryId={})", itineraryId);
-        }
-        itineraryRepository.updateStoryStatus(itineraryId, status);
+        itineraryRepository.updateStoryStatus(itineraryId, Itinerary.StoryStatus.DONE);
+        return true;
     }
 
     /**

@@ -61,6 +61,74 @@ class TripConditionChecksTest {
         assertThat(evaluate(List.of(noon, earlier), 2, conditions)).extracting(Violation::rule).doesNotContain(Rule.WANT_TIME);
     }
 
+    @Test
+    void genericCafeUsesRoleButSpecificCafeKeepsTheRequestedIdentityOrTrait() {
+        var cafe = candidate(71, "모퉁이 쉼터", "Dining and Drinking > Cafe", "CAFE", null);
+        var sight = candidate(72, "카페 거리", "Landmarks and Outdoors > Plaza", "SIGHT", null);
+        var generic = new TripConditions.Want("카페 가기", null, List.of(), null);
+        var hanok = new TripConditions.Want("한옥 카페", null, List.of(cafe.name()), null);
+        var specific = new TripConditions.Want("다른 카페", null, List.of(), null);
+        var conditions = conditions(List.of(generic, hanok, specific), null, null, List.of());
+
+        assertThat(evaluate(List.of(step(1, 1, "10:00", "11:00", cafe)), 1, conditions, List.of(cafe, sight)))
+                .filteredOn(v -> v.rule() == Rule.WANT_MISSING).extracting(Violation::evidence)
+                .containsExactly(List.of("한옥 카페"), List.of("다른 카페"));
+        assertThat(evaluate(List.of(step(1, 1, "10:00", "11:00", sight)), 1, conditions, List.of(cafe, sight)))
+                .anyMatch(v -> v.rule() == Rule.WANT_NO_SLOT && v.evidence().contains("카페 가기"));
+        var bakery = candidate(73, "빵집", "Dining and Drinking > Bakery", "CAFE", null);
+        assertThat(evaluate(List.of(step(1, 1, "10:00", "11:00", bakery)), 1, conditions, List.of(bakery)))
+                .anyMatch(v -> v.rule() == Rule.WANT_NO_SLOT && v.evidence().contains("카페 가기"));
+    }
+
+    @Test
+    void dateTimeAndDistinctCafeCountHaveToMatchOnTheSameDay() {
+        var firstCafe = candidate(71, "첫 카페", "Dining and Drinking > Cafe", "CAFE", null);
+        var secondCafe = candidate(72, "둘째 카페", "Dining and Drinking > Cafe", "CAFE", null);
+        String text = "5월 2일 오후 3시 이후 카페 두 곳 가기";
+        var wish = new TripConditions.Want(text, null, List.of(), null);
+        var conditions = conditions(List.of(wish), null, null, List.of());
+        var candidates = List.of(firstCafe, secondCafe);
+        List<StepData> steps = new ArrayList<>(List.of(
+                step(1, 1, "15:00", "16:00", secondCafe),
+                step(2, 2, "14:00", "15:00", secondCafe),
+                step(3, 2, "15:00", "16:00", firstCafe),
+                step(4, 2, "17:00", "18:00", firstCafe)));
+
+        assertThat(evaluate(steps, 2, conditions, candidates)).filteredOn(v -> v.rule() == Rule.WANT_NO_SLOT && v.evidence().contains(text))
+                .extracting(Violation::day).containsExactly(2);
+        steps.add(step(5, 2, "18:30", "19:30", secondCafe));
+        assertThat(evaluate(steps, 2, conditions, candidates)).noneMatch(v -> v.evidence().contains(text)
+                && v.rule() == Rule.WANT_NO_SLOT);
+    }
+
+    @Test
+    void recurringCafeRequirementOnlyWarnsOnDaysThatAreMissingOne() {
+        var cafe = candidate(71, "찻집", "Dining and Drinking > Tea Room", "CAFE", null);
+        String text = "하루에 카페 한 곳 가기";
+        var conditions = conditions(List.of(new TripConditions.Want(text, null, List.of(), null)), null, null, List.of());
+        var visits = List.of(step(1, 1, "10:00", "11:00", cafe), step(2, 3, "10:00", "11:00", cafe));
+        var filtered = evaluate(visits, 3, conditions, List.of(cafe)).stream()
+                .filter(v -> v.rule() == Rule.WANT_NO_SLOT).toList();
+
+        assertThat(filtered).extracting(Violation::day).containsExactly(2);
+        var verdict = new ItineraryRules.Verdict(ItineraryRules.VERSION, filtered, 0, 0);
+        assertThat(QualityNotices.of(verdict, null)).singleElement().asString().startsWith("2일차 ");
+    }
+
+    @Test
+    void exactVisitCountRejectsOneExtraCafeVisit() {
+        var cafe = candidate(71, "작은 카페", "Dining and Drinking > Cafe", "CAFE", null);
+        String text = "카페 정확히 한 번 가기";
+        var conditions = conditions(List.of(new TripConditions.Want(text, null, List.of(), null)), null, null, List.of());
+        var first = step(1, 1, "10:00", "11:00", cafe);
+        var other = step(2, 2, "10:00", "11:00", cafe);
+
+        assertThat(evaluate(List.of(first), 2, conditions, List.of(cafe)))
+                .noneMatch(v -> v.rule() == Rule.WANT_NO_SLOT);
+        assertThat(evaluate(List.of(first, other), 2, conditions, List.of(cafe)))
+                .anyMatch(v -> v.rule() == Rule.WANT_NO_SLOT && v.day() == 0);
+    }
+
     private static final LocalDate START = LocalDate.of(2027, 5, 1);
     private static final String BEACH = "Landmarks and Outdoors > Beach";
     private static final String KOREAN = "Dining and Drinking > Restaurant > Asian Restaurant > Korean Restaurant";

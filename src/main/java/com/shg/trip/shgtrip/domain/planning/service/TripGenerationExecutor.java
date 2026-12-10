@@ -240,7 +240,7 @@ public class TripGenerationExecutor {
         var trace = new GenerationTraceRecorder.TripRun(prepared.request(), prompt, drafted.plan(), planned, elapsedMs(started));
         traceRecorder.recordTrip(null, userId, jobId, request, prepared.input(), trace, rejected.verdict(), null);
         sendError(emitter, rejected.getErrorCode().getCode(),
-                rejectionMessage(rejected, userId, planned.built().context(), planned.built().result(), incomplete),
+                rejectionMessage(rejected, planned.built().context(), planned.built().result(), incomplete),
                 rejected.review());
     }
 
@@ -261,7 +261,7 @@ public class TripGenerationExecutor {
         GenerationTraceRecorder.TripRun traceRun = new GenerationTraceRecorder.TripRun(base, prompt, drafted.plan(),
                 planned, 0);
 
-        List<StepData> steps = PartyCosts.scale(DraftItineraryPlanner.withReasonNotes(result), input.partySize());
+        List<StepData> steps = PartyCosts.scale(result.steps(), input.partySize());
         ItineraryRules.Context rules = planned.built().context();
         List<String> fixed = new ArrayList<>(prepared.notices());
         planned.built().tripNotes().forEach(n -> {
@@ -285,9 +285,7 @@ public class TripGenerationExecutor {
             log.error("짓기 결과 형태 오류 (jobId={}): {}", jobId, broken);
             traceRecorder.recordTrip(null, userId, jobId, request, input, timed(traceRun, started), preview,
                     "구조 검증: " + broken);
-            boolean atLimit = generationPolicyService.recordUnbilled(userId);
-            sendError(emitter, ErrorCode.QUALITY_GATE_FAILED.getCode(), QualityGate.rejectionMessage(null,
-                    atLimit ? generationPolicyService.unbilledLimitNotice(userId) : null));
+            sendError(emitter, ErrorCode.QUALITY_GATE_FAILED.getCode(), QualityGate.rejectionMessage(null));
             return;
         }
 
@@ -329,7 +327,8 @@ public class TripGenerationExecutor {
             emitter.complete();
             return;
         }
-        storyGenerationService.generateAndAttach(jobId, emitter, itinerary.getId(), steps, draftTitle, input,
+        storyGenerationService.generateAndAttach(jobId, emitter, itinerary.getId(), steps, StorySaveHelper.Snapshot.of(itinerary),
+                draftTitle, input,
                 planned.draft().concept());
     }
 
@@ -360,15 +359,12 @@ public class TripGenerationExecutor {
         }
     }
 
-    /** 이번 거부로 미차감 한도에 닿았으면 다시 만들라는 말 대신 한도 안내를 쓴다. */
-    private String rejectionMessage(QualityGate.Rejected e, Long userId, ItineraryRules.Context rules,
-                                    DraftItineraryPlanner.Result result, boolean incomplete) {
-        boolean atLimit = generationPolicyService.recordUnbilled(userId);
+    private static String rejectionMessage(QualityGate.Rejected e, ItineraryRules.Context rules,
+                                           DraftItineraryPlanner.Result result, boolean incomplete) {
         var reason = incomplete ? new QualityNotices.Rejection("환승 확인이 끝나지 않아 일정을 저장하지 않았습니다.",
                 "잠시 후 내 일정을 확인하고 다시 시도해 주세요.")
                 : e.verdict().hard() ? QualityNotices.rejection(e.verdict(), rules, result) : e.reason();
-        return QualityGate.rejectionMessage(reason,
-                atLimit ? generationPolicyService.unbilledLimitNotice(userId) : null);
+        return QualityGate.rejectionMessage(reason);
     }
 
     /**

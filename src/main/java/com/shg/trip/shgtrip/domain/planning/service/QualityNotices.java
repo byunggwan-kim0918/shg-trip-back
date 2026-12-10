@@ -52,10 +52,14 @@ public final class QualityNotices {
             case CAFE_PER_DAY -> d + "일차에 카페·디저트가 " + v.evidence().size() + "곳이에요. 한 곳을 대안으로 바꿔 보세요.";
             case NO_NON_FOOD_ACTIVITY -> d + "일차에 식사·카페 말고 둘러볼 곳이 없어요.";
             case ADDRESS_REGION_MISMATCH -> d + "일차 " + quoted(v, 0) + "의 주소가 여행지와 달라요. 대안으로 바꾸거나 빼 주세요.";
-            case WANT_MISSING -> requestLabel(v, ctx) + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
+            case WANT_MISSING -> scoped(d) + requestLabel(v, ctx) + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
+            case WANT_NOT_FOUND -> scoped(d) + "장소 정보를 확인하지 못해 " + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
+            case WANT_NO_SLOT -> scoped(d) + "요청하신 활동 " + quoted(v, 0) + "의 방문 조건을 충족하지 못했어요.";
+            case WANT_ACCEPTED_UNMET -> scoped(d) + "그대로 두기로 한 요청을 일정에 넣지 못했어요. " + quoted(v, 0);
+            case WANT_FOOD_MISSING -> scoped(d) + "요청하신 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
             case REQUIRED_NOT_FOUND, REQUIRED_NO_SLOT ->
-                    "꼭 가고 싶다고 한 " + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
-            case REQUIRED_FOOD_MISSING -> "필수 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
+                    scoped(d) + "꼭 가고 싶다고 한 " + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
+            case REQUIRED_FOOD_MISSING -> scoped(d) + "필수 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
             case HOURS_UNKNOWN -> d + "일차 " + quoted(v, 1) + "은(는) 영업시간을 확인하지 못했어요. 가기 전에 확인해 주세요.";
             case SOLAR_TIME_UNKNOWN -> d + "일차 " + quoted(v, 0) + "의 현지 일출·일몰 시각을 확인하지 못했어요.";
             case RESERVATION_MISSED -> quoted(v, 0) + " 예약(" + quoted(v, 1) + ")을 지킬 수 없어요. " + v.message();
@@ -81,8 +85,32 @@ public final class QualityNotices {
             // 근거가 이름·분류 추정이라 경고로 띄우면 잘못 본 것까지 사용자에게 보인다.
             case CONSECUTIVE_MEAL_KIND, SAME_DAY_MEAL_GROUP, MEAL_GROUP_REPEATED, STRENUOUS, DUPLICATE -> null;
             // 생성 때 이유를 붙인 고정 안내(TripPlanner.tripNotes)로 남는다.
-            case DAILY_TRANSIT, WANT_FOOD_MISSING, WANT_NOT_FOUND, WANT_NO_SLOT, WANT_ACCEPTED_UNMET -> null;
+            case DAILY_TRANSIT -> null;
         };
+    }
+
+    private static String scoped(int day) {
+        return day > 0 ? day + "일차 " : "여행 전체 · ";
+    }
+
+    /** 옛 PlanContext에는 요구 ID 대신 완성 문장이 있다. 저장된 요구로 당시 문장을 재구성해 일치할 때만 걷어낸다. */
+    static boolean legacyWantNotice(ItineraryRules.Context context, String notice) {
+        if (context == null || context.conditions() == null) return false;
+        for (var want : context.conditions().wants()) {
+            String subject = "'" + want.text() + "'은(는) ";
+            String requested = "요청하신 " + subject;
+            if (want.accepted() && notice.equals("그대로 두기로 하신 " + subject + "일정에 넣지 못했어요.")) return true;
+            if (want.reach() == com.shg.trip.shgtrip.domain.planning.dto.TripConditions.Reach.NOT_FOUND
+                    && notice.equals(requested + "아직 업데이트가 되지 않아 일정에 넣지 못했어요.")) return true;
+            String missing = requested + "일정에 넣지 못했어요.";
+            if (notice.equals(missing)) return true;
+            if (want.food() != null && notice.equals(missing
+                    + " 여행지에서 그 음식을 낸다고 메뉴로 확인되는 식당을 찾지 못했어요.")) return true;
+            for (var cause : DraftItineraryPlanner.MissCause.values()) {
+                if (notice.equals(missing + TripPlanner.missedWhy(cause))) return true;
+            }
+        }
+        return false;
     }
 
     private static String lunchNotice(Violation v) {

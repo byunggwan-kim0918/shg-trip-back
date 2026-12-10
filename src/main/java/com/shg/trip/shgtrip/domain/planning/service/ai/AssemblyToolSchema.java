@@ -19,10 +19,12 @@ public final class AssemblyToolSchema {
                 Map.entry("properties", Map.ofEntries(
                         Map.entry("stepOrder", Map.of("type", "integer",
                                 "description", "확정된 stepOrder (입력에 주어진 값과 정확히 일치해야 함)")),
+                        Map.entry("placeId", Map.of("type", "integer",
+                                "description", "같은 입력 행의 placeId")),
                         Map.entry("story", Map.of("type", "string",
-                                "description", "이 장소에 대한, concept을 관통하는 가이드북 문장 (순서/시간 변경 절대 불가)"))
+                                "description", "같은 행의 장소 소개 후보에서 그대로 복사한 문장 하나. 근거가 없으면 빈 문자열"))
                 )),
-                Map.entry("required", List.of("stepOrder", "story"))
+                Map.entry("required", List.of("stepOrder", "placeId", "story"))
         );
 
         Map<String, Object> properties = new java.util.LinkedHashMap<>();

@@ -50,12 +50,6 @@ public record StepData(
                 transportationRoute, costBasis);
     }
 
-    public StepData withNotes(String newNotes) {
-        return new StepData(stepOrder, dayNumber, startTime, endTime, place, alternatives, transportationMode,
-                transportationDuration, transportationDistance, transportationCost, newNotes, estimatedCost,
-                transportationRoute, costBasis);
-    }
-
     public StepData withPlace(PlaceData newPlace) {
         return new StepData(stepOrder, dayNumber, startTime, endTime, newPlace, alternatives, transportationMode,
                 transportationDuration, transportationDistance, transportationCost, notes, estimatedCost,

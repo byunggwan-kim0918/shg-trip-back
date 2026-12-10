@@ -185,4 +185,18 @@ class DraftPlaceResolverLocalNamesTest {
         assertThat(resolver.neighborRegions(List.of("Yufuin"))).contains("Beppu");
         assertThat(resolver.neighborRegions(List.of("Kanazawa"))).doesNotContain("Kyoto", "Biei");
     }
+    @Test
+    void similarNamesRespectTheRequestedRegionsIncludingExplicitMultiCityTrips() {
+        db.add(place(51, "広沢池", "히로사와이케", "Kyoto", 35.0258, 135.6901));
+        var tokyo = List.of("Tokyo");
+        assertThat(resolver.resolveNamed("히로사와이케", List.of("広沢池"), "sight", tokyo,
+                List.of("도쿄"), null).place()).isNull();
+
+        db.add(place(52, "広沢の池", "히로사와노이케", "Tokyo", 35.7920, 139.5969));
+        assertThat(resolver.resolveNamed("히로사와노이케", List.of("広沢の池"), "sight", tokyo,
+                List.of("도쿄"), null).place().getId()).isEqualTo(52L);
+        assertThat(resolver.resolveNamed("히로사와이케", List.of("広沢池"), "sight",
+                List.of("Tokyo", "Kyoto"), List.of("도쿄", "교토"), new double[]{35.0258, 135.6901})
+                .place().getId()).isEqualTo(51L);
+    }
 }

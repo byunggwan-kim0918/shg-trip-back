@@ -3,8 +3,6 @@ package com.shg.trip.shgtrip.domain.itinerary.repository;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary.StoryStatus;
 import com.shg.trip.shgtrip.domain.planning.dto.AssemblyItineraryOutput;
-import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
-import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.service.StorySaveHelper;
 import com.shg.trip.shgtrip.domain.user.entity.User;
 import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
@@ -13,6 +11,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -24,7 +24,6 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import software.amazon.awssdk.services.s3.S3Client;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
@@ -77,12 +76,55 @@ class StoryStatusIntegrationTest {
         Long stepId = step(id, 1, 1, "나고야성의 혼마루 어전을 보러 간다");
         Integer versionBefore = version(id);
 
-        storySaveHelper.saveStory(id, List.of(stepData(1, 1, placeName(stepId))), story(1, "이야기"), "나고야 3박 4일");
+        storySaveHelper.saveStory(id, snapshot(id), story(1, placeId(stepId), "이야기"), "나고야 3박 4일");
 
         assertThat(status(id)).isEqualTo(StoryStatus.DONE);
         assertThat(notes(stepId)).isEqualTo("이야기");
         assertThat(title(id)).isEqualTo("나고야 장어 산책");
         assertThat(version(id)).isEqualTo(versionBefore);
+    }
+
+    @Test
+    void sameNameBranchesUseTheirOwnStepAndPlaceIds() {
+        Long id = itinerary("여행 1박 2일", 2);
+        Long first = step(id, 1, 1, "첫 장소 소개");
+        Long second = step(id, 1, 2, "두 번째 장소 소개");
+        jdbc.update("UPDATE places SET name = ? WHERE id IN (?, ?)", "story-it-same-name", placeId(first), placeId(second));
+        jdbc.update("UPDATE places SET description = ? WHERE id = ?", "첫 설명", placeId(first));
+        jdbc.update("UPDATE places SET description = ? WHERE id = ?", "두 번째 설명", placeId(second));
+        var story = new AssemblyItineraryOutput(null, null, List.of(
+                new AssemblyItineraryOutput.StoryStep(2, placeId(second), "두 번째 설명"),
+                new AssemblyItineraryOutput.StoryStep(1, placeId(first), "첫 설명")));
+
+        assertThat(storySaveHelper.saveStory(id, snapshot(id), story, "여행 1박 2일")).isTrue();
+
+        assertThat(notes(first)).isEqualTo("첫 설명");
+        assertThat(notes(second)).isEqualTo("두 번째 설명");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"moved", "deleted", "replaced", "rescheduled"})
+    void editingWhileTheStoryRunsKeepsTheCurrentDescriptions(String edit) {
+        Long id = itinerary("여행 1박 2일", 2);
+        Long first = step(id, 1, 1, "첫 장소 소개");
+        Long second = step(id, 1, 2, "둘째 장소 소개");
+        var beforeEdit = snapshot(id);
+        var output = new AssemblyItineraryOutput(null, null, List.of(
+                new AssemblyItineraryOutput.StoryStep(1, placeId(first), "옛 첫 설명"),
+                new AssemblyItineraryOutput.StoryStep(2, placeId(second), "옛 둘째 설명")));
+        switch (edit) {
+            case "moved" -> jdbc.update("UPDATE itinerary_steps SET day_number = 2 WHERE id = ?", first);
+            case "deleted" -> jdbc.update("DELETE FROM itinerary_steps WHERE id = ?", first);
+            case "replaced" -> jdbc.update("UPDATE itinerary_steps SET place_id = ? WHERE id = ?", placeId(second), first);
+            case "rescheduled" -> jdbc.update("UPDATE itinerary_steps SET start_time = '09:10' WHERE id = ?", first);
+            default -> throw new IllegalArgumentException(edit);
+        }
+
+        assertThat(storySaveHelper.saveStory(id, beforeEdit, output, "여행 1박 2일")).isFalse();
+
+        if (!"deleted".equals(edit)) assertThat(notes(first)).isEqualTo("첫 장소 소개");
+        assertThat(notes(second)).isEqualTo("둘째 장소 소개");
+        assertThat(status(id)).isEqualTo(StoryStatus.FAILED);
     }
 
     @Test
@@ -92,7 +134,7 @@ class StoryStatusIntegrationTest {
         Long stepId = step(id, 1, 1, "넣은 이유");
 
         assertThatThrownBy(() -> tx.executeWithoutResult(s -> {
-            storySaveHelper.saveStory(id, List.of(stepData(1, 1, placeName(stepId))), story(1, "이야기"), "나고야 3박 4일");
+            storySaveHelper.saveStory(id, snapshot(id), story(1, placeId(stepId), "이야기"), "나고야 3박 4일");
             throw new IllegalStateException("commit 직전 실패");
         })).isInstanceOf(IllegalStateException.class);
 
@@ -115,7 +157,7 @@ class StoryStatusIntegrationTest {
         tx.executeWithoutResult(s -> {
             Itinerary loaded = itineraryRepository.findById(id).orElseThrow();
             separate.executeWithoutResult(n -> storySaveHelper.saveStory(id,
-                    List.of(stepData(1, 1, placeName(stepId))), story(1, "이야기"), "나고야 3박 4일"));
+                    snapshot(id), story(1, placeId(stepId), "이야기"), "나고야 3박 4일"));
             loaded.complete();
         });
 
@@ -136,7 +178,7 @@ class StoryStatusIntegrationTest {
         Long late = itinerary("교토 1박 2일", 2);
         Long stepId = step(late, 1, 1, null);
         storySaveHelper.markFailed(late);
-        storySaveHelper.saveStory(late, List.of(stepData(1, 1, placeName(stepId))), story(1, "이야기"), "교토 1박 2일");
+        storySaveHelper.saveStory(late, snapshot(late), story(1, placeId(stepId), "이야기"), "교토 1박 2일");
         assertThat(status(late)).isEqualTo(StoryStatus.DONE);
     }
 
@@ -217,8 +259,8 @@ class StoryStatusIntegrationTest {
 
     private Long step(Long itineraryId, int day, int order, String notes) {
         Long placeId = jdbc.queryForObject("""
-                INSERT INTO places (name, address, latitude, longitude, category)
-                VALUES (?, ?, 35.17, 136.90, 'Landmarks and Outdoors') RETURNING id
+                INSERT INTO places (name, address, latitude, longitude, category, description)
+                VALUES (?, ?, 35.17, 136.90, 'Landmarks and Outdoors', '이야기') RETURNING id
                 """, Long.class, "story-it-" + itineraryId + "-" + order, "story-it " + System.nanoTime());
         return jdbc.queryForObject("""
                 INSERT INTO itinerary_steps (itinerary_id, step_order, day_number, start_time, end_time, place_id, notes)
@@ -234,19 +276,17 @@ class StoryStatusIntegrationTest {
                 """, itineraryId, userId, draftJson);
     }
 
-    private String placeName(Long stepId) {
-        return jdbc.queryForObject("SELECT p.name FROM itinerary_steps s JOIN places p ON p.id = s.place_id WHERE s.id = ?",
-                String.class, stepId);
+    private Long placeId(Long stepId) {
+        return jdbc.queryForObject("SELECT place_id FROM itinerary_steps WHERE id = ?", Long.class, stepId);
     }
 
-    private static StepData stepData(int day, int order, String placeName) {
-        return new StepData(order, day, "09:00", "10:00", new PlaceData(placeName, null, "관광", "Nagoya", "JP"),
-                List.of(), null, null, null, null, null, BigDecimal.ZERO);
+    private StorySaveHelper.Snapshot snapshot(Long id) {
+        return tx.execute(s -> StorySaveHelper.Snapshot.of(itineraryRepository.findById(id).orElseThrow()));
     }
 
-    private static AssemblyItineraryOutput story(int order, String text) {
+    private static AssemblyItineraryOutput story(int order, Long placeId, String text) {
         return new AssemblyItineraryOutput("나고야 장어 산책", List.of(),
-                List.of(new AssemblyItineraryOutput.StoryStep(order, text)));
+                List.of(new AssemblyItineraryOutput.StoryStep(order, placeId, text)));
     }
 
     private StoryStatus status(Long id) {
