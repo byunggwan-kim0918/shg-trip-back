@@ -26,6 +26,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 
 import java.math.BigDecimal;
@@ -45,6 +46,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.notNull;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -135,6 +137,24 @@ class TripGenerationExecutorTest {
         verify(traceRecorder).recordTrip(eq(saved), eq(1L), eq("job"), eq(request), eq(input), any(), isNull(),
                 isNull());
         verify(traceRecorder, never()).recordCandidatesOnly(anyLong(), anyString(), any());
+    }
+
+    @Test
+    @DisplayName("설명 큐가 작업을 거절해도 저장된 일정은 성공으로 유지한다")
+    void fullStoryQueueOnlyFailsTheStory() {
+        Itinerary saved = savedItinerary();
+        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+                .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
+        doThrow(new TaskRejectedException("story queue is full"))
+                .when(storyGenerationService).generateAndAttach(anyString(), any(), anyLong(), any(),
+                        any(), anyString(), any(), anyString());
+
+        executor.execute("job", request, 1L, stream);
+
+        assertThat(String.join("\n", events)).contains("event:complete").doesNotContain("event:error");
+        verify(resultStore).save("job", 7L, 1L);
+        verify(generationPolicyService).recordSuccess(1L, "job");
+        verify(storyGenerationService).failStory(stream, 7L);
     }
 
     @Test

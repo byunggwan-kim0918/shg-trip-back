@@ -16,6 +16,7 @@ import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -327,9 +328,13 @@ public class TripGenerationExecutor {
             emitter.complete();
             return;
         }
-        storyGenerationService.generateAndAttach(jobId, emitter, itinerary.getId(), steps, StorySaveHelper.Snapshot.of(itinerary),
-                draftTitle, input,
-                planned.draft().concept());
+        try {
+            storyGenerationService.generateAndAttach(jobId, emitter, itinerary.getId(), steps,
+                    StorySaveHelper.Snapshot.of(itinerary), draftTitle, input, planned.draft().concept());
+        } catch (TaskRejectedException e) {
+            log.warn("설명 작업 제출 거부 (jobId={}, itineraryId={})", jobId, itinerary.getId());
+            storyGenerationService.failStory(emitter, itinerary.getId());
+        }
     }
 
     /** 모델 호출의 SDK 예외(과부하·시간 초과)는 재시도할 수 있는 실패로 알린다. */

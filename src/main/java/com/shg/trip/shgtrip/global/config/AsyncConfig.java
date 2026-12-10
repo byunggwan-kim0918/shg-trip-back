@@ -4,6 +4,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.security.concurrent.DelegatingSecurityContextRunnable;
 import org.springframework.security.task.DelegatingSecurityContextAsyncTaskExecutor;
 
 import java.util.concurrent.Executor;
@@ -23,6 +24,18 @@ public class AsyncConfig {
         executor.setThreadNamePrefix("planning-");
         executor.initialize();
         return new DelegatingSecurityContextAsyncTaskExecutor(executor);
+    }
+
+    /** 저장 뒤 모델 응답을 기다리는 설명 작업이 다음 일정의 생성 슬롯을 점유하지 않게 한다. */
+    @Bean(name = "storyExecutor")
+    public ThreadPoolTaskExecutor storyExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(4);
+        executor.setMaxPoolSize(4);
+        executor.setQueueCapacity(50);
+        executor.setThreadNamePrefix("story-");
+        executor.setTaskDecorator(DelegatingSecurityContextRunnable::new);
+        return executor;
     }
 
     @Bean(name = "candidateUsageExecutor")

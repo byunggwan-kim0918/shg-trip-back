@@ -165,7 +165,7 @@ final class LlmReplay {
             this.storySaveHelper = storySaveHelper;
         }
 
-        @Async("planningExecutor")
+        @Async("storyExecutor")
         @Override
         public void generateAndAttach(String jobId, GenerationStream emitter, Long itineraryId, List<StepData> fixedSteps,
                                       StorySaveHelper.Snapshot snapshot, String draftTitle, VectorEnrichedInput enrichedInput, String concept) {
