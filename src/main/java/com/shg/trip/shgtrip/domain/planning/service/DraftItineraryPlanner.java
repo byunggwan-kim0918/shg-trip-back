@@ -551,6 +551,8 @@ public class DraftItineraryPlanner {
             // 장소가 하나도 연결되지 않은 날을 여행지 첫 도시로 두면 여러 도시 여행에서 없던 도시 이동이 생긴다.
             if (anchor == null) anchor = anchors.isEmpty() ? req.cityCenter() : anchors.get(anchors.size() - 1);
             anchors.add(anchor);
+            // 이 날의 보완 명소는 항상 찾는다. 먼저 식사나 카페를 찾으면 질의 벡터를 함께 받는다.
+            if (anchor != null) registry.near.expect(SearchRole.ATTRACTION);
             List<DayBuilder.Stop> stops = new ArrayList<>();
             Set<DraftPlan.Item> usedSpares = new HashSet<>();
             PlaceCandidate last = null;
