@@ -336,17 +336,38 @@ class TripConditionChecksTest {
         List<StepData> gyeongjuNight = List.of(step(1, 1, "10:00", "11:30", BEACH_SPOT), step(2, 1, "21:00", "21:00",
                 gyeongjuHotel));
 
-        assertThat(evaluate(busanNight, 3, conditions, candidates)).filteredOn(v -> v.rule() == Rule.STAY_MISMATCH)
+        assertThat(evaluate(busanNight, 3, conditions, candidates)).filteredOn(v -> v.rule() == Rule.STAY_MISMATCH && v.day() == 1)
                 .singleElement()
                 .satisfies(v -> assertThat(v.severity()).isEqualTo(Severity.HARD))
                 .extracting(Violation::evidence).asList().containsExactly("경주", "해운대호텔");
         assertThat(Rule.STAY_MISMATCH.fromRequest).isTrue();
-        assertThat(evaluate(gyeongjuNight, 3, conditions, candidates)).extracting(Violation::rule)
-                .doesNotContain(Rule.STAY_MISMATCH);
+        assertThat(evaluate(gyeongjuNight, 3, conditions, candidates)).filteredOn(v -> v.rule() == Rule.STAY_MISMATCH)
+                .extracting(Violation::day).containsExactly(2);
         TripConditions booked = new TripConditions(List.of(), Map.of(), List.of(), false, "transit", null, null, "normal",
                 java.util.Set.of(HOTEL_SPOT.placeId()), conditions.layout());
         assertThat(evaluate(busanNight, 3, booked, candidates)).as("예약한 숙소는 저장 관문에서도 id로 따른다")
-                .extracting(Violation::rule).doesNotContain(Rule.STAY_MISMATCH);
+                .filteredOn(v -> v.rule() == Rule.STAY_MISMATCH).extracting(Violation::day).containsExactly(2);
+    }
+
+    @Test
+    void namedEndpointsNeedTheSameHubIdentityAndArrivalTime() {
+        var other = candidateAt(99, BUSAN_STATION.name(), BUSAN_STATION.category(), "TRANSIT", 35.12, 129.04);
+        var endpoint = new TripConditions.Endpoint(BUSAN_STATION.placeId(), BUSAN_STATION.name());
+        var layout = new TripConditions.Layout(List.of(), Map.of(), List.of(), List.of(),
+                new TripConditions.Endpoints(endpoint, endpoint));
+        var conditions = new TripConditions(List.of(), Map.of(), List.of(), false, "transit",
+                LocalTime.of(9, 30), LocalTime.of(17, 30), "normal", java.util.Set.of(), layout);
+        var valid = List.of(step(1, 1, "09:30", "10:00", BUSAN_STATION),
+                step(2, 1, "10:30", "11:00", BEACH_SPOT), step(3, 1, "15:00", "15:30", BUSAN_STATION));
+        var substituted = List.of(step(1, 1, "09:30", "10:00", other),
+                valid.get(1), step(3, 1, "15:00", "15:30", other));
+        var retimed = List.of(step(1, 1, "10:00", "10:15", BUSAN_STATION), valid.get(1), valid.get(2));
+        assertThat(evaluate(valid, 1, conditions, withAll(other))).extracting(Violation::rule)
+                .doesNotContain(Rule.WANT_MISSING);
+        assertThat(evaluate(substituted, 1, conditions, withAll(other))).filteredOn(v -> v.rule() == Rule.WANT_MISSING)
+                .hasSize(2);
+        assertThat(evaluate(retimed, 1, conditions, withAll(other))).filteredOn(v -> v.rule() == Rule.WANT_MISSING)
+                .hasSize(1);
     }
 
     @Test

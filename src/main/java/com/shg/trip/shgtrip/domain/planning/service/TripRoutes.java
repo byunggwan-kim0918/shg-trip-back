@@ -624,8 +624,9 @@ public class TripRoutes {
                             .thenComparingInt(DayBuilder.Hop::step))
                     .toList();
             for (DayBuilder.Hop h : ordered) {
-                var lookup = leg(f.dayNumber(), f.date(), h.from(), h.to(), h.departMin(), estimateOf(h), null,
-                        Need.of(f, h));
+                TransportLeg known = exactDeadlineRoute(f, h);
+                var lookup = known == null ? leg(f.dayNumber(), f.date(), h.from(), h.to(), h.departMin(),
+                        estimateOf(h), null, Need.of(f, h)) : CompletableFuture.completedFuture(known);
                 pending.put(h, lookup);
             }
             Map<DayBuilder.Hop, TransportLeg> out = new LinkedHashMap<>();
@@ -639,6 +640,24 @@ public class TripRoutes {
                 out.put(h, answer);
             });
             return out;
+        }
+
+        /** 역방향 조회에서 잡은 편에 정확히 맞춰 떠나는 경우 이미 쓰고 있는 운행 근거를 재사용한다. */
+        private TransportLeg exactDeadlineRoute(DayBuilder.Frame frame, DayBuilder.Hop hop) {
+            var checked = frame.deadlineLeg(hop.from(), hop.to());
+            if (checked == null || checked.departureMinute() != hop.departMin()
+                    || !Objects.equals(checked.leg(), hop.leg())) return null;
+            String preference = frame.modeFrom(hop.from());
+            var route = checked.leg().route();
+            if ("car".equals(preference) || "walk".equals(preference) || route == null || route.estimated()
+                    || route.unreachable() || !RouteStatus.FOUND.name().equals(route.status())
+                    || !Objects.equals(route.fromPlaceId(), hop.from().placeId())
+                    || !Objects.equals(route.toPlaceId(), hop.to().placeId()) || !canReuseDeadline(route)) return null;
+            var departAt = TripCalendar.atLocalMinute(frame.date(), hop.departMin(), zone);
+            if (departAt == null || checked.leg().route().departAt() == null
+                    || !OffsetDateTime.parse(checked.leg().route().departAt()).isEqual(departAt.toOffsetDateTime())) return null;
+            stats.deadlineReuses.incrementAndGet();
+            return checked.leg();
         }
 
         private static boolean catchesDeparture(DayBuilder.Frame f, DayBuilder.Hop hop, TransportLeg leg) {
@@ -1148,6 +1167,7 @@ public class TripRoutes {
         }
 
         private RouteResult call(Batch issued, Supplier<RouteResult> lookup) {
+            long queued = System.nanoTime();
             long waitMs = Duration.between(owner.clock.instant(), issued.until()).toMillis();
             try {
                 if (waitMs <= 0 || !owner.parallel.tryAcquire(waitMs, TimeUnit.MILLISECONDS)) {
@@ -1157,7 +1177,10 @@ public class TripRoutes {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return RouteResult.of(RouteStatus.UNAVAILABLE, null, "interrupted");
+            } finally {
+                stats.routeQueueNanos.addAndGet(System.nanoTime() - queued);
             }
+            long started = System.nanoTime();
             try {
                 if (owner.clock.instant().isAfter(issued.until())) {
                     stats.budgetSkips.incrementAndGet();
@@ -1170,6 +1193,7 @@ public class TripRoutes {
                 log.warn("trip route engine error cause={}", e.getClass().getSimpleName());
                 return RouteResult.of(RouteStatus.UNAVAILABLE, null, "engine error " + e.getClass().getSimpleName());
             } finally {
+                stats.routeLookupNanos.addAndGet(System.nanoTime() - started);
                 owner.parallel.release();
             }
         }
@@ -1455,6 +1479,9 @@ public class TripRoutes {
         final AtomicLong suspectDetours = new AtomicLong();
         final AtomicLong retimes = new AtomicLong();
         final AtomicLong elapsedMillis = new AtomicLong();
+        final AtomicLong routeQueueNanos = new AtomicLong();
+        final AtomicLong routeLookupNanos = new AtomicLong();
+        final AtomicLong deadlineReuses = new AtomicLong();
 
         /** 거리 추정으로 지은 구간을 그 출발 시각에 실제로 물었을 때 걸리는 시간과의 차(분, 실제-추정). */
         private final List<Integer> estimateGaps = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -1488,6 +1515,9 @@ public class TripRoutes {
             out.put("suspectDetours", suspectDetours.get());
             out.put("retimes", retimes.get());
             out.put("routingMs", elapsedMillis.get());
+            out.put("routeQueueSumMs", TimeUnit.NANOSECONDS.toMillis(routeQueueNanos.get()));
+            out.put("routeLookupSumMs", TimeUnit.NANOSECONDS.toMillis(routeLookupNanos.get()));
+            out.put("deadlineReuses", deadlineReuses.get());
             synchronized (estimateGaps) {
                 out.put("estimateGaps", List.copyOf(estimateGaps));
             }

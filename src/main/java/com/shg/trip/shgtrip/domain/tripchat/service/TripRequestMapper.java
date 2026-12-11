@@ -106,7 +106,7 @@ public final class TripRequestMapper {
             fragments.add(0, "원하는 여행: " + String.join(", ", kept.stream().map(Item::text).toList()));
             kept.stream().filter(item -> item.source().fromUser()).map(Item::raw).filter(Objects::nonNull)
                     .map(String::strip).distinct()
-                    .filter(ExplicitWishScope::hasNamedPlaceRequirement)
+                    .filter(ExplicitWishScope::hasExplicitRequirement)
                     .filter(raw -> kept.stream().noneMatch(item -> raw.equals(item.text())))
                     .forEach(fragments::add);
         }

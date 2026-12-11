@@ -76,18 +76,38 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
     /** @param mode 그 지역에서 다니는 방법(walk·car·transit·taxi·any) */
     public record AreaMode(Area area, String mode) {}
 
+    public record Endpoint(long placeId, String name) {}
+
+    public record Endpoints(Endpoint arrival, Endpoint departure) {
+        public static final Endpoints NONE = new Endpoints(null, null);
+    }
+
+    /** 운행 경로와 날짜를 검증할 도시·구역 사이의 이동 요구. */
+    public record Transfer(String text, int day, Area from, Area to, boolean rail) {}
+
     /**
      * @param visitAreas 활동이 하나 이상 있어야 하는 지역
      * @param nights     밤(1부터)마다 묵어야 하는 도시
      * @param modes      지역별 이동 방법. 말한 순서다
      */
-    public record Layout(List<Area> visitAreas, Map<Integer, Area> nights, List<AreaMode> modes) {
+    public record Layout(List<Area> visitAreas, Map<Integer, Area> nights, List<AreaMode> modes,
+                         List<Transfer> transfers, Endpoints endpoints) {
+        public Layout(List<Area> visitAreas, Map<Integer, Area> nights, List<AreaMode> modes) {
+            this(visitAreas, nights, modes, List.of());
+        }
+
+        public Layout(List<Area> visitAreas, Map<Integer, Area> nights, List<AreaMode> modes, List<Transfer> transfers) {
+            this(visitAreas, nights, modes, transfers, Endpoints.NONE);
+        }
+
         public static final Layout NONE = new Layout(List.of(), Map.of(), List.of());
 
         public Layout {
             visitAreas = visitAreas == null ? List.of() : List.copyOf(visitAreas);
             nights = nights == null ? Map.of() : Collections.unmodifiableMap(new TreeMap<>(nights));
             modes = modes == null ? List.of() : List.copyOf(modes);
+            transfers = transfers == null ? List.of() : List.copyOf(transfers);
+            endpoints = endpoints == null ? Endpoints.NONE : endpoints;
         }
 
         public String modeAt(double[] at, String fallback) {

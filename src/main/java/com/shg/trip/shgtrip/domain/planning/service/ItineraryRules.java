@@ -32,7 +32,7 @@ import static com.shg.trip.shgtrip.domain.planning.service.ScheduleTuning.*;
 public final class ItineraryRules {
 
     /** 규칙이나 등급이 바뀌면 올린다. 다른 버전의 판정 기록끼리 비교하지 않기 위해서다. */
-    public static final int VERSION = 11;
+    public static final int VERSION = 12;
 
     public enum Severity {
         /** 지킬 수 없는 일정이다. 저장하지 않는다. */

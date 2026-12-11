@@ -120,7 +120,9 @@ class QualityGateTest {
         TripConditions.Area sapporo = new TripConditions.Area("삿포로", 43.06, 141.35, 20, 25);
         TripConditions.Area furano = new TripConditions.Area("후라노", 43.34, 142.38, 12, 25);
         TripConditions.Layout layout = new TripConditions.Layout(List.of(sapporo, furano), Map.of(1, sapporo, 3, furano),
-                List.of(new TripConditions.AreaMode(furano, "car"), new TripConditions.AreaMode(sapporo, "transit")));
+                List.of(new TripConditions.AreaMode(furano, "car"), new TripConditions.AreaMode(sapporo, "transit")),
+                List.of(new TripConditions.Transfer("2일차 철도 이동", 2, sapporo, furano, true)),
+                new TripConditions.Endpoints(new TripConditions.Endpoint(17L, "도착역"), null));
         TripConditions conditions = new TripConditions(List.of(), Map.of(), List.of(), false, "any", null, null,
                 "normal", java.util.Set.of(7L), layout);
         QualityGate.PlanContext ctx = new QualityGate.PlanContext(new ItineraryRules.Context("normal", "any",
@@ -130,6 +132,16 @@ class QualityGateTest {
                 QualityGate.PlanContext.class);
 
         assertThat(back.rules().conditions().layout()).isEqualTo(layout);
+        var legacy = objectMapper.valueToTree(ctx);
+        com.fasterxml.jackson.databind.node.ObjectNode storedLayout = (com.fasterxml.jackson.databind.node.ObjectNode)
+                legacy.path("rules").path("conditions").path("layout");
+        storedLayout.remove("transfers");
+        storedLayout.remove("endpoints");
+        assertThat(objectMapper.treeToValue(legacy, QualityGate.PlanContext.class)
+                .rules().conditions().layout()).satisfies(old -> {
+                    assertThat(old.transfers()).isEmpty();
+                    assertThat(old.endpoints()).isEqualTo(TripConditions.Endpoints.NONE);
+                });
         assertThat(back.rules().conditions().chosenPlaceIds()).containsExactly(7L);
         assertThat(back.rules().conditions().layout().modeAt(new double[]{43.35, 142.39}, "any")).isEqualTo("car");
     }

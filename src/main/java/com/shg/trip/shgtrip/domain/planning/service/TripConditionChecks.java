@@ -12,6 +12,8 @@ import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Violation;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -90,6 +92,8 @@ final class TripConditionChecks {
         wants(conditions, days, ctx, facts, out);
         cityDays(conditions, days, ctx.cities(), out);
         layout(conditions.layout(), conditions.chosenPlaceIds(), days, out);
+        transfers(conditions.layout(), days, ctx.startDate(), out);
+        endpoints(conditions, days, ctx.dayCount(), out);
         for (int d = 1; d <= ctx.dayCount(); d++) {
             List<Visit> day = days.getOrDefault(d, List.of());
             boolean first = d == 1;
@@ -419,7 +423,11 @@ final class TripConditionChecks {
         layout.nights().forEach((night, area) -> {
             List<Visit> day = days.getOrDefault(night, List.of());
             Visit last = day.isEmpty() ? null : day.get(day.size() - 1);
-            if (last == null || last.role() != CandidatePolicy.Role.LODGING) return;
+            if (last == null || last.role() != CandidatePolicy.Role.LODGING) {
+                out.add(new Violation(Rule.STAY_MISMATCH, night, night + "일차 밤 예약 또는 숙박 장소 없음",
+                        List.of(area.name())));
+                return;
+            }
             // 예약한 숙소는 여행자가 고른 것이라 숙박 계획과 달라도 따른다.
             if (chosen.contains(last.place().placeId())) return;
             if (!area.coversNight(last.place(), layout.visitAreas()) || !area.coversNight(last.place(), layout.nights().values())) {
@@ -427,6 +435,71 @@ final class TripConditionChecks {
                         + area.name() + "'이 아님", List.of(area.name(), last.name())));
             }
         });
+    }
+
+    private static void endpoints(TripConditions conditions, Map<Integer, List<Visit>> days, int dayCount,
+                                  List<Violation> out) {
+        var ends = conditions.layout().endpoints();
+        var first = days.getOrDefault(1, List.of());
+        var last = days.getOrDefault(dayCount, List.of());
+        if (ends.arrival() != null && (first.isEmpty() || !atEndpoint(first.getFirst(), ends.arrival())
+                || conditions.arrival() != null && first.getFirst().start() != conditions.arrival().toSecondOfDay() / 60)) {
+            out.add(new Violation(Rule.WANT_MISSING, 1, "요청한 도착 거점 또는 시각이 일정과 다름",
+                    List.of("도착 거점 " + ends.arrival().name())));
+        }
+        if (ends.departure() != null && (last.isEmpty() || !atEndpoint(last.getLast(), ends.departure()))) {
+            out.add(new Violation(Rule.WANT_MISSING, dayCount, "요청한 출발 거점이 일정과 다름",
+                    List.of("출발 거점 " + ends.departure().name())));
+        }
+    }
+
+    private static boolean atEndpoint(Visit visit, TripConditions.Endpoint endpoint) {
+        return visit.role() == CandidatePolicy.Role.TRANSIT && Objects.equals(visit.place().placeId(), endpoint.placeId());
+    }
+
+    private static void transfers(TripConditions.Layout layout, Map<Integer, List<Visit>> days, LocalDate start,
+                                  List<Violation> out) {
+        for (var transfer : layout.transfers()) {
+            boolean found = days.entrySet().stream().anyMatch(day ->
+                    (transfer.day() == 0 || transfer.day() == day.getKey())
+                            && transferFound(transfer, days.getOrDefault(day.getKey() - 1, List.of()), day.getValue(),
+                                    start.plusDays(day.getKey() - 1L)));
+            if (!found) {
+                out.add(new Violation(Rule.WANT_MISSING, transfer.day(), "요청한 이동 경로의 운행을 확인하지 못함",
+                        List.of(transfer.text()), "출발 지역에서 도착 지역으로 이어지는 실제 교통편을 확인한다"));
+            }
+        }
+    }
+
+    private static boolean transferFound(TripConditions.Transfer transfer, List<Visit> previous, List<Visit> visits,
+                                         LocalDate date) {
+        for (int i = 0; i < visits.size(); i++) {
+            Visit from = i > 0 ? visits.get(i - 1) : previous.isEmpty() ? null : previous.getLast();
+            if (from == null || (i == 0 && from.role() != CandidatePolicy.Role.LODGING)) continue;
+            Visit to = visits.get(i);
+            if (!transfer.from().coversPlace(from.place()) || !transfer.to().coversPlace(to.place())) continue;
+            // 반경이 겹치는 구간의 같은 지역 내 이동은 요구한 지역 간 이동이 아니다.
+            var start = CandidateGeo.coordsOf(from.place());
+            var end = CandidateGeo.coordsOf(to.place());
+            if (transfer.from().kmTo(start) >= transfer.to().kmTo(start)
+                    || transfer.to().kmTo(end) >= transfer.from().kmTo(end)) continue;
+            var route = to.step().transportationRoute();
+            if (route == null || route.estimated() || route.unreachable() || !departsOn(route.departAt(), date)
+                    || !Objects.equals(from.place().placeId(), route.fromPlaceId())
+                    || !Objects.equals(to.place().placeId(), route.toPlaceId())) continue;
+            if (route.legs().stream().anyMatch(leg -> transfer.rail()
+                    ? Set.of("RAIL", "SUBWAY", "TRAM").contains(leg.mode())
+                    : Set.of("RAIL", "SUBWAY", "TRAM", "BUS", "FERRY").contains(leg.mode()))) return true;
+        }
+        return false;
+    }
+
+    private static boolean departsOn(String departAt, LocalDate date) {
+        try {
+            return departAt != null && OffsetDateTime.parse(departAt).toLocalDate().equals(date);
+        } catch (DateTimeParseException e) {
+            return false;
+        }
     }
 
     private static void mealsBackToBack(List<Visit> day, int d, List<Violation> out) {

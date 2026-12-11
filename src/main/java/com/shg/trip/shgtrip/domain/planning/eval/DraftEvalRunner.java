@@ -186,7 +186,9 @@ class DraftEvalRunner implements CommandLineRunner {
             String id = root.get("id").asText();
             JsonNode req = root.get("request");
             try {
+                long preparing = System.nanoTime();
                 DraftItineraryPlanner.Request base = requestOf(req, root.get("enriched"));
+                long prepareMs = (System.nanoTime() - preparing) / 1_000_000;
                 DraftPlan plan = objectMapper.treeToValue(root.get("plan"), DraftPlan.class);
                 List<DraftEdit> edits = root.hasNonNull("edits")
                         ? List.of(objectMapper.treeToValue(root.get("edits"), DraftEdit[].class)) : List.of();
@@ -220,6 +222,8 @@ class DraftEvalRunner implements CommandLineRunner {
                         Map.entry("omissions", result.omissions().stream().map(o -> Map.of("day", o.day(),
                                 "name", o.place().name(), "reason", o.reason(), "cause", o.cause())).toList()),
                         Map.entry("intent", TripPlanner.intentOf(trip)), Map.entry("problems", root.path("problems")),
+                        Map.entry("actualViolations", trip.violations()), Map.entry("conditions", trip.skeleton().conditions()),
+                        Map.entry("prepareMs", prepareMs),
                         Map.entry("budgetOption", java.util.Optional.ofNullable(budgetOption)),
                         Map.entry("edits", edits.size()), Map.entry("finished", root.path("finished").asBoolean(true)),
                         Map.entry("ms", buildMs), Map.entry("routes", result.routes() == null ? Map.of()

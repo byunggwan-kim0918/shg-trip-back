@@ -15,6 +15,7 @@ import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
 import com.shg.trip.shgtrip.domain.place.service.PlaceService;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportationHub;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.validation.PlaceRegionValidator;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
@@ -77,7 +78,8 @@ public class DraftRequestFactory {
         List<String> notices = new ArrayList<>();
         VectorEnrichedInput chosen = withUserChoices(request, enriched, notices);
         List<String> unlistedAreas = new ArrayList<>();
-        LayoutAreas areas = withoutUnlikelyAreas(layoutAreas(request.layout(), chosen, unlistedAreas, notices), request,
+        TripLayout layout = layoutWithNamedStays(request, chosen);
+        LayoutAreas areas = withoutUnlikelyAreas(layoutAreas(layout, chosen, unlistedAreas, notices), request,
                 chosen, unlistedAreas, notices);
         VectorEnrichedInput listed = withLayoutRegions(chosen, areas);
         List<Destination> cities = baseCities(areas, chosen);
@@ -143,6 +145,13 @@ public class DraftRequestFactory {
             wants.add(new DraftItineraryPlanner.UserWant(label, named.name(), null, null,
                     accepted.containsKey(nameKey), true, named.dish(), named.meal()));
         }
+        for (var food : ExplicitWishScope.requiredDishes(request.description())) {
+            if (wants.stream().anyMatch(w -> !w.requiresIdentity() && PlaceNames.exactKey(w.text())
+                    .equals(PlaceNames.exactKey(food.text())) && food.dish().equals(w.dish()))) continue;
+            mustDo.add(food.text());
+            wants.add(new DraftItineraryPlanner.UserWant(food.text(), null, null, null,
+                    accepted.containsKey(PlaceNames.exactKey(food.text())), false, food.dish(), food.meal()));
+        }
         // 지역을 찾지 못했거나 멀다는 판단은 사용자가 누락에 동의했다는 뜻이 아니다.
         for (String area : unlistedAreas) {
             mustDo.add(area);
@@ -184,7 +193,11 @@ public class DraftRequestFactory {
                 arrivalHub == null ? null : PlaceCandidates.of(arrivalHub, 0),
                 departureHub == null ? null : PlaceCandidates.of(departureHub, 0), mustDo, wants, Map.of(), booked,
                 exclusions, Map.of(), Set.of(), request.avoidPlaceNames(),
-                new DraftItineraryPlanner.Layout(areas.visitAreas(), areas.nights(), areas.transports()),
+                new DraftItineraryPlanner.Layout(areas.visitAreas(), areas.nights(), areas.transports(),
+                        requiredTransfers(request.description(), input, areas.nights(), tripNights(input) + 1),
+                        new TripConditions.Endpoints(
+                                explicitEndpoint(arrivalName, request.arrivalTime(), arrivalHub),
+                                explicitEndpoint(departureName, request.departureTime(), departureHub))),
                 reservations, null, request.revision() == null ? ExplicitWishScope.confirmedLists(request.description()) : List.of());
         return new Prepared(draftRequest, input, notices);
     }
@@ -212,6 +225,53 @@ public class DraftRequestFactory {
      *
      * @param unlisted 목록에 없는 들를 지역을 채운다
      */
+    private static TripConditions.Endpoint explicitEndpoint(String name, String time, Place resolved) {
+        return name == null || name.isBlank() || time == null || resolved == null || resolved.getId() == null
+                ? null : new TripConditions.Endpoint(resolved.getId(), name);
+    }
+
+    List<TripConditions.Transfer> requiredTransfers(String description, VectorEnrichedInput input,
+                                                  Map<Integer, Destination> nights, int days) {
+        if (description == null) return List.of();
+        List<TripConditions.Transfer> transfers = new ArrayList<>();
+        for (String part : description.split("[,.!?\\n]| / ")) {
+            var transfer = ExplicitWishScope.transfer(part);
+            if (transfer == null) continue;
+            var scope = WantMatcher.visitScope(transfer.text(), input.startDate(), days);
+            var from = transfer.from() == null
+                    ? scope.days().size() == 1 ? Optional.ofNullable(nights.get(scope.days().iterator().next() - 1)) : Optional.<Destination>empty()
+                    : destinations.resolveArea(transfer.from(), input.country());
+            var to = destinations.resolveArea(transfer.to(), input.country());
+            if (transfer.from() != null && (from.isEmpty() || to.isEmpty() || from.equals(to))) {
+                from = districtNamed(transfer.from(), input).or(() -> destinations.findByName(transfer.from())
+                        .filter(d -> d.country().equalsIgnoreCase(input.country())));
+                to = districtNamed(transfer.to(), input).or(() -> destinations.findByName(transfer.to())
+                        .filter(d -> d.country().equalsIgnoreCase(input.country())));
+            }
+            if (from.isEmpty() || to.isEmpty() || from.equals(to)) continue;
+            var first = DraftItineraryPlanner.areaOf(from.get());
+            var second = DraftItineraryPlanner.areaOf(to.get());
+            if (scope.days().isEmpty()) transfers.add(new TripConditions.Transfer(transfer.text(), 0, first, second, transfer.rail()));
+            else scope.days().forEach(day -> transfers.add(new TripConditions.Transfer(transfer.text(), day, first, second, transfer.rail())));
+        }
+        return transfers.stream().distinct().toList();
+    }
+
+    TripLayout layoutWithNamedStays(ItineraryGenerateRequest request, VectorEnrichedInput input) {
+        TripLayout layout = request.layout();
+        if ((layout != null && !layout.stays().isEmpty()) || request.revision() != null) return layout;
+        var stays = ExplicitWishScope.namedStays(request.description(), name ->
+                destinations.resolveArea(name, input.country()).isPresent());
+        if (stays.isEmpty()) return layout;
+        int requestedNights = stays.stream().mapToInt(TripLayout.Stay::nights).sum();
+        if (requestedNights > tripNights(input)) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "말한 숙박 일수의 합이 여행 기간보다 길어요. 날짜나 도시별 숙박 일수를 확인해 주세요.");
+        }
+        if (requestedNights != tripNights(input)) return layout;
+        return new TripLayout(layout == null ? List.of() : layout.visitAreas(), stays,
+                layout == null ? List.of() : layout.transports());
+    }
+
     LayoutAreas layoutAreas(TripLayout layout, VectorEnrichedInput input, List<String> unlisted, List<String> notices) {
         if (layout == null) return new LayoutAreas(List.of(), Map.of(), List.of(), Map.of());
         String country = input.country();

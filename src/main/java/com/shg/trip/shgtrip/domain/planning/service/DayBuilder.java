@@ -529,12 +529,31 @@ final class DayBuilder {
             if (!mayReplaceMissingMeal(stop, kept)) return stop;
             return stop.alternatives().stream().filter(PlaceCandidate::mealEligible)
                     .filter(place -> used.add(place.placeId())).findFirst()
-                    .map(place -> new Stop(place, stop.kind(), stop.slot(), List.of(stop.place())))
+                    .map(place -> replacementMeal(stop, place))
                     .orElse(stop);
         }).toList();
         if (alternate.equals(meals)) return built;
         Built retry = build(frame, alternate);
-        return recoveryImproves(frame, meals, built, retry) ? retry : built;
+        if (recoveryImproves(frame, meals, built, retry)) return retry;
+        // 첫 대안도 시간표에 맞지 않으면 이미 조회한 다음 대안까지만 비교한다.
+        List<Stop> second = new ArrayList<>(alternate);
+        for (int i = 0; i < meals.size(); i++) {
+            Stop source = meals.get(i);
+            if (!mayReplaceMissingMeal(source, kept)) continue;
+            var candidate = source.alternatives().stream().filter(PlaceCandidate::mealEligible)
+                    .filter(place -> used.add(place.placeId())).findFirst();
+            if (candidate.isPresent()) {
+                second.set(i, replacementMeal(source, candidate.get()));
+            }
+        }
+        if (second.equals(alternate)) return built;
+        Built next = build(frame, second);
+        return recoveryImproves(frame, meals, built, next) ? next : built;
+    }
+
+    private static Stop replacementMeal(Stop source, PlaceCandidate place) {
+        return new Stop(place, source.kind(), source.slot(), List.of(source.place()), source.protect(),
+                source.plain(), source.durationLimit(), source.reservation());
     }
 
     private static boolean mayReplaceMissingMeal(Stop stop, Set<String> kept) {
