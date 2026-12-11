@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
@@ -24,6 +25,25 @@ public final class ExplicitWishScope {
             "^(?:원하는 여행:\\s*)?(.{2,100}?)(?:을|를|은|는)\\s+(?:꼭|반드시)\\s+(?:방문|들르|들러|찾아가|가(?:야|고|요))");
     private static final Pattern NAMED_MEAL = Pattern.compile(
             "(?:^|\\s)(아침|점심|저녁)(?:으로|은|는|에)?\\s+(.{2,50}?)에서\\s+(.{1,35}?)(?:을|를)\\s+(?:꼭\\s+)?(?:먹고|먹기|먹어|먹을)");
+    private static final Pattern REQUIRED_DISH = Pattern.compile(
+            "^(?:(?:첫\\s*날|둘째\\s*날|셋째\\s*날|마지막\\s*날|[0-9]{1,2}\\s*일차)\\s*(?:에\\s*)?)?"
+                    + "(?:(아침|점심|저녁)(?:으로|에는|으로는|은|는|에)?\\s+)?"
+                    + "([^,.!?]{1,40}?)(?:을|를)\\s+(?:꼭|반드시)\\s+(?:먹고 싶|먹어야|먹을 거|먹기)");
+    private static final Pattern STAY = Pattern.compile("([^,·;.!?\\n/]{1,65}?)\\s+([1-9][0-9]?)\\s*박(?=\\s|[,·;.!?\\n/]|$)");
+    private static final Pattern TRANSFER = Pattern.compile(
+            "^(?:(?:첫\\s*날|둘째\\s*날|셋째\\s*날|마지막\\s*날|[0-9]{1,2}\\s*일차)(?:\\([0-9-]+\\))?\\s*에?\\s*)?"
+                    + "(?:(대중교통|철도|기차|열차|지하철)(?:으)?로\\s+)?"
+                    + "([^,!?]{1,26}?)에서\\s+([^,!?]{1,26}?)(?:까지|으로|로)\\s+"
+                    + "(?:(대중교통|철도|기차|열차|지하철)(?:으)?로\\s+)?이동");
+    private static final Pattern TRANSFER_TO = Pattern.compile(
+            "^(?:[0-9]{1,2}\\s*일차|둘째\\s*날|셋째\\s*날)\\s*에?\\s*"
+                    + "(대중교통|철도|기차|열차|지하철)(?:으)?로\\s+([^,!?]{1,26}?)(?:까지|으로|로)\\s+이동");
+    private static final Pattern FOOD_TOUR = Pattern.compile(
+            "(?:^|[\\s,:])(?:음식|미식|맛집|먹방|디저트|카페)\\s*(?:투어|여행)"
+                    + "(?=\\s*(?:[.!?,/]|$|(?:를|을)?\\s*(?:하고 싶어요|할래요|원해요)|(?:위주|중심)으로))");
+    private static final Pattern TRAVEL_PACE = Pattern.compile(
+            "^(?:혼자\\s+[^.]{1,28}에\\s*가요[.]\\s*)?(?:(?:느긋하게|여유롭게)\\s+먹고\\s+걷고\\s+싶어요|"
+                    + "(?:부모님과\\s+함께\\s*)?오래\\s+걷지\\s+않는\\s+동선)[.]?$");
     private static final Pattern AREA_PREFIX = Pattern.compile("^\\S+에서\\s+");
 
     private static final Pattern VENUE_MEAL = Pattern.compile(
@@ -72,6 +92,73 @@ public final class ExplicitWishScope {
             }
         }
         return places.stream().distinct().toList();
+    }
+
+    record RequiredDish(String text, String dish, String meal) {}
+    record Transfer(String from, String to, boolean rail, String text) {}
+
+    static Transfer transfer(String text) {
+        if (text == null) return null;
+        var match = TRANSFER.matcher(text.strip());
+        if (!match.find()) {
+            var arrival = TRANSFER_TO.matcher(text.strip());
+            return arrival.find() && !OPTIONAL.matcher(text.strip().substring(arrival.end()).strip()).find()
+                    ? new Transfer(null, arrival.group(2).strip(), !"대중교통".equals(arrival.group(1)), arrival.group()) : null;
+        }
+        if (OPTIONAL.matcher(text.strip().substring(match.end()).strip()).find()) return null;
+        String mode = match.group(1) == null ? match.group(4) : match.group(1);
+        return mode == null ? null : new Transfer(match.group(2).strip(), match.group(3).strip(),
+                !"대중교통".equals(mode), match.group());
+    }
+
+    static boolean foodTour(String text) {
+        return text != null && FOOD_TOUR.matcher(text).find();
+    }
+
+    static boolean paceOnly(String text) {
+        return text != null && TRAVEL_PACE.matcher(text.strip()).matches();
+    }
+
+    static List<RequiredDish> requiredDishes(String description) {
+        if (description == null) return List.of();
+        List<RequiredDish> dishes = new ArrayList<>();
+        for (String part : description.split("[.!?\\n]| / ")) {
+            String clause = part.strip().replaceFirst("^원하는 여행:\\s*", "");
+            var match = REQUIRED_DISH.matcher(clause);
+            if (!match.find() || OPTIONAL.matcher(clause.substring(match.end()).strip()).find()) continue;
+            String dish = match.group(2).strip();
+            // 식당에서 먹는 메뉴는 이름에 장소 제약을 따로 가진 요구다.
+            if (!dish.contains("에서") && !dish.contains(" 또는 ") && !dish.contains(" 아니면 ")) {
+                dishes.add(new RequiredDish(clause, dish, match.group(1)));
+            }
+        }
+        return dishes.stream().distinct().toList();
+    }
+
+    public static boolean hasExplicitRequirement(String text) {
+        return hasNamedPlaceRequirement(text) || !requiredDishes(text).isEmpty();
+    }
+
+    static List<TripLayout.Stay> namedStays(
+            String description, java.util.function.Predicate<String> knownArea) {
+        if (description == null) return List.of();
+        List<TripLayout.Stay> stays = new ArrayList<>();
+        var match = STAY.matcher(description);
+        while (match.find()) {
+            String suffix = match.group(1).strip();
+            String follow = description.substring(match.end()).stripLeading();
+            if (follow.matches("(?s)^(?:정도|쯤|또는|아니면|미만|이상|이하|안\\s*묵|말고).*")) continue;
+            while (!suffix.isEmpty()) {
+                if (knownArea.test(suffix)) {
+                    stays.add(new TripLayout.Stay(suffix,
+                            Integer.parseInt(match.group(2))));
+                    break;
+                }
+                int space = suffix.indexOf(' ');
+                suffix = space < 0 ? "" : suffix.substring(space + 1).stripLeading();
+            }
+        }
+        return List.copyOf(stays);
     }
 
     public static boolean hasNamedPlaceRequirement(String text) {

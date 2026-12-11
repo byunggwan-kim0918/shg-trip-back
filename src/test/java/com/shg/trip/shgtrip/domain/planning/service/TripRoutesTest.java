@@ -759,6 +759,36 @@ class TripRoutesTest {
     }
 
     @Test
+    void reusesTheVerifiedDeadlineRouteWhenTheActualDepartureMatches() {
+        PlaceCandidate airport = place("공항", "Travel and Transportation > Transport Hub > Airport", "TRANSIT",
+                35.185, 128.930, null);
+        var f = new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 11 * 60, 21 * 60, 19 * 60, 5 * 60,
+                hotel, null, airport, true, true, null, false, "transit", List.of(), List.of(),
+                4, 1.0, null, "KR", 12 * 60);
+        var stops = List.of(new DayBuilder.Stop(museum, "sight", "morning", List.of(), true));
+        answer = q -> q.arriveBy()
+                ? bus(new RouteQuery(q.origin(), q.destination(), q.departAt().minusMinutes(38), q.mode()),
+                        0, 30, 5, 1500)
+                : RouteResult.of(RouteStatus.UNAVAILABLE, "otp-kr", "unexpected forward query");
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var session = routes.session("KR");
+            var primed = session.withHubLegs(f, stops);
+            var known = primed.deadlineLeg(museum, airport);
+            var hop = new DayBuilder.Hop(museum, airport, known.departureMinute(), known.leg(), -1);
+            var built = new DayBuilder.Built(List.of(), List.of(), List.of(), List.of(), List.of(hop));
+            int initial = asked.size();
+
+            session.route(primed, built);
+
+            assertThat(asked).hasSize(initial);
+            assertThat(session.stats().summary()).containsEntry("deadlineReuses", 1L);
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
     void 데이터가_없는_지역은_거리_추정을_그대로_두고_추정이라고_적는다() {
         answer = q -> RouteResult.of(RouteStatus.NOT_COVERED, null, "no provider for area and mode");
         DayBuilder.Frame f = frame();

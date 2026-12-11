@@ -269,18 +269,31 @@ public class DraftItineraryPlanner {
      */
     public record Layout(List<Destination> visitAreas, Map<Integer, Destination> nights,
                          Map<Destination, String> modes, List<TripConditions.AreaMode> areaModes,
-                         Map<Destination, TripConditions.Area> areas) {
+                         Map<Destination, TripConditions.Area> areas, List<TripConditions.Transfer> transfers,
+                         TripConditions.Endpoints endpoints) {
         public static final Layout NONE = new Layout(List.of(), Map.of(), Map.of());
 
         /** 구간마다 부르는 판정이라 지역 범위를 만들 때 한 번 계산해 둔다. */
         public Layout(List<Destination> visitAreas, Map<Integer, Destination> nights, Map<Destination, String> modes) {
-            this(copy(visitAreas), sortedNights(nights), ordered(modes), null, null);
+            this(visitAreas, nights, modes, List.of());
+        }
+
+        public Layout(List<Destination> visitAreas, Map<Integer, Destination> nights, Map<Destination, String> modes,
+                      List<TripConditions.Transfer> transfers) {
+            this(visitAreas, nights, modes, transfers, TripConditions.Endpoints.NONE);
+        }
+
+        public Layout(List<Destination> visitAreas, Map<Integer, Destination> nights, Map<Destination, String> modes,
+                      List<TripConditions.Transfer> transfers, TripConditions.Endpoints endpoints) {
+            this(visitAreas, nights, modes, null, null, transfers, endpoints);
         }
 
         public Layout {
             visitAreas = copy(visitAreas);
             nights = sortedNights(nights);
             modes = ordered(modes);
+            transfers = transfers == null ? List.of() : List.copyOf(transfers);
+            endpoints = endpoints == null ? TripConditions.Endpoints.NONE : endpoints;
             areaModes = modes.entrySet().stream()
                     .map(e -> new TripConditions.AreaMode(areaOf(e.getKey()), e.getValue())).toList();
             Map<Destination, TripConditions.Area> all = new LinkedHashMap<>();
@@ -892,7 +905,7 @@ public class DraftItineraryPlanner {
                     omissions.add(new Omission(d, miss.stop().place(), miss.reason(), miss.cause(), miss.stop()));
                     continue;
                 }
-                stopsByDay.get(to - 1).add(miss.stop());
+                stopsByDay.get(to - 1).add(relocatedSight(miss.stop(), req));
                 notes.add(d + "일차 " + miss.stop().place().name() + ": 넣지 못해(" + miss.reason() + ") " + to
                         + "일차로 옮김");
             }
@@ -1103,6 +1116,18 @@ public class DraftItineraryPlanner {
      */
     record Dish(String text, boolean wanted, boolean required, List<String> named, List<String> aliases) {
         static final Dish NONE = new Dish("", false, false, List.of(), List.of());
+    }
+
+    static DayBuilder.Stop relocatedSight(DayBuilder.Stop stop, Request req) {
+        if (!Set.of("sight", "night").contains(stop.kind()) || !stop.evening() || stop.reservation() != null
+                || stop.place().intentTime() != null || req.conditions() == null
+                || NIGHT_WORDS.matcher(stop.place().displayName()).find()) return stop;
+        boolean setTime = req.conditions().wants().stream()
+                .filter(w -> WantMatcher.matches(w, stop.place()))
+                .anyMatch(w -> w.timing() != null || w.text().matches("(?s).*(?:야경|일몰|석양|저녁|밤에|[0-9]:[0-9]{2}).*"));
+        if (setTime) return stop;
+        return new DayBuilder.Stop(stop.place(), "sight", "afternoon", stop.alternatives(), stop.protect(),
+                stop.plain(), stop.durationLimit(), stop.reservation());
     }
 
     private static Dish dishOf(DraftPlan.Item item, DraftPlan.Want want, Request req) {
@@ -2055,14 +2080,15 @@ public class DraftItineraryPlanner {
         stops.removeIf(s -> s.meal() && (asked.contains(s.slot()) && !s.protect() || !seen.add(s.slot())));
     }
 
-    private static List<DraftPlan.Item> mealSlots(DraftPlan.Day day, Map<String, DraftPlan.Want> wants) {
+    static List<DraftPlan.Item> mealSlots(DraftPlan.Day day, Map<String, DraftPlan.Want> wants) {
         if (day == null || day.items() == null) return List.of();
         var timedItems = day.items().stream().map(i -> timed(i, wants.get(i.want()))).toList();
         // 서로 다른 요청 음식을 아침과 점심에 배치한 초안은 두 요청을 하나의 점심으로 접지 않는다.
         var lunchWants = timedItems.stream().filter(i -> "lunch".equals(i.slot()) && isFoodWant(wants.get(i.want())))
                 .map(DraftPlan.Item::want).collect(java.util.stream.Collectors.toSet());
         return timedItems.stream().map(i -> "morning".equals(i.slot()) && "meal".equals(i.kind())
-                && isFoodWant(wants.get(i.want())) && lunchWants.stream().anyMatch(w -> !w.equals(i.want()))
+                && isFoodWant(wants.get(i.want())) && ("breakfast".equals(wants.get(i.want()).time())
+                || lunchWants.stream().anyMatch(w -> !w.equals(i.want())))
                 ? i : mealSlot(i)).toList();
     }
 
@@ -2418,6 +2444,7 @@ public class DraftItineraryPlanner {
         pool.addAll(candidateSupplement.enrichFromDb(nearby, registry.details));
         Map<Long, PlaceCandidate> unique = new LinkedHashMap<>();
         pool.forEach(c -> unique.putIfAbsent(c.placeId(), c));
+        boolean foodTour = ExplicitWishScope.foodTour(input.description());
         List<PlaceCandidate> ranked = registry.withClosures(unique.values()).stream()
                 .filter(c -> c.placeId() != null && !used.contains(c.placeId()))
                 // 요청한 음식은 쉬는 날이어도 남겨 두면 다른 날로 옮긴다(moveClosedRequests). 여는 곳이 있으면 그쪽이 먼저다.
@@ -2441,6 +2468,8 @@ public class DraftItineraryPlanner {
                         // 소개 글이 다른 가게 것으로 잘못 붙은 카페가 요청 음식으로 맞아도 끼니 칸에는 식당이 먼저다.
                         .thenComparing(c -> !cafe && CandidatePolicy.roleOf(c) == CandidatePolicy.Role.CAFE)
                         .thenComparing(used::likelySameVenue)
+                        .thenComparing(c -> !foodTour && !dish.wanted() && used.repeatsPreviousDay(c)
+                                && !requested(req, c.displayName(), null))
                         .thenComparing(c -> !likeDish.test(c))
                         .thenComparing(used::repeats)
                         // 저녁에 도보권에서 영업 구간까지 확인된 후보가 있으면 시간이 불명인 후보보다 먼저 견준다.
@@ -3030,6 +3059,11 @@ public class DraftItineraryPlanner {
         boolean likelySameVenue(PlaceCandidate c) {
             List<PlaceCandidate> matches = venuesByName.get(PlaceNames.exactKey(c.displayName()));
             return matches != null && matches.stream().anyMatch(p -> sameMealAddress(c, p));
+        }
+
+        boolean repeatsPreviousDay(PlaceCandidate c) {
+            String kind = CandidatePolicy.cuisineOf(c);
+            return kind != null && dayKinds.getOrDefault(day - 1, Set.of()).contains(kind);
         }
 
         boolean repeats(PlaceCandidate c) {

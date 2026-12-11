@@ -106,11 +106,13 @@ public class TripSkeletonPlanner {
                         resolved.accepted(), true, null, null), requested));
             }
         }
-        DraftPlan withUser = withUserWants(base.draft(), authoritative, pinned, userById, notes);
+        DraftPlan withUser = withUserWants(withoutNonVisits(base), authoritative, pinned, userById, notes);
         Map<String, double[]> spots = wantSpots(withUser, pinned, base);
-        DraftPlan withWants = withAllWants(withUser, dayCount, base.cityNames(), notes, spots, dayAreas(base),
+        DraftPlan withMeals = alignRequestedMeals(withUser, userById, input.startDate(), dayCount);
+        DraftPlan withWants = withAllWants(withMeals, dayCount, base.cityNames(), notes, spots, dayAreas(base),
                 input.regionAllocation(), userById);
-        DraftPlan draft = withTimedWantsOnFeasibleDays(withWants, base, dayCount, notes, conflicts, infeasible,
+        DraftPlan directed = alignTransferVisits(withWants, base, pinned, userById, notes);
+        DraftPlan draft = withTimedWantsOnFeasibleDays(directed, base, dayCount, notes, conflicts, infeasible,
                 base.layout().nights().isEmpty() ? Map.of() : spots);
 
         Map<Integer, DraftItineraryPlanner.LodgingNeed> needs = new HashMap<>();
@@ -176,8 +178,8 @@ public class TripSkeletonPlanner {
             int at = sameWant(wants, u, pinned, userById);
             if (at >= 0) {
                 DraftPlan.Want w = wants.get(at);
-                if (u.requiresIdentity()) {
-                    wants.set(at, exactWant(w.id(), u, w));
+                if (u.requiresIdentity() || u.dish() != null) {
+                    wants.set(at, userWant(w.id(), u, w));
                 } else if (u.time() != null && !sameTime(u.time(), w.time())) {
                     wants.set(at, new DraftPlan.Want(w.id(), w.kind(), w.text(), w.place(), w.food(), u.time(),
                             w.satisfy(), w.localNames(), w.foodAliases()));
@@ -191,7 +193,7 @@ public class TripSkeletonPlanner {
                 id = "user" + ++next;
             } while (!ids.add(id));
             String kind = u.pinned() == null && u.time() != null ? "activity" : "place";
-            wants.add(u.requiresIdentity() ? exactWant(id, u, null) : new DraftPlan.Want(id, kind, u.text(),
+            wants.add(u.requiresIdentity() || u.dish() != null ? userWant(id, u, null) : new DraftPlan.Want(id, kind, u.text(),
                     u.place(), null, u.time(), u.place() == null ? List.of() : List.of(u.place())));
             if (u.pinned() != null) pinned.put(id, u.pinned());
             userById.put(id, u);
@@ -200,11 +202,12 @@ public class TripSkeletonPlanner {
         return new DraftPlan(draft.concept(), wants, draft.days());
     }
 
-    private static DraftPlan.Want exactWant(String id, DraftItineraryPlanner.UserWant want, DraftPlan.Want draft) {
-        String name = Objects.toString(want.place(), want.text());
-        String time = want.time() != null || draft == null || want.meal() != null ? want.time() : draft.time();
+    private static DraftPlan.Want userWant(String id, DraftItineraryPlanner.UserWant want, DraftPlan.Want draft) {
+        String name = want.requiresIdentity() ? Objects.toString(want.place(), want.text()) : want.place();
+        String time = "아침".equals(want.meal()) ? "breakfast"
+                : want.time() != null || draft == null || want.meal() != null ? want.time() : draft.time();
         return new DraftPlan.Want(id, want.dish() == null ? "place" : "food", want.text(), name,
-                want.dish(), time, List.of(name), List.of(), List.of());
+                want.dish(), time, name == null ? List.of() : List.of(name), List.of(), List.of());
     }
 
     /** 초안 요구 가운데 같은 것을 말하는 요구. 음식 종류만 같은 요구를 장소로 바꾸지 않는다. */
@@ -234,6 +237,11 @@ public class TripSkeletonPlanner {
                         || asked.contains(PlaceNames.exactKey(w.text()));
                 if (matchesName && (u.dish() != null || !"food".equals(w.kind()))
                         && (claimed == null || Objects.equals(claimed.dish(), u.dish()))) return i;
+                continue;
+            }
+            if (u.dish() != null) {
+                if ("food".equals(w.kind()) && PlaceNames.exactKey(u.dish()).equals(PlaceNames.exactKey(w.food()))
+                        && (claimed == null || Objects.equals(claimed.text(), u.text()))) return i;
                 continue;
             }
             if ("food".equals(w.kind())) {
@@ -273,6 +281,91 @@ public class TripSkeletonPlanner {
     private static boolean sameTime(String a, String b) {
         if (b == null) return false;
         return Objects.equals(timing(a), timing(b)) && (timing(a) != null || a.equals(b));
+    }
+
+    /** 초안이 붙인 음식 ID를 유지하면서 여행자가 정한 끼니와 날짜에서만 배치한다. */
+    static DraftPlan alignRequestedMeals(DraftPlan draft, Map<String, DraftItineraryPlanner.UserWant> userById,
+                                         LocalDate startDate, int dayCount) {
+        List<DraftPlan.Day> days = new ArrayList<>(nz(draft.days()));
+        for (DraftPlan.Want want : nz(draft.wants())) {
+            var user = userById.get(want.id());
+            if (user == null || user.dish() == null || user.meal() == null || user.accepted()) continue;
+            var scope = WantMatcher.visitScope(user.text(), startDate, dayCount);
+            List<Integer> assigned = days.stream().filter(d -> nz(d.items()).stream()
+                    .anyMatch(i -> want.id().equals(i.want()))).map(DraftPlan.Day::day).toList();
+            for (int i = 0; i < days.size(); i++) {
+                var day = days.get(i);
+                var remaining = new ArrayList<>(nz(day.items()).stream().filter(item -> !want.id().equals(item.want())).toList());
+                boolean useDay = scope.daily() || (scope.days().isEmpty()
+                        ? day.day() == assigned.stream().findFirst().orElse(1) : scope.days().contains(day.day()));
+                if (useDay) remaining.add(itemFor(want, day.area(), user));
+                if (!remaining.equals(day.items())) days.set(i, withItems(day, remaining));
+            }
+        }
+        return new DraftPlan(draft.concept(), draft.wants(), days);
+    }
+
+    private static DraftPlan withoutNonVisits(DraftItineraryPlanner.Request base) {
+        var draft = base.draft();
+        Set<String> nonVisits = new HashSet<>();
+        String description = Objects.toString(base.input().description(), "");
+        for (var want : nz(draft.wants())) {
+            if (want.id() == null || want.food() != null || want.text() == null) continue;
+            boolean pace = "activity".equals(want.kind()) && want.place() == null && nz(want.satisfy()).isEmpty()
+                    && ExplicitWishScope.paceOnly(want.text())
+                    && (want.text().contains("느긋") && "relaxed".equals(base.input().pace())
+                        || want.text().contains("오래 걷지") && LOW_WALKING.matcher(description).find());
+            var transfer = ExplicitWishScope.transfer(want.text());
+            boolean route = transfer != null && base.layout().transfers().stream().anyMatch(checked -> {
+                var original = ExplicitWishScope.transfer(checked.text());
+                return (transfer.from() == null || Objects.equals(original.from(), transfer.from())
+                        || checked.from().name().equals(transfer.from())) && original.to().equals(transfer.to());
+            });
+            boolean departure = base.departure() != null && base.departureHub() != null
+                    && want.text().matches("^(?:마지막 날\\s+)?[^,.]{1,45}에서\\s+(?:[0-9]{1,2}:[0-9]{2}\\s+)?출발[.]?$")
+                    && (WantMatcher.matches(want.text(), base.departureHub())
+                        || want.place() != null && WantMatcher.matches(want.place(), base.departureHub()));
+            if (pace || route || departure) nonVisits.add(want.id());
+        }
+        if (nonVisits.isEmpty()) return draft;
+        return new DraftPlan(draft.concept(), nz(draft.wants()).stream().filter(w -> !nonVisits.contains(w.id())).toList(),
+                nz(draft.days()).stream().map(d -> new DraftPlan.Day(d.day(), d.area(), d.lodgingArea(),
+                        nz(d.items()).stream().filter(item -> !nonVisits.contains(item.want())).toList(),
+                        nz(d.spares()).stream().filter(item -> !nonVisits.contains(item.want())).toList())).toList());
+    }
+
+    /** 같은 도시에 속한 구역 사이를 이동하는 날에는 그곳의 이미 고른 방문지를 그날에 먼저 둔다. */
+    static DraftPlan alignTransferVisits(DraftPlan draft, DraftItineraryPlanner.Request request,
+                                        Map<String, PlaceCandidate> pinned,
+                                        Map<String, DraftItineraryPlanner.UserWant> userById, List<String> notes) {
+        List<DraftPlan.Day> days = new ArrayList<>(nz(draft.days()));
+        for (var transfer : request.layout().transfers()) {
+            if (transfer.day() < 1 || transfer.from().parent() == null
+                    || !transfer.from().parent().equals(transfer.to().parent())) continue;
+            var target = days.stream().filter(day -> day.day() == transfer.day()).findFirst().orElse(null);
+            if (target == null || nz(target.items()).stream().anyMatch(i -> transfer.to().coversPlace(pinned.get(i.want())))) continue;
+            for (int i = 0; i < days.size(); i++) {
+                var source = days.get(i);
+                if (source.day() == target.day()) continue;
+                var item = nz(source.items()).stream().filter(j -> "sight".equals(j.kind()))
+                        .filter(j -> transfer.to().coversPlace(pinned.get(j.want())))
+                        .filter(j -> {
+                            var user = userById.get(j.want());
+                            return user != null && user.time() == null && !WantMatcher.visitScope(user.text(),
+                                    request.input().startDate(), days.size()).restricted();
+                        }).findFirst().orElse(null);
+                if (item == null) continue;
+                int to = days.indexOf(target);
+                var items = new ArrayList<>(nz(target.items()));
+                items.add(new DraftPlan.Item("afternoon", item.kind(), item.name(), transfer.to().name(),
+                        item.placeNamed(), item.want(), item.experience(), item.reason(), item.localNames()));
+                days.set(to, withItems(target, items));
+                days.set(i, withItems(source, nz(source.items()).stream().filter(x -> x != item).toList()));
+                notes.add(target.day() + "일차 이동 경로에 고른 방문지를 배치: " + item.name());
+                break;
+            }
+        }
+        return new DraftPlan(draft.concept(), draft.wants(), days);
     }
 
     /** 초안이 어느 날에도 두지 않은 요구를 그 도시의 첫 온전한 날에 넣는다. 빠뜨린 요구는 일정에서 조용히 사라진다. */
@@ -782,7 +875,7 @@ public class TripSkeletonPlanner {
         Map<Integer, TripConditions.Area> nights = new LinkedHashMap<>();
         layout.nights().forEach((n, city) -> nights.put(n, DraftItineraryPlanner.areaOf(city)));
         return new TripConditions.Layout(layout.visitAreas().stream().map(DraftItineraryPlanner::areaOf).toList(),
-                nights, layout.areaModes());
+                nights, layout.areaModes(), layout.transfers(), layout.endpoints());
     }
 
     /** "서울 1일, 전주 3일"에서 도시별 날 수. 숫자가 없는 도시는 정하지 않은 것으로 본다. */

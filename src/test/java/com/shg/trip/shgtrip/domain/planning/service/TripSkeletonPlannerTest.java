@@ -257,6 +257,68 @@ class TripSkeletonPlannerTest {
     }
 
     @Test
+    void requiredDishKeepsTheOriginalMealAndDayAfterModelParaphrase() {
+        var asked = ExplicitWishScope.requiredDishes("둘째 날 저녁에는 순두부를 꼭 먹고 싶어요.").getFirst();
+        assertThat(ExplicitWishScope.requiredDishes("순두부를 꼭 먹고 싶지 않아요.")).isEmpty();
+        assertThat(ExplicitWishScope.requiredDishes("점심에는 해안식당에서 국수를 먹고 싶어요.")).isEmpty();
+        var user = new DraftItineraryPlanner.UserWant(asked.text(), null, null, null, false, false, asked.dish(), asked.meal());
+        var fromModel = new DraftPlan.Want("w1", "food", "첫날 순두부 점심", null, "순두부", "morning", List.of());
+        var draft = new DraftPlan("짧은 여행", List.of(fromModel), List.of(
+                new DraftPlan.Day(1, "도심", null, List.of(new DraftPlan.Item("lunch", "meal", "순두부", "도심", false, "w1",
+                        null, null)), List.of()), new DraftPlan.Day(2, "도심", null, List.of(), List.of())));
+        Map<String, DraftItineraryPlanner.UserWant> scope = new HashMap<>();
+        var merged = TripSkeletonPlanner.withUserWants(draft, List.of(user), new HashMap<>(), scope, new ArrayList<>());
+        var result = TripSkeletonPlanner.alignRequestedMeals(merged, scope, java.time.LocalDate.of(2027, 2, 22), 2);
+
+        assertThat(result.wants()).singleElement().satisfies(w -> {
+            assertThat(w.id()).isEqualTo("w1");
+            assertThat(w.text()).isEqualTo(asked.text());
+            assertThat(w.food()).isEqualTo("순두부");
+            assertThat(w.time()).isNull();
+        });
+        assertThat(result.days().getFirst().items()).isEmpty();
+        assertThat(result.days().getLast().items()).singleElement().satisfies(i2 -> {
+            assertThat(i2.slot()).isEqualTo("dinner");
+            assertThat(i2.placeNamed()).isFalse();
+        });
+    }
+
+    @Test
+    void breakfastRemainsInTheMorningWithoutAnExplicitLunchRequest() {
+        var user = new DraftItineraryPlanner.UserWant("아침에는 죽을 꼭 먹고 싶어요", null, null, null,
+                false, false, "죽", "아침");
+        var draft = new DraftPlan("여행", List.of(), List.of(new DraftPlan.Day(1, "도심", null, List.of(), List.of())));
+        Map<String, DraftItineraryPlanner.UserWant> scope = new HashMap<>();
+        var merged = TripSkeletonPlanner.withUserWants(draft, List.of(user), new HashMap<>(), scope, new ArrayList<>());
+        var placed = TripSkeletonPlanner.alignRequestedMeals(merged, scope, java.time.LocalDate.of(2027, 2, 22), 1);
+        var want = placed.wants().getFirst();
+
+        assertThat(DraftItineraryPlanner.mealSlots(placed.days().getFirst(), Map.of(want.id(), want)))
+                .singleElement().satisfies(item -> assertThat(item.slot()).isEqualTo("morning"));
+    }
+
+    @Test
+    void recognizesAnIntendedFoodTourRatherThanAnOrdinaryFoodPreference() {
+        assertThat(ExplicitWishScope.foodTour("이번 여행은 맛집 투어를 하고 싶어요.")).isTrue();
+        assertThat(ExplicitWishScope.foodTour("테마: 먹방 여행")).isTrue();
+        assertThat(ExplicitWishScope.foodTour("맛집 투어는 원하지 않아요.")).isFalse();
+        assertThat(ExplicitWishScope.foodTour("지역 맛집과 명소를 추천해 주세요.")).isFalse();
+    }
+
+    @Test
+    void readsOrderedNightsAndExplicitTransferWithoutUsingDraftWording() {
+        var places = java.util.Set.of("서울", "춘천");
+        assertThat(ExplicitWishScope.namedStays("가족과 서울 1박, 춘천 2박. 다음엔 원주 2박 정도.", places::contains))
+                .extracting(com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout.Stay::area)
+                .containsExactly("서울", "춘천");
+        assertThat(ExplicitWishScope.transfer("2일차 철도로 서울에서 춘천으로 이동해요"))
+                .isEqualTo(new ExplicitWishScope.Transfer("서울", "춘천", true, "2일차 철도로 서울에서 춘천으로 이동"));
+        assertThat(ExplicitWishScope.transfer("2일차 철도로 춘천으로 이동해 둘러본 뒤 마지막 날 출발해요").text())
+                .isEqualTo("2일차 철도로 춘천으로 이동");
+        assertThat(ExplicitWishScope.transfer("서울에서 철도박물관을 꼭 방문해요")).isNull();
+    }
+
+    @Test
     @DisplayName("도시 배분 요구에서 도시별 날 수를 읽는다")
     void readsCityDays() {
         assertThat(TripSkeletonPlanner.cityDaysOf("서울 1일, 전주 3일", List.of("서울", "전주")))
