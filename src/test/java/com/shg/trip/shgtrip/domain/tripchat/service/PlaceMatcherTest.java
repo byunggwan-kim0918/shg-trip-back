@@ -66,6 +66,18 @@ class PlaceMatcherTest {
     }
 
     @Test
+    void requiredPlaceDoesNotBecomeARelatedVenue() {
+        PlaceService placeService = mock(PlaceService.class);
+        when(placeService.searchPlacesInRegions(eq("정원 연못"), any(), anyInt())).thenReturn(List.of(
+                overseas(121L, "Garden", "정원", "Osaka", "Landmarks and Outdoors > Park")));
+        when(placeService.searchPlaces(any(), any(Pageable.class))).thenReturn(new PageImpl<>(List.of()));
+        var matcher = new PlaceMatcher(placeService, Destinations.fromClasspath(), mock(PlaceFactsReader.class));
+        var trip = Events.of().user(DraftField.DESTINATION, "오사카").user(DraftField.MUST_VISIT, "정원 연못");
+
+        assertThat(matcher.match(trip.draft())).doesNotContainKey(PlaceMatcher.key(DraftField.MUST_VISIT, "정원 연못"));
+    }
+
+    @Test
     @DisplayName("시간 낱말이 붙은 바람(하코다테산 야경)은 그 낱말을 이름에 단 다른 공원보다 산 자체를 먼저 맞춘다")
     void timeWordIsNotPartOfPlaceName() {
         PlaceService placeService = mock(PlaceService.class);

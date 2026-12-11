@@ -249,8 +249,14 @@ public record ItineraryGenerateRequest(
             String areaKeyword,
 
             @Pattern(regexp = "morning|evening", message = "지원하지 않는 시간대입니다.")
-            String timing
-    ) {}
+            String timing,
+
+            boolean exactPlace
+    ) {
+        public RequiredExperience(String text, String areaKeyword, String timing) {
+            this(text, areaKeyword, timing, false);
+        }
+    }
 
     public enum PlanningMode {
         AUTO, MANUAL

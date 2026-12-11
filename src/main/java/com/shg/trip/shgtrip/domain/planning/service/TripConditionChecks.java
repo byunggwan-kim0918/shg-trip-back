@@ -181,11 +181,12 @@ final class TripConditionChecks {
                 for (Visit v : activities(day)) {
                     PlaceFactsReader.PlaceFact fact = facts.get(v.place().placeId());
                     PlaceCandidate place = withFacts(v.place(), fact);
-                    boolean satisfied = !selected.isEmpty() ? place.placeId() != null && selected.contains(place.placeId())
+                    boolean satisfied = want.exactPlace() ? WantMatcher.matches(want, place)
+                            : !selected.isEmpty() ? place.placeId() != null && selected.contains(place.placeId())
                             : areaMeal != null ? areaMeal.satisfiedBy(place, v.start(), v.end())
                             : WantMatcher.matches(want, place)
                                     || !roleBasedCafe && WantMatcher.partOf(want, fact);
-                    if (satisfied && (want.food() == null || place.visit() == null || place.visit().serviceDishes().isEmpty()
+                    if (satisfied && requestedMeal(want, v.start()) && (want.food() == null || place.visit() == null || place.visit().serviceDishes().isEmpty()
                             || place.visit().allowsDishAt(mealPeriod(place, v, startDate), want.food(), want.foodAliases()))) {
                         hits.add(v);
                     }
@@ -289,6 +290,15 @@ final class TripConditionChecks {
             case PLACEABLE -> Rule.WANT_MISSING;
             case NOT_FOUND -> want.required() ? Rule.REQUIRED_NOT_FOUND : Rule.WANT_NOT_FOUND;
             case NO_SLOT -> want.required() ? Rule.REQUIRED_NO_SLOT : Rule.WANT_NO_SLOT;
+        };
+    }
+
+    private static boolean requestedMeal(TripConditions.Want want, int start) {
+        return switch (want.meal() == null ? "" : want.meal()) {
+            case "아침" -> start < ScheduleTuning.LUNCH_START;
+            case "점심" -> InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END);
+            case "저녁" -> InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END);
+            default -> true;
         };
     }
 

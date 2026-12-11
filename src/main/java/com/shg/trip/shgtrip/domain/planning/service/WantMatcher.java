@@ -188,6 +188,12 @@ public final class WantMatcher {
         return result.strip();
     }
 
+    static String scopedPlaceName(String text) {
+        String name = withoutVisitScope(text);
+        return name.equals(text) ? text : SCOPE_PARTICLE.matcher(withoutTimeWords(name)).replaceAll(" ")
+                .strip().replaceAll("\\s+", " ");
+    }
+
     private static String activityText(String text) {
         return SCOPE_PARTICLE.matcher(withoutTimeWords(withoutVisitScope(text))).replaceAll(" ").strip();
     }
@@ -220,12 +226,15 @@ public final class WantMatcher {
     private WantMatcher() {}
 
     static boolean matches(TripConditions.Want want, PlaceCandidate place) {
+        if (want.exactPlace() && (place.placeId() == null || !want.placeIds().contains(place.placeId()))) return false;
         CandidatePolicy.Role role = CandidatePolicy.roleOf(place);
         if (want.food() != null) {
             boolean eatery = role == CandidatePolicy.Role.MEAL || role == CandidatePolicy.Role.CAFE
                     || role == CandidatePolicy.Role.BAR;
-            return eatery && serves(want.food(), want.foodAliases(), want.satisfy(), place);
+            return eatery && serves(want.food(), want.foodAliases(),
+                    want.exactPlace() ? List.of() : want.satisfy(), place);
         }
+        if (want.exactPlace()) return true;
         if (want.text() != null && want.text().contains("카페")) {
             String activity = activityText(want.text());
             if (GENERIC_CAFE.contains(PlaceNames.exactKey(activity))) return cafeVisit(place, role);
@@ -254,7 +263,7 @@ public final class WantMatcher {
 
     /** 요청한 곳 안의 장소(엑스포과학공원의 한빛탑)에 갔으면 그곳에 간 것이다. */
     static boolean partOf(TripConditions.Want want, PlaceFactsReader.PlaceFact fact) {
-        if (want.food() != null || fact == null || fact.partOf() == null || fact.partOf().isBlank()) return false;
+        if (want.exactPlace() || want.food() != null || fact == null || fact.partOf() == null || fact.partOf().isBlank()) return false;
         String parent = key(fact.partOf());
         return parent.length() >= 2 && (key(want.text()).contains(parent) || parent.contains(key(want.text())));
     }

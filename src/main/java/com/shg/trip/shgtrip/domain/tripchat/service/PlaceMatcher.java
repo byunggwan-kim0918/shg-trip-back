@@ -90,7 +90,7 @@ public class PlaceMatcher {
         }
         for (DraftField field : List.of(DraftField.MUST_VISIT, DraftField.BOOKED, DraftField.AVOID_PLACES)) {
             for (Item item : TripRequestMapper.userItems(draft, field)) {
-                find(item.text(), destination, field == DraftField.AVOID_PLACES)
+                find(item.text(), destination, field == DraftField.AVOID_PLACES, field != DraftField.MUST_VISIT)
                         .ifPresent(m -> out.put(key(field, item.text()), m));
             }
         }
@@ -142,6 +142,11 @@ public class PlaceMatcher {
      * @param avoiding 지역 이름("해운대")이 같은 이름 가게나 이름 일부가 겹치는 가게에 맞춰지면 안내와 결과가 어긋난다.
      */
     java.util.Optional<PlaceMatch> find(String name, String destination, boolean avoiding) {
+        return find(name, destination, avoiding, true);
+    }
+
+    private java.util.Optional<PlaceMatch> find(String name, String destination, boolean avoiding,
+                                                boolean allowRelatedNames) {
         PlaceMatch nonSight = null;
         Map<String, List<PlaceResponse>> searched = new java.util.HashMap<>();
         String place = WantMatcher.withoutTimeWords(name);
@@ -168,6 +173,7 @@ public class PlaceMatcher {
                 if (hit.isPresent()) return hit;
             }
         }
+        if (!allowRelatedNames) return Optional.empty();
         for (String variant : names) {
             var found = findExactly(variant, destination, false, searched);
             if (found.isPresent()) return found;
@@ -210,7 +216,8 @@ public class PlaceMatcher {
             String placeNameKo = TextNormalizer.key(p.nameKo());
             if (!sameName(placeName, query) && !sameName(placeNameKo, query)) continue;
             String major = PlaceCategoryConstants.majorCategory(p.category());
-            boolean exact = isExact(p.name(), p.region(), query) || isExact(p.nameKo(), p.region(), query);
+            boolean exact = isExact(p.name(), p.region(), p.address(), query)
+                    || isExact(p.nameKo(), p.region(), p.address(), query);
             boolean kindSuffix = "ATTRACTION".equals(major)
                     && (endsWithKind(placeName, query) || endsWithKind(placeNameKo, query));
             if (strict && !exact && !kindSuffix) continue;
@@ -227,13 +234,23 @@ public class PlaceMatcher {
     }
 
     /** "용지봉 (634m)"·"강릉 경포대"도 "용지봉"·"경포대"와 같은 이름이다. */
-    private boolean isExact(String placeName, String region, String query) {
+    private boolean isExact(String placeName, String region, String address, String query) {
         if (placeName == null || placeName.isBlank()) return false;
         return TextNormalizer.key(placeName).equals(query)
                 || TextNormalizer.key(PlaceIdentity.bareName(placeName, region)).equals(query)
+                || startsWithAddressDistrict(placeName, address, query)
                 || region != null && destinations.find(region).map(Destination::nameKo)
                 .filter(city -> placeName.startsWith(city + " "))
                 .map(city -> TextNormalizer.key(placeName.substring(city.length())).equals(query)).orElse(false);
+    }
+
+    private static boolean startsWithAddressDistrict(String name, String address, String query) {
+        int space = name.indexOf(' ');
+        if (space <= 0 || address == null || !TextNormalizer.key(name.substring(space + 1)).equals(query)) return false;
+        String district = name.substring(0, space);
+        return java.util.Arrays.stream(address.split("\\s+"))
+                .anyMatch(part -> part.equals(district + "구") || part.equals(district + "시")
+                        || part.equals(district + "군") || part.equals(district + "동"));
     }
 
     /** "광안리"→"광안리해수욕장", "블루라인파크"→"해운대블루라인파크"는 같은 곳으로 본다. 두 글자 이름은 완전 일치만. */

@@ -239,7 +239,19 @@ public class DraftItineraryPlanner {
      * @param pinned 사용자가 고른 장소. 이름으로 찾을 때는 null
      */
     /** @param accepted 넣지 못한다는 것을 대화에서 듣고도 그대로 진행하기로 한 요구 */
-    public record UserWant(String text, String place, String time, PlaceCandidate pinned, boolean accepted) {
+    public record UserWant(String text, String place, String time, PlaceCandidate pinned, boolean accepted,
+                           boolean exactPlace, String dish, String meal) {
+        public UserWant(String text, String place, String time, PlaceCandidate pinned, boolean accepted) {
+            this(text, place, time, pinned, accepted, pinned != null, null, null);
+        }
+
+        boolean requiresIdentity() {
+            return exactPlace || pinned != null;
+        }
+
+        UserWant withPin(PlaceCandidate candidate) {
+            return new UserWant(text, place, time, candidate, accepted, exactPlace, dish, meal);
+        }
 
         public UserWant(String text, String place, String time, PlaceCandidate pinned) {
             this(text, place, time, pinned, false);

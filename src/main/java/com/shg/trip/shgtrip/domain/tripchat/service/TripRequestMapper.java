@@ -6,6 +6,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.itinerary.dto.WizardOptionIds;
+import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft.Fact;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft.Item;
@@ -101,7 +102,14 @@ public final class TripRequestMapper {
         if (categories.isEmpty()) categories.addAll(deriveCategories(themes));
         List<Item> wishes = draft.items(DraftField.PRIORITIES);
         List<Item> kept = latestWithin(wishes, MAX_PRIORITIES_TEXT);
-        if (!kept.isEmpty()) fragments.add(0, "원하는 여행: " + String.join(", ", kept.stream().map(Item::text).toList()));
+        if (!kept.isEmpty()) {
+            fragments.add(0, "원하는 여행: " + String.join(", ", kept.stream().map(Item::text).toList()));
+            kept.stream().filter(item -> item.source().fromUser()).map(Item::raw).filter(Objects::nonNull)
+                    .map(String::strip).distinct()
+                    .filter(ExplicitWishScope::hasNamedPlaceRequirement)
+                    .filter(raw -> kept.stream().noneMatch(item -> raw.equals(item.text())))
+                    .forEach(fragments::add);
+        }
         if (kept.size() < wishes.size()) addNote(notes, Slot.MOOD, GeneratorSupport.PRIORITIES_TRIMMED);
 
         Fact transport = draft.fact(DraftField.TRANSPORT).orElse(null);
@@ -462,7 +470,11 @@ public final class TripRequestMapper {
             }
             String area = matched != null ? TextNormalizer.cap(matched.name(), 50) : areaKeyword(item.text(), destination);
             if (area == null) continue;
-            out.add(new ItineraryGenerateRequest.RequiredExperience(TextNormalizer.cap(wish, 100), area, timing));
+            boolean exactPlace = matched == null && timing == null && PlaceMatcher.searchable(item.text())
+                    && item.text().length() <= 50;
+            if (exactPlace) area = item.text();
+            out.add(new ItineraryGenerateRequest.RequiredExperience(TextNormalizer.cap(wish, 100), area, timing,
+                    exactPlace));
         }
         // 해석기가 장소를 바람에만 담더라도, 사용자가 그 경험을 필수라고 명시한 원문은 보존한다.
         for (Item priority : userItems(draft, DraftField.PRIORITIES)) {

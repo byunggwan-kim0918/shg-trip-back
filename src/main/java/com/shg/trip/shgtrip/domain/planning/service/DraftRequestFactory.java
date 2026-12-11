@@ -119,13 +119,29 @@ public class DraftRequestFactory {
         for (String name : unresolved) {
             mustDo.add(name);
             wants.add(new DraftItineraryPlanner.UserWant(name, name, null, null,
-                    accepted.containsKey(PlaceNames.exactKey(name))));
+                    accepted.containsKey(PlaceNames.exactKey(name)), true, null, null));
         }
         for (ItineraryGenerateRequest.RequiredExperience x : nz(request.requiredExperiences())) {
             String time = timeOf(x.timing(), x.text());
             mustDo.add(x.text() + ("morning".equals(x.timing()) ? " (아침)" : "evening".equals(x.timing()) ? " (저녁)" : ""));
             wants.add(new DraftItineraryPlanner.UserWant(x.text(), x.areaKeyword(), time, null,
-                    accepted.containsKey(PlaceNames.exactKey(x.text()))));
+                    accepted.containsKey(PlaceNames.exactKey(x.text())), x.exactPlace(), null, null));
+        }
+        for (var named : ExplicitWishScope.namedPlaces(request.description())) {
+            if (destinations.resolveArea(named.name(), input.country()).isPresent()) continue;
+            if (named.dish() != null && (named.name().matches(".*(?:근처|주변|일대|시내)")
+                    || Set.of("숙소", "맛집", "식당", "카페", "호텔").contains(named.name()))) continue;
+            String nameKey = PlaceNames.exactKey(named.name());
+            if (named.dish() == null && named.visitText().equals(named.name())
+                    && wants.stream().anyMatch(w -> w.requiresIdentity()
+                            && nameKey.equals(PlaceNames.exactKey(w.place())))) continue;
+            String label = named.visitText();
+            if (named.dish() != null) {
+                label += "에서 " + (named.meal() == null ? "" : named.meal() + "으로 ") + named.dish();
+            }
+            mustDo.add(label);
+            wants.add(new DraftItineraryPlanner.UserWant(label, named.name(), null, null,
+                    accepted.containsKey(nameKey), true, named.dish(), named.meal()));
         }
         // 지역을 찾지 못했거나 멀다는 판단은 사용자가 누락에 동의했다는 뜻이 아니다.
         for (String area : unlistedAreas) {
@@ -536,12 +552,16 @@ public class DraftRequestFactory {
         for (String raw : nz(request.customPlaceNames())) {
             if (raw == null || raw.isBlank()) continue;
             String name = raw.trim();
+            String key = PlaceNames.exactKey(name);
             Place best = null;
             double bestKm = CUSTOM_PLACE_MAX_KM;
             for (Destination city : cities) {
-                for (Place p : placeRepository.findActiveByNameLikeNearest(name, PlaceNames.exactKey(name),
+                for (Place p : placeRepository.findActiveByNameLikeNearest(name, key,
                         city.lat(), city.lng(),
                         PageRequest.of(0, CUSTOM_PLACE_SEARCH_LIMIT))) {
+                    if (!key.equals(PlaceNames.exactKey(p.getName())) && !key.equals(PlaceNames.exactKey(p.getNameKo()))) {
+                        continue;
+                    }
                     double km = GeoUtils.haversine(city.lat(), city.lng(), p.getLatitude().doubleValue(),
                             p.getLongitude().doubleValue());
                     if (km < bestKm) {
