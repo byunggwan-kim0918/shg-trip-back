@@ -690,6 +690,17 @@ class TripRequestMapperTest {
     }
 
     @Test
+    void mealAssignmentRetainsTheUserScopeAndDoesNotPromoteASuggestion() {
+        var events = Events.busanTrip()
+                .user(DraftField.PRIORITIES, "매일 점심은 중국 음식", "점심은 중국 음식")
+                .user(DraftField.PRIORITIES, "저녁은 국수", "저녁은 가능하면 국수가 좋아요")
+                .inferred(DraftField.PRIORITIES, "아침은 죽");
+
+        assertThat(map(events).request().description()).contains("점심은 중국 음식", "저녁은 가능하면 국수가 좋아요")
+                .doesNotContain("매일 점심", "저녁은 국수", "아침은 죽");
+    }
+
+    @Test
     @DisplayName("하고 싶은 것이 많으면 최근 바람부터 상한까지 말한 순서대로 싣고, 줄였다고 알린다")
     void prioritiesTextIsCapped() {
         Events e = Events.busanTrip();

@@ -141,6 +141,15 @@ public class DraftPlaceResolver {
         return out;
     }
 
+    List<Place> findMealsByCuisine(String category, String country, Collection<String> regions, double[] near, double km) {
+        if (country == null || regions == null || regions.isEmpty() || near == null) return List.of();
+        double dy = km / 110.5;
+        double poleward = Math.abs(near[0]) + dy;
+        double dx = poleward >= 90 ? 360 : dy / Math.cos(Math.toRadians(poleward));
+        return placeRepository.findMealsByCuisineNear(country, regions, category, near[0], near[1], dy, dx).stream()
+                .filter(p -> !NOT_A_PLACE.matcher(p.getName()).find()).toList();
+    }
+
     private static boolean servesDish(Place p, String word) {
         List<String> texts = new ArrayList<>();
         texts.add(p.getName());
@@ -518,6 +527,17 @@ public class DraftPlaceResolver {
         }
     }
 
+    private static final Pattern NUMBERED_SECTION = Pattern.compile("\\p{Nd}{1,3}(?:구간|구역|블록|초메|丁目|街区)");
+
+    /** 명소 이름을 딴 다른 시설은 앞부분만 같아도 검색된다. 원문 병기와 장소 별칭은 그대로 인정한다. */
+    static boolean nameExtension(String query, String candidate, String original) {
+        if (query.length() < 2 || !candidate.startsWith(query) || candidate.equals(query)
+                || LocalNameCheck.isGenericWord(query)) return false;
+        // 구간 번호까지만 붙은 길과 해당 구간에 자리한 별도 시설을 구분한다.
+        if (NUMBERED_SECTION.matcher(candidate.substring(query.length())).matches()) return false;
+        return !query.equals(PlaceNames.bareKey(PlaceNames.withoutLatinTail(original)));
+    }
+
     private Resolution resolveIn(Lookup lookup, String name, String kind, Collection<String> regions,
                                  Collection<String> cityNames, double[] anchor) {
         Resolution last = Resolution.miss("too_short");
@@ -734,6 +754,8 @@ public class DraftPlaceResolver {
                         || !LocalNameCheck.isGenericWord(h.best(query).key()))
                 .filter(h -> readableName(h.place()))
                 .filter(accepts)
+                .filter(h -> !roles.contains("SIGHT") || !nameExtension(query, h.best(query).key(),
+                        h.best(query).alias() ? h.place().getNameKo() : h.place().getName()))
                 .filter(h -> !NOT_A_PLACE.matcher(h.place().getName()).find() || NOT_A_PLACE.matcher(query).find())
                 .filter(h -> roles.contains("TRANSIT") || h.place().getCategory() == null
                         || !TRANSIT_CATEGORY.matcher(h.place().getCategory()).find())

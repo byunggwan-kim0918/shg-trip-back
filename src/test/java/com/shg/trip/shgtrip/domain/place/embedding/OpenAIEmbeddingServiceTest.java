@@ -40,6 +40,29 @@ class OpenAIEmbeddingServiceTest {
         field.set(service, mockHttpClient);
     }
 
+    @Test
+    void embeddingUsesTheSameValidatedApiBaseAsGeneration() throws Exception {
+        var local = new OpenAIEmbeddingService(
+                new OpenAIProperties("sentinel", "text-embedding-3-small", 768, "http://127.0.0.1:19030/a/v1/"),
+                objectMapper);
+        var field = OpenAIEmbeddingService.class.getDeclaredField("httpClient");
+        field.setAccessible(true);
+        field.set(local, mockHttpClient);
+        @SuppressWarnings("unchecked")
+        HttpResponse<String> response = mock(HttpResponse.class);
+        given(response.statusCode()).willReturn(200);
+        given(response.body()).willReturn("{\"data\":[{\"index\":0,\"embedding\":[0.1]}]}");
+        given(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).willReturn(response);
+
+        local.embedBatch(List.of("walk"));
+        var request = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
+        verify(mockHttpClient).send(request.capture(), any(HttpResponse.BodyHandler.class));
+        assertThat(request.getValue().uri().toString()).isEqualTo("http://127.0.0.1:19030/a/v1/embeddings");
+        assertThatThrownBy(() -> new OpenAIEmbeddingService(
+                new OpenAIProperties("sentinel", null, 768, "https://foreign.example/v1"), objectMapper))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     @Nested
     @DisplayName("embed - 단일 텍스트 임베딩")
     class EmbedTests {

@@ -242,6 +242,23 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
                                     @Param("lat") double lat, @Param("lng") double lng,
                                     @Param("dy") double dy, @Param("dx") double dx);
 
+    @Query(value = """
+            SELECT p.* FROM places p
+            WHERE p.active AND p.merged_into_id IS NULL AND p.country = :country
+              AND p.region IN (:regions) AND p.place_role = 'MEAL'
+              AND p.latitude BETWEEN :lat - :dy AND :lat + :dy
+              AND (p.longitude BETWEEN :lng - :dx AND :lng + :dx
+                   OR :lng - :dx < -180 AND p.longitude >= :lng - :dx + 360
+                   OR :lng + :dx > 180 AND p.longitude <= :lng + :dx - 360)
+              AND EXISTS (SELECT 1 FROM unnest(string_to_array(p.category, '>')) AS part(label)
+                          WHERE lower(trim(part.label)) = :category)
+            ORDER BY power(sin(radians(p.latitude - :lat) / 2), 2)
+                   + cos(radians(p.latitude)) * cos(radians(:lat)) * power(sin(radians(p.longitude - :lng) / 2), 2), p.id
+            LIMIT 50
+            """, nativeQuery = true)
+    List<Place> findMealsByCuisineNear(String country, Collection<String> regions, String category,
+                                       double lat, double lng, double dy, double dx);
+
     /** 짧은 음식명은 완전한 태그로만 고른다. 경도 경계 양쪽을 같은 반경으로 검색한다. */
     @Query(value = """
             SELECT * FROM places

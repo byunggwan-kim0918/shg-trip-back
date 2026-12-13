@@ -120,4 +120,27 @@ class DraftPlaceResolverTest {
         assertThat(DraftPlaceResolver.tier("부산자갈치시장", "자갈치시장")).isEqualTo(2);
         assertThat(DraftPlaceResolver.tier("남산", "남산서울타워")).isEqualTo(4);
     }
+
+    @Test
+    void similarNameCannotSubstituteForRequestedSightAndExactAliasCanRecoverIt() {
+        var repo = mock(PlaceRepository.class);
+        var resolver = new DraftPlaceResolver(repo, Destinations.fromClasspath(), new PlaceCatalog(""), null);
+        var regions = List.of("Kyoto");
+        var bath = Place.builder().id(41L).name("静園湯").nameKo("고요정원탕").region("Kyoto")
+                .placeRole("ACTIVITY").category("Landmarks and Outdoors > Hot Spring")
+                .latitude(BigDecimal.ONE).longitude(BigDecimal.ONE).build();
+        var garden = Place.builder().id(42L).name("静園").nameKo("고요정원").region("Kyoto")
+                .placeRole("SIGHT").category("Landmarks and Outdoors > Garden")
+                .latitude(BigDecimal.TEN).longitude(BigDecimal.TEN).build();
+        when(repo.findActiveByCompactName(org.mockito.ArgumentMatchers.eq("고요정원"),
+                org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.eq(regions),
+                org.mockito.ArgumentMatchers.anyList())).thenReturn(List.of(bath));
+        double[] near = {1, 1};
+        assertThat(resolver.resolveNamed("고요정원", List.of(), "sight", regions, List.of(), near).place()).isNull();
+        when(repo.findActiveByCompactName(org.mockito.ArgumentMatchers.eq("고요정원"),
+                org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.eq(regions),
+                org.mockito.ArgumentMatchers.anyList())).thenReturn(List.of(bath, garden));
+        assertThat(resolver.resolveNamed("고요정원", List.of(), "sight", regions, List.of(), near).place())
+                .isEqualTo(garden);
+    }
 }

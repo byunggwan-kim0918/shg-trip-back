@@ -121,10 +121,13 @@ final class VisitFactsParser {
         }
 
         Boolean reservation = null;
-        Claim booking = best(claims, "reservation", c -> c.value().has("required"));
+        Predicate<Claim> usableBooking = c -> c.value().path("required").isBoolean() && placeScope(c.value())
+                && !c.value().hasNonNull("from") && !c.value().hasNonNull("through");
+        Claim booking = best(claims, "reservation", usableBooking);
         if (booking != null) {
             reservation = booking.value().path("required").asBoolean();
-            sources.add(source(booking));
+            sources.add(new VisitFacts.Source(booking.field(), booking.kind(), booking.ref(), booking.observedAt(),
+                    statusOf(claims, booking, usableBooking)));
         }
         Boolean regularMeal = regularMeal(claims, sources);
         List<String> dishes = dishTexts(claims);
@@ -144,13 +147,199 @@ final class VisitFactsParser {
             }
         }
         var access = accessTicket(claims, sources);
+        var availability = availabilityBlocks(claims, sources);
         if (access == null && admission == null && lastEntry == null && closed == null && !irregular && meal == null
                 && reservation == null && regularMeal == null && dishes.isEmpty() && periods.isEmpty() && hours == null
-                && seasonalHours.isEmpty() && disputedHours.isEmpty()) {
+                && seasonalHours.isEmpty() && disputedHours.isEmpty() && availability.isEmpty()) {
             return VisitFacts.NONE;
         }
         return new VisitFacts(admission, lastEntry, lastEntryStatus, closed, closedStatus, irregular, meal,
-                reservation, sources, dishes, periods, hours, seasonalHours, regularMeal, disputedHours, serviceDishes(claims, sources), access);
+                reservation, sources, dishes, periods, hours, seasonalHours, regularMeal, disputedHours, serviceDishes(claims, sources), access,
+                availability);
+    }
+
+    private static final Set<String> LISTING_STATES = Set.of(
+            "open", "reopened", "closed", "permanently_closed", "temporarily_closed");
+    private static final Set<String> RESTRICTED_AUDIENCES = Set.of(
+            "airside", "transit_passengers_only", "private", "members_only", "staff_only", "guests_only");
+
+    private static List<VisitFacts.AvailabilityBlock> availabilityBlocks(List<Claim> claims,
+                                                                           List<VisitFacts.Source> sources) {
+        List<VisitFacts.AvailabilityBlock> blocks = new ArrayList<>();
+        var listings = confirmedAvailabilityClaims(claims, "listing_status", c ->
+                LISTING_STATES.contains(c.value().path("status").asText()) && placeScope(c.value()) && validBounds(c.value())
+                        && (!Set.of("closed", "temporarily_closed").contains(c.value().path("status").asText())
+                            || c.value().hasNonNull("from") && c.value().hasNonNull("through")));
+        var openings = listings.stream()
+                .filter(c -> Set.of("open", "reopened").contains(c.value().path("status").asText())).toList();
+        for (Claim listing : listings) {
+            var cause = switch (listing.value().path("status").asText()) {
+                case "permanently_closed" -> VisitFacts.Unavailable.PERMANENTLY_CLOSED;
+                case "closed", "temporarily_closed" -> VisitFacts.Unavailable.CLOSED;
+                default -> null;
+            };
+            if (cause != null) addConfirmedPeriods(blocks, sources, listing, cause, openings);
+        }
+
+        // 호텔 안 연회장과 같은 별도 POI에는 모호텔의 숙박 가능 여부를 적용하지 않는다.
+        var lodging = confirmedAvailabilityClaims(claims, "lodging_type", c ->
+                "place".equals(c.value().path("scope").asText()) && placeScope(c.value())
+                        && c.value().path("overnight_stay").isBoolean() && validBounds(c.value()));
+        var overnight = lodging.stream().filter(c -> c.value().path("overnight_stay").booleanValue()).toList();
+        for (Claim claim : lodging) {
+            if (!claim.value().path("overnight_stay").booleanValue()) {
+                addConfirmedPeriods(blocks, sources, claim, VisitFacts.Unavailable.NOT_LODGING, overnight);
+            }
+        }
+
+        var access = confirmedAvailabilityClaims(claims, "access_requirements", c ->
+                placeScope(c.value()) && validBounds(c.value()));
+        var publicAccess = access.stream().filter(c -> "public".equals(c.value().path("audience").asText())).toList();
+        for (Claim claim : access) {
+            if (RESTRICTED_AUDIENCES.contains(claim.value().path("audience").asText())) {
+                addConfirmedPeriods(blocks, sources, claim, VisitFacts.Unavailable.RESTRICTED_ACCESS, publicAccess);
+            }
+        }
+        var operating = unambiguousAvailability(claims, "seasonal_hours", c ->
+                PRIMARY_VISIT_SCOPES.contains(c.value().path("scope").asText())
+                        && c.value().path("condition").asText().isBlank()
+                        && validBounds(c.value()) && !operatingMonths(c.value()).isEmpty(), c -> operatingMonths(c.value()));
+        if (operating != null) {
+            addBlock(blocks, sources, operating, VisitFacts.Unavailable.OUT_OF_SEASON, operatingMonths(operating.value()));
+        }
+        var period = unambiguousAvailability(claims, "seasonal_hours", c -> {
+            JsonNode periodValue = c.value().path("operating_period");
+            return PRIMARY_VISIT_SCOPES.contains(c.value().path("scope").asText())
+                    && c.value().path("condition").asText().isBlank() && periodValue.isObject() && validBounds(c.value()) && validBounds(periodValue)
+                    && (periodValue.hasNonNull("from") || periodValue.hasNonNull("through"));
+        }, c -> c.value().path("operating_period"));
+        if (period != null) {
+            var dates = period.value().path("operating_period");
+            var first = bound(dates, "from");
+            var last = bound(dates, "through");
+            if (first != null && !LocalDate.MIN.equals(first)) {
+                blocks.add(new VisitFacts.AvailabilityBlock(VisitFacts.Unavailable.OUT_OF_SEASON, null,
+                        first.minusDays(1), Set.of()));
+            }
+            if (last != null && !LocalDate.MAX.equals(last)) {
+                blocks.add(new VisitFacts.AvailabilityBlock(VisitFacts.Unavailable.OUT_OF_SEASON, last.plusDays(1),
+                        null, Set.of()));
+            }
+            sources.add(source(period));
+        }
+        // 예약 필요 여부만으로 자리가 없다고 볼 수 없다. 마감은 날짜가 특정된 공식 행만 적용한다.
+        var reservations = confirmedAvailabilityClaims(claims, "reservation", c ->
+                placeScope(c.value()) && c.value().path("available").isBoolean() && validBounds(c.value()));
+        var bookable = reservations.stream().filter(c -> c.value().path("available").booleanValue()).toList();
+        for (Claim claim : reservations) {
+            if (!claim.value().path("available").booleanValue()
+                    && claim.value().hasNonNull("from") && claim.value().hasNonNull("through")) {
+                addConfirmedPeriods(blocks, sources, claim, VisitFacts.Unavailable.BOOKING_UNAVAILABLE, bookable);
+            }
+        }
+        return blocks;
+    }
+
+    private static List<Claim> confirmedAvailabilityClaims(List<Claim> claims, String field, Predicate<Claim> usable) {
+        return claims.stream().filter(c -> field.equals(c.field()) && c.status() == Status.CONFIRMED)
+                .filter(usable).toList();
+    }
+
+    private static void addConfirmedPeriods(List<VisitFacts.AvailabilityBlock> blocks, List<VisitFacts.Source> sources,
+                                            Claim claim, VisitFacts.Unavailable cause, List<Claim> overrides) {
+        List<VisitFacts.AvailabilityBlock> remaining = List.of(new VisitFacts.AvailabilityBlock(cause,
+                bound(claim.value(), "from"), bound(claim.value(), "through"), Set.of()));
+        for (Claim other : overrides) {
+            if (!supersedesOrDisputes(other, claim)) continue;
+            var from = bound(other.value(), "from");
+            var through = bound(other.value(), "through");
+            List<VisitFacts.AvailabilityBlock> revised = new ArrayList<>();
+            for (var block : remaining) {
+                if ((from != null && block.through() != null && from.isAfter(block.through()))
+                        || (through != null && block.from() != null && through.isBefore(block.from()))) {
+                    revised.add(block);
+                    continue;
+                }
+                if (from != null && !LocalDate.MIN.equals(from) && (block.from() == null || block.from().isBefore(from))) {
+                    revised.add(new VisitFacts.AvailabilityBlock(cause, block.from(), from.minusDays(1), Set.of()));
+                }
+                if (through != null && !LocalDate.MAX.equals(through)
+                        && (block.through() == null || block.through().isAfter(through))) {
+                    revised.add(new VisitFacts.AvailabilityBlock(cause, through.plusDays(1), block.through(), Set.of()));
+                }
+            }
+            remaining = revised;
+        }
+        if (!remaining.isEmpty()) {
+            blocks.addAll(remaining);
+            sources.add(source(claim));
+        }
+    }
+
+    private static boolean supersedesOrDisputes(Claim other, Claim claim) {
+        if (other.rank() != claim.rank()) return other.rank() > claim.rank();
+        return other.observedAt() == null || claim.observedAt() == null
+                || !java.util.Objects.equals(other.ref(), claim.ref()) || !other.observedAt().isBefore(claim.observedAt());
+    }
+
+    private static Claim unambiguousAvailability(List<Claim> claims, String field, Predicate<Claim> usable,
+                                                 java.util.function.Function<Claim, ?> key) {
+        Predicate<Claim> confirmed = c -> usable.test(c) && (c.status() == Status.CONFIRMED
+                || "seasonal_hours".equals(field) && c.rank() >= CONFIRMED_RANK
+                && !c.value().path("partial").asBoolean() && !c.value().path("stale").asBoolean());
+        Claim chosen = best(claims, field, confirmed);
+        if (chosen == null) return null;
+        boolean conflict = claims.stream().filter(c -> field.equals(c.field()) && confirmed.test(c))
+                .anyMatch(c -> c.rank() == chosen.rank() && overlap(c.value(), chosen.value())
+                        && !key.apply(c).equals(key.apply(chosen))
+                        && (c.observedAt() == null || chosen.observedAt() == null
+                            || !java.util.Objects.equals(c.ref(), chosen.ref()) || c.observedAt().isEqual(chosen.observedAt())));
+        return conflict ? null : chosen;
+    }
+
+    private static Set<Integer> operatingMonths(JsonNode node) {
+        var months = node.path("operating_months");
+        if (!months.isArray() || months.isEmpty()) return Set.of();
+        Set<Integer> selected = new HashSet<>();
+        for (JsonNode month : months) {
+            if (!month.isIntegralNumber() || month.intValue() < 1 || month.intValue() > 12) return Set.of();
+            selected.add(month.intValue());
+        }
+        return selected;
+    }
+
+    private static boolean placeScope(JsonNode value) {
+        return Set.of("", "place", "regular_visit").contains(value.path("scope").asText())
+                && value.path("condition").asText().isBlank();
+    }
+
+    private static boolean validBounds(JsonNode value) {
+        try {
+            LocalDate from = bound(value, "from");
+            LocalDate through = bound(value, "through");
+            return from == null || through == null || !from.isAfter(through);
+        } catch (DateTimeParseException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean overlap(JsonNode a, JsonNode b) {
+        LocalDate from = bound(a, "from");
+        LocalDate through = bound(a, "through");
+        LocalDate bFrom = bound(b, "from");
+        LocalDate bThrough = bound(b, "through");
+        return (from == null || bThrough == null || !from.isAfter(bThrough))
+                && (bFrom == null || through == null || !bFrom.isAfter(through));
+    }
+
+    private static LocalDate bound(JsonNode value, String key) {
+        return value.hasNonNull(key) ? LocalDate.parse(value.path(key).asText()) : null;
+    }
+
+    private static void addBlock(List<VisitFacts.AvailabilityBlock> blocks, List<VisitFacts.Source> sources, Claim claim,
+                                 VisitFacts.Unavailable cause, Set<Integer> months) {
+        blocks.add(new VisitFacts.AvailabilityBlock(cause, bound(claim.value(), "from"), bound(claim.value(), "through"), months));
+        sources.add(new VisitFacts.Source(claim.field(), claim.kind(), claim.ref(), claim.observedAt(), Status.CONFIRMED));
     }
 
     private static VisitFacts.AccessTicket accessTicket(List<Claim> claims, List<VisitFacts.Source> sources) {

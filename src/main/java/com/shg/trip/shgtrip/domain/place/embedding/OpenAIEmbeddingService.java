@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.place.embedding;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.global.config.OpenAIProperties;
+import com.shg.trip.shgtrip.global.llm.openai.OpenAIHttp;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -22,7 +23,6 @@ public class OpenAIEmbeddingService implements EmbeddingService {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIEmbeddingService.class);
 
-    private static final String EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings";
     private static final int MAX_RETRIES = 3;
     private static final long INITIAL_BACKOFF_MS = 1000;
     private static final int MAX_BATCH_SIZE = 2048;
@@ -30,12 +30,15 @@ public class OpenAIEmbeddingService implements EmbeddingService {
     private final OpenAIProperties properties;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
+    private final URI embeddingsUri;
 
     public OpenAIEmbeddingService(OpenAIProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.embeddingsUri = URI.create(OpenAIHttp.checkedBaseUrl(properties.baseUrl()) + "/embeddings");
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(30))
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
 
         if (properties.apiKey() == null || properties.apiKey().isBlank()) {
@@ -78,7 +81,7 @@ public class OpenAIEmbeddingService implements EmbeddingService {
     private List<float[]> callEmbeddingsApi(List<String> inputs) {
         String requestBody = buildRequestBody(inputs);
         HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(EMBEDDINGS_URL))
+                .uri(embeddingsUri)
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + properties.apiKey())
                 .timeout(Duration.ofSeconds(60))

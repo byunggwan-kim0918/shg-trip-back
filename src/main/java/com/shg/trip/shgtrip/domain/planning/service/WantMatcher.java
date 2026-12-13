@@ -12,6 +12,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -63,6 +65,20 @@ public final class WantMatcher {
     /** 음식 종류 전체를 가리키는 말. 다른 음식의 다른 표기로 오면 그 종류 식당이 모두 요청 음식을 내는 것이 된다. */
     private static final Set<String> DISH_CATEGORY = Set.of("해산물", "海鮮");
 
+    // 저장된 장소 분류의 음식 계통을 식당 이름이나 개별 메뉴의 근거와 구분한다.
+    private static final Map<String, String> CUISINE_LABELS = Map.ofEntries(
+            Map.entry("한식", "korean"), Map.entry("한국", "korean"),
+            Map.entry("중식", "chinese"), Map.entry("중국", "chinese"),
+            Map.entry("일식", "japanese"), Map.entry("일본", "japanese"),
+            Map.entry("대만", "taiwanese"), Map.entry("베트남", "vietnamese"),
+            Map.entry("태국", "thai"), Map.entry("인도", "indian"),
+            Map.entry("이탈리아", "italian"), Map.entry("프랑스", "french"),
+            Map.entry("독일", "german"), Map.entry("멕시코", "mexican"),
+            Map.entry("튀르키예", "turkish"), Map.entry("터키", "turkish"));
+    private static final Pattern CUISINE_SUFFIX = Pattern.compile("\\s*(음식|요리|\\s+(?:food|cuisine))$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern CUISINE_NAME = Pattern.compile("[a-z]+(?:[ -][a-z]+)*");
+
     private static final Set<String> GENERIC_CAFE = Set.of("카페", "카페가기", "카페방문", "카페방문하기", "카페들르기",
             "카페에가기", "카페에들르기", "카페에서쉬기", "카페투어", "카페를방문", "카페를방문하기");
     private static final Pattern QUALIFIED_CAFE = Pattern.compile("^(.+?)\\s+카페(?:에|를)?(?:\\s+(?:방문|방문하기|가기|들르기))?$");
@@ -77,7 +93,7 @@ public final class WantMatcher {
     private static final Pattern ORDINAL_DAY = Pattern.compile("첫\\s*날|둘째\\s*날|셋째\\s*날|마지막\\s*날");
     private static final Pattern PERIOD = Pattern.compile("(?:^|\\s)(오전|오후|아침)(?:에)?(?:\\s|$)");
     private static final Pattern SCOPE_PARTICLE = Pattern.compile(
-            "(?:^|\\s)(?:에|와|과|및|또는|오전에?|오후에?|저녁에?|밤에?|아침에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
+            "(?:^|\\s)(?:에|에는|와|과|및|또는|오전에?|오후에?|저녁에?|밤에?|아침에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
 
 
     record VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
@@ -102,6 +118,32 @@ public final class WantMatcher {
                 default -> minute == start;
             };
         }
+    }
+
+    private static final Pattern HOUR_MENTION = Pattern.compile("(?:[0-9]|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\\s*시(?!간)");
+    private static final Pattern SOLAR_ESTIMATE = Pattern.compile(
+            "\\((?=[^()]{0,100}일몰)(?=[^()]{0,100}[0-9]:[0-9]{2})[0-9년월일몰,·~: .-]{5,110}\\)");
+    private static final Pattern END_BEFORE_DARK = Pattern.compile(
+            "(?:해\\s*지기|일몰)\\s*전(?:에|까지)?\\s*(?:[가-힣]+(?:을|를)\\s*)?(?:내려|하산|마치|끝내|돌아|복귀)");
+    private static final Pattern AT_SUNSET = Pattern.compile("(?:해\\s*질|일몰)\\s*(?:무렵|즈음)");
+
+    static boolean endBeforeDark(String text) {
+        return text != null && END_BEFORE_DARK.matcher(text).find();
+    }
+
+    static boolean atSunset(String text) {
+        return text != null && AT_SUNSET.matcher(text).find();
+    }
+
+    /** 초안이 덧붙인 날짜별 일몰표는 예약 시각이 아니다. 실제 일몰은 방문 장소와 날짜로 검증한다. */
+    static String withoutSolarEstimate(String text, String original) {
+        if (text == null || original == null || !text.contains("일몰")) return text;
+        if (CLOCK.matcher(original).find() || HOUR_MENTION.matcher(original).find()
+                || ISO_DATE.matcher(original).find() || MONTH_DAY.matcher(original).find()
+                || ORDINAL_DAY.matcher(original).find() || DAY.matcher(original).find()) return text;
+        String cleaned = SOLAR_ESTIMATE.matcher(text).replaceAll("");
+        if ((endBeforeDark(cleaned) && endBeforeDark(original)) || (atSunset(cleaned) && atSunset(original))) return cleaned;
+        return text;
     }
 
     static VisitScope visitScope(String text, LocalDate startDate, int dayCount) {
@@ -284,6 +326,8 @@ public final class WantMatcher {
         String want = key(cleaned);
         if (want.isEmpty()) return false;
         String name = key(BRACKETS.matcher(Objects.toString(place.displayName(), "")).replaceAll(""));
+        if (CandidatePolicy.roleOf(place).isVisit()
+                && DraftPlaceResolver.nameExtension(want, name, place.displayName())) return false;
         if (name.contains(want)) return true;
         if (LocalNameCheck.isGenericWord(name)) return false;
         if (want.length() >= 3 && want.contains(name) && name.length() >= 3) return true;
@@ -305,6 +349,7 @@ public final class WantMatcher {
      * @param aliases 같은 음식의 다른 표기. 해외 식당은 이름이 현지어이고 태그는 한국에서 부르는 이름이라 요청한 말과 다르다
      */
     static boolean serves(String food, List<String> aliases, List<String> named, PlaceCandidate c) {
+        if (cuisineCategory(food) != null) return serves(food, c);
         if (serves(food, c)) return true;
         if (aliases != null && aliases.stream().map(WantMatcher::key)
                 .anyMatch(a -> !DISH_CATEGORY.contains(a) && servesDish(a, c))) return true;
@@ -322,7 +367,29 @@ public final class WantMatcher {
      * 식당 이름·메뉴·음식 종류·공식 소개에 그 음식이 있는지. 일정에 붙은 이름표나 모델이 적은 식당 이름은 보지 않는다. 피순대를
      * 찾아 넣은 칸에 통닭집이 들어가도 이름표는 피순대다.
      */
+    static String cuisineCategory(String food) {
+        String text = Objects.toString(food, "").strip().toLowerCase(Locale.ROOT);
+        String label = CUISINE_LABELS.get(text);
+        if (label != null) return label + " restaurant";
+        var suffix = CUISINE_SUFFIX.matcher(text);
+        if (!suffix.find()) return null;
+        String name = text.substring(0, suffix.start()).strip();
+        label = CUISINE_LABELS.get(name);
+        return label != null ? label + " restaurant"
+                : CUISINE_NAME.matcher(name).matches() ? name + " restaurant" : null;
+    }
+
+    static boolean servesAt(String food, List<String> aliases, String mealPeriod, PlaceCandidate place) {
+        return cuisineCategory(food) != null || place.visit() == null
+                || place.visit().allowsDishAt(mealPeriod, food, aliases);
+    }
+
     static boolean serves(String food, PlaceCandidate c) {
+        String cuisine = cuisineCategory(food);
+        if (cuisine != null) {
+            return Arrays.stream(Objects.toString(c.category(), "").split(">"))
+                    .map(String::strip).anyMatch(cuisine::equalsIgnoreCase);
+        }
         String[] words = Objects.toString(food, "").trim().split("\\s+");
         // "모슬포 고등어회"처럼 앞에 붙은 지명은 식당 이름에 없어도 된다. 음식 이름은 마지막 낱말이다.
         return servesDish(key(food), c) || words.length > 1 && servesDish(key(words[words.length - 1]), c);

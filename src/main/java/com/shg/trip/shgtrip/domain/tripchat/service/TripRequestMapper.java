@@ -102,12 +102,14 @@ public final class TripRequestMapper {
         if (categories.isEmpty()) categories.addAll(deriveCategories(themes));
         List<Item> wishes = draft.items(DraftField.PRIORITIES);
         List<Item> kept = latestWithin(wishes, MAX_PRIORITIES_TEXT);
-        if (!kept.isEmpty()) {
-            fragments.add(0, "원하는 여행: " + String.join(", ", kept.stream().map(Item::text).toList()));
+        List<String> priorityTexts = kept.stream().map(TripRequestMapper::priorityText)
+                .filter(Objects::nonNull).distinct().toList();
+        if (!priorityTexts.isEmpty()) {
+            fragments.add(0, "원하는 여행: " + String.join(", ", priorityTexts));
             kept.stream().filter(item -> item.source().fromUser()).map(Item::raw).filter(Objects::nonNull)
                     .map(String::strip).distinct()
                     .filter(ExplicitWishScope::hasExplicitRequirement)
-                    .filter(raw -> kept.stream().noneMatch(item -> raw.equals(item.text())))
+                    .filter(raw -> !priorityTexts.contains(raw))
                     .forEach(fragments::add);
         }
         if (kept.size() < wishes.size()) addNote(notes, Slot.MOOD, GeneratorSupport.PRIORITIES_TRIMMED);
@@ -306,6 +308,14 @@ public final class TripRequestMapper {
                     List.of(DateCandidates.phrase(max, today), "날짜를 다시 정할게"));
         }
         return null;
+    }
+
+    private static String priorityText(Item item) {
+        String raw = item.source().fromUser() && item.raw() != null && !item.raw().isBlank()
+                ? item.raw().strip() : null;
+        if (ExplicitWishScope.hasExplicitMealRequirement(item.text())
+                || ExplicitWishScope.hasExplicitMealRequirement(raw)) return raw;
+        return item.text();
     }
 
     private static Blocker destinationBlocker() {

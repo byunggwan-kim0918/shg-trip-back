@@ -52,6 +52,19 @@ class DraftPlaceResolverMatchingTest {
     }
 
     @Test
+    void aVisitorCenterInANumberedSectionCannotStandInForTheTrail() {
+        rows(place(1, "노을산책길 2구간 안내소", null, SIGHT, "SIGHT", 46.2, 6.1));
+        assertThat(resolver.resolve("노을산책길", "sight", List.of("Lakeside"), List.of(), null).place()).isNull();
+    }
+
+    @Test
+    void aNumberedTrailSectionCanRepresentTheTrail() {
+        rows(place(2, "노을산책길 2구간", null, SIGHT, "SIGHT", 46.2, 6.1));
+        assertThat(resolver.resolve("노을산책길", "sight", List.of("Lakeside"), List.of(), null).place())
+                .extracting(Place::getId).isEqualTo(2L);
+    }
+
+    @Test
     void aDistrictMuseumNeedsEvidenceOfTheMoreSpecificNamedCollection() {
         var civic = place(1, "Quartier Museum", "항구 미술관", SIGHT, "SIGHT", 46.2, 6.1);
         assertThat(DraftItineraryPlanner.lacksFacilityName("항구 유리공예 미술관", "항구", civic)).isTrue();

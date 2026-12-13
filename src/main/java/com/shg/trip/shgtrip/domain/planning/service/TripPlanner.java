@@ -405,7 +405,8 @@ public class TripPlanner {
         return new ItineraryRules.Context(request.input().pace(), request.input().transportPref(),
                 request.input().startDate(), result.frames().size(), deadline, Map.of(), skeleton.conditions(),
                 request.country(), cities,
-                request.reservations().stream().map(DraftItineraryPlanner.Reservation::spec).toList());
+                request.reservations().stream().map(DraftItineraryPlanner.Reservation::spec).toList(),
+                ExplicitWishScope.comparisonDish(request.input().description()));
     }
 
     private static List<Long> placeIds(List<PlaceCandidate> candidates) {

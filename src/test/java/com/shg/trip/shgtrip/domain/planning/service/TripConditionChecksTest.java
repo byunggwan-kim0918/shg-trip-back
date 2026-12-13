@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
+import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
@@ -347,6 +348,90 @@ class TripConditionChecksTest {
                 java.util.Set.of(HOTEL_SPOT.placeId()), conditions.layout());
         assertThat(evaluate(busanNight, 3, booked, candidates)).as("예약한 숙소는 저장 관문에서도 id로 따른다")
                 .filteredOn(v -> v.rule() == Rule.STAY_MISMATCH).extracting(Violation::day).containsExactly(2);
+    }
+
+    @Test
+    void aTravelGroupDoesNotMakeTwoCitiesInterchangeableForLodging() {
+        var hub = DraftItineraryPlanner.areaOf(new Destination("XX", "East", "East", 35.15, 129.15,
+                12, "city", null, List.of(), List.of()));
+        var neighbor = DraftItineraryPlanner.areaOf(new Destination("XX", HOTEL_SPOT.region(), "West", 35.16, 129.16,
+                12, "city", hub.region(), List.of(), List.of()));
+        var cities = List.of(hub, neighbor);
+        var day = List.of(step(1, 1, "10:00", "11:30", BEACH_SPOT), step(2, 1, "20:00", "20:00", HOTEL_SPOT));
+        var stay = layoutConditions(new TripConditions.Layout(cities, Map.of(1, hub), List.of()));
+        assertThat(hub.coversPlace(HOTEL_SPOT)).isTrue();
+        assertThat(evaluate(day, 2, stay)).filteredOn(v -> v.rule() == Rule.STAY_MISMATCH)
+                .extracting(Violation::severity).containsExactly(Severity.HARD);
+        var otherStay = layoutConditions(new TripConditions.Layout(cities, Map.of(1, neighbor), List.of()));
+        assertThat(evaluate(day, 2, otherStay)).extracting(Violation::rule).doesNotContain(Rule.STAY_MISMATCH);
+        assertThat(hub.coversNight(HOTEL_SPOT, List.of(hub))).isTrue();
+    }
+
+    @Test
+    void cityVisitsAllowDistrictLodgingButNotAnotherExplicitCityInTheSameRadius() {
+        var hub = DraftItineraryPlanner.areaOf(new Destination("XX", HOTEL_SPOT.region(), "West", 35.16, 129.16,
+                12, "city", null, List.of(), List.of()));
+        var neighbor = DraftItineraryPlanner.areaOf(new Destination("XX", "East", "East", 35.15, 129.15,
+                12, "city", hub.region(), List.of(), List.of()));
+        var district = DraftItineraryPlanner.areaOf(new Destination("XX", "Port", "Port", 35.16, 129.16,
+                2, "district", hub.region(), List.of(), List.of()));
+        assertThat(neighbor.coversNight(HOTEL_SPOT, List.of(hub, neighbor))).isFalse();
+        assertThat(district.coversNight(HOTEL_SPOT, List.of(hub, district))).isTrue();
+    }
+
+    @Test
+    void aWalkThatMustEndBeforeDarkCannotFinishAfterLocalSunset() {
+        var want = new TripConditions.Want("해지기 전에 산책을 마치고 싶어요", null, List.of(BEACH_SPOT.name()), null);
+        var conditions = conditions(List.of(want), null, null, List.of());
+        var walk = step(1, 1, "14:30", "16:00", BEACH_SPOT);
+        var late = step(1, 1, "18:00", "20:30", BEACH_SPOT);
+        assertThat(evaluate(List.of(walk), 1, conditions)).extracting(Violation::rule)
+                .doesNotContain(Rule.WANT_MISSING, Rule.WANT_TIME);
+        assertThat(evaluate(List.of(late), 1, conditions)).extracting(Violation::rule)
+                .contains(Rule.WANT_TIME);
+    }
+
+    @Test
+    void daylightDeadlineOnlyAppliesToRequestedDays() {
+        var want = new TripConditions.Want("둘째 날 해지기 전에 산책을 마치기", null, List.of(BEACH_SPOT.name()), null);
+        var visits = List.of(step(1, 1, "20:00", "20:45", BEACH_SPOT), step(2, 2, "13:00", "14:30", BEACH_SPOT));
+        assertThat(evaluate(visits, 2, conditions(List.of(want), null, null, List.of())))
+                .extracting(Violation::rule).doesNotContain(Rule.WANT_MISSING, Rule.WANT_TIME);
+    }
+
+    @Test
+    void aLateEveningVisitDoesNotCoverSunset() {
+        var want = new TripConditions.Want("해질 무렵 바다를 보고 싶어요", "evening", List.of(BEACH_SPOT.name()), null);
+        var conditions = conditions(List.of(want), null, null, List.of());
+        assertThat(evaluate(List.of(step(1, 1, "18:55", "19:40", BEACH_SPOT)), 1, conditions))
+                .extracting(Violation::rule).doesNotContain(Rule.WANT_MISSING, Rule.WANT_TIME);
+        assertThat(evaluate(List.of(step(1, 1, "22:05", "23:05", BEACH_SPOT)), 1, conditions))
+                .extracting(Violation::rule).contains(Rule.WANT_TIME);
+    }
+
+    @Test
+    void generatedSolarTimesCannotCreateAppointmentsOrEraseActualDates() {
+        String request = "해질 무렵 전망대 방문";
+        String draft = request + "(5월 1일 19:11, 2일 19:12 일몰)";
+        var text = WantMatcher.withoutSolarEstimate(draft, request);
+        var want = new TripConditions.Want(text, "evening", List.of(BEACH_SPOT.name()), null);
+        var visits = List.of(step(1, 2, "19:00", "19:50", BEACH_SPOT));
+        assertThat(evaluate(visits, 2, conditions(List.of(want), null, null, List.of())))
+                .extracting(Violation::rule).doesNotContain(Rule.WANT_MISSING, Rule.WANT_TIME);
+        assertThat(WantMatcher.withoutSolarEstimate(draft, "저녁 7시에 " + request)).isEqualTo(draft);
+        assertThat(WantMatcher.withoutSolarEstimate(draft, "5월 1일 19:11에 " + request)).isEqualTo(draft);
+        assertThat(WantMatcher.withoutSolarEstimate(request + "(18:30 입장, 19:11 일몰)", request))
+                .contains("18:30 입장");
+    }
+
+    @Test
+    void oldAreasWithoutKindStillUseRegionAndDistance() throws Exception {
+        var old = new com.fasterxml.jackson.databind.ObjectMapper().readValue("""
+                {"name":"East","lat":35.15,"lng":129.15,"radiusKm":12,"rangeKm":14,"region":"East","parent":"Coast"}
+                """, TripConditions.Area.class);
+        var neighbor = new TripConditions.Area("West", 35.16, 129.16, 12, 14, HOTEL_SPOT.region(), "Coast");
+        assertThat(old.coversNight(HOTEL_SPOT, List.of(old, neighbor))).isFalse();
+        assertThat(old.coversNight(HOTEL_SPOT, List.of(old))).isTrue();
     }
 
     @Test
