@@ -1,6 +1,4 @@
 """Restore observed claims carried by an identity-checked catalog row."""
-from psycopg import sql
-
 ARCHIVE_FIELDS = ("opening_hours", "opening_hours_source", "recognized_evidence_json")
 HOURS_SOURCE = ("official", "site", "tourism", "listing", "reference")
 
@@ -15,6 +13,8 @@ def hours_source(hours, source):
 
 def restore_claims(conn, places, params=(), *, newer_reviewed=False):
     """Keep the original observation; an existing or withdrawn claim takes precedence."""
+    from psycopg import sql
+
     on_conflict = sql.SQL("DO NOTHING")
     if newer_reviewed:
         on_conflict = sql.SQL("""
