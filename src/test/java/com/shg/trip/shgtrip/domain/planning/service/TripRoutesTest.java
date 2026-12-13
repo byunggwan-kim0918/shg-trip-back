@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
@@ -30,11 +31,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -305,6 +310,135 @@ class TripRoutesTest {
             routes.close();
         }
         assertThat(asked).hasSize(3);
+    }
+
+    @Test
+    void editReleasesAbandonedLookupsWithTheVerifiedLegStillAvailable() throws Exception {
+        var entered = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        answer = query -> {
+            if (query.departAt().getHour() == 11) {
+                try {
+                    entered.countDown();
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    interrupted.countDown();
+                }
+                return RouteResult.of(RouteStatus.UNAVAILABLE, "slow", "interrupted");
+            }
+            try {
+                if (!entered.await(3, TimeUnit.SECONDS)) throw new AssertionError("slow route did not start");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return bus(query, 0, 15, 5, 1500);
+        };
+        var estimate = new GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var routes = new TripRoutes(engine, Clock.systemUTC());
+        org.springframework.test.util.ReflectionTestUtils.setField(routes, "editBudget", Duration.ofMillis(400));
+        try {
+            var slow = new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum, estimate, "BUS", false);
+            var next = new TripRoutes.Session.EditLeg(WEDNESDAY, "12:00", museum, market, estimate, "BUS", false);
+            assertThat(routes.editSession("KR").betweenAll(List.of(slow, next), true))
+                    .extracting(leg -> leg.route().status()).containsExactly("UNAVAILABLE", "FOUND");
+            assertThat(interrupted.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(asked).hasSize(2);
+        } finally {
+            release.countDown();
+            routes.close();
+        }
+    }
+
+    @Test
+    void queuedTransitDoesNotTakeTheRoadLookupSlot() throws Exception {
+        var allQueued = new CountDownLatch(8);
+        var release = new CountDownLatch(1);
+        answer = query -> {
+            if (query.mode() == TravelMode.WALK) return walk(query, 14);
+            allQueued.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return RouteResult.of(RouteStatus.UNAVAILABLE, "otp", "interrupted");
+        };
+        var routes = new TripRoutes(engine, Clock.systemUTC());
+        var transit = new GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var driving = new GeoUtils.TransportLeg("WALK", 20, BigDecimal.ONE, null);
+        var edits = java.util.stream.IntStream.range(10, 18)
+                .mapToObj(hour -> new TripRoutes.Session.EditLeg(
+                        WEDNESDAY, hour + ":00", hotel, museum, transit, "BUS", false))
+                .toList();
+        Thread background = Thread.startVirtualThread(() -> routes.editSession("KR").betweenAll(edits, false));
+        try {
+            assertThat(allQueued.await(2, TimeUnit.SECONDS)).isTrue();
+            var road = new TripRoutes.Session.EditLeg(WEDNESDAY, "14:00", hotel, museum, driving, "WALK", false);
+            var checked = new java.util.concurrent.CompletableFuture<TransportLeg>();
+            Thread worker = Thread.startVirtualThread(() -> checked.complete(
+                    routes.editSession("KR").betweenAll(List.of(road), false).getFirst()));
+            try {
+                assertThat(checked.get(1, TimeUnit.SECONDS).route().status()).isEqualTo("FOUND");
+            } finally {
+                worker.interrupt();
+            }
+        } finally {
+            release.countDown();
+            background.join(Duration.ofSeconds(2));
+            routes.close();
+        }
+    }
+
+    @Test
+    void temporaryFailureIsReusedInTheBatchAndCanBeCheckedInTheNextBatch() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        answer = query -> calls.incrementAndGet() == 1
+                ? RouteResult.of(RouteStatus.UNAVAILABLE, "otp", "timeout") : bus(query, 0, 15, 5, 1500);
+        var routes = new TripRoutes(engine, clock);
+        var estimate = new GeoUtils.TransportLeg("BUS", 20, BigDecimal.ONE, null);
+        var first = new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum, estimate, "BUS", false);
+        var retry = new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum, estimate, "BUS", true);
+        try {
+            var session = routes.editSession("KR");
+            assertThat(session.betweenAll(List.of(first, retry), false))
+                    .extracting(leg -> leg.route().status()).containsExactly("UNAVAILABLE", "UNAVAILABLE");
+            assertThat(session.betweenAll(List.of(retry), false).getFirst().route().status()).isEqualTo("FOUND");
+            assertThat(calls.get()).isEqualTo(2);
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
+    void cancelledGenerationStopsItsRouteBatch() throws Exception {
+        var active = new AtomicBoolean(true);
+        var interrupted = new CountDownLatch(1);
+        answer = query -> {
+            active.set(false);
+            try {
+                Thread.sleep(20_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                interrupted.countDown();
+            }
+            return RouteResult.of(RouteStatus.UNAVAILABLE, "slow", "interrupted");
+        };
+        var routes = new TripRoutes(engine, Clock.systemUTC());
+        try {
+            var session = routes.session("KR");
+            var estimate = new TransportLeg("BUS", 20, BigDecimal.ONE, null);
+            var need = new TripRoutes.Need("transit", false, false, true);
+            assertThatThrownBy(() -> TripRoutes.whileActive(active::get,
+                    () -> session.legAt(WEDNESDAY, hotel, museum, 660, estimate, need)))
+                    .isInstanceOf(CancellationException.class);
+            assertThat(interrupted.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(asked).hasSize(1);
+        } finally {
+            routes.close();
+        }
     }
 
     @Test

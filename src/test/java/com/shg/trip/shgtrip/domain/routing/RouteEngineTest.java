@@ -11,6 +11,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.shg.trip.shgtrip.domain.routing.RoutingTestSettings.query;
@@ -834,6 +837,93 @@ class RouteEngineTest {
 
         e.route(query(TravelMode.TRANSIT), CallAllowance.of(12).until(java.time.Instant.now().plusSeconds(30)));
         assertThat(e.health("a").consecutiveFailures()).as("기한이 넉넉한데 실패하면 장애다").isEqualTo(1);
+    }
+
+    @Test
+    void cancelTheLastWaiterFreesTheProviderSlotWithoutOpeningTheCircuit() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var stopped = new CountDownLatch(1);
+        var q = query(TravelMode.TRANSIT);
+        var one = RoutingTestSettings.withMaxConcurrent(
+                RoutingTestSettings.settings("fake", Set.of(TravelMode.TRANSIT), 1, null, 0, null), 1);
+        Fake slow = new Fake("slow", 1, found("slow")) {
+            @Override
+            public RoutingProperties.ProviderSettings settings() {
+                return one;
+            }
+
+            @Override
+            public RouteResult route(RouteQuery query) {
+                calls.incrementAndGet();
+                if (query.departAt().equals(q.departAt())) {
+                    entered.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        stopped.countDown();
+                        return RouteResult.of(RouteStatus.UNAVAILABLE, id, "interrupted");
+                    }
+                }
+                return found(id, query);
+            }
+        };
+        Fake fallback = new Fake("fallback", 2, found("fallback"));
+        RouteEngine engine = engine(true, slow, fallback);
+        Thread owner = Thread.startVirtualThread(() -> engine.route(q));
+        try {
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            owner.interrupt();
+            assertThat(stopped.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(owner.join(Duration.ofSeconds(1))).isTrue();
+            var next = new RouteQuery(q.origin(), q.destination(), q.departAt().plusHours(1), q.mode());
+            assertThat(engine.route(next, CallAllowance.unlimited().until(Instant.now().plusSeconds(1))).providerId())
+                    .isEqualTo("slow");
+            assertThat(engine.health("slow").consecutiveFailures()).isZero();
+            assertThat(fallback.calls.get()).isZero();
+            assertThat(slow.calls.get()).isEqualTo(2);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void cancellingTheFirstWaiterKeepsTheSharedLookupForAnotherItinerary() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Fake slow = new Fake("slow", 1, found("slow")) {
+            @Override
+            public RouteResult route(RouteQuery q) {
+                calls.incrementAndGet();
+                entered.countDown();
+                try {
+                    release.await();
+                    return found(id, q);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return RouteResult.of(RouteStatus.UNAVAILABLE, id, "interrupted");
+                }
+            }
+        };
+        RouteEngine engine = engine(true, slow);
+        var q = query(TravelMode.TRANSIT);
+        Thread first = Thread.startVirtualThread(() -> engine.route(q));
+        var answer = new CompletableFuture<RouteResult>();
+        try {
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            Thread other = Thread.startVirtualThread(() -> answer.complete(engine.route(q)));
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (other.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < until) Thread.sleep(5);
+            assertThat(other.getState()).isEqualTo(Thread.State.TIMED_WAITING);
+            first.interrupt();
+            assertThat(first.join(Duration.ofSeconds(1))).isTrue();
+            release.countDown();
+            assertThat(answer.get(1, TimeUnit.SECONDS).status()).isEqualTo(RouteStatus.FOUND);
+            assertThat(slow.calls.get()).isEqualTo(1);
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test

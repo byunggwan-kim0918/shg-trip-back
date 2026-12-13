@@ -33,6 +33,24 @@ class ProviderHealthTest {
     }
 
     @Test
+    void abandonedProbeDoesNotKeepOtherRequestsLockedOut() {
+        ProviderHealth health = new ProviderHealth(1, Duration.ofSeconds(60), clock);
+        health.record("otp", RouteStatus.UNAVAILABLE, "timeout");
+        now.set(now.get().plusSeconds(61));
+
+        Runnable release = health.claim("otp");
+        assertThat(release).isNotNull();
+        assertThat(health.claim("otp")).isNull();
+        release.run();
+        Runnable next = health.claim("otp");
+        assertThat(next).isNotNull();
+        health.record("otp", RouteStatus.UNAVAILABLE, "timeout");
+        next.run();
+        assertThat(health.claim("otp")).isNull();
+        assertThat(health.snapshot("otp").failures()).isEqualTo(2);
+    }
+
+    @Test
     void 다시_물은_요청이_성공하면_차단을_푼다() {
         ProviderHealth h = new ProviderHealth(1, Duration.ofSeconds(60), clock);
         h.record("a", RouteStatus.UNAVAILABLE);
