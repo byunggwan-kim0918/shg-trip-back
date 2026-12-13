@@ -527,10 +527,14 @@ public class DraftPlaceResolver {
         }
     }
 
+    private static final Pattern NUMBERED_SECTION = Pattern.compile("\\p{Nd}{1,3}(?:구간|구역|블록|초메|丁目|街区)");
+
     /** 명소 이름을 딴 다른 시설은 앞부분만 같아도 검색된다. 원문 병기와 장소 별칭은 그대로 인정한다. */
     static boolean nameExtension(String query, String candidate, String original) {
         if (query.length() < 2 || !candidate.startsWith(query) || candidate.equals(query)
                 || LocalNameCheck.isGenericWord(query)) return false;
+        // 구간 번호까지만 붙은 길과 해당 구간에 자리한 별도 시설을 구분한다.
+        if (NUMBERED_SECTION.matcher(candidate.substring(query.length())).matches()) return false;
         return !query.equals(PlaceNames.bareKey(PlaceNames.withoutLatinTail(original)));
     }
 
