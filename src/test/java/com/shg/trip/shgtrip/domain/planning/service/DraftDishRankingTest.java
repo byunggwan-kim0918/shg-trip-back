@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -81,5 +82,34 @@ class DraftDishRankingTest {
                 List.of(near), CHINATOWN);
 
         assertThat(like.test(near)).isFalse();
+    }
+    @Test
+    void searchOnlyForCloserVarietyWhenTheOnlyAlternativeRepeatsYesterday() {
+        var used = new DraftItineraryPlanner.MealLedger();
+        var date = java.time.LocalDate.of(2027, 4, 1);
+        used.on(1, date);
+        used.add(restaurant(10L, "첫 식당", CHINESE, List.of(), 37.47, 126.62));
+        used.on(2, date.plusDays(1));
+        var same = restaurant(11L, "다른 식당", CHINESE, List.of(), 37.49, 126.62);
+        var different = restaurant(12L, "골목 한식당", KOREAN, List.of(), 37.48, 126.62);
+        assertThat(used.recoveryRadius(List.of(), CHINATOWN, 3, 1)).isEqualTo(3);
+        assertThat(used.recoveryRadius(List.of(), CHINATOWN, 6, 2)).isZero();
+        assertThat(used.recoveryRadius(List.of(same), CHINATOWN, 6, 2)).isBetween(1.5, 1.8);
+        assertThat(used.recoveryRadius(List.of(same, different), CHINATOWN, 6, 2)).isZero();
+    }
+    @Test
+    void laterRequestedDinnerIsConsideredWhenChoosingAnOptionalLunchOnTheSameDay() {
+        var ledger = new DraftItineraryPlanner.MealLedger();
+        ledger.on(1, null);
+        var dinner = new DraftPlan.Want("d", "food", "저녁 국밥", null, "돼지국밥", "evening", List.of());
+        var item = new DraftPlan.Item("dinner", "meal", "국밥", "중심가", false, "d", null, null);
+        ledger.reserveDinner(List.of(item), java.util.Map.of("d", dinner));
+        var soup = new PlaceCandidate(1, 1L, "콩나물해장국", null, KOREAN, List.of(), "City", "KR",
+                BigDecimal.valueOf(35), BigDecimal.valueOf(128), null, null, 0.5, null, null, null, null,
+                false, null, null, null, 0, "MEAL", "SOUP", false, null, null, null, null);
+        assertThat(ledger.repeatsDinner(soup)).isTrue();
+        assertThat(ledger.repeatsDinner(restaurant(2, "돌솥비빔밥", KOREAN, List.of(), 35, 128))).isFalse();
+        ledger.on(2, null);
+        assertThat(ledger.repeatsDinner(soup)).isFalse();
     }
 }

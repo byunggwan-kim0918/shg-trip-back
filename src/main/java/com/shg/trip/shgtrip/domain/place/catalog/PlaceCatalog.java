@@ -257,6 +257,14 @@ public class PlaceCatalog implements AutoCloseable {
         return currentRows(result);
     }
 
+    /** 방문지 주변에서 같은 행정 권역의 정규 식당 후보만 찾는다. */
+    public List<CatalogPlace> nearbyMeals(String country, String region, double[] point, double radiusKm) {
+        if (country == null || region == null || region.isBlank() || point == null || radiusKm <= 0) return List.of();
+        var area = new Destination(country, region, null, point[0], point[1], radiusKm, "city", null, List.of(), List.of());
+        return regionalCandidates(area, List.of("MEAL"), 8).stream()
+                .filter(row -> region.equals(row.region()) && country.equals(row.country())).toList();
+    }
+
     /** 이름을 아직 고르지 않은 여행의 후보. 승인된 권역과 역할 안에서 자격이 있는 행만 읽는다. */
     List<CatalogPlace> regionalCandidates(Destination destination, List<String> roles, int limit) {
         if (!hasListingState || !current(destination.country()) || roles.isEmpty() || limit <= 0

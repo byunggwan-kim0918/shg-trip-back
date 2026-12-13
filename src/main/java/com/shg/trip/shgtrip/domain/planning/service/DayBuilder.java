@@ -122,7 +122,25 @@ final class DayBuilder {
      * @param plain   요청 음식을 내는 식당(place·alternatives)이 모두 그 칸에 맞지 않을 때 끼니를 지킬 일반 식당. 없으면 null
      */
     record Stop(PlaceCandidate place, String kind, String slot, List<PlaceCandidate> alternatives, boolean protect,
-                PlaceCandidate plain, Integer durationLimit, VisitReservation reservation) {
+                PlaceCandidate plain, Integer durationLimit, VisitReservation reservation, Integer requestedMinutes) {
+
+        Stop(PlaceCandidate place, String kind, String slot, List<PlaceCandidate> alternatives, boolean protect,
+             PlaceCandidate plain, Integer durationLimit, VisitReservation reservation) {
+            this(place, kind, slot, alternatives, protect, plain, durationLimit, reservation, null);
+        }
+
+        boolean hotelBreak() {
+            return "checkIn".equals(kind) && reservation == null && requestedMinutes != null;
+        }
+
+        Stop forStay(int minutes) {
+            return new Stop(place, kind, slot, alternatives, true, plain, durationLimit, reservation, minutes);
+        }
+
+        boolean parkDay() {
+            return requestedMinutes != null && requestedMinutes >= ScheduleTuning.FULL_PARK_MINUTES
+                    && CandidateTraits.isThemePark(place);
+        }
 
         Stop(PlaceCandidate place, String kind, String slot, List<PlaceCandidate> alternatives, boolean protect,
              PlaceCandidate plain, Integer durationLimit) {
@@ -147,7 +165,7 @@ final class DayBuilder {
         }
 
         boolean fullVisit() {
-            return CandidateTraits.isLongHike(place) || CandidateTraits.isThemePark(place);
+            return requestedMinutes != null || CandidateTraits.isLongHike(place) || CandidateTraits.isThemePark(place);
         }
 
         boolean evening() {
@@ -599,7 +617,11 @@ final class DayBuilder {
 
     private static Variant bestOf(Frame f, List<Stop> meals, List<List<Stop>> orders, Variant best,
                                   boolean requireDepartureLunch) {
+        // 기준점이나 보호 순서가 달라도 같은 방문 순서라면 한 번만 배치한다.
+        List<List<Stop>> seen = new ArrayList<>();
         for (List<Stop> order : orders) {
+            if (seen.contains(order)) continue;
+            seen.add(order);
             for (boolean strictSoft : new boolean[]{true, false}) {
                 Variant v = buildOrder(f, order, true, strictSoft);
                 if (requireDepartureLunch && (v.late() || v.lostProtected() > 0 || !hasLunch(v.built()))) continue;
@@ -870,6 +892,10 @@ final class DayBuilder {
         spares.removeIf(s -> excluded.contains(s.place().placeId()));
         List<Stop> queue = keepOrder ? new ArrayList<>(stops)
                 : ordered(stops, f.startAt() != null ? f.startAt() : f.arrivalHub());
+        // 휴식은 당일 주간 방문과 저녁 외출 사이에만 둔다. 보호 방문 순서 탐색도 같은 제약을 따른다.
+        if (queue.stream().anyMatch(Stop::hotelBreak)) {
+            queue.sort(Comparator.comparingInt(s -> s.hotelBreak() ? 1 : slotRank(s) >= 3 ? 2 : 0));
+        }
         queue.removeIf(s -> excluded.contains(s.place().placeId()));
         // 좌표가 없는 곳은 오가는 시간을 알 수 없어, 넣으면 그 앞뒤 구간이 모두 이동 없이 이어진다.
         for (Stop s : queue) if (coordsOf(s.place()) == null) dropped.add(new Drop(s, NO_COORDS));
@@ -896,7 +922,7 @@ final class DayBuilder {
         for (int i = 0; i < queue.size(); i++) {
             Stop stop = queue.get(i);
             TransportLeg override = crossed ? null : f.firstLeg();
-            if (stop.place().placeId() != null && used.contains(stop.place().placeId())) {
+            if (!stop.hotelBreak() && stop.place().placeId() != null && used.contains(stop.place().placeId())) {
                 // 앞 끼니의 대안이나 앞날에 쓴 식당이 다시 끼니로 오면 대안으로 바꾼다. 그냥 넘기면 끼니가 기록 없이 빠진다.
                 Stop alt = stop.meal() ? mealAlternative(f, dow, prev, stop, t, used, excluded, override) : null;
                 if (alt == null) {
@@ -1125,6 +1151,10 @@ final class DayBuilder {
                 TransportLeg toHotel = f.leg(at, f.endAt());
                 return minuteOf(f.checkIn().lastStart()) - (toHotel == null ? 0 : toHotel.durationMin());
             }
+            if (f.endAt() != null && f.lastLeg() == null && f.lodgingBy() <= ScheduleTuning.AFTERNOON_RETURN) {
+                TransportLeg ride = f.leg(at, f.endAt());
+                if (ride != null) return Math.min(f.endMin(), f.lodgingBy() - ride.durationMin());
+            }
             // 저녁에 도시를 옮기는 날은 하루 끝을 도시 간 이동 추정으로 잡아 두었다. 실제 경로를 받으면 그 시간으로 다시 잡는다.
             TransportLeg routed = f.lastLeg() == null ? null : f.routed(at, f.endAt());
             if (routed == null || routed.unreachable()) return f.endMin();
@@ -1177,6 +1207,12 @@ final class DayBuilder {
         int arrive = t + (leg == null ? 0 : leg.durationMin());
         int start = Math.max(arrive, notBefore);
         if (stop.reservation() != null) return reservationSlot(f, dow, stop, arrive, leg);
+        if (stop.hotelBreak()) {
+            int back = Math.max(start, 14 * 60);
+            // 저녁 외출 전 숙소에서 기다리는 시간도 실제 휴식 구간에 포함한다.
+            int leave = Math.max(back + stop.requestedMinutes(), DINNER_EARLIEST - 15);
+            return back > ScheduleTuning.AFTERNOON_RETURN ? null : new Slot(arrive, back, leave, leg);
+        }
         if (stop.sunrise()) {
             if (f.sunrise() == null) return null;
             int s = Math.max(arrive, f.sunrise() - SUNRISE_LEAD);
@@ -1371,6 +1407,7 @@ final class DayBuilder {
     }
 
     static int minutesOf(Stop stop, double stayFactor) {
+        if (stop.requestedMinutes() != null) return stop.requestedMinutes();
         if (stop.fullVisit() && !stop.meal()) return DayTiming.resolveVisitMinutes(stop.place());
         int minutes = switch (stop.kind() == null ? "" : stop.kind()) {
             case "meal" -> MEAL_MINUTES;

@@ -176,9 +176,18 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
      */
     public record Want(String text, String timing, List<String> satisfy, String food, Reach reach,
                        boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
-                       Set<Long> placeIds, boolean exactPlace, String meal) {
+                       Set<Long> placeIds, boolean exactPlace, String meal, boolean preference) {
+
+        /** 이전 저장본은 선택이라는 근거가 없으므로 원래 판정을 유지한다. */
+        public Want(String text, String timing, List<String> satisfy, String food, Reach reach,
+                    boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
+                    Set<Long> placeIds, boolean exactPlace, String meal) {
+            this(text, timing, satisfy, food, reach, required, accepted, localNames, foodAliases,
+                    placeIds, exactPlace, meal, false);
+        }
 
         public Want {
+            preference = preference && !required && !exactPlace && !accepted;
             reach = reach == null ? Reach.PLACEABLE : reach;
             localNames = localNames == null ? List.of() : List.copyOf(localNames);
             foodAliases = foodAliases == null ? List.of() : List.copyOf(foodAliases);

@@ -350,7 +350,8 @@ public class TripSkeletonPlanner {
             if (w.id() != null && w.place() == null && w.food() == null && nz(w.localNames()).isEmpty()
                     && ("activity".equals(w.kind()) || "food".equals(w.kind()))) {
                 if (nz(w.satisfy()).isEmpty() && nz(w.foodAliases()).isEmpty()
-                        && ExplicitWishScope.mealVariety(description, w.text())) {
+                        && (ExplicitWishScope.mealVariety(description, w.text())
+                            || dinnerAfterRest(draft, description, w))) {
                     variety.add(w.id());
                     continue;
                 }
@@ -370,11 +371,28 @@ public class TripSkeletonPlanner {
         }
         if (variety.isEmpty()) return new DraftPlan(draft.concept(), wants, draft.days());
         return new DraftPlan(draft.concept(), wants, nz(draft.days()).stream().map(day -> new DraftPlan.Day(
-                day.day(), day.area(), day.lodgingArea(), detachVariety(day.items(), variety),
-                detachVariety(day.spares(), variety))).toList());
+                day.day(), day.area(), day.lodgingArea(), detachMealPreference(day.items(), variety),
+                detachMealPreference(day.spares(), variety))).toList());
     }
 
-    private static List<DraftPlan.Item> detachVariety(List<DraftPlan.Item> items, Set<String> variety) {
+    /** 숙소에서 쉬었다 나가는 것은 배치 조건이다. 초안의 실제 저녁 메뉴는 유지한다. */
+    private static boolean dinnerAfterRest(DraftPlan draft, String description, DraftPlan.Want want) {
+        if (want.text() == null || !ExplicitWishScope.afternoonReturn(List.of(want.text()))
+                || !ExplicitWishScope.afternoonReturn(List.of(description))
+                || !want.text().matches(".*저녁(?:에는|은|에)?\\s*외식(?:하기|하기로|해요)?[.]?$")
+                || !ExplicitWishScope.requiredDishes(description).isEmpty()) return false;
+        var linked = linkedItems(draft, want);
+        return !linked.isEmpty() && linked.stream().allMatch(i -> "meal".equals(i.kind())
+                && "dinner".equals(i.slot()) && !i.placeNamed());
+    }
+
+    private static List<DraftPlan.Item> linkedItems(DraftPlan draft, DraftPlan.Want want) {
+        return nz(draft.days()).stream().flatMap(d -> java.util.stream.Stream.concat(
+                        nz(d.items()).stream(), nz(d.spares()).stream()))
+                .filter(i -> want.id().equals(i.want())).toList();
+    }
+
+    private static List<DraftPlan.Item> detachMealPreference(List<DraftPlan.Item> items, Set<String> variety) {
         return nz(items).stream().map(i -> !variety.contains(i.want()) ? i : new DraftPlan.Item(i.slot(),
                 i.kind(), i.name(), i.area(), i.placeNamed(), null, i.experience(), i.reason(), i.localNames())).toList();
     }
@@ -406,21 +424,29 @@ public class TripSkeletonPlanner {
         String description = Objects.toString(base.input().description(), "");
         for (var want : nz(draft.wants())) {
             if (want.id() == null || want.food() != null || want.text() == null) continue;
-            boolean pace = "activity".equals(want.kind()) && want.place() == null && nz(want.satisfy()).isEmpty()
-                    && ExplicitWishScope.paceOnly(want.text())
+            boolean unbound = "activity".equals(want.kind()) && want.place() == null && nz(want.satisfy()).isEmpty();
+            boolean breakTime = unbound && nz(want.localNames()).isEmpty()
+                    && (ExplicitWishScope.afternoonReturn(List.of(want.text()))
+                            && ExplicitWishScope.afternoonReturn(List.of(description))
+                        || ExplicitWishScope.freeAfternoon(List.of(want.text()))
+                            && ExplicitWishScope.freeAfternoon(List.of(description)))
+                    && linkedItems(draft, want).stream().allMatch(i -> !i.placeNamed() && i.localNames().isEmpty()
+                            && "experience".equals(i.kind()) && i.name() != null
+                            && i.name().matches("(?:숙소|호텔)(?:\\s*(?:객실|복귀|휴식))?|객실|자유\\s*시간"));
+            boolean pace = unbound && ExplicitWishScope.paceOnly(want.text())
                     && (want.text().contains("느긋") && "relaxed".equals(base.input().pace())
                         || want.text().contains("오래 걷지") && LOW_WALKING.matcher(description).find());
             var transfer = ExplicitWishScope.transfer(want.text());
             boolean route = transfer != null && base.layout().transfers().stream().anyMatch(checked -> {
                 var original = ExplicitWishScope.transfer(checked.text());
-                return (transfer.from() == null || Objects.equals(original.from(), transfer.from())
+                return original != null && (transfer.from() == null || Objects.equals(original.from(), transfer.from())
                         || checked.from().name().equals(transfer.from())) && original.to().equals(transfer.to());
             });
             boolean departure = base.departure() != null && base.departureHub() != null
                     && want.text().matches("^(?:마지막 날\\s+)?[^,.]{1,45}에서\\s+(?:[0-9]{1,2}:[0-9]{2}\\s+)?출발[.]?$")
                     && (WantMatcher.matches(want.text(), base.departureHub())
                         || want.place() != null && WantMatcher.matches(want.place(), base.departureHub()));
-            if (pace || route || departure || startsAtArrival(want, base.layout().endpoints().arrival(),
+            if (breakTime || pace || route || departure || startsAtArrival(want, base.layout().endpoints().arrival(),
                     base.input().transportPref(), base.arrival())) nonVisits.add(want.id());
         }
         if (nonVisits.isEmpty()) return draft;
@@ -943,7 +969,10 @@ public class TripSkeletonPlanner {
             out.add(new TripConditions.Want(text, visitTime, satisfy, food, reach, user != null || explicitlyRequired.contains(w.id()),
                     user != null && user.accepted(), overseas ? w.localNames() : List.of(),
                     food == null ? List.of() : w.foodAliases(), placeIds, exactPlace,
-                    user == null ? null : user.meal()));
+                    user == null ? null : user.meal(),
+                    user == null && food == null && "activity".equals(w.kind())
+                            && pinned.values().stream().noneMatch(p -> p.placeId() != null && placeIds.contains(p.placeId()))
+                            && ExplicitWishScope.preference(base.input().description(), text)));
         }
         VectorEnrichedInput input = base.input();
         var facts = factsReader.find(out.stream().flatMap(w -> w.placeIds().stream()).distinct().toList());
@@ -954,7 +983,7 @@ public class TripSkeletonPlanner {
             conflicts.add("'" + w.text() + "'은(는) 여행 기간 내내 휴무예요. 방문하려면 여행 날짜를 바꿔 주세요.");
             return new TripConditions.Want(w.text(), w.timing(), w.satisfy(), w.food(), TripConditions.Reach.NO_SLOT,
                     w.required(), w.accepted(), w.localNames(), w.foodAliases(), w.placeIds(),
-                    w.exactPlace(), w.meal());
+                    w.exactPlace(), w.meal(), w.preference());
         });
         boolean low = input.companionType() == VectorEnrichedInput.CompanionType.SENIOR
                 || LOW_WALKING.matcher(Objects.toString(input.description(), "")).find();

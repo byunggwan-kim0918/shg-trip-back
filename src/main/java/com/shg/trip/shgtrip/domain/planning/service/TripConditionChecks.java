@@ -216,6 +216,9 @@ final class TripConditionChecks {
                 }
                 hits = daylight;
             }
+            if (want.preference() && selected.isEmpty()) {
+                hits = hits.stream().filter(v -> timingMet(want, v, startDate, country)).toList();
+            }
             if (scope.restricted()) {
                 hits = judgeVisitScope(want, scope, hits, ctx, out);
                 if (hits.isEmpty()) continue;
@@ -303,6 +306,7 @@ final class TripConditionChecks {
      */
     private static Rule missingRule(TripConditions.Want want) {
         if (want.accepted()) return Rule.WANT_ACCEPTED_UNMET;
+        if (want.preference()) return Rule.WANT_NO_SLOT;
         if (want.food() != null) return want.required() ? Rule.REQUIRED_FOOD_MISSING : Rule.WANT_FOOD_MISSING;
         if (!want.required() && WantMatcher.genericCafe(want.text())) return Rule.WANT_NO_SLOT;
         return switch (want.reach()) {
@@ -552,12 +556,15 @@ final class TripConditionChecks {
                     + range[1] + "곳)", List.of(), "그날 권역의 장소를 더 넣는다"));
         }
         if ("relaxed".equals(conditions.pace())) return;
-        for (int i = 1; i < acts.size(); i++) {
-            Integer leg = acts.get(i).step().transportationDuration();
-            int gap = acts.get(i).start() - acts.get(i - 1).end() - (leg == null ? 0 : leg);
+        if (acts.size() < 2) return;
+        // 첫 방문과 마지막 방문 사이의 숙소 휴식이나 환승도 실제로 사용한 시간이다.
+        List<Visit> timed = day.subList(day.indexOf(acts.getFirst()), day.lastIndexOf(acts.getLast()) + 1);
+        for (int i = 1; i < timed.size(); i++) {
+            Integer leg = timed.get(i).step().transportationDuration();
+            int gap = timed.get(i).start() - timed.get(i - 1).end() - (leg == null ? 0 : leg);
             if (gap >= LONG_GAP) {
-                out.add(new Violation(Rule.LONG_GAP, d, d + "일차 " + acts.get(i - 1).step().endTime() + "~"
-                        + acts.get(i).step().startTime() + " " + gap + "분 빔", List.of(), "그 사이에 근처 장소를 넣는다"));
+                out.add(new Violation(Rule.LONG_GAP, d, d + "일차 " + timed.get(i - 1).step().endTime() + "~"
+                        + timed.get(i).step().startTime() + " " + gap + "분 빔", List.of(), "그 사이에 근처 장소를 넣는다"));
             }
         }
     }
