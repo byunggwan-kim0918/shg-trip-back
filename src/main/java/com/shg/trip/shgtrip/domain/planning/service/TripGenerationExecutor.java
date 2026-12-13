@@ -100,6 +100,11 @@ public class TripGenerationExecutor {
     private void run(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
                      long started) {
         if (cancellationRegistry.isCancelled(jobId)) return;
+        var conflict = ItineraryRules.bookingConflict(request.startDate(), request.reservations());
+        if (conflict != null) {
+            throw new QualityGate.Rejected(new ItineraryRules.Verdict(
+                    ItineraryRules.VERSION, List.of(conflict), 0, 0));
+        }
         sendProgress(emitter, "ENRICHING", 10, "입력을 분석하고 있습니다...");
         EnrichmentResult enriched = withHeartbeat(emitter, () -> enrichService.enrichInput(request));
         if (!enriched.valid()) {

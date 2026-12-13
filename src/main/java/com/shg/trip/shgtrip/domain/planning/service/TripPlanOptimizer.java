@@ -129,6 +129,7 @@ final class TripPlanOptimizer {
     /** 같은 날 두 끼와 방문지는 유지하되, 요청 메뉴를 다른 끼니에도 주문할 수 있으면 왕복 동선을 비교한다. */
     private static void exchangeMeals(List<Proposal> out, TripPlanner.Built plan, int day, List<DayBuilder.Stop> stops) {
         var meals = stops.stream().filter(DayBuilder.Stop::meal).toList();
+        if (ExplicitWishScope.foodTour(plan.skeleton().request().input().description())) return;
         if (meals.size() != 2 || meals.stream().anyMatch(m -> m.reservation() != null || m.durationLimit() != null
                 || m.place().userSelected()
                 || !m.place().mealEligible() || m.place().intentTime() != null)) return;
@@ -277,7 +278,7 @@ final class TripPlanOptimizer {
     }
 
     private static boolean movable(DayBuilder.Stop stop) {
-        if (stop.reservation() != null) return false;
+        if (stop.reservation() != null || stop.requestedMinutes() != null) return false;
         return visit(stop) && !stop.sunrise() && !stop.evening();
     }
 
@@ -286,18 +287,38 @@ final class TripPlanOptimizer {
         var frame = plan.result().frames().get(day);
         for (DayBuilder.Stop stop : stops) {
             if (stop.place().placeId() == null || stop.protect() || stop.place().userSelected()
+                    || stop.reservation() != null || stop.place().intentProtected()
+                    || stop.meal() && ExplicitWishScope.foodTour(plan.skeleton().request().input().description())
                     || plan.skeleton().conditions().wants().stream().anyMatch(w -> WantMatcher.matches(w, stop.place()))) continue;
             var choices = new ArrayList<>(stop.alternatives());
             if (visit(stop)) frame.spares().stream().map(DayBuilder.Stop::place).forEach(choices::add);
             choices.stream().filter(p -> p.placeId() != null && !used.contains(p.placeId()))
                     .filter(p -> comparable(stop, p)).distinct().limit(2).forEach(place -> {
                         DayBuilder.Stop replacement = new DayBuilder.Stop(place, stop.kind(), stop.slot(), List.of(stop.place()));
-                        double gain = affinity(stop, stops, frame, stop) - affinity(replacement, stops, frame, stop);
+                        double gain;
+                        if (stop.meal()) {
+                            if (DraftItineraryPlanner.closedAtSlot(place, stop.slot(), frame.date())) return;
+                            int i = stops.indexOf(stop);
+                            var from = i == 0 ? (frame.startAt() != null ? frame.startAt() : frame.arrivalHub())
+                                    : stops.get(i - 1).place();
+                            var to = i + 1 < stops.size() ? stops.get(i + 1).place() : frame.endAt();
+                            int saved = mealTravel(frame, from, stop.place(), to) - mealTravel(frame, from, place, to);
+                            if (!overBudget && saved < MIN_TRAVEL_GAIN) return;
+                            gain = Math.min(60, saved);
+                        } else {
+                            gain = affinity(stop, stops, frame, stop) - affinity(replacement, stops, frame, stop);
+                        }
                         if (gain < 1 && !overBudget) return;
                         out.add(new Proposal(stop.place().displayName() + " → " + place.displayName(), gain,
                                 Map.of(day, replace(stops, stop, replacement)), Map.of(), Map.of(stop.place().placeId(), place.placeId())));
                     });
         }
+    }
+
+    private static int mealTravel(DayBuilder.Frame frame, PlaceCandidate from, PlaceCandidate meal, PlaceCandidate to) {
+        var inbound = from == null ? null : frame.leg(from, meal);
+        var outbound = to == null ? null : frame.leg(meal, to);
+        return (inbound == null ? 0 : inbound.durationMin()) + (outbound == null ? 0 : outbound.durationMin());
     }
 
     private static boolean comparable(DayBuilder.Stop stop, PlaceCandidate alternative) {
@@ -509,7 +530,10 @@ final class TripPlanOptimizer {
                 || !after.verifiedAnchors().containsAll(before.verifiedAnchors()))) return "실제 경로 확인 감소";
 
         int gain = before.minutes() - after.minutes();
-        if (after.hotelChanges() > before.hotelChanges() && gain < 60) return "숙소 이동 부담 증가";
+        if (after.hotelChanges() > before.hotelChanges() && (gain < 60
+                || ExplicitWishScope.avoidHotelChange(old.skeleton().request().input().description()))) {
+            return "숙소 이동 부담 증가";
+        }
         // 느린 도착일에 선택 관광을 보태면 같은 이동 절약도 늦어진 체크인만큼 가치가 줄어든다.
         int checkInDelay = before.firstCheckIn() == null || after.firstCheckIn() == null ? 0
                 : Math.max(0, after.firstCheckIn() - before.firstCheckIn());

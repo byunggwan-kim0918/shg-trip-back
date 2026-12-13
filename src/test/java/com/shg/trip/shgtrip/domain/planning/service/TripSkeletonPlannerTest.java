@@ -746,8 +746,13 @@ class TripSkeletonPlannerTest {
         var draft = new DraftPlan("식사", List.of(want), List.of(new DraftPlan.Day(1, "시내", null, List.of(
                 new DraftPlan.Item("lunch", "meal", lunch, "시내", false, "v", null, null),
                 new DraftPlan.Item("dinner", "meal", dinner, "시내", false, "v", null, null)), List.of())));
+        return planDraft(description, draft);
+    }
+
+    private static TripSkeletonPlanner.Skeleton planDraft(String description, DraftPlan draft) {
         var input = new VectorEnrichedInput("오사카", List.of("food"), List.of("restaurant"),
-                "normal", "walk", null, LocalDate.of(2027, 8, 12), LocalDate.of(2027, 8, 12), description, List.of(),
+                "normal", "walk", null, LocalDate.of(2027, 8, 12), LocalDate.of(2027, 8, 12).plusDays(draft.days().size() - 1),
+                description, List.of(),
                 "오사카", "JP", List.of("Osaka"), List.of(), Map.of(), null, null, null, null, Map.of(),
                 VectorEnrichedInput.CompanionType.SOLO, 1, List.of());
         var base = new DraftItineraryPlanner.Request(input, draft, List.of(REGISTRY.findByName("오사카").orElseThrow()),
@@ -757,5 +762,95 @@ class TripSkeletonPlannerTest {
                 .willReturn(DraftPlaceResolver.Resolution.miss("none"));
         return new TripSkeletonPlanner(resolver, mock(TripHubs.class), REGISTRY,
                 mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).build(base);
+    }
+    @Test
+    void mealAssignmentDistinguishesAtmosphereAndReturnFromAnActualDish() {
+        assertThat(ExplicitWishScope.requiredDishes("저녁은 분위기 좋은 곳으로 부탁해요. 저녁에는 숙소로 돌아갈래요.")).isEmpty();
+        assertThat(ExplicitWishScope.requiredDishes("첫날 저녁은 토마토 파스타로 부탁해요."))
+                .extracting(ExplicitWishScope.RequiredDish::dish).containsExactly("토마토 파스타");
+    }
+
+    @Test
+    void conditionalVisitDoesNotTurnIntoTheNameOfAMandatoryPlace() {
+        assertThat(ExplicitWishScope.namedPlaces("시간이 되면 유리정원은 꼭 방문하고 싶어요.")).isEmpty();
+        assertThat(ExplicitWishScope.namedPlaces("유리정원은 꼭 방문하고 싶어요. 시간이 되면 산책도 해요."))
+                .extracting(ExplicitWishScope.NamedPlace::name).containsExactly("유리정원");
+    }
+    @Test
+    void optionalSuggestionStaysSeparateFromTheConfirmedActivity() {
+        String text = "유리공방은 꼭 방문하고 싶어요. 계절 행사나 전시가 있다면 가고 싶어요.";
+        assertThat(ExplicitWishScope.preference(text, "계절 전시 관람")).isTrue();
+        assertThat(ExplicitWishScope.preference(text, "유리공방 방문")).isFalse();
+        assertThat(ExplicitWishScope.preference("유리공방 관람", "가능하면 유리공방 관람")).isFalse();
+    }
+    @Test
+    void conditionalWalkDoesNotEraseTheConfirmedMealAfterIt() {
+        assertThat(ExplicitWishScope.requiredDishes("시간이 되면 산책하고, 둘째 날 저녁은 파스타로 부탁해요."))
+                .extracting(ExplicitWishScope.RequiredDish::dish).containsExactly("파스타");
+        assertThat(ExplicitWishScope.namedPlaces("가능하면, 유리공방은 꼭 방문하고 싶어요.")).isEmpty();
+    }
+    @Test
+    void transferKeepsOrdinalAndCalendarDateWhenBothAreSupplied() {
+        var t = ExplicitWishScope.transfer("둘째 날인 2027년 10월 11일에 철도로 서부에서 동부까지 이동하고, 택시 없이 다녀요.");
+        assertThat(t.from()).isEqualTo("서부");
+        assertThat(t.to()).isEqualTo("동부");
+        assertThat(t.rail()).isTrue();
+        assertThat(t.text()).contains("둘째 날", "10월 11일");
+        for (String date : List.of("2027년 1월 20일", "1월 20일", "2027-01-20")) {
+            var route = ExplicitWishScope.transfer("둘째 날(" + date + ") 철도로 서부에서 동부까지 이동");
+            assertThat(route).isNotNull();
+            assertThat(route.text()).contains(date);
+            assertThat(route.from()).isEqualTo("서부");
+            assertThat(route.to()).isEqualTo("동부");
+            assertThat(route.rail()).isTrue();
+        }
+        assertThat(ExplicitWishScope.transfer("둘째 날인 2027년 10월 11일에 철도로 서부에서 동부까지 이동하지 않아요.")).isNull();
+    }
+
+    @Test
+    void specificComparisonTourAndHeavyLuggageAreExplicitPreferences() {
+        assertThat(ExplicitWishScope.foodTour("국수 투어를 하고 싶어요. 같은 메뉴라도 다른 가게에서 비교하려고요.")).isTrue();
+        assertThat(ExplicitWishScope.foodTour("국수 한 번 먹고 미술관 투어를 하고 싶어요.")).isFalse();
+        assertThat(ExplicitWishScope.avoidHotelChange("아이랑 짐이 많아서 한 숙소에 연박하고 싶어요.")).isTrue();
+        assertThat(ExplicitWishScope.avoidHotelChange("연박 말고 매일 다른 숙소를 체험할래요.")).isFalse();
+    }
+    @Test
+    void inRoomDinnerIsNotAPlaceSearchButANamedHotelVisitStillIs() {
+        String request = "첫날 오후에는 호텔로 돌아가서 저녁은 객실에서 먹을게요.";
+        var rest = new DraftPlan.Want("r", "activity", "첫날 오후에는 호텔로 돌아가 저녁을 객실에서 먹기",
+                null, null, "afternoon", List.of());
+        var room = new DraftPlan.Item("afternoon", "experience", "호텔 객실", "호텔", false,
+                "r", "객실 식사", null);
+        var named = new DraftPlan.Item("afternoon", "experience", "호텔 미술관", "항구", true,
+                "r", "전시 관람", null);
+        for (var item : List.of(room, named)) {
+            var draft = new DraftPlan("휴식", List.of(rest), List.of(
+                    new DraftPlan.Day(1, "시내", "시내", List.of(item), List.of()),
+                    new DraftPlan.Day(2, "시내", null, List.of(), List.of())));
+            var actual = planDraft(request, draft).request().draft();
+            if (item == room) {
+                assertThat(actual.wants()).isEmpty();
+                assertThat(actual.days().getFirst().items()).isEmpty();
+            } else {
+                assertThat(actual.wants()).extracting(DraftPlan.Want::id).contains("r");
+                assertThat(actual.days().getFirst().items()).extracting(DraftPlan.Item::name).contains("호텔 미술관");
+            }
+        }
+    }
+    @Test
+    void genericEveningOutKeepsTheMealButDoesNotCreateAnUnresolvableAttraction() {
+        String request = "첫날 오후에는 숙소로 돌아가 쉬고 저녁에는 외식하고 싶어요.";
+        var wish = new DraftPlan.Want("d", "activity", "첫날 오후 숙소 복귀 후 저녁 외식",
+                null, null, "evening", List.of());
+        var dinner = new DraftPlan.Item("dinner", "meal", "채소 정식", "시내", false, "d", null, null);
+        var draft = new DraftPlan("저녁", List.of(wish), List.of(
+                new DraftPlan.Day(1, "시내", "시내", List.of(dinner), List.of()),
+                new DraftPlan.Day(2, "시내", null, List.of(), List.of())));
+        var actual = planDraft(request, draft).request().draft();
+        assertThat(actual.wants()).isEmpty();
+        assertThat(actual.days().getFirst().items()).singleElement().satisfies(item -> {
+            assertThat(item.name()).isEqualTo("채소 정식");
+            assertThat(item.want()).isNull();
+        });
     }
 }

@@ -884,4 +884,132 @@ class DayBuilderTest {
         assertThat(DayBuilder.endLimit(f, museum)).isEqualTo(23 * 60 - 180 - 30);
         assertThat(DayBuilder.endLimit(routed, museum)).isEqualTo(23 * 60 - 140 - 30);
     }
+    @Test
+    void mealBetweenTwoVisitsShouldNotSendWalkersBackAcrossTown() {
+        var before = sight("공예관", 36, 128);
+        var after = sight("작은 정원", 36, 128.006);
+        var nearby = restaurant("골목 식당", 36, 128.003);
+        var remote = restaurant("반대편 식당", 36.03, 128);
+        var layout = DraftItineraryPlanner.Layout.NONE;
+        assertThat(DraftItineraryPlanner.mealTravelBand(before, nearby, after, layout, "walk", true))
+                .isLessThan(DraftItineraryPlanner.mealTravelBand(before, remote, after, layout, "walk", true));
+    }
+    @Test
+    void afternoonHotelReturnAccountsForTheLastRide() {
+        var gallery = sight("Gallery", 35, 128);
+        var hotel = place("Hotel", "Hotel", "LODGING", 35.2, 128, null);
+        var day = new DayBuilder.Frame(1, WEDNESDAY, 600, 1020, 1050, 1170, 315,
+                null, null, hotel, false, false, null, false, "car", List.of(), List.of(),
+                Integer.MAX_VALUE, 1, null, "KR", 0);
+        var route = new TransportLeg("CAR", 64, BigDecimal.valueOf(20), null);
+        var routed = day.withRoutes(java.util.Map.of(DayBuilder.hopKey(gallery, hotel), route));
+        assertThat(DayBuilder.endLimit(routed, gallery)).isLessThanOrEqualTo(1050 - 64);
+    }
+    @Test
+    void longVisitOnlyAppliesToOneMatchingExhibitionAndTheRequestedDay() {
+        var museum = stop(sight("현대미술관", 35, 128), "sight", "morning");
+        var other = stop(sight("자연사박물관", 35, 128.01), "sight", "morning");
+        var gallery = stop(sight("갤러리", 35, 128.02), "sight", "afternoon");
+        String text = "둘째 날 현대미술 한 곳을 깊게 보고 싶어요.";
+        var visits = List.of(other, museum, gallery);
+        var second = ExplicitWishScope.visitClauses(text, WEDNESDAY, 3, 2);
+        var focused = DraftItineraryPlanner.focusedVisits(visits, second, java.util.Set.of());
+        assertThat(focused).extracting(DayBuilder.Stop::requestedMinutes).containsExactly(null, 150, null);
+        assertThat(DayBuilder.minutesOf(focused.get(1), 0.85)).isEqualTo(150);
+        assertThat(DraftItineraryPlanner.focusedVisits(visits,
+                ExplicitWishScope.visitClauses(text, WEDNESDAY, 3, 1), java.util.Set.of())).isEqualTo(visits);
+        assertThat(DraftItineraryPlanner.focusedVisits(visits, second, java.util.Set.copyOf(second))).isEqualTo(visits);
+        assertThat(ExplicitWishScope.stayMinutes(List.of("현대미술관에서 2시간 관람하고 싶어요"), museum)).isEqualTo(120);
+        assertThat(ExplicitWishScope.stayMinutes(List.of("현대미술관에서 2시간 30분 관람"), museum)).isEqualTo(150);
+        assertThat(ExplicitWishScope.stayMinutes(List.of("현대미술관은 오후 2시 30분에 입장"), museum)).isNull();
+        assertThat(ExplicitWishScope.stayMinutes(List.of("현대미술관까지 이동 45분 거리"), museum)).isNull();
+    }
+
+    @Test
+    void allDayParkKeepsAnInsideMealBreakWithoutLosingARequestedLunch() {
+        var park = stop(withStay("Adventure Park", "Arts and Entertainment > Amusement Park", "ACTIVITY", 240),
+                "experience", "morning");
+        var lunch = stop(restaurant("가까운 식당", 35, 128), "meal", "lunch");
+        var visits = List.of(park, lunch);
+        var wishes = List.of("놀이공원에서 하루 종일 놀고 싶어요");
+        var day = frame(WEDNESDAY, 9 * 60, 20 * 60, false, List.of(), List.of());
+        var focused = DraftItineraryPlanner.focusedVisits(visits, wishes, java.util.Set.of());
+        var result = DayBuilder.build(day, focused);
+        assertThat(result.steps()).singleElement().satisfies(s -> assertThat(s.endTime()).isEqualTo("16:00"));
+        assertThat(EmbeddedMeals.forTrip(result.steps(), result.placed(), WEDNESDAY))
+                .extracting(EmbeddedMeals.Break::meal).containsExactly(EmbeddedMeals.Meal.LUNCH);
+        var fixed = new DayBuilder.Stop(lunch.place(), "meal", "lunch", List.of(), true);
+        assertThat(DraftItineraryPlanner.focusedVisits(List.of(park, fixed), wishes, java.util.Set.of())).contains(fixed);
+        assertThat(DraftItineraryPlanner.focusedVisits(visits, ExplicitWishScope.visitClauses(
+                "놀이공원은 종일 말고 잠깐 들러요. 쇼핑은 하루 종일.", WEDNESDAY, 1, 1), java.util.Set.of()))
+                .isEqualTo(visits);
+    }
+
+    @Test
+    void earlyReturnRequiresPositiveHotelIntentForThatDay() {
+        String text = "첫날에는 늦은 오후에 호텔로 돌아갈래요. 둘째 날에는 오후 늦게 호텔로 돌아가지 않아요.";
+        assertThat(ExplicitWishScope.afternoonReturn(ExplicitWishScope.visitClauses(text, WEDNESDAY, 3, 1))).isTrue();
+        assertThat(ExplicitWishScope.afternoonReturn(ExplicitWishScope.visitClauses(text, WEDNESDAY, 3, 2))).isFalse();
+    }
+    @Test
+    void afternoonRestComesBeforeDinnerEvenWhenReturningToTheSameHotel() {
+        var hotel = place("Hotel", "Hotel", "LODGING", 35, 128, null);
+        var lunch = stop(restaurant("Lakeside", 35.001, 128), "meal", "lunch");
+        var dinner = stop(restaurant("Kitchen", 35.002, 128), "meal", "dinner");
+        var rest = new DayBuilder.Stop(hotel, "checkIn", "afternoon", List.of(), true, null, null, null, 60);
+        var day = frame(WEDNESDAY, 11 * 60, 21 * 60, false, List.of(), List.of(hotel)).withLodging(hotel, hotel);
+        var built = DayBuilder.build(day, List.of(lunch, dinner, rest));
+        assertThat(built.placed()).containsSubsequence(hotel, dinner.place());
+        assertThat(built.steps()).hasSize(4);
+        assertThat(built.steps().get(1).startTime()).isBetween("14:00", "17:30");
+        assertThat(built.steps().get(2).startTime()).isGreaterThanOrEqualTo("17:30");
+    }
+
+    @Test
+    void returningToHotelDoesNotMeanSkippingDinnerOrBookingAHotelRestaurant() {
+        assertThat(ExplicitWishScope.afternoonReturn(List.of("오후에 숙소로 돌아가서 쉬고 저녁은 나가서 먹어요"))).isTrue();
+        assertThat(ExplicitWishScope.afternoonReturn(List.of("늦은 오후에 숙소 주변 공원으로 돌아갈래요"))).isFalse();
+    }
+    @Test
+    void eveningPlansAreScopedToEachDayAndRespectStayingIn() {
+        String input = "첫날은 늦은 오후에 숙소로 복귀하고 저녁은 밖에서 먹어요. "
+                + "둘째 날 저녁은 호텔에서 먹을게요. 마지막 날은 저녁 없이 일정을 끝내요.";
+        var choices = java.util.stream.IntStream.rangeClosed(1, 3)
+                .mapToObj(day -> ExplicitWishScope.evening(input, WEDNESDAY, 3, day,
+                        ExplicitWishScope.visitClauses(input, WEDNESDAY, 3, day))).toList();
+        assertThat(choices).containsExactly(ExplicitWishScope.Evening.OUT, ExplicitWishScope.Evening.IN,
+                ExplicitWishScope.Evening.END);
+        assertThat(ExplicitWishScope.evening("숙소에 늦은 오후에 돌아갈래요", WEDNESDAY, 3, 1,
+                List.of("숙소에 늦은 오후에 돌아갈래요"))).isEqualTo(ExplicitWishScope.Evening.REST);
+        String dinner = "숙소에서 쉬고 저녁에는 나가서 먹어요";
+        assertThat(ExplicitWishScope.afternoonReturn(List.of(dinner))).isTrue();
+        assertThat(ExplicitWishScope.evening(dinner, WEDNESDAY, 3, 1, List.of(dinner)))
+                .isEqualTo(ExplicitWishScope.Evening.OUT);
+        String end = "오후에 숙소로 복귀하면 하루 일정은 거기서 끝내 주세요";
+        assertThat(ExplicitWishScope.evening(end, WEDNESDAY, 3, 1, List.of(end)))
+                .isEqualTo(ExplicitWishScope.Evening.END);
+    }
+    @Test
+    void automaticDinnerProtectsAdjacentMealsButAllowsAFoodTour() {
+        var dinner = restaurant("야시장 칼국수", 35.001, 128);
+        var lunch = restaurant("손칼국수", 35.002, 128);
+        double[] hotel = {35, 128};
+        assertThat(DraftItineraryPlanner.nearRestDinner(dinner, hotel, List.of(lunch), false)).isFalse();
+        assertThat(DraftItineraryPlanner.nearRestDinner(dinner, hotel, List.of(lunch), true)).isTrue();
+        assertThat(DraftItineraryPlanner.nearRestDinner(restaurant("Delivery only", 35.002, 128),
+                hotel, List.of(), false)).isFalse();
+        assertThat(DraftItineraryPlanner.nearRestDinner(dinner, new double[]{35.1, 128}, List.of(), false)).isFalse();
+    }
+    @Test
+    void freeAfternoonAllowsAnAvailableMorningVisitWithoutMovingLunchIntoTheAfternoon() {
+        var meal = new DayBuilder.Stop(restaurant("Lunch", 35, 128), "meal", "lunch", List.of(), true);
+        var day = frame(WEDNESDAY, 9 * 60, 16 * 60, true, List.of(), List.of());
+        var original = DayBuilder.build(day, List.of(meal));
+        var morning = stop(sight("Gallery", 35.002, 128), "sight", "morning");
+        var afternoon = stop(sight("Garden", 35.002, 128), "sight", "afternoon");
+        var built = DraftItineraryPlanner.recoverBeforeBreak(day, List.of(meal), original, List.of(afternoon, morning), true);
+        assertThat(built.placed()).containsExactly(morning.place(), meal.place());
+        assertThat(DraftItineraryPlanner.recoverBeforeBreak(day, List.of(meal), original, List.of(afternoon), true))
+                .isSameAs(original);
+    }
 }

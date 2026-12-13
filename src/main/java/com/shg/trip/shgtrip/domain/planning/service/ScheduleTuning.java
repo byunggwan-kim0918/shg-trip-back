@@ -68,6 +68,16 @@ public final class ScheduleTuning {
     static final int MORNING_ONLY_HIKE_MIN_MINUTES = 240;
     /** 테마파크의 체류 상한. 일반 장소 상한(180분)으로 자르면 하루를 쓰는 테마파크에서 반나절 전에 나온다. 도쿄 디즈니씨 권장 체류다. */
     static final int THEME_PARK_MAX_MINUTES = 480;
+    /** 짧은 이동 차이는 같은 범위로 두고 메뉴와 장소의 매력을 비교한다. */
+    static final int MEAL_TRAVEL_BAND_MINUTES = 10;
+    /** 구체적인 시각·분량을 지정하지 않았을 때만 쓰는 배치 목표. */
+    // 오후에 돌아왔다가 외출할 때는 체크인 외에 쉴 시간도 남긴다.
+    static final int HOTEL_BREAK_MINUTES = 60;
+    /** 숙소 복귀 전 방문을 하나 더 넣을 때 허용하는 하루 추가 이동. */
+    static final int MAX_REST_DETOUR_MINUTES = 10;
+    static final int AFTERNOON_RETURN = 17 * 60 + 30;
+    static final int DEEP_VISIT_MINUTES = 150;
+    static final int FULL_PARK_MINUTES = 7 * 60;
 
     // ── 대안(스왑 후보) 점수 ────────────────────────────────────────────────
 

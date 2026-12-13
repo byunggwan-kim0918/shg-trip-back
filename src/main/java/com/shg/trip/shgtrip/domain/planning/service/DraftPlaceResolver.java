@@ -150,6 +150,19 @@ public class DraftPlaceResolver {
                 .filter(p -> !NOT_A_PLACE.matcher(p.getName()).find()).toList();
     }
 
+    /** 반경 안에서 한 끼를 복구한다. 이름만 알려진 포장·간식 가게는 승격하지 않는다. */
+    List<Place> nearbyLunch(String country, String region, double[] point, double radiusKm) {
+        if (!catalog.enabled()) return List.of();
+        return catalog.nearbyMeals(country, region, point, radiusKm).stream()
+                .filter(c -> !notAVisit(c.name(), c.category()))
+                .filter(c -> PlaceCategoryConstants.isMealPlace(c.name(), c.category(), c.tags()))
+                .filter(c -> !DraftItineraryPlanner.snackOnly(c.name()))
+                .limit(3)
+                .map(promoter::promote).flatMap(java.util.Optional::stream)
+                .filter(p -> country.equals(p.getCountry()) && region.equals(p.getRegion()))
+                .limit(1).toList();
+    }
+
     private static boolean servesDish(Place p, String word) {
         List<String> texts = new ArrayList<>();
         texts.add(p.getName());

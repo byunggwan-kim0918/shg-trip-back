@@ -322,14 +322,34 @@ public final class ItineraryRules {
         }
     }
 
-    private static String reservationFailure(VisitReservation reservation, List<VisitReservation> bookings,
-                                             Map<Long, PlaceFactsReader.PlaceFact> facts) {
-        if (reservation.placeId() == null) return "예약 장소를 확인하지 못했어요.";
+    /** 시작 허용 구간을 모두 고려해도 겹치는 약속만 생성 전에 되묻는다. */
+    static Violation bookingConflict(LocalDate start, List<VisitReservation> bookings) {
+        if (bookings == null || bookings.size() < 2) return null;
+        for (int i = 0; i < bookings.size() - 1; i++) {
+            var booking = bookings.get(i);
+            String reason = overlapReason(booking, bookings.subList(i + 1, bookings.size()));
+            if (reason == null) continue;
+            int day = start == null ? 0 : 1 + (int) java.time.temporal.ChronoUnit.DAYS.between(start, booking.date());
+            return new Violation(Rule.RESERVATION_MISSED, day, reason,
+                    List.of(booking.name(), booking.displayTime()), "겹치는 예약 시각을 조정해 다시 만들어 주세요.");
+        }
+        return null;
+    }
+
+    private static String overlapReason(VisitReservation reservation, List<VisitReservation> bookings) {
         for (VisitReservation other : bookings) {
-            if (other != reservation && reservation.overlaps(other)) {
+            if (reservation.overlaps(other)) {
                 return other.name() + " 예약(" + other.displayTime() + ")과 시간이 겹쳐요.";
             }
         }
+        return null;
+    }
+
+    private static String reservationFailure(VisitReservation reservation, List<VisitReservation> bookings,
+                                             Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        if (reservation.placeId() == null) return "예약 장소를 확인하지 못했어요.";
+        String conflict = overlapReason(reservation, bookings.stream().filter(b -> b != reservation).toList());
+        if (conflict != null) return conflict;
         PlaceFactsReader.PlaceFact place = facts.get(reservation.placeId());
         if (place != null) {
             var unavailable = place.visit().unavailableOn(reservation.date(), true);

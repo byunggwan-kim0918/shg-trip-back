@@ -614,4 +614,27 @@ class TripConditionChecksTest {
         assertThat(evaluate(day, 1, conditions)).extracting(Violation::rule)
                 .contains(Rule.WANT_NO_SLOT).doesNotContain(Rule.AVOID, Rule.WANT_MISSING, Rule.WANT_TIME);
     }
+    @Test
+    void conditionalEventIsStillReportedAndAnExplicitBookingRemainsMandatory() {
+        var steps = List.of(step(1, 1, "10:00", "11:30", BEACH_SPOT), step(2, 1, "12:00", "13:00", LUNCH));
+        String text = "계절 전시가 있으면 구경";
+        for (boolean required : List.of(false, true)) {
+            var want = new TripConditions.Want(text, null, List.of("정원 전시장"), null,
+                    TripConditions.Reach.PLACEABLE, required, false, List.of(), List.of(),
+                    java.util.Set.of(777L), false, null, true);
+            var out = evaluate(steps, 1, conditions(List.of(want), null, null, List.of()));
+            assertThat(out).extracting(Violation::rule).contains(required ? Rule.WANT_MISSING : Rule.WANT_NO_SLOT);
+        }
+    }
+    @Test
+    void hotelRestCountsAsOccupiedTimeButAnEmptyAfternoonIsStillAGap() {
+        var c = conditions(List.of(), null, null, List.of());
+        var lunch = step(1, 1, "11:30", "12:40", LUNCH);
+        var rest = step(2, 1, "13:00", "17:00", HOTEL_SPOT);
+        var dinner = step(3, 1, "17:30", "18:30", SASHIMI);
+        assertThat(evaluate(List.of(lunch, rest, dinner), 1, c))
+                .extracting(Violation::rule).doesNotContain(Rule.LONG_GAP);
+        assertThat(evaluate(List.of(lunch, dinner), 1, c))
+                .extracting(Violation::rule).contains(Rule.LONG_GAP);
+    }
 }

@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
+import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
@@ -576,5 +577,30 @@ class TripGenerationExecutorTest {
         verify(resultStore).save("job",7L,1L);
         verify(tripPlanner, never()).draft(any(),any());
         org.mockito.Mockito.verifyNoInteractions(storyGenerationService, enrichService);
+    }
+    @Test
+    void overlappingFixedBookingsFailBeforeEnrichmentWithoutChargingTraveller() {
+        var booked = mock(ItineraryGenerateRequest.class);
+        var start = LocalTime.of(13, 0);
+        var date = LocalDate.of(2027, 5, 1);
+        when(booked.reservations()).thenReturn(List.of(
+                new VisitReservation(null, "공예 수업", date, start, null, 90),
+                new VisitReservation(null, "도보 해설", date, start.plusMinutes(30), null, 45)));
+        executor.execute("job", booked, 1L, stream);
+        assertThat(lastEvent()).contains(ErrorCode.QUALITY_GATE_FAILED.getCode(), "공예 수업", "도보 해설");
+        verifyNoInteractions(enrichService, tripPlanner, saveHelper, generationPolicyService);
+    }
+
+    @Test
+    void overlappingStartWindowsAllowBackToBackBookings() {
+        var booked = mock(ItineraryGenerateRequest.class);
+        var start = LocalTime.of(13, 0);
+        var date = LocalDate.of(2027, 5, 1);
+        when(booked.reservations()).thenReturn(List.of(
+                new VisitReservation(null, "전시", date, start, start.plusHours(1), 60),
+                new VisitReservation(null, "산책", date, start, start.plusHours(1), 45)));
+        when(enrichService.enrichInput(any())).thenReturn(EnrichmentResult.error("TEST_STOP", "확인"));
+        executor.execute("job", booked, 1L, stream);
+        assertThat(lastEvent()).contains("TEST_STOP");
     }
 }
