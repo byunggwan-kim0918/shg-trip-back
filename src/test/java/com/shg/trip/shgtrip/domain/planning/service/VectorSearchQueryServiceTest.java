@@ -122,6 +122,32 @@ class VectorSearchQueryServiceTest {
         verify(placeVectorSearchService).search(any(VectorSearchRequest.class));
     }
 
+    @Test
+    void batchesGuaranteedAttractionWithFirstRestaurantWithoutMixingVectors() {
+        var input = inputWith(List.of("food"), List.of("attraction"));
+        var restaurant = PlaceCategoryConstants.SearchRole.RESTAURANT;
+        var attraction = PlaceCategoryConstants.SearchRole.ATTRACTION;
+        var slots = SearchQueryBuilder.buildSearchSlots(input);
+        var keys = List.of("restaurant", "attraction").stream()
+                .map(key -> slots.stream().filter(slot -> key.equals(slot.key())).findFirst().orElseThrow().queryText())
+                .toList();
+        float[] mealVector = {0.3f, 0.4f, 0.5f};
+        given(embeddingService.embedBatch(keys)).willReturn(List.of(mealVector, MOCK_VECTOR));
+        given(placeVectorSearchService.search(any(VectorSearchRequest.class))).willReturn(List.of());
+        var near = service.nearSearch(input);
+        double[] center = {35.66, 139.70};
+
+        near.expect(attraction);
+        near.search(restaurant, center, 5, 3, 0);
+        near.search(attraction, center, 5, 3, 0);
+        near.search(attraction, center, 8, 3, 0);
+
+        verify(embeddingService).embedBatch(keys);
+        verify(placeVectorSearchService, org.mockito.Mockito.times(3)).search(requestCaptor.capture());
+        assertThat(requestCaptor.getAllValues()).extracting(VectorSearchRequest::queryVector)
+                .containsExactly(mealVector, MOCK_VECTOR, MOCK_VECTOR);
+    }
+
     @Nested
     @DisplayName("인기도 랭킹 — 리뷰 수 미상의 중립값은 슬롯 커버리지에 따른다")
     class ProminenceRankingTests {

@@ -19,8 +19,10 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -88,9 +90,15 @@ public class VectorSearchQueryService {
         private final VectorEnrichedInput input;
         private final Map<SearchRole, Prepared> prepared = new EnumMap<>(SearchRole.class);
         private final Map<NearQuery, List<PlaceCandidate>> candidates = new HashMap<>();
+        private SearchRole upcoming;
 
         private NearSearch(VectorEnrichedInput input) {
             this.input = input;
+        }
+
+        /** 곧 실행할 검색의 벡터를, 앞에서 다른 검색을 하면 그 조회와 한 요청에 묶는다. */
+        void expect(SearchRole role) {
+            if (!prepared.containsKey(role)) upcoming = role;
         }
 
         public List<PlaceCandidate> search(SearchRole role, double[] center, double radiusKm, int limit,
@@ -110,16 +118,31 @@ public class VectorSearchQueryService {
         List<PlaceCandidate> search(SearchRole role, double[] center, double radiusKm, int limit,
                                             int startIndex, List<String> regions) {
             if (center == null || limit <= 0) return List.of();
-            Prepared p = prepared.computeIfAbsent(role, r -> {
-                SearchSlot slot = slotFor(input, r);
-                return new Prepared(slot, slot == null ? null : embedOne(slot.queryText()));
-            });
+            if (!prepared.containsKey(role)) prepare(role);
+            Prepared p = prepared.get(role);
             if (p.vector() == null) return List.of();
             NearQuery query = new NearQuery(role, center[0], center[1], radiusKm, limit, regions == null ? null : List.copyOf(regions));
             List<PlaceCandidate> found = candidates.computeIfAbsent(query, ignored -> List.copyOf(
                     searchNearWith(input, regions, role, p.slot(), p.vector(), center, radiusKm, limit, 0)));
             if (startIndex == 0 || found.isEmpty()) return found;
             return found.stream().map(candidate -> candidate.reindexed(startIndex + candidate.index())).toList();
+        }
+
+        private void prepare(SearchRole role) {
+            Map<SearchRole, SearchSlot> slots = new LinkedHashMap<>();
+            slots.put(role, slotFor(input, role));
+            if (upcoming != null && upcoming != role) slots.put(upcoming, slotFor(input, upcoming));
+            upcoming = null;
+            List<String> texts = slots.values().stream().filter(Objects::nonNull).map(SearchSlot::queryText)
+                    .distinct().toList();
+            List<float[]> vectors = texts.isEmpty() ? List.of() : embed(texts);
+            if (texts.size() > 1 && vectors.size() != texts.size()) {
+                throw new IllegalStateException("보완 검색 임베딩 개수가 일치하지 않습니다.");
+            }
+            slots.forEach((r, slot) -> {
+                float[] vector = slot == null || vectors.isEmpty() ? null : vectors.get(texts.indexOf(slot.queryText()));
+                prepared.put(r, new Prepared(slot, vector == null || vector.length == 0 ? null : vector));
+            });
         }
     }
 
@@ -138,12 +161,11 @@ public class VectorSearchQueryService {
                 .orElse(slots.isEmpty() ? null : slots.get(0));
     }
 
-    private float[] embedOne(String text) {
+    private List<float[]> embed(List<String> texts) {
         long start = System.nanoTime();
-        List<float[]> vectors = embeddingService.embedBatch(List.of(text));
-        log.info("보완 검색 임베딩 {}ms", elapsedMs(start));
-        if (vectors.isEmpty() || vectors.get(0) == null || vectors.get(0).length == 0) return null;
-        return vectors.get(0);
+        List<float[]> vectors = embeddingService.embedBatch(texts);
+        log.info("보완 검색 임베딩 {}건 {}ms", texts.size(), elapsedMs(start));
+        return vectors;
     }
 
     private List<PlaceCandidate> searchNearWith(VectorEnrichedInput input, List<String> regions, SearchRole role,
