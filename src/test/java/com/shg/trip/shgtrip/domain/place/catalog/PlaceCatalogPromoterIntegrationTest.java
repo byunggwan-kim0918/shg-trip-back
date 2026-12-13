@@ -145,6 +145,18 @@ class PlaceCatalogPromoterIntegrationTest {
     }
 
     @Test
+    void conflictingCountrySourceCannotReactivateOrDuplicatePlace() {
+        long id = existing("同じ原典", null, false, "stale");
+        jdbc.update("UPDATE places SET country = 'KR' WHERE id = ?", id);
+        ref("overture:wrong-country", id);
+
+        assertThat(promoter.promote(catalog("同じ原典", 35.0, "overture:wrong-country"))).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT active FROM places WHERE id = ?", Boolean.class, id)).isFalse();
+        assertThat(rows()).isEqualTo(1);
+        assertThat(refPlace("overture:wrong-country")).isEqualTo(id);
+    }
+
+    @Test
     @DisplayName("같은 장소를 동시에 올려도 한 행만 생긴다")
     void concurrentPromotionsInsertOnce() throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(4);

@@ -29,7 +29,10 @@ def input_files(root):
               NULL::VARCHAR AS cuisine,['산책'] AS tags,'catalog description' AS description,
               '2026-10-29 00:00:00+09' AS enriched_at,'enrich' AS enrich_input_fp,'fp'||id AS embedding_text_fp,
               CASE WHEN id=43 THEN ? END AS embedding,false AS wikidata_checked,
-              CASE WHEN id=43 THEN ['osm:10','pg-place:43'] ELSE []::VARCHAR[] END AS member_refs
+              CASE WHEN id=43 THEN ['osm:10','pg-place:43'] ELSE []::VARCHAR[] END AS member_refs,
+              CASE WHEN id=42 THEN '월요일: 10:00 ~ 17:00' END AS opening_hours,
+              CASE WHEN id=42 THEN 'site' END AS opening_hours_source,
+              CASE WHEN id=42 THEN '[{"field":"opening_hours","value":{"days":{"mon":[[600,1020]]}},"source_kind":"OFFICIAL","source_ref":"https://example.invalid/visit","method":"reviewed","evidence":"weekday rule","observed_at":"2026-10-29T00:00:00+09:00"}]' END AS recognized_evidence_json
           FROM (VALUES (30,false,'Archived'),(41,true,'Known core'),(42,true,'Renamed core'),
                        (43,true,'Twin core')) x(id,selected,name)
         ) TO '""" + str(catalog) + "' (FORMAT PARQUET)", [OTHER_VECTOR])
@@ -105,7 +108,7 @@ def seed(conn):
                  ("e" * 64,))
 
 
-SNAPSHOT = ("places", "place_images", "place_facts", "place_source_refs", "itineraries", "itinerary_steps",
+SNAPSHOT = ("places", "place_images", "place_facts", "place_fact_claims", "place_source_refs", "itineraries", "itinerary_steps",
             "alternative_options", "itinerary_edit_events", "trip_chat_sessions",
             "place_events", "place_catalog_releases")
 
@@ -150,6 +153,11 @@ def test_reset_replaces_one_country_and_rolls_back(conn, tmp_path):
         "09:00-18:00", "https://example.invalid/cover", "catalog description", ["산책"], True, "fp41")
     assert conn.execute("SELECT place_id FROM place_images").fetchall() == [(new["Known core"],)]
     assert conn.execute("SELECT place_id FROM place_facts").fetchall() == [(new["Known core"],)]
+    assert conn.execute("SELECT opening_hours,opening_hours_source FROM places WHERE id=%s",
+                        (new["Renamed core"],)).fetchone() == ("월요일: 10:00 ~ 17:00", "site")
+    assert conn.execute("""
+        SELECT place_id,source_ref,method,evidence,(observed_at AT TIME ZONE 'UTC')::date::text FROM place_fact_claims
+    """).fetchall() == [(new["Renamed core"], "https://example.invalid/visit", "reviewed", "weekday rule", "2026-10-28")]
     # 선정본의 구성원 원천 id가 이전 행의 연결보다 먼저다.
     assert conn.execute("SELECT source,source_record_id,place_id FROM place_source_refs ORDER BY 1,2").fetchall() == [
         ("osm", "10", new["Twin core"]), ("osm", "42", new["Renamed core"]), ("osm", "43", new["Twin core"]),

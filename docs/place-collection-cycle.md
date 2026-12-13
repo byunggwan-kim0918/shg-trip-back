@@ -51,6 +51,14 @@
 실행이 다시 돈다. 나라마다 advisory lock(`place-cycle:<코드>`)을 잡아 같은 나라를 두 프로세스가 함께 돌리지 않고, 잠금을 잡으면
 남은 RUNNING(죽은 프로세스)을 FAILED로 닫는다. 한 작업·한 나라의 실패는 다음 작업·다른 나라를 멈추지 않는다.
 
+## 검토한 장소 사실의 반영
+
+`python -m pipeline.web.run --country JP --reviewed-facts-only`는 보관한 공식 관측이 대표 장소 한 곳에 연결되는지 보고한다.
+격리 검증이나 승인된 적용에는 `--apply-reviewed-facts`를 함께 지정한다. 외부 요청은 없고 기존 국가 실행 잠금과
+`place_fact_claims`를 사용한다. 다시 적용해도 같은 관측은 추가되지 않는다. 기존 웹 사실 반영 단계에서 정규 영업시간과 입장료를
+선택한다. 공개 출처 URL, 관측 시각, 확인 방법은 카탈로그에 함께 보관된다. 이전 판의 확인 방법이나 관측 시각이 없는 근거는
+승격 중 새 관측으로 확정하지 않는다.
+
 ## 외부 API 한도와 이용 조건
 
 - 키는 환경변수로만 받는다: `NAVER_HUB_CLIENT_ID`·`NAVER_HUB_CLIENT_SECRET`(NAVER API HUB), `HOTPEPPER_API_KEY`, `KAKAO_REST_API_KEY`.

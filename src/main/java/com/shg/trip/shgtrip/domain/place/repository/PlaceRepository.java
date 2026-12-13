@@ -429,6 +429,15 @@ public interface PlaceRepository extends JpaRepository<Place, Long> {
             """, nativeQuery = true)
     List<Object[]> countRolesByRegions(@Param("regions") Collection<String> regions);
 
+    @Query(value = """
+            SELECT place_role, count(*) FROM places
+            WHERE active AND merged_into_id IS NULL AND country = :country AND region IN (:regions)
+              AND latitude IS NOT NULL AND longitude IS NOT NULL AND place_role IS NOT NULL
+            GROUP BY place_role
+            """, nativeQuery = true)
+    List<Object[]> countRolesByCountryAndRegions(@Param("country") String country,
+                                                 @Param("regions") Collection<String> regions);
+
     /** 해외 여행지 관문(공항·역). 배치가 destinations.json gateways로 넣는다. */
     @Query("SELECT p FROM Place p WHERE p.region IN :regions AND p.source = 'gateway' AND p.active = true"
             + " AND p.mergedIntoId IS NULL ORDER BY p.id")

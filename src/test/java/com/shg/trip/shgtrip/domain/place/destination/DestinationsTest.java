@@ -31,6 +31,17 @@ class DestinationsTest {
     }
 
     @Test
+    void sameAliasUsesRequestedCountryAndUlsanUsesDomesticKey() {
+        var a = new Destination("JP", "Example JP", "예제1", 35, 135, 10, "city", null, List.of("North"), List.of());
+        var b = new Destination("TW", "Example TW", "예제2", 24, 121, 10, "city", null, List.of("North"), List.of());
+        var scoped = new Destinations(List.of(a, b));
+        assertThat(scoped.resolveArea("North", "TW")).contains(b);
+        assertThat(scoped.resolveArea("North", "KR")).isEmpty();
+        assertThat(destinations.resolveArea("울산광역시", "KR")).get().extracting(Destination::name).isEqualTo("Ulsan");
+        assertThat(destinations.resolveArea("울산광역시", "JP")).isEmpty();
+    }
+
+    @Test
     @DisplayName("반경이 겹치면 거리/반경이 작은 여행지에 배정한다(추출기와 같은 규칙)")
     void nearestByRadiusRatio() {
         // 오사카(반경 20km)·나라(10km)가 겹치는 구간

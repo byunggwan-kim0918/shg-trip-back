@@ -4,6 +4,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceRegionalRecovery;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
@@ -62,6 +63,7 @@ public class DraftRequestFactory {
     private final TownResolver towns;
     private final PlaceCatalog placeCatalog;
     private final PlaceCatalogPromoter catalogPromoter;
+    private final Optional<PlaceRegionalRecovery> recovery;
 
     /**
      * @param input   사용자가 고른 값을 반영한 입력
@@ -93,7 +95,7 @@ public class DraftRequestFactory {
             log.info("여행 도시를 알 수 없음: country={}, regions={}", listed.country(), listed.regions());
             throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA, unsupportedMessage(listed));
         }
-        requirePlaceData(listed, cities);
+        requirePlaceData(listed, cities, areas);
         VectorEnrichedInput input = withTownRegions(listed, cities, areas);
 
         List<Place> selected = selectedPlaces(request, input);
@@ -403,7 +405,7 @@ public class DraftRequestFactory {
 
     private boolean hasSights(Destination d) {
         if (TownResolver.isTown(d)) return towns.rolesWithin(d).getOrDefault("SIGHT", 0L) > 0;
-        for (Object[] row : placeRepository.countRolesByRegions(List.of(d.name()))) {
+        for (Object[] row : placeRepository.countRolesByCountryAndRegions(d.country(), List.of(d.name()))) {
             if ("SIGHT".equals(String.valueOf(row[0])) && ((Number) row[1]).longValue() > 0) return true;
         }
         return false;
@@ -486,7 +488,9 @@ public class DraftRequestFactory {
         String country = input.country() == null || input.country().isBlank() ? null : input.country().trim();
         List<Destination> found = new ArrayList<>();
         for (String region : nz(input.regions())) {
-            Optional<Destination> d = destinations.find(region).or(() -> DomesticCities.find(region))
+            Optional<Destination> d = destinations.find(region)
+                    .filter(direct -> country == null || country.equalsIgnoreCase(direct.country()))
+                    .or(() -> destinations.resolveArea(region, country))
                     .or(() -> towns.resolveRegion(region, country));
             if (d.isEmpty() || country != null && !country.equalsIgnoreCase(d.get().country())) continue;
             if (found.stream().noneMatch(f -> f.name().equals(d.get().name()))) found.add(d.get());
@@ -509,19 +513,42 @@ public class DraftRequestFactory {
      * 장소가 거의 없는 여행지는 모델이 쓴 이름을 이을 곳이 없어 빈 날이 생긴다. 근교 여행지만 고른 해외 요청은 상위 도시를
      * 함께 고르라고 안내한다.
      */
-    private void requirePlaceData(VectorEnrichedInput input, List<Destination> cities) {
+    private void requirePlaceData(VectorEnrichedInput input, List<Destination> cities, LayoutAreas areas) {
+        List<Destination> townsInTrip = cities.stream().filter(TownResolver::isTown).toList();
+        long days = ChronoUnit.DAYS.between(input.startDate(), input.endDate()) + 1;
+        var roles = activeRoles(input, townsInTrip);
+        var missing = TripFeasibility.missingRoles(roles, days);
+        if (missing.isEmpty()) return;
+        // 승격 상한보다 많이 부족하면 일부만 쓰고도 필연적으로 거부된다.
+        if (recovery.isPresent() && input.country() != null && !input.country().isBlank()
+                && missing.values().stream().mapToInt(Integer::intValue).sum() <= PlaceRegionalRecovery.MAX_NEW_PLACES) {
+            List<Destination> targets = java.util.stream.Stream.concat(cities.stream(), areas.visitAreas().stream())
+                    .filter(d -> input.country().equalsIgnoreCase(d.country())).distinct().toList();
+            List<Destination> stays = (areas.stayCities().isEmpty() ? cities : areas.stayCities()).stream()
+                    .filter(d -> input.country().equalsIgnoreCase(d.country())).distinct().toList();
+            if (!targets.isEmpty()) {
+                recovery.get().recover(targets, stays, Map.copyOf(missing));
+                roles = activeRoles(input, townsInTrip);
+                if (TripFeasibility.enoughPlaceData(roles, days)) return;
+            }
+        }
+        log.info("여행지 장소 부족: regions={}, 목록 밖 여행지={}, 역할별={}", input.regions(),
+                townsInTrip.stream().map(Destination::name).toList(), roles);
+        throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA,
+                townsInTrip.isEmpty() ? sparseMessage(input) : unsupportedMessage(input));
+    }
+
+    private Map<String, Long> activeRoles(VectorEnrichedInput input, List<Destination> townCities) {
+        String country = Objects.toString(input.country(), "").strip().toUpperCase(Locale.ROOT);
+        List<String> regions = nz(input.regions());
+        if (!townCities.isEmpty()) {
+            return towns.rolesInTrip(country, regions, townCities);
+        }
         Map<String, Long> roles = new LinkedHashMap<>();
-        for (Object[] row : placeRepository.countRolesByRegions(nz(input.regions()))) {
+        for (Object[] row : placeRepository.countRolesByCountryAndRegions(country, regions)) {
             roles.put(String.valueOf(row[0]), ((Number) row[1]).longValue());
         }
-        List<Destination> townCities = cities.stream().filter(TownResolver::isTown).toList();
-        townCities.forEach(t -> towns.rolesWithin(t).forEach((role, n) -> roles.merge(role, n, Long::sum)));
-        long days = ChronoUnit.DAYS.between(input.startDate(), input.endDate()) + 1;
-        if (TripFeasibility.enoughPlaceData(roles, days)) return;
-        log.info("여행지 장소 부족: regions={}, 목록 밖 여행지={}, 역할별={}", input.regions(),
-                townCities.stream().map(Destination::name).toList(), roles);
-        throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA,
-                townCities.isEmpty() ? sparseMessage(input) : unsupportedMessage(input));
+        return roles;
     }
 
     /**

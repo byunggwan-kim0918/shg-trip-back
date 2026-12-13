@@ -1346,11 +1346,21 @@ def main():
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--out")
+    parser.add_argument("--reviewed-facts-only", action="store_true",
+                        help="이미 검증된 관측과 대표 장소의 연결만 확인. 외부 요청 없음")
+    parser.add_argument("--apply-reviewed-facts", action="store_true",
+                        help="검증된 장소 사실을 반영. --reviewed-facts-only 필요")
     args = parser.parse_args()
     args.roles = tuple(args.roles.split(","))
     from .store import Store
     store = Store.connect(args.dsn)
-    summary = run(args, store)
+    if args.apply_reviewed_facts and not args.reviewed_facts_only:
+        parser.error("--apply-reviewed-facts requires --reviewed-facts-only")
+    if args.reviewed_facts_only:
+        from . import reviewed
+        summary = reviewed.run(store, countries.get(args.country).code, args.apply_reviewed_facts)
+    else:
+        summary = run(args, store)
     text = json.dumps(summary, ensure_ascii=False, indent=1)
     print(text)
     if args.out:

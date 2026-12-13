@@ -107,10 +107,10 @@ class Store:
         refs = "(SELECT unnest(ARRAY[url, final_url]) FROM web_pages WHERE id = %s)"
         if kind in NO_FETCH_KINDS:
             self.conn.execute(f"UPDATE place_fact_claims SET superseded_at = now() WHERE place_id = %s "
-                              f"AND superseded_at IS NULL AND source_ref IN {refs}", (place_id, page_id))
+                              f"AND superseded_at IS NULL AND method <> 'reviewed' AND source_ref IN {refs}", (place_id, page_id))
         else:
             self.conn.execute(f"UPDATE place_fact_claims SET source_kind = %s WHERE place_id = %s "
-                              f"AND source_ref IN {refs}", (kind, place_id, page_id))
+                              f"AND method <> 'reviewed' AND source_ref IN {refs}", (kind, place_id, page_id))
 
     def due_pages(self, place_ids, extractor_version):
         """받을 때가 됐거나, 지금 추출 규칙으로 읽지 않았거나, 아직 판정하지 않은 연결(무효화·새 연결)이 있는 페이지.
@@ -250,7 +250,7 @@ class Store:
                                     AND o.page_id <> parent.id AND ow.host = parent.host)""", (place_id, page_id))
             self.conn.execute("""
                 UPDATE place_fact_claims c SET superseded_at = now()
-                WHERE c.place_id = %s AND c.superseded_at IS NULL AND c.source_ref LIKE 'http%%'
+                WHERE c.place_id = %s AND c.superseded_at IS NULL AND c.method <> 'reviewed' AND c.source_ref LIKE 'http%%'
                   AND NOT EXISTS (SELECT 1 FROM place_web_sources s JOIN web_pages w ON w.id = s.page_id
                                   WHERE s.place_id = c.place_id AND s.status = 'CONFIRMED'
                                     AND c.source_ref IN (w.url, w.final_url))""", (place_id,))
@@ -260,7 +260,7 @@ class Store:
         self.add_claims(place_id, claims, source_kind, source_ref)
         self.conn.execute("""
             UPDATE place_fact_claims SET superseded_at = now()
-            WHERE place_id = %s AND source_ref = %s AND superseded_at IS NULL
+            WHERE place_id = %s AND source_ref = %s AND superseded_at IS NULL AND method <> 'reviewed'
               AND NOT (field || '/' || method = ANY(%s))""",
                           (place_id, source_ref[:2000], [f"{c.field}/{c.method}" for c in claims]))
 

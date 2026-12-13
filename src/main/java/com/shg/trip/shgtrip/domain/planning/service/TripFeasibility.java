@@ -125,9 +125,17 @@ public final class TripFeasibility {
      * @param roles 장소 역할별 개수(SIGHT·ACTIVITY·MEAL·LODGING)
      */
     public static boolean enoughPlaceData(Map<String, Long> roles, long days) {
+        return missingRoles(roles, days).isEmpty();
+    }
+
+    static Map<String, Integer> missingRoles(Map<String, Long> roles, long days) {
         long sights = roles.getOrDefault("SIGHT", 0L) + roles.getOrDefault("ACTIVITY", 0L);
-        return sights >= days && roles.getOrDefault("MEAL", 0L) >= 2 * days
-                && roles.getOrDefault("LODGING", 0L) >= 1;
+        long meals = roles.getOrDefault("MEAL", 0L);
+        Map<String, Integer> missing = new LinkedHashMap<>();
+        if (sights < days) missing.put("SIGHT", Math.toIntExact(days - sights));
+        if (meals < 2 * days) missing.put("MEAL", Math.toIntExact(2 * days - meals));
+        if (roles.getOrDefault("LODGING", 0L) < 1) missing.put("LODGING", 1);
+        return missing;
     }
 
     /** 지역 하나를 보는 최소 시간. 대표 명소 두 곳과 끼니 한 번이다. */

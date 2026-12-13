@@ -5,6 +5,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
+import com.shg.trip.shgtrip.domain.place.catalog.PlaceRegionalRecovery;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.DestinationCatalog;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
@@ -37,13 +38,14 @@ class DraftRequestFactoryTest {
     private final PlaceRepository placeRepository = mock(PlaceRepository.class);
     private final DestinationCatalog catalog = mock(DestinationCatalog.class);
     private final TownResolver towns = mock(TownResolver.class);
+    private final PlaceRegionalRecovery recovery = mock(PlaceRegionalRecovery.class);
     private final DraftRequestFactory factory = new DraftRequestFactory(Destinations.fromClasspath(), placeRepository,
             mock(PlaceRegionValidator.class), mock(TripHubs.class), catalog, towns,
-            mock(PlaceCatalog.class), mock(PlaceCatalogPromoter.class));
+            mock(PlaceCatalog.class), mock(PlaceCatalogPromoter.class), java.util.Optional.of(recovery));
 
     @BeforeEach
     void enoughPlaces() {
-        when(placeRepository.countRolesByRegions(any())).thenReturn(List.of(
+        when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(List.of(
                 new Object[]{"SIGHT", 100L}, new Object[]{"MEAL", 100L}, new Object[]{"LODGING", 10L}));
     }
 
@@ -153,7 +155,7 @@ class DraftRequestFactoryTest {
     @Test
     @DisplayName("장소가 부족한 근교 여행지만 고르면 상위 도시를 함께 고르라고 알린다")
     void sparseNearbyRegion() {
-        when(placeRepository.countRolesByRegions(any())).thenReturn(List.<Object[]>of(new Object[]{"SIGHT", 3L}));
+        when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(List.<Object[]>of(new Object[]{"SIGHT", 3L}));
 
         assertThatThrownBy(() -> factory.prepare(request("any", List.of()), enriched("JP", "any", "Kyoto")))
                 .isInstanceOf(BusinessException.class)
@@ -177,7 +179,7 @@ class DraftRequestFactoryTest {
         factory.prepare(request("any", List.of()), enriched("KR", "any", "Busan"));
         factory.prepare(request("any", List.of()), enriched("JP", "any", "Osaka", "Kyoto"));
 
-        org.mockito.Mockito.verifyNoInteractions(towns);
+        org.mockito.Mockito.verifyNoInteractions(towns, recovery);
     }
 
     @Test
@@ -186,8 +188,8 @@ class DraftRequestFactoryTest {
         Destination sokcho = new Destination("KR", "Sokcho", "속초", 38.2, 128.59, 8, TownResolver.KIND, null,
                 List.of(), List.of());
         when(towns.resolveRegion("Sokcho", "KR")).thenReturn(java.util.Optional.of(sokcho));
-        when(placeRepository.countRolesByRegions(any())).thenReturn(List.of());
-        when(towns.rolesWithin(sokcho)).thenReturn(Map.of("SIGHT", 30L, "MEAL", 40L, "LODGING", 5L));
+        when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(List.of());
+        when(towns.rolesInTrip("KR", List.of("Sokcho"), List.of(sokcho))).thenReturn(Map.of("SIGHT", 30L, "MEAL", 40L, "LODGING", 5L));
         when(towns.regionsAround(sokcho)).thenReturn(List.of("Gangwon"));
 
         DraftRequestFactory.Prepared prepared = factory.prepare(request("any", List.of()),
@@ -203,8 +205,8 @@ class DraftRequestFactoryTest {
         Destination yangyang = new Destination("KR", "Yangyang", "양양", 38.07, 128.62, 10, TownResolver.KIND, null,
                 List.of(), List.of());
         when(towns.resolveRegion("Yangyang", "KR")).thenReturn(java.util.Optional.of(yangyang));
-        when(placeRepository.countRolesByRegions(any())).thenReturn(List.of());
-        when(towns.rolesWithin(yangyang)).thenReturn(Map.of("SIGHT", 2L));
+        when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(List.of());
+        when(towns.rolesInTrip("KR", List.of("Yangyang"), List.of(yangyang))).thenReturn(Map.of("SIGHT", 2L));
         when(catalog.lookup("Yangyang", "KR")).thenReturn(java.util.Optional.of(new DestinationCatalog.Entry(
                 "KR:gn:1", "KR", "town", "Yangyang", "양양", DestinationCatalog.Status.CANDIDATE)));
 
@@ -359,7 +361,7 @@ class DraftRequestFactoryTest {
     @Test
     @DisplayName("장소 데이터가 없는 들를 지역은 조건에서 빼고 알린다")
     void visitAreaWithoutPlacesIsNoticed() {
-        when(placeRepository.countRolesByRegions(List.of("Gyeongju"))).thenReturn(List.of());
+        when(placeRepository.countRolesByCountryAndRegions("KR", List.of("Gyeongju"))).thenReturn(List.of());
 
         DraftRequestFactory.Prepared prepared = factory.prepare(withLayout("부산",
                 new TripLayout(List.of("부산", "경주"), List.of(), List.of())), enriched("KR", "any", "Busan"));
@@ -479,5 +481,27 @@ class DraftRequestFactoryTest {
         return new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
                 base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
                 description, null, null, base.companion(), base.partySize(), null, null, List.of(), null, base.restrictions());
+    }
+    @Test
+    void onlyActivePlacesAfterPromotionCanMakeASparseTripPossible() {
+        var input = enriched("KR", "car", "Busan");
+        var sparse = List.of(new Object[]{"SIGHT", 1L}, new Object[]{"ACTIVITY", 1L}, new Object[]{"MEAL", 5L});
+        var enough = List.of(new Object[]{"ACTIVITY", 3L}, new Object[]{"MEAL", 6L}, new Object[]{"LODGING", 1L});
+        when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(sparse);
+        when(recovery.recover(any(), any(), org.mockito.ArgumentMatchers.eq(
+                Map.of("SIGHT", 1, "MEAL", 1, "LODGING", 1)))).thenAnswer(invocation -> {
+                    when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(enough);
+                    return List.of();
+                });
+        assertThat(factory.prepare(request("car", List.of()), input).request().cities()).isNotEmpty();
+    }
+
+    @Test
+    void catalogMatchesThatDidNotBecomeActiveCannotPassTheGate() {
+        when(placeRepository.countRolesByCountryAndRegions(any(), any())).thenReturn(List.of(
+                new Object[]{"SIGHT", 3L}, new Object[]{"MEAL", 5L}, new Object[]{"LODGING", 1L}));
+        when(recovery.recover(any(), any(), any())).thenReturn(List.of(mock(Place.class)));
+        assertThatThrownBy(() -> factory.prepare(request("car", List.of()), enriched("KR", "car", "Busan")))
+                .isInstanceOf(BusinessException.class);
     }
 }

@@ -4,6 +4,7 @@ import com.shg.trip.shgtrip.domain.place.batch.PlaceEnrichment;
 import com.shg.trip.shgtrip.domain.place.enrich.PromotedPlaceEnricher;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.domain.place.web.WebFacts;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -14,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /**
  * 카탈로그 장소를 운영 DB 장소로 만든다. 일정은 DB 장소 id만 참조하므로 고른 장소는 반드시 이 경로로 저장한다.
@@ -46,6 +48,16 @@ public class PlaceCatalogPromoter {
     /** @return 올린 장소. 같은 장소가 추출 누락 말고 다른 이유로 꺼져 있으면 비어 있다 */
     @Transactional
     public Optional<Place> promote(CatalogPlace c) {
+        return promote(c, null);
+    }
+
+    /** 역할 부족을 채울 때 이미 활성인 장소는 다시 세거나 보강 대기열에 넣지 않는다. */
+    @Transactional
+    public Optional<Place> promoteMissing(CatalogPlace c, Predicate<Place> eligibleExisting) {
+        return promote(c, eligibleExisting);
+    }
+
+    private Optional<Place> promote(CatalogPlace c, Predicate<Place> eligibleExisting) {
         // 배치와 대표가 달라도 공유하는 구성원 키에서는 같은 잠금을 잡는다.
         if (c.country() == null || !Boolean.TRUE.equals(named.queryForObject(
                 "SELECT pg_try_advisory_xact_lock_shared(hashtext(:cycle))",
@@ -53,6 +65,7 @@ public class PlaceCatalogPromoter {
                 || !catalog.current(c.country())) return Optional.empty();
         lockPromotion(c);
         List<Map<String, Object>> hits = existing(c);
+        if (hits.stream().anyMatch(hit -> !Boolean.TRUE.equals(hit.get("country_matches")))) return Optional.empty();
         Map<String, Object> row = hits.isEmpty() ? null : hits.get(0);
         long id;
         if (row == null) {
@@ -60,13 +73,23 @@ public class PlaceCatalogPromoter {
                 log.warn("원천 id 매핑 전이라 합쳐진 대표 행을 올리지 않음: {} ({})", c.name(), c.country());
                 return Optional.empty();
             }
-            id = insert(c.withEmbedding(catalog.embeddingOf(c)));
+            var details = catalog.archiveDetails(c);
+            id = insert(c, details);
             for (String ref : c.sourceRefs()) recordSourceRef(ref, id);
+            restoreClaims(id, details.claims());
         } else {
             id = ((Number) row.get("id")).longValue();
-            if (!Boolean.TRUE.equals(row.get("active"))) {
-                Object reason = row.get("deactivated_reason");
-                if (!STALE.equals(reason) && !"catalog".equals(reason)) return Optional.empty();
+            boolean active = Boolean.TRUE.equals(row.get("active"));
+            Object reason = row.get("deactivated_reason");
+            if (!active && !STALE.equals(reason) && !"catalog".equals(reason)) return Optional.empty();
+            if (eligibleExisting != null && (active
+                    || !memberRefsAgree(hits) || placeRepository.findById(id).filter(eligibleExisting).isEmpty())) {
+                return Optional.empty();
+            }
+            if (!active) {
+                if (((Number) row.get("rank")).intValue() < MEMBER_REF_RANK) {
+                    restoreArchivedHours(id, catalog.archiveDetails(c));
+                }
                 named.update("UPDATE places SET active = true, deactivated_at = NULL, deactivated_reason = NULL, "
                         + "updated_at = now() WHERE id = :id AND NOT active", new MapSqlParameterSource("id", id));
             }
@@ -81,7 +104,7 @@ public class PlaceCatalogPromoter {
         c.sourceRefs().forEach(ref -> keys.add("ref:" + ref));
         if (c.fsqPlaceId() != null && !c.fsqPlaceId().isBlank()) keys.add("ref:fsq:" + c.fsqPlaceId());
         if (keys.isEmpty()) {
-            keys.add(c.source() + "|" + c.name() + "|" + address(c) + "|"
+            keys.add(c.country() + "|" + c.source() + "|" + c.name() + "|" + address(c) + "|"
                     + Math.round(c.latitude() / SAME_COORDINATE) + "|" + Math.round(c.longitude() / SAME_COORDINATE));
         }
         named.queryForList("""
@@ -99,7 +122,7 @@ public class PlaceCatalogPromoter {
         MapSqlParameterSource p = new MapSqlParameterSource().addValue("fsq", c.fsqPlaceId()).addValue("name", c.name())
                 .addValue("address", address(c)).addValue("source", c.source()).addValue("lat", c.latitude())
                 .addValue("lon", c.longitude()).addValue("eps", SAME_COORDINATE)
-                .addValue("refs", String.join(REF_SEPARATOR, c.sourceRefs()));
+                .addValue("refs", String.join(REF_SEPARATOR, c.sourceRefs())).addValue("country", c.country());
         List<Map<String, Object>> rows = named.queryForList("""
                 WITH refs AS (
                     SELECT split_part(ref, ':', 1) AS source, substr(ref, strpos(ref, ':') + 1) AS record,
@@ -115,12 +138,12 @@ public class PlaceCatalogPromoter {
                     SELECT id, 1 FROM places WHERE CAST(:fsq AS VARCHAR) IS NOT NULL AND fsq_place_id = :fsq
                     UNION ALL
                     SELECT id, 3 FROM places
-                    WHERE name = :name AND address = :address AND source = :source
+                    WHERE country = :country AND name = :name AND address = :address AND source = :source
                       AND abs(latitude - :lat) < :eps AND abs(longitude - :lon) < :eps
                 )
                 SELECT coalesce(r.id, p.id) AS id, coalesce(r.active, p.active) AS active,
                        CASE WHEN r.id IS NULL THEN p.deactivated_reason ELSE r.deactivated_reason END AS deactivated_reason,
-                       h.rank
+                       h.rank, (p.country = :country AND coalesce(r.country,p.country) = :country) AS country_matches
                 FROM hits h JOIN places p ON p.id = h.id LEFT JOIN places r ON r.id = p.merged_into_id
                 ORDER BY h.rank, coalesce(r.active, p.active) DESC, p.id
                 LIMIT 20
@@ -163,7 +186,34 @@ public class PlaceCatalogPromoter {
                 .addValue("record", ref.substring(colon + 1)).addValue("id", id));
     }
 
-    private long insert(CatalogPlace c) {
+    private void restoreClaims(long id, String claims) {
+        if (claims == null || claims.equals("[]")) return;
+        named.update("""
+                INSERT INTO place_fact_claims (place_id,field,value,source_kind,source_ref,method,evidence,observed_at)
+                SELECT :id,c.field,c.value,c.source_kind,c.source_ref,c.method,c.evidence,c.observed_at
+                FROM jsonb_to_recordset(CAST(:claims AS jsonb)) AS c(field varchar(32),value jsonb,source_kind varchar(16),
+                     source_ref text,method varchar(16),evidence text,observed_at timestamptz)
+                WHERE c.source_kind IN ('OFFICIAL','TOURISM','OPEN_DATA','REFERENCE','LISTING')
+                  AND c.field <> '' AND jsonb_typeof(c.value)='object' AND c.source_ref <> ''
+                  AND c.method <> '' AND c.observed_at IS NOT NULL
+                ORDER BY c.observed_at DESC
+                ON CONFLICT (place_id,field,source_ref,method) DO NOTHING
+                """, new MapSqlParameterSource("id", id).addValue("claims", claims));
+    }
+
+    private void restoreArchivedHours(long id, PlaceCatalog.ArchiveDetails details) {
+        if (details.hours() != null && !details.hours().isBlank() && WebFacts.rankOfStored(details.hoursSource()) > 0) {
+            named.update("""
+                    UPDATE places SET opening_hours = :hours, opening_hours_source = :source
+                    WHERE id = :id AND opening_hours_source IS NULL
+                      AND (opening_hours IS NULL OR opening_hours = :hours)
+                    """, new MapSqlParameterSource("id", id).addValue("hours", details.hours())
+                    .addValue("source", details.hoursSource()));
+        }
+        restoreClaims(id, details.claims());
+    }
+
+    private long insert(CatalogPlace c, PlaceCatalog.ArchiveDetails details) {
         MapSqlParameterSource p = new MapSqlParameterSource()
                 .addValue("name", c.name())
                 // 카탈로그 이름은 Wikidata·OSM 한국어 라벨이라 보강 응답과 같은 검사를 통과한 것만 바로 보인다.
@@ -175,15 +225,18 @@ public class PlaceCatalogPromoter {
                 .addValue("sitelinks", c.wikidataSitelinks()).addValue("role", c.placeRole())
                 .addValue("cuisine", c.cuisine()).addValue("description", c.description())
                 .addValue("tags", c.tags() == null || c.tags().isEmpty() ? null : String.join("\u001f", c.tags()))
-                .addValue("embedding", c.embedding())
+                .addValue("embedding", details.embedding()).addValue("hours", details.hours())
+                .addValue("hoursSource", details.hours() != null && !details.hours().isBlank()
+                        && WebFacts.rankOfStored(details.hoursSource()) > 0 ? details.hoursSource() : null)
                 .addValue("wikidataChecked", c.wikidataChecked());
         Long id = named.queryForObject("""
                 INSERT INTO places (name, name_ko, address, latitude, longitude, category, region, country, source,
                                     fsq_place_id, wikidata_id, wikidata_sitelinks, place_role, cuisine, description, tags,
-                                    embedding, wikidata_matched_at, active)
+                                    embedding, opening_hours, opening_hours_source, wikidata_matched_at, active)
                 VALUES (:name, :nameKo, :address, :lat, :lon, :category, :region, :country, :source, :fsq, :qid,
                         :sitelinks, :role, :cuisine, :description, string_to_array(:tags, chr(31)),
-                        CAST(:embedding AS halfvec(768)), CASE WHEN :wikidataChecked THEN now() END, true)
+                        CAST(:embedding AS halfvec(768)), :hours, :hoursSource,
+                        CASE WHEN :wikidataChecked THEN now() END, true)
                 RETURNING id
                 """, p, Long.class);
         log.info("카탈로그 장소 적재: {} ({}) → id {}", c.name(), c.region(), id);
