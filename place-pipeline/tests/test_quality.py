@@ -46,6 +46,23 @@ def test_mainland_conflict_and_closure_require_positive_evidence():
     assert ("active_with_closure_evidence","listing_status") in issues(lodge)
 
 
+def test_lodging_role_review_uses_explicit_property_evidence():
+    issue = ("lodging_role_review", "lodging_type")
+    embedded = fact("lodging_type", {"overnight_stay": False, "scope": "meeting_room"})
+    entire = fact("lodging_type", {"overnight_stay": False, "scope": "place"})
+    assert issue not in issues(place("LODGING", [embedded]))
+    assert issue not in issues(place("SIGHT", [entire]))
+    assert issue in issues(place("LODGING", [entire]))
+
+
+def test_dated_or_scoped_closure_is_not_a_catalog_retirement_signal():
+    lodge = place("LODGING", [
+        fact("listing_status", {"status": "closed", "from": "2027-01-01", "through": "2027-01-31"}),
+        fact("listing_status", {"status": "permanently_closed", "scope": "restaurant"}),
+    ])
+    assert ("active_with_closure_evidence", "listing_status") not in issues(lodge)
+
+
 def test_reads_only_place_ids_from_replay_and_rejects_repeats(tmp_path):
     path = tmp_path/"replay.jsonl"
     path.write_text('{"id":"case","steps":[{"placeId":3},{"placeId":2},{"placeId":3},{"placeId":null}]}\n',encoding="utf-8")

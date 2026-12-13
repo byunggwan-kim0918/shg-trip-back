@@ -7,6 +7,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
+import com.shg.trip.shgtrip.global.exception.BusinessException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -106,8 +108,69 @@ class TripSkeletonPlannerTest {
         assertThat(ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: Botanic Garden과 수프는 반드시 포함해 주세요. / 동행: 친구"), wishes))
                 .containsExactlyInAnyOrder("s", "f");
         assertThat(ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: 시장에 가고 싶어요. / 피할 음식: 수프는 꼭 넣어 주세요."), wishes)).isEmpty();
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: 시장과 미술관은 꼭 넣어 주세요."), wishes))
+        assertThatThrownBy(() -> ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists("원하는 여행: 시장과 미술관은 꼭 넣어 주세요."), wishes))
                 .hasMessageContaining("미술관");
+    }
+
+    @Test
+    void explicitVisitAndFoodListStaysMandatoryAfterAnIndependentSentence() {
+        var wants = List.of(
+                new DraftPlan.Want("visit", "place", "바닷가 시장 구경", "바닷가 시장", null, null, List.of()),
+                new DraftPlan.Want("food", "food", "닭강정 먹기", null, "닭강정", null, List.of()));
+        var request = "점심은 한식. 원하는 여행: 바닷가 시장과 닭강정은 꼭 넣어 주세요. 시간이 남으면 쉬어요."
+                + " / 피할 음식: 수프는 꼭 넣어 주세요.";
+
+        assertThat(ExplicitWishScope.confirmedLists(request)).containsExactly("바닷가 시장과 닭강정");
+        assertThat(ExplicitWishScope.confirmedLists("시장과 닭강정은 꼭 넣어 주세요.")).containsExactly("시장과 닭강정");
+        assertThat(ExplicitWishScope.confirmedLists("시간이 되면 미술관 또는 시장은 꼭 넣어 주세요.")).isEmpty();
+        assertThat(ExplicitWishScope.namedPlaces("둘째 날에는 시립미술관은 꼭 방문하고 싶어요.")).singleElement()
+                .satisfies(place -> {
+                    assertThat(place.name()).isEqualTo("시립미술관");
+                    assertThat(WantMatcher.visitScope(place.visitText(), LocalDate.of(2027, 2, 1), 3).days()).containsExactly(2);
+                });
+        assertThat(ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists(request), wants))
+                .containsExactlyInAnyOrder("visit", "food");
+        assertThatThrownBy(() -> ExplicitWishScope.requiredIds(ExplicitWishScope.confirmedLists(request), List.of(wants.getFirst())))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void confirmedPlaceListRecoversOmittedAndSubstitutedVisitsUsingStoredIdentity() {
+        var city = REGISTRY.findByName("오사카").orElseThrow();
+        var resolver = mock(DraftPlaceResolver.class);
+        given(resolver.resolveNamed(anyString(), anyList(), anyString(), any(), any(), any()))
+                .willReturn(DraftPlaceResolver.Resolution.miss("none"));
+        var museum = confirmedSight(31L, "시립미술관", city);
+        var garden = confirmedSight(52L, "수변정원", city);
+        given(resolver.requiredVisit(museum.getName(), "sight", List.of(city.name()), List.of(city.nameKo())))
+                .willReturn(museum);
+        given(resolver.requiredVisit(garden.getName(), "sight", List.of(city.name()), List.of(city.nameKo())))
+                .willReturn(garden);
+        var template = departing(city.nameKo(), null, null);
+        var substitution = new DraftPlan.Want("different", "place", "시립미술관", "민간전시장",
+                null, null, List.of("민간전시장"));
+        var draft = new DraftPlan("그림과 정원", List.of(substitution), template.draft().days());
+        var listed = new DraftItineraryPlanner.Request(template.input(), draft, template.cities(), null,
+                null, null, null, List.of(), List.of(), Map.of(), null, null, Map.of(), Set.of(),
+                List.of(), DraftItineraryPlanner.Layout.NONE, List.of(), null,
+                ExplicitWishScope.confirmedLists("원하는 여행: 시립미술관과 수변정원은 꼭 넣어 주세요."));
+        var planner = new TripSkeletonPlanner(resolver, mock(TripHubs.class), REGISTRY,
+                mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class));
+
+        var result = planner.build(listed);
+
+        assertThat(result.conditions().wants()).filteredOn(TripConditions.Want::required)
+                .allMatch(TripConditions.Want::exactPlace)
+                .extracting(TripConditions.Want::placeIds)
+                .containsExactlyInAnyOrder(Set.of(31L), Set.of(52L));
+        assertThat(result.request().draft().days()).flatExtracting(DraftPlan.Day::items)
+                .extracting(DraftPlan.Item::name).contains(museum.getName(), garden.getName());
+    }
+
+    private static Place confirmedSight(long id, String name, Destination city) {
+        return Place.builder().id(id).name(name).address(city.name())
+                .category("Landmarks and Outdoors > Garden").placeRole("SIGHT").region(city.name()).country(city.country())
+                .latitude(BigDecimal.valueOf(city.lat())).longitude(BigDecimal.valueOf(city.lng())).build();
     }
 
     @Test
@@ -254,6 +317,26 @@ class TripSkeletonPlannerTest {
         });
         assertThat(pinned).containsEntry("w1", temple);
         assertThat(userById).containsKey("w1");
+    }
+
+    @Test
+    void datedNamedMealMovesToItsDayWhenTheTravelerLeavesMealTimeOpen() {
+        var user = new DraftItineraryPlanner.UserWant("마지막 날 해안식당에서 수프", "해안식당",
+                null, null, false, true, "수프", null);
+        var modelWish = new DraftPlan.Want("food", "food", "해안식당 수프", "해안식당",
+                "수프", null, List.of("해안식당"));
+        var draft = new DraftPlan("", List.of(modelWish), List.of(
+                new DraftPlan.Day(1, "도심", null, List.of(new DraftPlan.Item("lunch", "meal", "해안식당",
+                        "도심", true, "food", null, null)), List.of()),
+                new DraftPlan.Day(2, "도심", null, List.of(), List.of())));
+        Map<String, DraftItineraryPlanner.UserWant> users = new HashMap<>();
+        var merged = TripSkeletonPlanner.withUserWants(draft, List.of(user), new HashMap<>(), users, new ArrayList<>());
+
+        var result = TripSkeletonPlanner.alignRequestedMeals(merged, users, LocalDate.of(2027, 5, 1), 2);
+
+        assertThat(result.days().getFirst().items()).isEmpty();
+        assertThat(result.days().getLast().items()).singleElement()
+                .satisfies(item -> assertThat(item.name()).isEqualTo("해안식당"));
     }
 
     @Test
@@ -586,5 +669,93 @@ class TripSkeletonPlannerTest {
 
         assertThat(out.conditions().wants()).singleElement()
                 .satisfies(w -> assertThat(w.reach()).isEqualTo(TripConditions.Reach.NOT_FOUND));
+    }
+
+    @Test
+    void rentalDepartureOnlyReusesTheConfirmedOriginAtTheRequestedTime() {
+        var arrival = new TripConditions.Endpoint(12L, "중앙공항 제1터미널");
+        var car = new DraftPlan.Want("car", "activity", "첫날 13:00 도착 후 공항에서 렌터카로 출발",
+                "중앙공항", null, null, List.of("중앙공항"));
+        var time = LocalTime.of(13, 0);
+        assertThat(TripSkeletonPlanner.startsAtArrival(car, arrival, "car", time)).isTrue();
+        assertThat(TripSkeletonPlanner.startsAtArrival(car, arrival, "transit", time)).isFalse();
+        assertThat(TripSkeletonPlanner.startsAtArrival(car, arrival, "car", LocalTime.NOON)).isFalse();
+        assertThat(TripSkeletonPlanner.startsAtArrival(car, new TripConditions.Endpoint(14L, "중앙역"),
+                "car", time)).isFalse();
+        var full = new TripConditions.Endpoint(13L, "중앙국제공항 제1터미널");
+        var abbreviated = new DraftPlan.Want("origin", "activity", "중앙공항에서 렌터카로 출발",
+                "중앙국제공항", null, null, List.of());
+        assertThat(TripSkeletonPlanner.startsAtArrival(abbreviated, full, "car", time)).isTrue();
+        assertThat(TripSkeletonPlanner.startsAtArrival(abbreviated, arrival, "car", time)).isFalse();
+        var visit = new DraftPlan.Want("visit", "activity", "공항에서 렌터카로 출발해 미술관 방문",
+                "미술관", null, null, List.of("미술관"));
+        assertThat(TripSkeletonPlanner.startsAtArrival(visit, arrival, "car", time)).isFalse();
+    }
+
+    @Test
+    void foodPreferencesDoNotCreateFictitiousVenueMenus() {
+        String variety = "시장에서 향토 음식을 맛보고 저녁엔 다른 종류를 먹고 싶어요.";
+        assertThat(ExplicitWishScope.namedPlaces(variety)).isEmpty();
+        assertThat(ExplicitWishScope.requiredDishes(variety)).isEmpty();
+        assertThat(ExplicitWishScope.namedPlaces(
+                "광장에서 연주를 듣고 저녁으로 새봄식당에서 버섯 국수를 꼭 먹고 싶어요."))
+                .containsExactly(new ExplicitWishScope.NamedPlace("새봄식당", "저녁", "버섯 국수"));
+        assertThat(ExplicitWishScope.namedPlaces("둘째 날 새봄식당에서 버섯 국수를 꼭 먹고 싶어요."))
+                .containsExactly(new ExplicitWishScope.NamedPlace("새봄식당", null, "버섯 국수", "둘째 날 새봄식당"));
+    }
+
+    @Test
+    void conversationalOriginOnlyReplacesAnEquivalentEndpoint() {
+        var hub = new TripConditions.Endpoint(23L, "북부국제공항 제1여객터미널");
+        var transfer = new DraftPlan.Want("car", "activity", "첫날 9:00 도착 후 북부공항에서 렌터카로 출발하고 싶어요.",
+                "북부국제공항", null, null, List.of("북부국제공항"));
+        assertThat(TripSkeletonPlanner.startsAtArrival(transfer, hub, "car", LocalTime.of(9, 0))).isTrue();
+        assertThat(TripSkeletonPlanner.startsAtArrival(transfer, hub, "car", LocalTime.of(9, 5))).isFalse();
+        assertThat(TripSkeletonPlanner.startsAtArrival(transfer, hub, "walk", LocalTime.of(9, 0))).isFalse();
+        var other = new DraftPlan.Want("car", "activity", "북부공항에서 자동차로 출발하기",
+                "북부국제공항", null, null, List.of("공항전망대"));
+        assertThat(TripSkeletonPlanner.startsAtArrival(other, hub, "car", LocalTime.NOON)).isFalse();
+    }
+
+    @Test
+    void mealVarietyIsNotASecondDishAndKeepsBothMeals() {
+        String text = "점심과 저녁에는 가능한 한 다른 종류로 먹고 싶어요.";
+        var want = new DraftPlan.Want("v", "activity", text, null, null, "evening", List.of());
+        var output = planMeals(text, want, "만두", "생선구이");
+        assertThat(ExplicitWishScope.requiredDishes(text + " 둘째 날 저녁에는 갈비탕을 꼭 먹고 싶어요."))
+                .extracting(ExplicitWishScope.RequiredDish::dish).containsExactly("갈비탕");
+        assertThat(output.conditions().wants()).isEmpty();
+        assertThat(output.request().draft().days().getFirst().items())
+                .extracting(DraftPlan.Item::name).containsExactly("만두", "생선구이");
+    }
+
+    @Test
+    void tastingMenusAreRecoveredOnlyForMatchingUserAndDraftMeals() {
+        String raw = "수프 투어를 하고 싶어요. 서로 다른 가게에서 비교할래요.";
+        var activity = new DraftPlan.Want("v", "activity", "수프 투어로 가게를 비교", null, null, null, List.of());
+        var output = planMeals(raw, activity, "버섯 수프", "수프");
+        assertThat(output.conditions().wants()).extracting(TripConditions.Want::food).containsExactly("수프");
+        var sight = new DraftPlan.Want("v", "activity", "수프 박물관을 관람", "수프 박물관", null, null, List.of());
+        assertThat(planMeals(raw, sight, "수프", "수프").conditions().wants().getFirst().food()).isNull();
+        assertThat(planMeals("수프 투어는 원하지 않아요.", activity, "수프", "수프")
+                .conditions().wants().getFirst().food()).isNull();
+    }
+
+    private static TripSkeletonPlanner.Skeleton planMeals(String description, DraftPlan.Want want,
+                                                          String lunch, String dinner) {
+        var draft = new DraftPlan("식사", List.of(want), List.of(new DraftPlan.Day(1, "시내", null, List.of(
+                new DraftPlan.Item("lunch", "meal", lunch, "시내", false, "v", null, null),
+                new DraftPlan.Item("dinner", "meal", dinner, "시내", false, "v", null, null)), List.of())));
+        var input = new VectorEnrichedInput("오사카", List.of("food"), List.of("restaurant"),
+                "normal", "walk", null, LocalDate.of(2027, 8, 12), LocalDate.of(2027, 8, 12), description, List.of(),
+                "오사카", "JP", List.of("Osaka"), List.of(), Map.of(), null, null, null, null, Map.of(),
+                VectorEnrichedInput.CompanionType.SOLO, 1, List.of());
+        var base = new DraftItineraryPlanner.Request(input, draft, List.of(REGISTRY.findByName("오사카").orElseThrow()),
+                null, null, null, null, List.of(), List.of(), Map.of(), null, null, Map.of(), Set.of(), List.of());
+        var resolver = mock(DraftPlaceResolver.class);
+        given(resolver.resolveNamed(anyString(), anyList(), anyString(), any(), any(), any()))
+                .willReturn(DraftPlaceResolver.Resolution.miss("none"));
+        return new TripSkeletonPlanner(resolver, mock(TripHubs.class), REGISTRY,
+                mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).build(base);
     }
 }

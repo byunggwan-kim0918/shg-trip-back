@@ -1167,7 +1167,7 @@ final class DayBuilder {
     private static Slot fitInDay(Frame f, DayOfWeek dow, PlaceCandidate prev, Stop stop, int t,
                                  TransportLeg override, boolean strictSoft, int notBefore) {
         PlaceCandidate c = stop.place();
-        if (c.visit() != null && c.visit().closedOn(f.date())) return null;
+        if (DayTiming.unavailable(c, f.date(), stop.reservation() != null) != null) return null;
         TransportLeg routed = f.routed(prev, c);
         if (f.unreachableAt(routed, t)) return null;
         TransportLeg leg = routed != null ? routed
@@ -1280,7 +1280,8 @@ final class DayBuilder {
 
     private static String whyNot(Frame f, DayOfWeek dow, PlaceCandidate prev, Stop stop, int t) {
         PlaceCandidate c = stop.place();
-        if (c.visit() != null && c.visit().closedOn(f.date())) return CLOSED_DAY;
+        var unavailable = DayTiming.unavailable(c, f.date(), stop.reservation() != null);
+        if (unavailable != null) return unavailable == com.shg.trip.shgtrip.domain.place.dto.VisitFacts.Unavailable.CLOSED ? CLOSED_DAY : unavailable.reason();
         if (prev != null && f.unreachableAt(f.routed(prev, c), t)) return NO_TRANSIT;
         if (prev != null && f.leg(prev, c) == null) return NO_ROUTE;
         Slot inDay = f.endIsHub() ? fitInDay(f, dow, prev, stop, t, null, false, 0) : null;

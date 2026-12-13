@@ -10,7 +10,7 @@ FOOD = {"MEAL", "CAFE", "BAR"}
 TRUSTED = {"OFFICIAL", "TOURISM", "OPEN_DATA"}
 REGULAR_HOURS = {"official", "site", "tourism"}
 SNACK_CATEGORIES = ("Bakery", "Dessert Shop", "Snack Place", "Ice Cream Shop")
-FIELDS = ("listing_status", "opening_hours", "closed_days", "last_entry", "dated_hours", "seasonal_hours",
+FIELDS = ("listing_status", "closure_period", "access_requirements", "opening_hours", "closed_days", "last_entry", "dated_hours", "seasonal_hours",
           "facility_hours", "visit_duration", "admission_fee", "accessibility", "menu", "meal_service",
           "lodging_type", "check_in", "reservation", "administrative_area", "venue_membership", "venue_identity")
 _SCOPE = """
@@ -98,12 +98,16 @@ def review_place(place, island_regions=()):
         for feature in c["value"].get("features") or ())]
     distinct_status = defaultdict(list)
     for claim in evidence["listing_status"]:
-        state = claim["value"].get("status")
-        if isinstance(state, str):
+        value = claim["value"]
+        state = value.get("status")
+        if (isinstance(state, str) and value.get("scope") in (None, "", "place", "regular_visit")
+                and not value.get("condition") and not value.get("seasonal")
+                and value.get("from") is None and value.get("through") is None):
             distinct_status[state.casefold()].append(claim["source_ref"])
     if distinct_status["closed"] or distinct_status["permanently_closed"]:
-        refs = distinct_status["closed"] + distinct_status["permanently_closed"] + distinct_status["open"]
-        out.append((0, "operating_status_conflict" if distinct_status["open"] else "active_with_closure_evidence",
+        opening = distinct_status["open"] + distinct_status["reopened"]
+        refs = distinct_status["closed"] + distinct_status["permanently_closed"] + opening
+        out.append((0, "operating_status_conflict" if opening else "active_with_closure_evidence",
                     "listing_status", tuple(refs)))
     region_key = (place["region"] or "").strip().casefold()
     for claim in evidence["administrative_area"]:
@@ -141,6 +145,11 @@ def review_place(place, island_regions=()):
         if role in FOOD:
             survey.append("menu")
         if role == "LODGING":
+            non_lodging = tuple(c["source_ref"] for c in evidence["lodging_type"]
+                                if c["value"].get("scope") == "place" and not c["value"].get("condition")
+                                and c["value"].get("overnight_stay") is False)
+            if non_lodging:
+                out.append((0, "lodging_role_review", "lodging_type", non_lodging))
             survey.extend(("listing_status", "check_in", "lodging_type", "reservation"))
         _missing(out, evidence, survey)
     if role in {"MEAL", "CAFE"}:

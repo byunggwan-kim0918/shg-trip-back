@@ -44,17 +44,23 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
      * @param radiusKm 이 거리 안의 활동을 그 지역에 간 것으로 본다
      * @param rangeKm  이 거리 안의 숙소와 구간 출발지를 그 도시 것으로 본다. 도시 둘레 숙소를 넣으려고 radiusKm보다 넓다
      */
-    public record Area(String name, double lat, double lng, double radiusKm, double rangeKm, String region, String parent) {
+    public record Area(String name, double lat, double lng, double radiusKm, double rangeKm,
+                       String region, String parent, String kind) {
+        public Area(String name, double lat, double lng, double radiusKm, double rangeKm, String region, String parent) {
+            this(name, lat, lng, radiusKm, rangeKm, region, parent, null);
+        }
+
         public Area(String name, double lat, double lng, double radiusKm, double rangeKm) {
             this(name, lat, lng, radiusKm, rangeKm, null, null);
         }
 
-        /** 반경이 겹쳐도 같은 상위 권역의 다른 명시적 방문 도시에 속한 숙소는 선택한 숙박 도시 밖이다. */
+        /** 상위 여행지는 함께 다니는 권역이다. 두 도시의 반경이 겹쳐도 숙박 도시를 바꿀 수 없다. */
         public boolean coversNight(PlaceCandidate place, java.util.Collection<Area> tripAreas) {
             if (!coversPlace(place)) return false;
             if (region == null || place.region() == null || region.equals(place.region())) return true;
             return tripAreas.stream().noneMatch(other -> place.region().equals(other.region())
-                    && java.util.Objects.equals(parent, other.parent()));
+                    && (java.util.Objects.equals(parent, other.parent())
+                    || ("city".equals(kind) && "city".equals(other.kind()))));
         }
 
         /** 좌표를 모르면 아주 먼 곳으로 본다. */

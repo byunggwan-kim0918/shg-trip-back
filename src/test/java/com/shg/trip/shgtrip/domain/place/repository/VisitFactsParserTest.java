@@ -28,6 +28,98 @@ class VisitFactsParserTest {
     }
 
     @Test
+    void overnightStayNeedsAnExplicitPropertyLevelRestriction() {
+        var date = LocalDate.of(2028, 3, 1);
+        var hall = claim("lodging_type", "{\"overnight_stay\":false,\"scope\":\"place\"}", "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(hall)).unavailableOn(date, true))
+                .isEqualTo(VisitFacts.Unavailable.NOT_LODGING);
+        var room = claim("lodging_type", "{\"overnight_stay\":false,\"scope\":\"meeting_room\"}", "OFFICIAL");
+        var label = claim("lodging_type", "{\"type\":\"event_space\"}", "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(room, label)).unavailableOn(date, false)).isNull();
+        var lodge = claim("lodging_type", "{\"overnight_stay\":true,\"scope\":\"place\"}", "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(hall, lodge)).unavailableOn(date, false)).isNull();
+    }
+
+    @Test
+    void datedAndPermanentClosuresNeedPositiveScopedEvidence() {
+        var date = LocalDate.of(2027, 2, 24);
+        var dated = VisitFactsParser.parse(List.of(claim("listing_status", """
+                {"status":"temporarily_closed","from":"2027-02-24","through":"2027-02-25"}
+                """, "OFFICIAL")));
+        assertThat(dated.unavailableOn(date.minusDays(1), false)).isNull();
+        assertThat(dated.unavailableOn(date, true)).isEqualTo(VisitFacts.Unavailable.CLOSED);
+        assertThat(dated.unavailableOn(date.plusDays(1), false)).isEqualTo(VisitFacts.Unavailable.CLOSED);
+        assertThat(dated.unavailableOn(date.plusDays(2), false)).isNull();
+
+        var closed = claim("listing_status", "{\"status\":\"permanently_closed\"}", "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(closed)).unavailableOn(date, false))
+                .isEqualTo(VisitFacts.Unavailable.PERMANENTLY_CLOSED);
+        var reopened = new VisitFactsParser.Claim("listing_status", JSON.createObjectNode().put("status", "reopened"),
+                "OFFICIAL", closed.ref(), closed.observedAt().plusDays(1));
+        assertThat(VisitFactsParser.parse(List.of(closed, reopened)).unavailableOn(date, false)).isNull();
+        var scheduledReopening = new VisitFactsParser.Claim("listing_status",
+                JSON.createObjectNode().put("status", "reopened").put("from", date.plusDays(1).toString()),
+                "OFFICIAL", closed.ref(), closed.observedAt().plusDays(1));
+        var untilReopening = VisitFactsParser.parse(List.of(closed, scheduledReopening));
+        assertThat(untilReopening.unavailableOn(date, false)).isEqualTo(VisitFacts.Unavailable.PERMANENTLY_CLOSED);
+        assertThat(untilReopening.unavailableOn(date.plusDays(1), false)).isNull();
+
+        var separate = claim("listing_status", """
+                {"status":"temporarily_closed","from":"2027-03-24","through":"2027-03-25"}
+                """, "OFFICIAL");
+        var dates = VisitFactsParser.parse(List.of(separate, claim("listing_status", """
+                {"status":"temporarily_closed","from":"2027-02-24","through":"2027-02-25"}
+                """, "OFFICIAL")));
+        assertThat(dates.unavailableOn(date, false)).isEqualTo(VisitFacts.Unavailable.CLOSED);
+        assertThat(dates.unavailableOn(date.plusWeeks(2), false)).isNull();
+        assertThat(dates.unavailableOn(date.plusMonths(1), false)).isEqualTo(VisitFacts.Unavailable.CLOSED);
+        assertThat(VisitFactsParser.parse(List.of(claim("listing_status", """
+                {"status":"permanently_closed","stale":true}
+                """, "OFFICIAL"), claim("listing_status", "{\"listed\":false}", "TOURISM")))
+                .unavailableOn(date, false)).isNull();
+    }
+
+    @Test
+    void wholePlaceAccessAndSeasonRulesDoNotInventClosureForOtherFacilities() {
+        var date = LocalDate.of(2027, 2, 24);
+        var restricted = claim("access_requirements", "{\"audience\":\"transit_passengers_only\"}", "OFFICIAL");
+        assertThat(VisitFactsParser.parse(List.of(restricted)).unavailableOn(date, true))
+                .isEqualTo(VisitFacts.Unavailable.RESTRICTED_ACCESS);
+        assertThat(VisitFactsParser.parse(List.of(claim("access_requirements", """
+                {"audience":"guests_only","scope":"restaurant"}
+                """, "OFFICIAL"), claim("access_requirements", "{\"audience\":\"private\"}", "LISTING")))
+                .unavailableOn(date, false)).isNull();
+
+        var seasonal = VisitFactsParser.parse(List.of(claim("seasonal_hours", """
+                {"scope":"regular_visit","seasonal":true,"operating_months":[4,5,6,7,8,9]}
+                """, "OFFICIAL")));
+        assertThat(seasonal.unavailableOn(date, false)).isEqualTo(VisitFacts.Unavailable.OUT_OF_SEASON);
+        assertThat(seasonal.unavailableOn(date.plusMonths(2), false)).isNull();
+        var limited = VisitFactsParser.parse(List.of(claim("seasonal_hours", """
+                {"scope":"regular_visit","operating_period":{"from":"2027-02-24","through":"2027-02-25"}}
+                """, "OFFICIAL")));
+        assertThat(limited.unavailableOn(date.minusDays(1), false)).isEqualTo(VisitFacts.Unavailable.OUT_OF_SEASON);
+        assertThat(limited.unavailableOn(date, false)).isNull();
+        assertThat(limited.unavailableOn(date.plusDays(2), false)).isEqualTo(VisitFacts.Unavailable.OUT_OF_SEASON);
+    }
+
+    @Test
+    void aReservationRequirementAndAConfirmedSoldOutDateHaveDifferentEffects() {
+        var date = LocalDate.of(2027, 2, 24);
+        var required = claim("reservation", "{\"required\":true}", "OFFICIAL");
+        var bookingRequired = VisitFactsParser.parse(List.of(required));
+        assertThat(bookingRequired.confirmedReservationRequired()).isTrue();
+        assertThat(bookingRequired.unavailableOn(date, false)).isNull();
+        var soldOut = claim("reservation", """
+                {"available":false,"from":"2027-02-24","through":"2027-02-24"}
+                """, "OFFICIAL");
+        var facts = VisitFactsParser.parse(List.of(required, soldOut));
+        assertThat(facts.unavailableOn(date, false)).isEqualTo(VisitFacts.Unavailable.BOOKING_UNAVAILABLE);
+        assertThat(facts.unavailableOn(date, true)).isNull();
+        assertThat(facts.unavailableOn(date.plusDays(1), false)).isNull();
+    }
+
+    @Test
     void accessTicketNeedsIndependentPublishedEvidence() {
         var access = claim("transport_access", """
                 {"ropeway_place_id":42,"round_trip":{"adult":1800,"currency":"JPY"},"visit_date_verified":false}

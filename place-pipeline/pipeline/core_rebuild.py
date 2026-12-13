@@ -57,12 +57,20 @@ def plan_query(conn):
         SELECT c.place_id, count(DISTINCT c.field) FILTER (
             WHERE c.field IN ('opening_hours','seasonal_hours','menu','admission_fee','accessibility','check_in')
         ) AS supported_fields,
-        bool_or(c.field = 'listing_status' AND lower(c.value->>'status') IN ('closed','permanently_closed')) AS closed
+        coalesce(bool_or(c.field = 'listing_status'
+            AND lower(c.value->>'status') IN ('closed','permanently_closed')
+            AND c.value->>'from' IS NULL AND c.value->>'through' IS NULL), false)
+            AND NOT coalesce(bool_or(c.field = 'listing_status'
+                AND lower(c.value->>'status') IN ('open','reopened')), false) AS closed
         FROM place_fact_claims c JOIN places p ON p.id=c.place_id
         WHERE p.country=%(country)s AND c.superseded_at IS NULL
           AND c.source_kind=ANY(%(trusted)s)
           AND lower(coalesce(c.value->>'stale', 'false')) <> 'true'
           AND lower(coalesce(c.value->>'partial', 'false')) <> 'true'
+          AND (c.field <> 'listing_status' OR (
+                coalesce(c.value->>'scope', '') IN ('', 'place', 'regular_visit')
+                AND btrim(coalesce(c.value->>'condition', '')) = ''
+                AND lower(coalesce(c.value->>'seasonal', 'false')) <> 'true'))
         GROUP BY c.place_id
     """) if has_relation(conn, "place_fact_claims") else sql.SQL(
         "SELECT NULL::bigint AS place_id, 0 AS supported_fields, false AS closed WHERE false")

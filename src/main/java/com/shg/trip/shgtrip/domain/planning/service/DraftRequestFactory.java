@@ -76,6 +76,12 @@ public class DraftRequestFactory {
      */
     public Prepared prepare(ItineraryGenerateRequest request, VectorEnrichedInput enriched) {
         List<String> notices = new ArrayList<>();
+        // 현재 생성 경로에는 출입구·승강기·환승 전 구간의 접근성 근거가 없다.
+        if (ExplicitWishScope.requiresStepFreeAccess(request.description()) || nz(request.requiredExperiences()).stream()
+                .anyMatch(x -> ExplicitWishScope.requiresStepFreeAccess(x.text()))) {
+            throw new BusinessException(ErrorCode.INSUFFICIENT_PLACE_DATA,
+                    "방문지 입구와 환승 구간에서 계단 없이 이동할 수 있는지, 승강기를 이용할 수 있는지 확인할 수 없어 일정을 만들지 않았어요.");
+        }
         VectorEnrichedInput chosen = withUserChoices(request, enriched, notices);
         List<String> unlistedAreas = new ArrayList<>();
         TripLayout layout = layoutWithNamedStays(request, chosen);
@@ -152,6 +158,9 @@ public class DraftRequestFactory {
             wants.add(new DraftItineraryPlanner.UserWant(food.text(), null, null, null,
                     accepted.containsKey(PlaceNames.exactKey(food.text())), false, food.dish(), food.meal()));
         }
+        List<String> explicitWishLists = request.revision() == null
+                ? ExplicitWishScope.confirmedLists(request.description()) : List.of();
+        for (String scope : explicitWishLists) if (!mustDo.contains(scope)) mustDo.add(scope);
         // 지역을 찾지 못했거나 멀다는 판단은 사용자가 누락에 동의했다는 뜻이 아니다.
         for (String area : unlistedAreas) {
             mustDo.add(area);
@@ -198,7 +207,7 @@ public class DraftRequestFactory {
                         new TripConditions.Endpoints(
                                 explicitEndpoint(arrivalName, request.arrivalTime(), arrivalHub),
                                 explicitEndpoint(departureName, request.departureTime(), departureHub))),
-                reservations, null, request.revision() == null ? ExplicitWishScope.confirmedLists(request.description()) : List.of());
+                reservations, null, explicitWishLists);
         return new Prepared(draftRequest, input, notices);
     }
 

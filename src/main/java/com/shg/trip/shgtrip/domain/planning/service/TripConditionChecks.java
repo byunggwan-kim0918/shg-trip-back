@@ -190,8 +190,8 @@ final class TripConditionChecks {
                             : areaMeal != null ? areaMeal.satisfiedBy(place, v.start(), v.end())
                             : WantMatcher.matches(want, place)
                                     || !roleBasedCafe && WantMatcher.partOf(want, fact);
-                    if (satisfied && requestedMeal(want, v.start()) && (want.food() == null || place.visit() == null || place.visit().serviceDishes().isEmpty()
-                            || place.visit().allowsDishAt(mealPeriod(place, v, startDate), want.food(), want.foodAliases()))) {
+                    if (satisfied && requestedMeal(want, v.start()) && (want.food() == null
+                            || WantMatcher.servesAt(want.food(), want.foodAliases(), mealPeriod(place, v, startDate), place))) {
                         hits.add(v);
                     }
                 }
@@ -201,6 +201,21 @@ final class TripConditionChecks {
                 if (!exactHits.isEmpty()) hits = exactHits;
             }
             var scope = WantMatcher.visitScope(want.text(), startDate, ctx.dayCount());
+            boolean beforeDark = WantMatcher.endBeforeDark(want.text());
+            boolean sunsetView = WantMatcher.atSunset(want.text());
+            if (beforeDark || sunsetView) {
+                var requested = hits.stream().filter(v -> scope.days().isEmpty()
+                        || scope.days().contains(v.step().dayNumber())).toList();
+                var daylight = requested.stream()
+                        .filter(v -> fitsSunset(v, startDate, country, beforeDark, sunsetView)).toList();
+                if (!requested.isEmpty() && (daylight.isEmpty() || beforeDark && daylight.size() != requested.size())) {
+                    var missed = requested.stream().filter(v -> !daylight.contains(v)).findFirst().orElseThrow();
+                    out.add(new Violation(Rule.WANT_TIME, missed.step().dayNumber(),
+                            "현지 일몰에 맞춘 방문을 확인할 수 없음", List.of(want.text())));
+                    continue;
+                }
+                hits = daylight;
+            }
             if (scope.restricted()) {
                 hits = judgeVisitScope(want, scope, hits, ctx, out);
                 if (hits.isEmpty()) continue;
@@ -334,6 +349,16 @@ final class TripConditionChecks {
         keys.remove("");
         return keys.contains(PlaceNames.bareKey(Objects.toString(place.name(), "")))
                 || keys.contains(PlaceNames.bareKey(Objects.toString(place.displayName(), "")));
+    }
+
+    private static boolean fitsSunset(Visit visit, LocalDate startDate, String country, boolean beforeDark,
+                                      boolean sunsetView) {
+        double[] at = CandidateGeo.coordsOf(visit.place());
+        if (at == null) return false;
+        var date = startDate.plusDays(visit.step().dayNumber() - 1L);
+        Integer sunset = SolarClock.sunset(date, at[0], at[1], country);
+        return sunset != null && (!beforeDark || visit.end() <= sunset)
+                && (!sunsetView || visit.start() <= sunset + EVENING_EARLY && visit.end() >= sunset - EVENING_EARLY);
     }
 
     private static boolean timingMet(TripConditions.Want want, Visit v, LocalDate startDate, String country) {

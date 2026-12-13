@@ -422,4 +422,25 @@ class ItineraryRulesTest {
                 List.of(), displayKm == null ? null : "CAR", displayKm == null ? null : 10,
                 displayKm == null ? null : BigDecimal.valueOf(displayKm), null, null, null);
     }
+
+    @Test
+    void onlyTheRequestedTastingFlightIsExemptFromRepetition() {
+        List<StepData> day = List.of(
+                step(1, 1, "11:30", "12:40", "산길칼국수", KOREAN, 1.0),
+                step(2, 1, "14:00", "15:00", "옛 절", TEMPLE, 1.0),
+                step(3, 1, "17:30", "18:40", "마을국수", KOREAN, 1.0));
+        var varied = rules.evaluate(day, List.of(), tastingTrip("다양한 음식을 맛보고 싶어요."));
+        var other = rules.evaluate(day, List.of(), tastingTrip("만두 투어를 하고 싶어요. 가게별로 비교할래요."));
+        var requested = rules.evaluate(day, List.of(), tastingTrip("국수 투어를 하고 싶어요. 서로 다른 식당에서 비교할래요."));
+        assertThat(rulesOf(varied)).contains(Rule.SAME_DAY_MEAL_KIND);
+        assertThat(rulesOf(other)).contains(Rule.SAME_DAY_MEAL_KIND);
+        assertThat(rulesOf(requested)).doesNotContain(Rule.SAME_DAY_MEAL_KIND, Rule.SAME_DAY_MEAL_GROUP);
+        assertThat(requested.meals()).isEqualTo(varied.meals());
+        assertThat(requested.unknownKindMeals()).isEqualTo(varied.unknownKindMeals());
+    }
+
+    private static ItineraryRules.Context tastingTrip(String description) {
+        return new ItineraryRules.Context("normal", "car", START, 1, null, java.util.Map.of(),
+                null, null, List.of(), List.of(), ExplicitWishScope.comparisonDish(description));
+    }
 }

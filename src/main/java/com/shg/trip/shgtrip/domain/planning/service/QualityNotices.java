@@ -34,6 +34,7 @@ public final class QualityNotices {
         int d = v.day();
         return switch (v.rule()) {
             case DAY_MISSING -> d + "일차 일정이 비어 있어요.";
+            case PLACE_UNAVAILABLE -> d + "일차 " + quoted(v, 0) + " 이용 불가(" + quoted(v, 1) + ")";
             case CLOSED_DAY -> d + "일차 " + quoted(v, 0) + "은(는) 휴무일이에요. 다른 곳으로 바꿔 주세요.";
             case DEPARTURE_MISSED, DEPARTURE_UNREACHABLE -> d + "일차 출발 시각에 맞추기 어려워요. 출발 시간을 다시 확인해 주세요.";
             case AREA_MISSING -> "들르기로 한 " + quoted(v, 0) + "에 가는 일정이 없어요.";
@@ -62,6 +63,8 @@ public final class QualityNotices {
             case REQUIRED_FOOD_MISSING -> scoped(d) + "필수 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
             case HOURS_UNKNOWN -> d + "일차 " + quoted(v, 1) + "은(는) 영업시간을 확인하지 못했어요. 가기 전에 확인해 주세요.";
             case SOLAR_TIME_UNKNOWN -> d + "일차 " + quoted(v, 0) + "의 현지 일출·일몰 시각을 확인하지 못했어요.";
+            case BOOKING_MUST_BE_CONFIRMED -> d + "일차 " + quoted(v, 0)
+                    + "은(는) 사전 예약이 필요해요. 방문 전에 예약 가능 여부를 확인해 주세요.";
             case RESERVATION_MISSED -> quoted(v, 0) + " 예약(" + quoted(v, 1) + ")을 지킬 수 없어요. " + v.message();
             case WANT_TIME -> d + "일차 " + quoted(v, 0) + "을(를) 원한 시간대에 가지 않아요. 순서를 바꿔 주세요.";
             case CITY_DAYS -> quoted(v, 0) + "에서 " + (v.evidence().size() > 1 ? v.evidence().get(1) : "")
@@ -221,6 +224,8 @@ public final class QualityNotices {
             case DAY_MISSING -> causedByDeparture(v, ctx)
                     ? new Rejection("마지막 날 출발 시각이 일러 그날 일정을 넣지 못해 저장하지 않았어요.", checkDeparture)
                     : new Rejection(v.day() + "일차 일정을 채우지 못해 저장하지 않았어요.", retry);
+            case PLACE_UNAVAILABLE -> new Rejection(v.day() + "일차 " + quoted(v, 0)
+                    + "을(를) 이용할 수 없어 저장하지 않았어요. " + quoted(v, 1), retry);
             case CLOSED_DAY -> new Rejection(v.day() + "일차에 휴무일인 " + quoted(v, 0) + "이(가) 들어가 저장하지 않았어요.", retry);
             case OUTSIDE_HOURS -> new Rejection(v.day() + "일차 " + quoted(v, 0) + "을(를) 영업시간 안에 넣지 못해 저장하지 않았어요.",
                     retry);
@@ -252,7 +257,7 @@ public final class QualityNotices {
                  WANT_NOT_FOUND, WANT_NO_SLOT, WANT_ACCEPTED_UNMET, HOURS_UNKNOWN, RENTAL_HANDOFF,
                  PACE_SHORT, LONG_GAP, LONG_LEG, DAILY_TRANSIT, STRENUOUS, DUPLICATE, EARLY_FINISH, LEG_OVER_CAP,
                  DAY_DISTANCE_OVER_CAP, CONSECUTIVE_MEAL_KIND, SAME_DAY_MEAL_GROUP, MEAL_GROUP_REPEATED,
-                 MEAL_VENUE_UNKNOWN, SOLAR_TIME_UNKNOWN -> null;
+                 MEAL_VENUE_UNKNOWN, SOLAR_TIME_UNKNOWN, BOOKING_MUST_BE_CONFIRMED -> null;
         };
     }
 

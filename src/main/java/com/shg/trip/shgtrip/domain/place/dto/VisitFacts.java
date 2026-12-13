@@ -39,7 +39,8 @@ public record VisitFacts(
         Boolean regularMeal,
         Set<String> disputedWeeklyHours,
         List<ServiceDish> serviceDishes,
-        AccessTicket accessTicket
+        AccessTicket accessTicket,
+        List<AvailabilityBlock> availabilityBlocks
 ) {
 
     /** 확인값은 공식·관광기관·공개 데이터 출처의 낡지 않은 값이다. 그 밖의 출처나 낡은 값은 추정값이다. */
@@ -58,6 +59,34 @@ public record VisitFacts(
     public record Closure(LocalDate from, LocalDate through) {
         public boolean includes(LocalDate date) {
             return date != null && !date.isBefore(from) && !date.isAfter(through);
+        }
+    }
+
+    public enum Unavailable {
+        CLOSED("공지된 휴무 기간"), PERMANENTLY_CLOSED("영업 종료"),
+        OUT_OF_SEASON("운영 기간 밖"), RESTRICTED_ACCESS("일반 여행객 출입 제한"),
+        NOT_LODGING("숙박할 수 없는 시설"), BOOKING_UNAVAILABLE("해당 날짜 예약·입장 불가");
+
+        private final String reason;
+
+        Unavailable(String reason) {
+            this.reason = reason;
+        }
+
+        public String reason() {
+            return reason;
+        }
+    }
+
+    public record AvailabilityBlock(Unavailable cause, LocalDate from, LocalDate through, Set<Integer> operatingMonths) {
+        public AvailabilityBlock {
+            operatingMonths = operatingMonths == null ? Set.of() : Set.copyOf(operatingMonths);
+        }
+
+        boolean applies(LocalDate date) {
+            return (date == null ? from == null && through == null && operatingMonths.isEmpty()
+                    : (from == null || !date.isBefore(from)) && (through == null || !date.isAfter(through))
+                            && !operatingMonths.contains(date.getMonthValue()));
         }
     }
 
@@ -90,7 +119,7 @@ public record VisitFacts(
         }).toList();
         return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
                 irregularClosure, mealWon, reservationRequired, sources, dishes, closures, hoursCorrection,
-                windows, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket);
+                windows, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks);
     }
 
     public HoursWindow seasonalHoursOn(LocalDate date) {
@@ -127,7 +156,17 @@ public record VisitFacts(
     }
 
     public boolean closedOn(LocalDate date) {
-        return closures.stream().anyMatch(p -> p.includes(date));
+        return closures.stream().anyMatch(p -> p.includes(date))
+                || availabilityBlocks.stream().anyMatch(b -> b.cause() != Unavailable.RESTRICTED_ACCESS
+                        && b.cause() != Unavailable.BOOKING_UNAVAILABLE && b.applies(date));
+    }
+
+    public Unavailable unavailableOn(LocalDate date, boolean alreadyBooked) {
+        return availabilityBlocks.stream().filter(b -> !alreadyBooked || b.cause() != Unavailable.BOOKING_UNAVAILABLE)
+                .filter(b -> b.applies(date)).map(AvailabilityBlock::cause).findFirst()
+                .orElseGet(() -> closures.stream().anyMatch(p -> p.includes(date))
+                        || date != null && confirmedClosedDays() && closedDays.contains(date.getDayOfWeek())
+                        ? Unavailable.CLOSED : null);
     }
 
     /** 게시 메뉴의 한 끼·한 품목 가격이다. 해당 음식을 고른 방문에서만 원화 추정에 쓴다. */
@@ -163,10 +202,11 @@ public record VisitFacts(
     public VisitFacts forMeal(int won) {
         return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
                 irregularClosure, won, reservationRequired, sources, dishes, closures, hoursCorrection,
-                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket);
+                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks);
     }
 
     public VisitFacts {
+        availabilityBlocks = availabilityBlocks == null ? List.of() : List.copyOf(availabilityBlocks);
         serviceDishes = serviceDishes == null ? List.of() : List.copyOf(serviceDishes);
         disputedWeeklyHours = disputedWeeklyHours == null ? Set.of() : Set.copyOf(disputedWeeklyHours);
         seasonalHours = seasonalHours == null ? List.of() : List.copyOf(seasonalHours);
@@ -179,6 +219,16 @@ public record VisitFacts(
     /** 시설 접근에 쓰는 별도 왕복권. 게시 가격으로 여행일 운행이나 구매를 확정하지 않는다. */
     public record AccessTicket(long serviceId, Long venueId, String mode, java.math.BigDecimal adult,
                                String currency) {}
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources, List<String> dishes, List<Closure> closures, HoursCorrection hoursCorrection,
+                      List<SeasonalHours> seasonalHours, Boolean regularMeal, Set<String> disputedWeeklyHours,
+                      List<ServiceDish> serviceDishes, AccessTicket accessTicket) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, dishes, closures, hoursCorrection, seasonalHours, regularMeal,
+                disputedWeeklyHours, serviceDishes, accessTicket, List.of());
+    }
 
     public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
                       Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
@@ -225,6 +275,11 @@ public record VisitFacts(
     /** 일정 짜기·검사가 지켜야 하는 마지막 입장. 추정값은 화면 안내로만 쓴다. */
     public Integer confirmedLastEntry() {
         return lastEntryStatus == Status.CONFIRMED ? lastEntryMinute : null;
+    }
+
+    public boolean confirmedReservationRequired() {
+        return Boolean.TRUE.equals(reservationRequired) && sources.stream()
+                .anyMatch(source -> "reservation".equals(source.field()) && source.status() == Status.CONFIRMED);
     }
 
     public boolean confirmedClosedDays() {

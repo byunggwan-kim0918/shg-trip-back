@@ -32,6 +32,11 @@ final class DayTiming {
      *
      * <p>여는/닫는 시각 판정과 같은 파서({@link OpeningHoursText})를 써야 "휴무는 아닌데 그 시각엔 닫혀 있다"를 일관되게 판단한다.
      */
+    static VisitFacts.Unavailable unavailable(
+            PlaceCandidate candidate, LocalDate date, boolean booked) {
+        return candidate.visit() == null ? null : candidate.visit().unavailableOn(date, booked);
+    }
+
     static boolean isClosedOnDay(String openingHours, java.time.DayOfWeek dow) {
         return OpeningHoursText.isClosedOnDay(openingHours, dow);
     }

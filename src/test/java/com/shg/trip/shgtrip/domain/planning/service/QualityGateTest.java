@@ -9,6 +9,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
@@ -25,10 +26,13 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class QualityGateTest {
 
@@ -43,6 +47,50 @@ class QualityGateTest {
             .featuresToDisable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).build();
     private final QualityGate gate = new QualityGate(objectMapper, mock(PlaceFactsReader.class));
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = VisitFacts.Unavailable.class,
+            names = {"RESTRICTED_ACCESS", "NOT_LODGING", "PERMANENTLY_CLOSED"})
+    void anActiveLodgingWithConfirmedRestrictionsCannotBeSavedOrSwappedIn(VisitFacts.Unavailable reason) {
+        var reader = mock(PlaceFactsReader.class);
+        var guarded = new QualityGate(objectMapper, reader);
+        var hotel = place(44, "숙박 후보", "Travel and Transportation > Lodging > Hotel", "LODGING");
+        var steps = fullDay();
+        steps.add(step(5, "19:30", "20:00", hotel));
+        var trip = itinerary(steps, null);
+        var unavailable = new VisitFacts(null, null, null, null, null, false,
+                null, null, List.of(), null, null, null, null, null, null, null, null,
+                List.of(new VisitFacts.AvailabilityBlock(
+                        reason, null, null, null)));
+        when(reader.find(anyCollection()))
+                .thenReturn(Map.of(44L, new PlaceFactsReader.PlaceFact(null, null, null, null, unavailable)));
+
+        assertThatThrownBy(() -> guarded.admit(trip, context(1))).isInstanceOfSatisfying(QualityGate.Rejected.class,
+                err -> assertThat(err.reason().cause()).contains("숙박 후보", reason.reason()));
+        assertThat(guarded.editBlocking(trip)).anyMatch(v -> v.rule() == ItineraryRules.Rule.PLACE_UNAVAILABLE);
+    }
+
+    @Test
+    void selectingLodgingDoesNotConfirmBookingOnASoldOutDate() {
+        var reader = mock(PlaceFactsReader.class);
+        var guarded = new QualityGate(objectMapper, reader);
+        var hotel = place(44, "예약 마감 숙소", "Travel and Transportation > Lodging > Hotel", "LODGING");
+        var date = LocalDate.of(2026, 11, 20);
+        var steps = fullDay();
+        steps.add(step(5, "19:30", "20:00", hotel));
+        var soldOut = new VisitFacts(null, null, null, null, null, false,
+                null, null, List.of(), null, null, null, null, null, null, null, null,
+                List.of(new VisitFacts.AvailabilityBlock(VisitFacts.Unavailable.BOOKING_UNAVAILABLE, date, date, null)));
+        when(reader.find(anyCollection()))
+                .thenReturn(Map.of(44L, new PlaceFactsReader.PlaceFact(null, null, null, null, soldOut)));
+        var conditions = new TripConditions(List.of(), Map.of(), List.of(), false, "car", null, null,
+                "normal", Set.of(44L));
+        var rules = new ItineraryRules.Context("normal", "car", date, 1, null, Map.of(), conditions, "KR", List.of());
+
+        assertThatThrownBy(() -> guarded.admit(itinerary(legged(steps), null), new QualityGate.PlanContext(rules, List.of())))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class,
+                        err -> assertThat(err.reason().cause()).contains("예약 마감 숙소", "날짜 예약·입장 불가"));
+    }
+
     @Test
     void missingMandatoryMealPreventsSavingUntilTheTravelerAcceptsIt() {
         for (boolean accepted : List.of(false, true)) {
@@ -53,6 +101,25 @@ class QualityGateTest {
             else assertThatThrownBy(() -> gate.admit(trip, context)).isInstanceOfSatisfying(QualityGate.Rejected.class,
                     err -> assertThat(err.reason().cause()).contains("채소 수프"));
         }
+    }
+
+    @Test
+    void requiredLunchCuisineUsesTheVenueCategoryAndTheRequestedMeal() {
+        var ctx = conditionsContext(new TripConditions.Want("점심은 중국 음식", null, List.of("독일식 식당"), "중국 음식",
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(), Set.of(), false, "점심"));
+        var chinese = place(90, "분류로 확인한 식당", CHINESE, "MEAL");
+        var wrong = place(91, "독일식 식당", "Dining and Drinking > Restaurant > German Restaurant", "MEAL");
+        var steps = fullDay();
+        steps.set(1, step(2, "12:00", "13:00", wrong));
+        steps.set(3, step(4, "17:30", "18:30", chinese));
+
+        assertThatThrownBy(() -> gate.admit(itinerary(legged(steps), null), ctx))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class,
+                        rejected -> assertThat(rejected.reason().cause()).contains("점심은 중국 음식"));
+
+        steps.set(1, step(2, "12:00", "13:00", chinese));
+        steps.set(3, step(4, "17:30", "18:30", wrong));
+        gate.admit(itinerary(legged(steps), null), ctx);
     }
 
     @Test

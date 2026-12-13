@@ -259,6 +259,26 @@ Phase 6에서 같은 명령을 운영 스케줄러(EventBridge → Step Function
 
 Phase 5에 필요한 휴무·마지막 입장·입장료·주차·예약·관람 소요시간은 기존 `place_fact_claims` 계약을 사용한다. 단서가 달린 휴무, 해석할 수 없는 시각과 요금, 미확인 주차·접근성은 확인값으로 확정하지 않는다. 기존 웹 출처로 확인된 요금과 공식 사이트 영업시간을 보존한다. 출처·신뢰도 표기 및 일정 제약 적용 범위는 [Phase 5 인수인계](phase5-place-data-handoff-2026-12-02.md)에 정리되어 있다.
 
+#### 일정의 장소 이용 제한
+
+일정은 장소 ID에 붙은 유효한 place_fact_claims 행의 공식·관광기관·공개 데이터 근거를 읽는다.
+confirmed 상태가 아닌 행, 출처가 충돌하는 행, 시설 일부에만 해당하는 조건은 장소 전체를 막는 근거로 사용하지 않는다.
+
+| 필드 | 일정에 적용되는 값 |
+| --- | --- |
+| listing_status | status가 permanently_closed이면 영구 폐업으로 처리한다. temporarily_closed와 날짜가 붙은 closed는 from부터 through까지 적용한다. 영업 재개는 open 또는 reopened로 기록한다. |
+| closure_period | 공식 출처의 from과 through에 해당하는 휴업 기간을 기록한다. |
+| seasonal_hours | 시설 전체 관람인 regular_visit 또는 viewing_area 범위에 명시된 operating_months 또는 operating_period만 운영 기간 제한으로 본다. 월별 영업시각 표로 운영 가능 월을 추정하지 않는다. |
+| lodging_type | 숙박 후보로 분류한 장소 자체(scope가 place)에 숙박 기능이 없다는 명확한 근거는 overnight_stay에 부울 값 false를 넣는다. 호텔의 부대시설 관련 문구는 호텔 전체에 적용하지 않는다. 시설명이 같다는 사유만으로 숙박 가능 여부를 판단하지 않는다. |
+| access_requirements | audience에 public, airside, transit_passengers_only, private, members_only, staff_only, guests_only를 사용한다. 장소 전체에 적용되는 근거만 일반 공개 일정의 출입 제한으로 사용한다. 예약 정보만으로 보안구역 출입 자격을 추정하지 않는다. |
+| reservation | required는 사전 확인에 필요한 정보다. available이 false이고 from과 through가 있는 날짜에는 새 예약을 전제로 일정에 넣지 않는다. 사용자가 지정해 둔 시간과 장소는 예약 가능 여부와 별도로 검사한다. |
+
+날짜는 장소의 현지 날짜를 기준으로 하며 양 끝을 포함한다. 목록에서 빠졌다는 사실만으로 폐업 처리하지 않는다.
+이미 저장된 일정의 장소 ID는 보존한다. 장소 후보와 저장 검증은 날짜가 알려진 공식 근거부터 적용한다.
+기간이나 시설 범위가 명시된 휴업은 장소 전체를 카탈로그에서 제외하는 신호로 사용하지 않는다.
+출입 조건은 기존 근거 레코드에 들어온 범위에서 적용한다. 운영 상태·입장 조건을 모든 장소에서 확보했다고 가정하지 않는다.
+
+
 한국 수집 주기의 기존 `sources` 태스크는 국가 설정에서 최신 목록·변경 목록·공식 상세를 `report`로 조회한다. TourAPI만 분리해 볼 때 보고 전용 로컬 배치는 `BATCH_TOURAPI_REPORT_ONLY=true`와 기본 `BATCH_TOURAPI_MODE=report`를 사용한다. 조회할 기존 플래그(`BATCH_TOURAPI_ENABLED`, `BATCH_TOURAPI_SYNC_ENABLED`, `BATCH_TOURAPI_DETAIL_ENABLED`, `BATCH_TOURAPI_ACCESSIBILITY_ENABLED`)와 지역을 좁혀 실행한다. 보고에서는 후보 콘텐츠 ID·필드 집계·실제 요청량이 로그에 남고, 장소·사실·원천 연결·커서는 변경하지 않는다. 호출 장부와 단기 응답 캐시는 기록한다. `apply`는 동일성과 기존 대표 ID가 확인된 기록만 갱신한다. 목록의 신규 후보는 기존 카탈로그 승격 절차에서 승인한다. KR·JP·TW 카탈로그의 `build.sync_mode=report`는 이 설정과 독립적이다.
 
 

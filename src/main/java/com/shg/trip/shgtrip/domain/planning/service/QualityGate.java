@@ -277,7 +277,7 @@ public class QualityGate {
      * 요구를 지운 편집은 여행자의 선택이라 여기 넣지 않는다.
      */
     private static final java.util.Set<ItineraryRules.Rule> EDIT_BLOCKING = java.util.EnumSet.of(
-            ItineraryRules.Rule.CLOSED_DAY, ItineraryRules.Rule.OUTSIDE_HOURS, ItineraryRules.Rule.UNREACHABLE,
+            ItineraryRules.Rule.CLOSED_DAY, ItineraryRules.Rule.PLACE_UNAVAILABLE, ItineraryRules.Rule.OUTSIDE_HOURS, ItineraryRules.Rule.UNREACHABLE,
             ItineraryRules.Rule.RESERVATION_MISSED, ItineraryRules.Rule.SCHEDULE_OVERLAP);
 
     /** 예전 일정도 날짜와 장소 사실만으로 확인할 수 있는 제약은 검사한다. */

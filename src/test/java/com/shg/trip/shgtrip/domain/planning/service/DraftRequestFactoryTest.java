@@ -85,6 +85,41 @@ class DraftRequestFactoryTest {
     }
 
     @Test
+    void namedMenuKeepsTheRequestedDayWithoutChangingRestaurantIdentity() {
+        var base = request("walk", List.of());
+        var request = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                "둘째 날 점심으로 테라스식당에서 국수를 꼭 먹고 싶어요. 마지막 날 해안식당에서 수프를 꼭 먹고 싶어요.",
+                null, null, base.companion(), base.partySize(), null, null, List.of(), null, base.restrictions());
+
+        var wants = factory.prepare(request, enriched("KR", "walk", "Busan")).request().userWants();
+        assertThat(wants).extracting(DraftItineraryPlanner.UserWant::place, DraftItineraryPlanner.UserWant::dish,
+                DraftItineraryPlanner.UserWant::meal).containsExactly(
+                        tuple("테라스식당", "국수", "점심"), tuple("해안식당", "수프", null));
+        assertThat(wants).extracting(w -> WantMatcher.visitScope(w.text(), LocalDate.of(2027, 5, 1), 3).days())
+                .containsExactly(java.util.Set.of(2), java.util.Set.of(3));
+    }
+
+    @Test
+    void aCuisineAssignedToLunchRemainsMandatoryWithoutEmphasisOrModelOutput() {
+        var base = request("walk", List.of());
+        var request = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                "건축을 보고 점심은 중국 음식, 걷다가 잠깐 쉬고 싶어요. 둘째 날 저녁에는 비빔밥을 먹을래요.",
+                null, null, base.companion(), base.partySize(), null, null, List.of(), null, base.restrictions());
+
+        var prepared = factory.prepare(request, enriched("KR", "walk", "Busan")).request();
+
+        assertThat(prepared.userWants()).extracting(DraftItineraryPlanner.UserWant::text,
+                DraftItineraryPlanner.UserWant::dish, DraftItineraryPlanner.UserWant::meal)
+                .containsExactly(tuple("점심은 중국 음식", "중국 음식", "점심"),
+                        tuple("둘째 날 저녁에는 비빔밥을 먹을래요", "비빔밥", "저녁"));
+        assertThat(prepared.mustDo()).contains("점심은 중국 음식");
+        assertThat(ExplicitWishScope.requiredDishes("점심은 한식, 아니면 다른 음식도 괜찮아요. 저녁은 자유. 아침은 가능하면 죽."))
+                .isEmpty();
+    }
+
+    @Test
     @DisplayName("대화에서 그대로 두기로 한 요구는 꼭 할 경험에 표시하고, 꼭 할 경험이 아니면 따로 요구로 넣는다")
     void acceptedUnmetBecomesAcceptedWants() {
         ItineraryGenerateRequest base = request("car", List.of(
@@ -419,5 +454,30 @@ class DraftRequestFactoryTest {
                 new BigDecimal("500000"), LocalDate.of(2027, 5, 1), end, "여행", List.of(),
                 "여행", country, List.of(regions), List.of(), Map.of(), null, null, null, null, Map.of(),
                 VectorEnrichedInput.CompanionType.UNKNOWN, 3, List.of());
+    }
+
+    @Test
+    void requiredStepFreeAccessCannotBeReplacedByShortWalksOrAnUnverifiedNotice() {
+        var input = enriched("KR", "walk", "Busan");
+        for (String text : List.of("계단 없는 이동과 승강기가 꼭 필요해요.", "엘리베이터가 필수예요.",
+                "환승할 때는 반드시 계단 없이 이동해야 해요.", "휠체어 접근이 가능한 경로만 부탁해요.")) {
+            assertThatThrownBy(() -> factory.prepare(walkingTrip(text), input))
+                    .as(text).isInstanceOfSatisfying(BusinessException.class, e -> {
+                        assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INSUFFICIENT_PLACE_DATA);
+                        assertThat(e.userMessage()).contains("계단", "확인");
+                    });
+        }
+        for (String text : List.of("부모님과 산책하고 싶어요.", "가급적 승강기가 있는 곳이면 좋아요.",
+                "승강기가 꼭 필요하지는 않아요.", "계단 없는 길을 선호해요. 호수공원은 꼭 방문하고 싶어요.",
+                "휠체어를 대여할 수 있는지 궁금해요.")) {
+            assertThat(factory.prepare(walkingTrip(text), input).request()).as(text).isNotNull();
+        }
+    }
+
+    private ItineraryGenerateRequest walkingTrip(String description) {
+        var base = request("walk", List.of());
+        return new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                description, null, null, base.companion(), base.partySize(), null, null, List.of(), null, base.restrictions());
     }
 }

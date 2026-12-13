@@ -47,7 +47,7 @@ public class OpenAIHttp {
     }
 
     /** 키가 실리는 주소라 OpenAI API 호스트의 https만 받는다. 모의 서버를 쓰는 로컬 주소만 http를 허용한다. */
-    static String checkedBaseUrl(String baseUrl) {
+    public static String checkedBaseUrl(String baseUrl) {
         URI uri = URI.create(baseUrl);
         String host = uri.getHost();
         boolean local = host != null && LOCAL_HOSTS.contains(host);

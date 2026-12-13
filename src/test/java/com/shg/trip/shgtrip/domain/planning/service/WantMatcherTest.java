@@ -178,4 +178,14 @@ class WantMatcherTest {
         return new TripConditions.Want(text, null, List.of(), null, TripConditions.Reach.PLACEABLE, false, false,
                 List.of(localName), List.of());
     }
+
+    @Test
+    void longerFacilityNamesDoNotSatisfyTheOriginalVisit() {
+        var want = new TripConditions.Want("푸른정원에 가고 싶어요", null, List.of("푸른정원"), null);
+        assertThat(WantMatcher.matches(want, sight("푸른정원장", null))).isFalse();
+        assertThat(WantMatcher.matches(want, sight("緑庭湯", "푸른정원탕"))).isFalse();
+        assertThat(WantMatcher.matches(want, sight("푸른정원 (Green Garden)", null))).isTrue();
+        assertThat(WantMatcher.matches(want, sight("푸른정원 Green Garden", null))).isTrue();
+        assertThat(WantMatcher.matches(want, sight("마을 푸른정원", null))).isTrue();
+    }
 }
