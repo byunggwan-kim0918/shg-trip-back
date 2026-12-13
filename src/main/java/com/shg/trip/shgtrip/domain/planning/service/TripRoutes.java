@@ -44,14 +44,17 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -75,8 +78,6 @@ public class TripRoutes {
     static final int MAX_ROUNDS = 3;
     private static final int MAX_DEPARTURE_ORIGINS = 4;
     private static final int LONG_ARRIVAL_LEG_MINUTES = 45;
-    /** 앱 전체에서 동시에 묻는 구간 수. 일정 여러 개를 함께 지어도 로컬 OTP 한 대가 느려지지 않는 정도다. */
-    static final int PARALLEL = 8;
     /** 택시가 대중교통보다 더 드는 금액(일행 전체)이 여행 하루 예산의 이 몫을 넘으면 택시로 가지 않는다. */
     static final double TAXI_DAY_BUDGET_SHARE = 0.15;
     /** 택시 한 대에 타는 여행자 수(중형 승용 정원). */
@@ -116,9 +117,6 @@ public class TripRoutes {
     private final Clock clock;
     private final com.shg.trip.shgtrip.domain.routing.ProviderCallBudget userCounters;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-    /** 먼저 기다린 구간이 먼저 묻는다. 우선 구간을 앞에 넣은 순서가 지켜져야 상한에 걸려도 같은 구간이 남는다. */
-    private final Semaphore parallel = new Semaphore(PARALLEL, true);
-
     @org.springframework.beans.factory.annotation.Autowired
     public TripRoutes(RouteEngine engine, Clock clock,
                       com.shg.trip.shgtrip.domain.routing.ProviderCallBudget userCounters) {
@@ -276,7 +274,97 @@ public class TripRoutes {
     }
 
     /** 조회 한 묶음(하루·편집 한 번)의 기한과 호출 수. */
-    private record Batch(Instant until, CallAllowance calls) {}
+    private static final long CANCELLATION_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    private static final ThreadLocal<RoutingActivity> ACTIVITY = new ThreadLocal<>();
+
+    static <T> T whileActive(BooleanSupplier active, Supplier<T> work) {
+        var outer = ACTIVITY.get();
+        ACTIVITY.set(new RoutingActivity(active));
+        try {
+            return work.get();
+        } finally {
+            if (outer == null) ACTIVITY.remove();
+            else ACTIVITY.set(outer);
+        }
+    }
+
+    private static final class RoutingActivity {
+        private final BooleanSupplier active;
+        private long checkedAt = System.nanoTime() - CANCELLATION_POLL_NANOS;
+
+        RoutingActivity(BooleanSupplier active) {
+            this.active = active;
+        }
+
+        void check() {
+            long now = System.nanoTime();
+            if (now - checkedAt < CANCELLATION_POLL_NANOS) return;
+            if (!active.getAsBoolean()) throw new CancellationException();
+            checkedAt = now;
+        }
+    }
+
+    /** 묶음에서 답을 더 쓰지 않으면 실제 실행을 멈춘다. 완료된 구간은 세션에서 재사용한다. */
+    private static final class Batch {
+        private final Instant until;
+        private final CallAllowance calls;
+        private final List<FutureTask<?>> tasks = new ArrayList<>();
+        private boolean closed;
+
+        Batch(Instant until, CallAllowance calls) {
+            this.until = until;
+            this.calls = calls;
+        }
+
+        Instant until() {
+            return until;
+        }
+
+        CallAllowance calls() {
+            return calls;
+        }
+
+        <T> CompletableFuture<T> submit(ExecutorService executor, Supplier<T> lookup) {
+            var result = new CompletableFuture<T>();
+            var task = new FutureTask<T>(lookup::get) {
+                @Override
+                protected void done() {
+                    try {
+                        result.complete(get());
+                    } catch (CancellationException e) {
+                        result.cancel(false);
+                    } catch (ExecutionException e) {
+                        result.completeExceptionally(e.getCause());
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        result.completeExceptionally(e);
+                    }
+                }
+            };
+            synchronized (this) {
+                if (closed) {
+                    task.cancel(false);
+                } else {
+                    tasks.add(task);
+                    try {
+                        executor.execute(task);
+                    } catch (java.util.concurrent.RejectedExecutionException e) {
+                        result.completeExceptionally(e);
+                        task.cancel(false);
+                    }
+                }
+            }
+            return result;
+        }
+
+        void close() {
+            synchronized (this) {
+                closed = true;
+            }
+            tasks.forEach(task -> task.cancel(true));
+            tasks.clear();
+        }
+    }
 
     /** 다시 맞춘 하루. frame은 물어 본 구간을 담고 있어 편집으로 다시 지을 때 그대로 쓴다. */
     record Day(DayBuilder.Frame frame, DayBuilder.Built built) {}
@@ -299,7 +387,9 @@ public class TripRoutes {
         private final int dayCount;
         private final Integer partySize;
         private final java.util.concurrent.atomic.AtomicInteger daysRouted = new java.util.concurrent.atomic.AtomicInteger();
-        private final Map<String, CompletableFuture<TransportLeg>> memo = new ConcurrentHashMap<>();
+        private record LegLookup(Batch batch, CompletableFuture<TransportLeg> result) {}
+
+        private final Map<String, LegLookup> memo = new ConcurrentHashMap<>();
         private final Map<DeadlineQuery, DayBuilder.DeadlineLeg> deadlineMemo = new ConcurrentHashMap<>();
         /** 구간마다 처음 본 거리 추정. 앞 라운드 답으로 지은 구간도 이 수단으로 다시 묻는다. */
         private final Map<String, TransportLeg> estimates = new ConcurrentHashMap<>();
@@ -311,7 +401,7 @@ public class TripRoutes {
             this.owner = owner;
             this.zone = TripCalendar.zoneOf(country);
             this.budget = budget;
-            this.allowance = CallAllowance.of(externalCalls);
+            this.allowance = CallAllowance.of(externalCalls).observingQueue(stats.routeQueueNanos::addAndGet);
             this.taxiFareCapWon = taxiFareCapWon;
             this.dayBudgetWon = dayBudgetWon;
             this.dayCount = Math.max(1, dayCount);
@@ -325,6 +415,9 @@ public class TripRoutes {
 
         /** @param share 이번 묶음이 쓸 수 있는 시간. 남은 상한보다 길면 남은 상한이다 */
         private Instant begin(Duration share) {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+            var activity = ACTIVITY.get();
+            if (activity != null) activity.check();
             Instant now = owner.clock.instant();
             Duration left = remaining();
             deadline = now.plus(share.compareTo(left) < 0 ? share : left);
@@ -354,6 +447,7 @@ public class TripRoutes {
         }
 
         private void end(Instant began) {
+            batch.close();
             long ms = Duration.between(began, owner.clock.instant()).toMillis();
             spentMillis.addAndGet(ms);
             stats.elapsedMillis.addAndGet(ms);
@@ -448,10 +542,10 @@ public class TripRoutes {
             if (travelMode(estimate.mode()) == TravelMode.TRANSIT && boardingMode(estimate.mode()) == null) {
                 estimates.putIfAbsent(key, estimate);
                 Batch issued = batch;
-                arrivals.put(key, CompletableFuture.supplyAsync(() -> arriveBy(f, from, to, estimate, issued), owner.executor)
+                arrivals.put(key, issued.submit(owner.executor, () -> arriveBy(f, from, to, estimate, issued))
                         .thenCompose(arrival -> arrival != null || departure < 0 || !owner.clock.instant().isBefore(issued.until())
                                 ? CompletableFuture.completedFuture(new DepartureProbe(arrival, null))
-                                : leg(f.dayNumber(), f.date(), from, to, departure, estimate, null, need)
+                                : leg(f.dayNumber(), f.date(), from, to, departure, estimate, null, need, issued, false)
                                         .thenApply(forward -> new DepartureProbe(null, forward))));
             } else if (departure >= 0) {
                 pending.put(key, leg(f.dayNumber(), f.date(), from, to, departure, estimate, null, need));
@@ -721,7 +815,7 @@ public class TripRoutes {
             Instant collectUntil = reserveForRetime ? deadline.minus(left.dividedBy(4)) : deadline;
             try {
                 List<CompletableFuture<TransportLeg>> queries = edits.stream()
-                        .map(edit -> edit.retry() ? null : startEditLeg(edit)).toList();
+                        .map(edit -> edit.retry() ? null : startEditLeg(edit, false)).toList();
                 TransportLeg[] answers = new TransportLeg[edits.size()];
                 for (int i = 0; i < edits.size(); i++) {
                     var query = queries.get(i);
@@ -732,7 +826,7 @@ public class TripRoutes {
                     EditLeg edit = edits.get(i);
                     if (!edit.retry()) continue;
                     boolean timeLeft = !Thread.currentThread().isInterrupted() && owner.clock.instant().isBefore(collectUntil);
-                    answers[i] = editAnswer(edit, timeLeft ? await(startEditLeg(edit), collectUntil) : null);
+                    answers[i] = editAnswer(edit, timeLeft ? await(startEditLeg(edit, false), collectUntil) : null);
                 }
                 if (reserveForRetime && !Thread.currentThread().isInterrupted() && owner.clock.instant().isBefore(deadline)) {
                     recoverChangedEdits(edits, queries, answers);
@@ -754,7 +848,7 @@ public class TripRoutes {
             }
             if (priority < 0) return;
             // 세션 메모가 진행 중인 요청을 재사용한다. 이미 실패한 요청만 한 번 더 부른다.
-            TransportLeg recovered = await(startEditLeg(edits.get(priority)));
+            TransportLeg recovered = await(startEditLeg(edits.get(priority), true));
             if (recovered != null) answers[priority] = recovered;
             boolean canRetime = hasRoute(recovered);
             for (int i = 0; i < answers.length; i++) {
@@ -784,7 +878,7 @@ public class TripRoutes {
                             edit.from().placeId(), edit.to().placeId(), departAt);
         }
 
-        private CompletableFuture<TransportLeg> startEditLeg(EditLeg edit) {
+        private CompletableFuture<TransportLeg> startEditLeg(EditLeg edit, boolean retry) {
             TransportLeg estimate = editEstimate(edit);
             Integer departure = ScheduleTimes.toMinutesOrNull(edit.departTime());
             if (edit.date() == null || departure == null) return CompletableFuture.completedFuture(estimate);
@@ -794,7 +888,7 @@ public class TripRoutes {
             TravelMode mode = travelMode(hint != null && !ScheduleTuning.INTERCITY_LEG_MODES.contains(hint)
                     ? hint : estimate.mode());
             if (mode == null) return CompletableFuture.completedFuture(estimate);
-            return leg(0, edit.date(), edit.from(), edit.to(), departure, estimate, mode, Need.FIXED);
+            return leg(0, edit.date(), edit.from(), edit.to(), departure, estimate, mode, Need.FIXED, batch, retry);
         }
 
         private static TransportLeg editEstimate(EditLeg edit) {
@@ -809,15 +903,12 @@ public class TripRoutes {
             Batch issued = batch;
             String key = "official-rail-or-bus|" + DayBuilder.hopKey(edit.from(), edit.to()) + "|"
                     + query.departAt() + "|" + edit.modeHint();
-            var known = memo.get(key);
-            if (known != null && known.isDone() && !known.isCompletedExceptionally()
-                    && discardMemo(known.getNow(null))) memo.remove(key, known);
-            return memo.computeIfAbsent(key, ignored -> CompletableFuture.supplyAsync(() -> {
+            return memoLeg(key, issued, false, () -> {
                 RouteResult route = call(issued, () -> owner.engine.officialRailOrBus(query, issued.calls()));
                 return route.status() == RouteStatus.FOUND
                         ? found(route, null, TravelMode.TRANSIT, edit.from().placeId(), edit.to().placeId(), query.departAt())
                         : null;
-            }, owner.executor));
+            });
         }
 
         /** 일정기가 한 구간을 고르는 방식 그대로 묻는다. 비교 러너가 쓴다. */
@@ -839,18 +930,28 @@ public class TripRoutes {
 
         private <T> T await(CompletableFuture<T> future, Instant until) {
             if (owner == null) return future.getNow(null);
-            long left = Duration.between(owner.clock.instant(), until).toMillis();
-            try {
-                return future.get(Math.max(1, left), TimeUnit.MILLISECONDS);
-            } catch (TimeoutException e) {
-                stats.budgetSkips.incrementAndGet();
-                return null;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return null;
-            } catch (java.util.concurrent.ExecutionException e) {
-                log.warn("trip route failed cause={}", e.getCause() == null ? "?" : e.getCause().getClass().getSimpleName());
-                return null;
+            var activity = ACTIVITY.get();
+            long end = System.nanoTime() + Math.max(0, Duration.between(owner.clock.instant(), until).toNanos());
+            while (true) {
+                if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                if (activity != null) activity.check();
+                long left = end - System.nanoTime();
+                long wait = activity == null ? left : Math.min(left, CANCELLATION_POLL_NANOS);
+                try {
+                    return future.get(Math.max(0, wait), TimeUnit.NANOSECONDS);
+                } catch (TimeoutException e) {
+                    if (end - System.nanoTime() > 0) continue;
+                    stats.budgetSkips.incrementAndGet();
+                    return null;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new CancellationException();
+                } catch (CancellationException e) {
+                    return null;
+                } catch (ExecutionException e) {
+                    log.warn("trip route failed cause={}", e.getCause().getClass().getSimpleName());
+                    return null;
+                }
             }
         }
 
@@ -865,6 +966,12 @@ public class TripRoutes {
         private CompletableFuture<TransportLeg> leg(int dayNumber, LocalDate date, PlaceCandidate from,
                                                     PlaceCandidate to, int departMin, TransportLeg estimate,
                                                     TravelMode askAs, Need need) {
+            return leg(dayNumber, date, from, to, departMin, estimate, askAs, need, batch, false);
+        }
+
+        private CompletableFuture<TransportLeg> leg(int dayNumber, LocalDate date, PlaceCandidate from,
+                                                    PlaceCandidate to, int departMin, TransportLeg estimate,
+                                                    TravelMode askAs, Need need, Batch issued, boolean retry) {
             String key = DayBuilder.hopKey(from, to);
             if (key != null && estimate != null) estimates.putIfAbsent(key, estimate);
             TransportLeg base = key == null ? null : estimates.get(key);
@@ -874,32 +981,40 @@ public class TripRoutes {
                     + (mode == TravelMode.TRANSIT ? departMin : 0);
             ZonedDateTime departAt = TripCalendar.atLocalMinute(date, departMin, zone);
             if (departAt == null) return CompletableFuture.completedFuture(null);
-            CompletableFuture<TransportLeg> known = memo.get(memoKey);
-            if (known != null && known.isDone() && !known.isCompletedExceptionally()
-                    && discardMemo(known.getNow(null))) {
-                memo.remove(memoKey, known);
-                known = null;
-            }
-            if (known != null) {
-                stats.memoHits.incrementAndGet();
-                return mode == TravelMode.TRANSIT ? known : known.thenApply(l -> restamped(l, departAt, true));
+            if (!owner.clock.instant().isBefore(issued.until())) {
+                var known = memo.get(memoKey);
+                if (known == null || !known.result().isDone() || !reusable(known, issued, retry)) {
+                    return CompletableFuture.completedFuture(skippedForBudget(base, from.placeId(), to.placeId(), departAt));
+                }
             }
             GeoPoint a = point(from);
             GeoPoint b = point(to);
             Long fromId = from.placeId();
             Long toId = to.placeId();
             String where = (dayNumber > 0 ? dayNumber + "일차 " : "") + from.name() + " → " + to.name();
-            Batch issued = batch;
-            if (!owner.clock.instant().isBefore(issued.until())) {
-                return CompletableFuture.completedFuture(skippedForBudget(base, fromId, toId, departAt));
-            }
-            CompletableFuture<TransportLeg> asked = memo.computeIfAbsent(memoKey, k -> CompletableFuture.supplyAsync(
-                    () -> ask(a, b, fromId, toId, departAt, mode, base, where, need, issued), owner.executor));
-            // 다음 묶음에서 조회 상한과 공급자 교체 이전의 응답을 다시 확인한다.
-            asked.thenAccept(l -> {
-                if (discardMemo(l)) memo.remove(memoKey, asked);
-            });
+            var asked = memoLeg(memoKey, issued, retry, () -> ask(a, b, fromId, toId, departAt, mode, base,
+                    where, need, issued));
             return mode == TravelMode.TRANSIT ? asked : asked.thenApply(l -> restamped(l, departAt, true));
+        }
+
+        private CompletableFuture<TransportLeg> memoLeg(String key, Batch issued, boolean retry,
+                                                         Supplier<TransportLeg> lookup) {
+            return memo.compute(key, (ignored, known) -> {
+                if (known != null && reusable(known, issued, retry)) {
+                    stats.memoHits.incrementAndGet();
+                    return known;
+                }
+                return new LegLookup(issued, issued.submit(owner.executor, lookup));
+            }).result();
+        }
+
+        private boolean reusable(LegLookup known, Batch issued, boolean retry) {
+            var result = known.result();
+            if (!result.isDone()) return known.batch() == issued;
+            if (result.isCompletedExceptionally()) return false;
+            TransportLeg leg = result.getNow(null);
+            if (unanswered(leg)) return known.batch() == issued && !retry;
+            return leg == null || !owner.isRouteEvidenceOutdated(leg.route());
         }
 
         private TransportLeg skippedForBudget(TransportLeg estimate, Long fromId, Long toId, ZonedDateTime departAt) {
@@ -936,10 +1051,6 @@ public class TripRoutes {
 
         private static boolean unanswered(TransportLeg l) {
             return l != null && l.route() != null && RouteStatus.UNAVAILABLE.name().equals(l.route().status());
-        }
-
-        private boolean discardMemo(TransportLeg leg) {
-            return unanswered(leg) || leg != null && owner.isRouteEvidenceOutdated(leg.route());
         }
 
         private TransportLeg ask(GeoPoint a, GeoPoint b, Long fromId, Long toId, ZonedDateTime departAt,
@@ -1167,22 +1278,12 @@ public class TripRoutes {
         }
 
         private RouteResult call(Batch issued, Supplier<RouteResult> lookup) {
-            long queued = System.nanoTime();
-            long waitMs = Duration.between(owner.clock.instant(), issued.until()).toMillis();
-            try {
-                if (waitMs <= 0 || !owner.parallel.tryAcquire(waitMs, TimeUnit.MILLISECONDS)) {
-                    stats.budgetSkips.incrementAndGet();
-                    return RouteResult.of(RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return RouteResult.of(RouteStatus.UNAVAILABLE, null, "interrupted");
-            } finally {
-                stats.routeQueueNanos.addAndGet(System.nanoTime() - queued);
-            }
             long started = System.nanoTime();
             try {
-                if (owner.clock.instant().isAfter(issued.until())) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return RouteResult.of(RouteStatus.UNAVAILABLE, null, "interrupted");
+                }
+                if (!owner.clock.instant().isBefore(issued.until())) {
                     stats.budgetSkips.incrementAndGet();
                     return RouteResult.of(RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED);
                 }
@@ -1194,7 +1295,6 @@ public class TripRoutes {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, null, "engine error " + e.getClass().getSimpleName());
             } finally {
                 stats.routeLookupNanos.addAndGet(System.nanoTime() - started);
-                owner.parallel.release();
             }
         }
 

@@ -47,13 +47,21 @@ public class ProviderHealth {
         this.clock = clock;
     }
 
-    /** 차단 시간이 지나면 처음 온 요청 하나만 통과시키고, 그 결과가 나올 때까지 나머지는 다시 차단 시간만큼 막는다. */
+    /** 차단 시간이 지나면 처음 온 요청 하나만 통과시킨다. */
     public boolean allows(String providerId) {
-        Breaker s = breakers.get(providerId);
-        if (s == null || s.openUntil() == null) return true;
+        return claim(providerId) != null;
+    }
+
+    /** 확인 요청이 응답을 받지 못하고 끝나면 그 자리를 다시 열어 준다. */
+    Runnable claim(String providerId) {
+        Breaker previous = breakers.get(providerId);
+        if (previous == null || previous.openUntil() == null) return () -> {};
         Instant now = clock.instant();
-        if (now.isBefore(s.openUntil())) return false;
-        return breakers.replace(providerId, s, new Breaker(s.failures(), now.plus(openFor)));
+        if (now.isBefore(previous.openUntil())) return null;
+        Breaker probing = new Breaker(previous.failures(), now.plus(openFor));
+        return breakers.replace(providerId, previous, probing)
+                ? () -> breakers.replace(providerId, probing, previous)
+                : null;
     }
 
     /** 준비 확인은 경로 조회 성공 횟수에 넣지 않는다. */

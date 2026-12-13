@@ -4,6 +4,7 @@ import datetime
 import http.server
 import threading
 import shutil
+import subprocess
 import zipfile
 import json
 import re
@@ -30,6 +31,41 @@ class FeedLifecycleTest(unittest.TestCase):
         otp_region.ROOT = self.root
         os.makedirs(os.path.join(self.root, "kr", "graph"))
         otp_region.regions = lambda: {"kr": {"feeds": ["kr-ktdb", "kr-korail"]}}
+
+    def test_guarded_runtime_uses_pinned_jar_and_reserves_a_cancellation_worker(self):
+        with mock.patch.object(otp_region.subprocess, "run") as compile_guard:
+            command = otp_region.guarded_server({"heap": "6200m"}, "/graph", 8090)
+            self.assertEqual(command, otp_region.guarded_server({"heap": "6200m"}, "/graph", 8090))
+            compile_guard.assert_called_once()
+        self.assertIn("-Xmx6200m", command)
+        self.assertIn("-Dshg.otp.slots=1", command)
+        self.assertIn("-XX:+ExitOnOutOfMemoryError", command)
+        self.assertEqual(command[command.index("--maxThreads") + 1], "5")
+        classes, jar = command[command.index("-cp") + 1].split(os.pathsep)
+        self.assertEqual(jar, otp_region.OTP_JAR)
+        spi = pathlib.Path(classes, "META-INF/services/org.glassfish.jersey.internal.spi.ForcedAutoDiscoverable")
+        self.assertEqual(spi.read_text().strip(), "OtpGuard")
+        for slots in (0, 4, True):
+            with self.assertRaises(ValueError):
+                otp_region.guarded_server({"heap": "3G", "routingSlots": slots}, "/other", 8080)
+
+    def test_restart_preserves_current_server_when_guard_cannot_compile(self):
+        with mock.patch.object(otp_region, "regions", return_value={"r": {"port": 8020}}), \
+                mock.patch.object(otp_region, "guarded_server", side_effect=OSError), \
+                mock.patch.object(otp_region, "listening_pids") as pids:
+            with self.assertRaises(OSError):
+                otp_region.restart("r")
+            pids.assert_not_called()
+
+    def test_real_jersey_guard_when_local_otp_jar_is_available(self):
+        jar = os.environ.get("OTP_TEST_JAR", otp_region.OTP_JAR)
+        if not os.path.isfile(jar):
+            self.skipTest("local OTP 2.8.1 jar required")
+        with mock.patch.object(otp_region, "OTP_JAR", jar):
+            command = otp_region.guarded_server({"heap": "6200m"}, "/graph", 8090)
+        cp = command[command.index("-cp") + 1]
+        subprocess.run(["java", "-ea", "-XX:ActiveProcessorCount=2", "-Xmx160m", "-cp", cp,
+                        os.path.join(HERE, "OtpGuardCheck.java")], timeout=30, check=True)
 
     def test_graph_identity_uses_content_and_original_build_date(self):
         osm = os.path.join(self.root, "a.pbf")

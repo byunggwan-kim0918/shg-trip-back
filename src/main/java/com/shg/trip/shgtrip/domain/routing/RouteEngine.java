@@ -22,10 +22,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -59,9 +61,21 @@ public class RouteEngine {
     private final MeterRegistry meters;
     private final int coordinateDecimals;
     private final boolean enabled;
-    private final Map<String, CompletableFuture<RouteResult>> inFlight = new ConcurrentHashMap<>();
+    private static final class SharedQuery {
+        final FutureTask<RouteResult> task;
+        // 등록과 해제는 같은 키의 inFlight.compute 안에서만 한다.
+        int waiters;
+
+        SharedQuery(Callable<RouteResult> lookup) {
+            task = new FutureTask<>(lookup);
+        }
+    }
+
+    private final Map<String, SharedQuery> inFlight = new ConcurrentHashMap<>();
     /** 동시 질의 상한을 둔 공급자의 자리. 먼저 기다린 질의가 먼저 묻는다. */
-    private final Map<String, java.util.concurrent.Semaphore> slots = new ConcurrentHashMap<>();
+    private final Map<String, Semaphore> slots = new ConcurrentHashMap<>();
+    /** 공급자 자리까지 확보한 실제 조회의 앱 전체 동시 상한. */
+    private final Semaphore activeCalls = new Semaphore(8, true);
     private final Map<String, ScheduleVerifier> verifiers;
 
     @Autowired
@@ -165,7 +179,7 @@ public class RouteEngine {
                 requested.requireBooking(), requested.requireDispatch());
         var q = new RouteQuery(query.origin(), query.destination(), query.departAt(), query.mode(),
                 query.arriveBy(), constraints, query.stops()).snapped(coordinateDecimals);
-        var call = new Call(CallAllowance.of(0).until(allowance.deadline()), allowance.deadline());
+        var call = new Call(allowance.withoutExternal(), allowance.deadline());
         return officialRailOrBusAccess(q).flatMap(option -> joinDirect(q, call, option.getKey(), option.getValue(), true))
                 .filter(result -> result.earliestArrival().orElseThrow().source().officialData())
                 .orElseGet(() -> RouteResult.of(RouteStatus.NOT_COVERED, null, "no verified direct rail or bus"));
@@ -254,6 +268,9 @@ public class RouteEngine {
     private RouteResult routeVia(RouteQuery q, List<RouteProvider> candidates, boolean connectStops, Call c) {
         List<ProviderAttempt> attempts = new ArrayList<>();
         for (RouteProvider p : candidates) {
+            if (Thread.currentThread().isInterrupted()) {
+                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted").withAttempts(attempts);
+            }
             String version = p.dataVersion();
             Optional<RouteResult> cached = cache.get(p, q, version);
             boolean fromCache = cached.isPresent();
@@ -325,75 +342,100 @@ public class RouteEngine {
                 : RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
     }
 
-    /** 같은 공급자와 현지 시각의 동시 요청을 합친다. */
+    /** 같은 조회를 쓰는 마지막 요청이 떠날 때 공급자 작업도 중단한다. */
     private RouteResult call(RouteProvider p, RouteQuery q, Call c, String version) {
-        if (clock.instant().isAfter(c.deadline())) {
+        if (Thread.currentThread().isInterrupted()) {
+            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+        }
+        if (!clock.instant().isBefore(c.deadline())) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
         }
-        if (!health.allows(p.id())) return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "circuit open");
         String key = RouteCache.key(p, q, version) + "@" + q.departAt();
-        CompletableFuture<RouteResult> mine = new CompletableFuture<>();
-        CompletableFuture<RouteResult> running = inFlight.putIfAbsent(key, mine);
-        if (running != null) {
-            // 생성과 편집이 같은 편을 물어도 각 요청의 남은 시간은 다르다.
-            long left = Duration.between(clock.instant(), c.deadline()).toMillis();
-            try {
-                return running.get(Math.max(0, left), TimeUnit.MILLISECONDS);
-            } catch (TimeoutException e) {
-                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded waiting for shared query");
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
-            } catch (ExecutionException e) {
-                throw new CompletionException(e.getCause());
-            }
-        }
+        SharedQuery mine = new SharedQuery(() -> callInSlot(p, q, c, version));
+        SharedQuery shared = inFlight.compute(key, (ignored, current) -> {
+            SharedQuery next = current == null ? mine : current;
+            next.waiters++;
+            return next;
+        });
         try {
-            RouteResult r = callInSlot(p, q, c, version);
-            mine.complete(r);
-            return r;
-        } catch (RuntimeException e) {
-            mine.completeExceptionally(e);
-            throw e;
+            if (shared == mine) Thread.startVirtualThread(shared.task);
+            long left = Duration.between(clock.instant(), c.deadline()).toNanos();
+            return shared.task.get(Math.max(0, left), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            String reason = shared == mine ? "route deadline exceeded" : "route deadline exceeded waiting for shared query";
+            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), reason);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+        } catch (ExecutionException e) {
+            throw new CompletionException(e.getCause());
         } finally {
-            inFlight.remove(key, mine);
+            inFlight.computeIfPresent(key, (ignored, current) -> {
+                if (current != shared || --current.waiters > 0) return current;
+                current.task.cancel(true);
+                return null;
+            });
         }
     }
 
-    /** 공급자 자리를 기한까지 기다린다. 기한 안에 자리가 나지 않으면 부르지 않는다. */
+    /** 지연 중인 공급자를 기다리는 질의는 앱의 실제 실행 자리를 차지하지 않는다. */
     private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c, String version) {
         int max = p.settings().maxConcurrent();
-        java.util.concurrent.Semaphore slot = max <= 0 ? null
-                : slots.computeIfAbsent(p.id(), k -> new java.util.concurrent.Semaphore(max, true));
-        if (slot != null) {
-            long waitMs = Duration.between(clock.instant(), c.deadline()).toMillis();
-            try {
-                if (waitMs <= 0 || !slot.tryAcquire(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+        Semaphore provider = max <= 0 ? null : slots.computeIfAbsent(p.id(), k -> new Semaphore(max, true));
+        boolean providerAcquired = false;
+        boolean activeAcquired = false;
+        try {
+            if (provider != null) {
+                providerAcquired = acquire(provider, c, p.id());
+                if (!providerAcquired) {
                     return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded waiting for provider");
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
             }
-        }
-        try {
-            if (clock.instant().isAfter(c.deadline())) {
+            activeAcquired = acquire(activeCalls, c, null);
+            if (!activeAcquired || !clock.instant().isBefore(c.deadline())) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
             }
             if (!java.util.Objects.equals(version, p.dataVersion())) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
             }
-            // 엔진 시계는 시험에서 고정될 수 있어 HTTP 기한은 남은 시간으로 넘긴다.
-            java.time.Instant httpDeadline = java.time.Instant.now().plus(Duration.between(clock.instant(), c.deadline()));
-            return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline(), version));
+            Runnable releaseProbe = health.claim(p.id());
+            if (releaseProbe == null) return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "circuit open");
+            try {
+                // 엔진 시계는 시험에서 고정될 수 있어 HTTP 기한은 남은 시간으로 넘긴다.
+                java.time.Instant httpDeadline = java.time.Instant.now().plus(Duration.between(clock.instant(), c.deadline()));
+                return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline(), version));
+            } finally {
+                releaseProbe.run();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
         } finally {
-            if (slot != null) slot.release();
+            if (activeAcquired) activeCalls.release();
+            if (providerAcquired) provider.release();
+        }
+    }
+
+    private boolean acquire(Semaphore slot, Call c, String provider) throws InterruptedException {
+        long queued = System.nanoTime();
+        long wait = Duration.between(clock.instant(), c.deadline()).toNanos();
+        try {
+            return wait > 0 && slot.tryAcquire(wait, TimeUnit.NANOSECONDS);
+        } finally {
+            long elapsed = System.nanoTime() - queued;
+            c.allowance().queued(elapsed);
+            if (provider != null) {
+                meters.timer("routing.provider.queue", "provider", provider).record(elapsed, TimeUnit.NANOSECONDS);
+            }
         }
     }
 
     /** @param deadline 이 조회의 기한. 기한에 걸려 끊겼는데 공급자에 준 시간이 짧으면 공급자 장애로 세지 않는다 */
     private RouteResult callOnce(RouteProvider p, RouteQuery q, CallAllowance allowance, java.time.Instant deadline,
                                  String version) {
+        if (Thread.currentThread().isInterrupted()) {
+            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+        }
         RoutingProperties.ProviderSettings s = p.settings();
         if (s.external() && !allowance.take()) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "trip call allowance exhausted");
@@ -403,12 +445,18 @@ public class RouteEngine {
         }
         long started = System.nanoTime();
         RouteResult r = callSafely(p, q);
+        long elapsed = System.nanoTime() - started;
+        boolean cancelled = Thread.currentThread().isInterrupted();
         Timer.builder("routing.provider.call").tag("provider", p.id()).tag("status", r.status().name())
                 .tag("mode", q.mode().name())
-                .register(meters).record(Duration.ofNanos(System.nanoTime() - started));
+                .register(meters).record(elapsed, TimeUnit.NANOSECONDS);
+        if (cancelled) {
+            meters.counter("routing.provider.cancelled", "provider", p.id()).increment();
+            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+        }
         // 일정의 조회 기한에 걸려 끊긴 질의는 공급자 장애가 아니라 차단기를 열지 않는다.
         boolean cutByDeadline = r.status() == RouteStatus.UNAVAILABLE && !clock.instant().isBefore(deadline)
-                && Duration.ofNanos(System.nanoTime() - started).compareTo(FAILURE_MIN_WAIT) < 0;
+                && Duration.ofNanos(elapsed).compareTo(FAILURE_MIN_WAIT) < 0;
         if (!cutByDeadline) health.record(p.id(), r.status(), r.reason());
         if (java.util.Objects.equals(version, p.dataVersion())) cache.put(p, q, r, version);
         return r;

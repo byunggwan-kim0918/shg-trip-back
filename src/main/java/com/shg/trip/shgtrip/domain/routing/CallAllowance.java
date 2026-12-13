@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.routing;
 
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 
 /**
  * 일정 하나를 만드는 동안 쓸 수 있는 외부 API 호출 수와 조회 기한. 자체 서버(OTP·Valhalla)와 캐시 적중은 호출 수에
@@ -11,14 +12,16 @@ public final class CallAllowance {
 
     private final AtomicInteger remaining;
     private final Instant deadline;
+    private final LongConsumer queueNanos;
 
-    private CallAllowance(AtomicInteger remaining, Instant deadline) {
+    private CallAllowance(AtomicInteger remaining, Instant deadline, LongConsumer queueNanos) {
         this.remaining = remaining;
         this.deadline = deadline;
+        this.queueNanos = queueNanos;
     }
 
     public static CallAllowance of(int calls) {
-        return new CallAllowance(new AtomicInteger(calls), Instant.MAX);
+        return new CallAllowance(new AtomicInteger(calls), Instant.MAX, ignored -> {});
     }
 
     public static CallAllowance unlimited() {
@@ -38,7 +41,19 @@ public final class CallAllowance {
      * 쓴다. 묶음마다 따로 만들어야 앞 묶음에서 버린 조회가 뒤 묶음 기한으로 돌지 않는다.
      */
     public CallAllowance until(Instant at) {
-        return new CallAllowance(remaining, at == null ? Instant.MAX : at);
+        return new CallAllowance(remaining, at == null ? Instant.MAX : at, queueNanos);
+    }
+
+    public CallAllowance observingQueue(LongConsumer observer) {
+        return new CallAllowance(remaining, deadline, observer);
+    }
+
+    CallAllowance withoutExternal() {
+        return CallAllowance.of(0).until(deadline).observingQueue(queueNanos);
+    }
+
+    void queued(long nanos) {
+        queueNanos.accept(nanos);
     }
 
     public Instant deadline() {

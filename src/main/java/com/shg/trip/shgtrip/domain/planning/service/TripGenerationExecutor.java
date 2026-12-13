@@ -133,7 +133,11 @@ public class TripGenerationExecutor {
         sendProgress(emitter, "OPTIMIZING", 65, "동선과 시간을 확정하고 있습니다...");
         TripPlanner.Planned planned;
         try {
-            planned = withHeartbeat(emitter, () -> tripPlanner.finish(base, prompt, drafted));
+            planned = withHeartbeat(emitter, () -> TripRoutes.whileActive(
+                    () -> !emitter.isFinished() && !cancellationRegistry.isCancelled(jobId),
+                    () -> tripPlanner.finish(base, prompt, drafted)));
+        } catch (CancellationException e) {
+            throw e;
         } catch (RuntimeException e) {
             // 비용을 낸 초안은 남겨 두어야 같은 초안으로 다시 지어 원인을 찾는다.
             traceRecorder.recordTrip(null, userId, jobId, request, input,
@@ -174,7 +178,8 @@ public class TripGenerationExecutor {
                 saveHelper.requireCurrentRevision(userId, request.revision());
                 if (!active.getAsBoolean()) throw new CancellationException();
                 var dates = pending.stream().map(CriticalConnectionReview::date).collect(Collectors.toSet());
-                var resumed = withHeartbeat(emitter, () -> tripPlanner.resumeTransfers(planned, dates));
+                var resumed = withHeartbeat(emitter,
+                        () -> TripRoutes.whileActive(active, () -> tripPlanner.resumeTransfers(planned, dates)));
                 try {
                     confirm(jobId, request, userId, emitter, started, prepared, prompt, drafted, resumed, active);
                 } catch (QualityGate.Rejected stillRejected) {
@@ -225,7 +230,7 @@ public class TripGenerationExecutor {
             var req = s.request().fromConsultation(s.revision(), s.consultation());
             var base = s.skeleton().request();
             var prepared = new DraftRequestFactory.Prepared(base, base.input(), s.notices());
-            var checked = tripPlanner.recover(s, recoveryRoutes);
+            var checked = TripRoutes.whileActive(active, () -> tripPlanner.recover(s, recoveryRoutes));
             try {
                 confirm(s.job(), req, s.user(), stream, started, prepared, "", s.draft(), checked, active, true);
             } catch (QualityGate.Rejected rejected) {

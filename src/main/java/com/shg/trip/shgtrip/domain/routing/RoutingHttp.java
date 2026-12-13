@@ -2,7 +2,6 @@ package com.shg.trip.shgtrip.domain.routing;
 
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -13,6 +12,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 /**
@@ -60,6 +62,7 @@ public class RoutingHttp {
 
     /** 남은 기한으로 줄인 제한시간. 기한이 지났으면 부르지 않는다. */
     public static Duration clamp(Duration timeout) {
+        if (Thread.currentThread().isInterrupted()) throw new CallFailed("interrupted");
         java.time.Instant until = CALL_DEADLINE.get();
         if (until == null) return timeout;
         Duration left = Duration.between(java.time.Instant.now(), until);
@@ -82,17 +85,39 @@ public class RoutingHttp {
     }
 
     private Response send(HttpRequest request) {
+        long until = System.nanoTime() + clamp(request.timeout().orElseThrow()).toNanos();
+        var exchange = client.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         try {
-            HttpResponse<String> r = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            // 응답 헤더만 온 뒤 본문이 멎어도 같은 기한 안에서 소켓을 반납한다.
+            HttpResponse<String> r = exchange.get(Math.max(0, until - System.nanoTime()), TimeUnit.NANOSECONDS);
             return new Response(r.statusCode(), r.body());
-        } catch (HttpTimeoutException e) {
+        } catch (TimeoutException e) {
+            exchange.cancel(true);
             throw new CallFailed("timeout");
-        } catch (IOException e) {
-            throw new CallFailed("io:" + e.getClass().getSimpleName());
         } catch (InterruptedException e) {
+            exchange.cancel(true);
+            cancelOtp(request);
             Thread.currentThread().interrupt();
             throw new CallFailed("interrupted");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof HttpTimeoutException) throw new CallFailed("timeout");
+            throw new CallFailed("io:" + cause.getClass().getSimpleName());
         }
+    }
+
+    // Grizzly는 클라이언트가 연결을 닫아도 실행 중인 RAPTOR 계산을 중단하지 않는다.
+    private void cancelOtp(HttpRequest request) {
+        request.headers().firstValue("X-SHG-Call").ifPresent(id -> {
+            try {
+                var cancel = HttpRequest.newBuilder(request.uri()).timeout(Duration.ofSeconds(1))
+                        .header("X-SHG-Cancel", id).header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build();
+                client.sendAsync(cancel, HttpResponse.BodyHandlers.discarding());
+            } catch (RuntimeException ignored) {
+                // 취소 전달 실패 시에도 OTP가 최초 요청 기한에 계산을 중단한다.
+            }
+        });
     }
 
     /** base URL 뒤에 경로와 쿼리를 붙인다. 경로 조각은 호출부 상수만 넣는다. */

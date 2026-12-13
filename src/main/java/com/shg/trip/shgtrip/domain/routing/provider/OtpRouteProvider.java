@@ -198,9 +198,20 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     private RoutingHttp.Response post(ObjectNode body) throws IOException {
         Instant until = deadline.get();
-        if (until != null && clock.instant().isAfter(until)) throw new RoutingHttp.CallFailed("call deadline exceeded");
-        return http.postJson(RoutingHttp.uri(baseUrl(), PATH, Map.of()), mapper.writeValueAsString(body),
-                Map.of(), settings.timeout());
+        var uri = RoutingHttp.uri(baseUrl(), PATH, Map.of());
+        String json = mapper.writeValueAsString(body);
+        Duration budget = RoutingHttp.clamp(settings.timeout());
+        if (until != null) {
+            Duration left = Duration.between(clock.instant(), until);
+            if (!left.isPositive()) throw new RoutingHttp.CallFailed("call deadline exceeded");
+            if (left.compareTo(budget) < 0) budget = left;
+        }
+        Map<String, String> headers = Map.of();
+        if (managedHost != null || "127.0.0.1".equals(uri.getHost()) || "localhost".equals(uri.getHost())) {
+            headers = Map.of("X-SHG-Call", java.util.UUID.randomUUID().toString(),
+                    "X-SHG-Deadline-Ms", Long.toString(Instant.now().plus(budget).toEpochMilli()));
+        }
+        return http.postJson(uri, json, headers, budget);
     }
 
     /**
@@ -303,6 +314,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
             fresh.ifPresent(serviceRange::set);
             return fresh;
         } catch (IOException | RuntimeException e) {
+            if (Thread.currentThread().isInterrupted()) throw new RoutingHttp.CallFailed("interrupted");
             serviceRangeFailedAt.set(now);
             return Optional.ofNullable(cached);
         }

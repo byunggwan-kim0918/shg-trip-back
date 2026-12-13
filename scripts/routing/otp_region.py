@@ -1152,15 +1152,41 @@ SMOKE_PORT_OFFSET = 1000
 SMOKE_START_SECONDS = 600
 
 
+def guarded_server(region, graph, port):
+    """한 그래프를 공유하는 앱 전체에서 계산 수를 제한한다. 빌드와 조회는 같은 OTP jar를 쓴다."""
+    slots = region.get("routingSlots", 1)
+    if type(slots) is not int or not 1 <= slots <= 3:
+        raise ValueError("routingSlots must be 1..3")
+    source = pathlib.Path(HERE, "OtpGuard.java")
+    key = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    classes = pathlib.Path(ROOT, "bin", f"guard-{OTP_VERSION}-{key}")
+    if not classes.is_dir():
+        classes.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=classes.parent) as stage:
+            subprocess.run(["javac", "-J-XX:ActiveProcessorCount=2", "--release", "21", "-proc:none", "-cp",
+                            OTP_JAR, "-d", stage, str(source)], check=True)
+            services = pathlib.Path(stage, "META-INF", "services")
+            services.mkdir(parents=True)
+            (services / "org.glassfish.jersey.internal.spi.ForcedAutoDiscoverable").write_text("OtpGuard\n")
+            try:
+                os.rename(stage, classes)
+            except OSError:
+                if not classes.is_dir():
+                    raise
+    return ["java", f"-Xmx{region['heap']}", "-XX:+ExitOnOutOfMemoryError", f"-Dshg.otp.slots={slots}",
+            "-cp", os.pathsep.join((str(classes), OTP_JAR)), "org.opentripplanner.standalone.OTPMain",
+            "--load", "--maxThreads", "5", "--bindAddress", "127.0.0.1", "--port", str(port), graph]
+
+
 def smoke_test(name, region, graph):
     """임시 포트로 새 그래프를 띄워 지역에 적은 대표 구간이 대중교통으로 나오는지 본다. 하나라도 안 나오면 교체하지 않는다."""
     cases = region.get("smoke", [])
     if not cases:
         return {"cases": 0, "failed": []}
     port = region["port"] + SMOKE_PORT_OFFSET
+    command = guarded_server(region, graph, port)
     log = open(os.path.join(graph, "smoke-serve.log"), "w")
-    server = subprocess.Popen(["java", f"-Xmx{region['heap']}", "-jar", OTP_JAR, "--load", "--bindAddress", "127.0.0.1",
-                               "--port", str(port), graph], stdout=log, stderr=subprocess.STDOUT)
+    server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
     try:
         if not wait_started(log.name, server):
             return {"cases": len(cases), "failed": ["server did not start"]}
@@ -1186,6 +1212,18 @@ def wait_started(log_path, server, seconds=SMOKE_START_SECONDS):
 
 def smoke_cases(region, port):
     """지역 대표 구간을 port의 OTP 서버에 묻고 실패한 구간을 돌려준다."""
+    # 서비스 로더가 빠진 jar도 기동 로그는 같아 만료 요청을 실제로 거부하는지 먼저 검사한다.
+    url = f"http://127.0.0.1:{port}/otp/gtfs/v1"
+    probe = urllib.request.Request(url, b"{}", {"Content-Type": "application/json", "X-SHG-Deadline-Ms": "0"})
+    try:
+        with urllib.request.urlopen(probe, timeout=5):
+            return ["expired OTP request accepted"]
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code != 503 or error.headers.get("X-SHG-Guard") != "expired":
+                return ["OTP request guard missing"]
+    except OSError:
+        return ["OTP request guard unavailable"]
     failed = []
     day = datetime.date.fromisoformat(next_weekday())
     zone = zoneinfo.ZoneInfo(region["timezone"])
@@ -1767,6 +1805,7 @@ def serve(name):
     region = cfg["regions"][name]
     graph = os.path.join(ROOT, name, "graph")
     metrics = verify_graph(graph)
+    command = guarded_server(region, graph, region["port"])
     serving = os.path.join(ROOT, name, SERVING)
     os.makedirs(serving, exist_ok=True)
     coverage = os.path.join(graph, "feeds-coverage.json")
@@ -1788,8 +1827,7 @@ def serve(name):
     feed_versions.write_json(os.path.join(serving, "graph.json"), {
         "builtAt": metrics.get("builtAt"), "graphSha256": metrics.get("graphSha256"),
         "startedAt": datetime.datetime.now().isoformat(timespec="seconds"), "port": region["port"]})
-    os.execvp("java", ["java", f"-Xmx{region['heap']}", "-jar", OTP_JAR, "--load", "--bindAddress", "127.0.0.1",
-                       "--port", str(region["port"]), graph])
+    os.execvp("java", command)
 
 
 def listening_pids(port):
@@ -1802,10 +1840,12 @@ RESTART_STOP_SECONDS = 60
 
 def restart(name):
     """지역 OTP 서버를 지금 graph/로 다시 띄우고 대표 구간을 묻는다. 그 포트를 이 지역 OTP가 아닌 프로세스가 쓰면 멈춘다."""
-    lock = build_lock()
     region = regions()[name]
     port = region["port"]
     graph = os.path.join(ROOT, name, "graph")
+    # 컴파일에 필요한 JDK와 보호 모듈이 준비되기 전에는 이전 정상판을 내리지 않는다.
+    guarded_server(region, graph, port)
+    lock = build_lock()
     for pid in listening_pids(port):
         cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
         if OTP_JAR not in cmd or f"/{name}/graph" not in cmd:
