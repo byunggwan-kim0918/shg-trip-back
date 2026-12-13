@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.place.catalog;
 
+import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.duckdb.DuckDBConnection;
@@ -39,6 +40,7 @@ public class PlaceCatalog implements AutoCloseable {
             + "source, fsq_place_id, wikidata_id, wikidata_sitelinks, place_role, cuisine, description, tags";
     /** 원천 id 열이 없는 파일은 빈 목록이다. 승격은 그때 fsq id·이름·주소·좌표로만 같은 장소를 찾는다. */
     private final String columns;
+    private final String archiveColumns;
 
     private final DuckDBConnection connection;
     /** 이름 읽기 열은 현지어 이름 확인에만 써서 같은 행 조회({@link #twinOf})에서만 읽는다. 열이 없는 파일은 빈 목록이다. */
@@ -46,6 +48,8 @@ public class PlaceCatalog implements AutoCloseable {
     private final boolean hasBareKey;
     private final boolean hasAliasKeys;
     private final boolean hasArchiveId;
+    private final boolean hasSourceRef;
+    private final boolean hasListingState;
     /** 한 일정을 짓는 동안 같은 이름을 요구 확인·위치·항목 단계에서 여러 번 해석하고, 파일은 실행 중에 바뀌지 않는다. */
     private final java.util.Map<String, List<CatalogPlace>> cache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger cachedRows = new java.util.concurrent.atomic.AtomicInteger();
@@ -64,10 +68,14 @@ public class PlaceCatalog implements AutoCloseable {
         this.hasBareKey = hasColumn("bare_key");
         this.hasAliasKeys = hasColumn("alias_keys");
         this.hasArchiveId = hasColumn("archive_place_id");
-        this.columns = BASE_COLUMNS + (hasColumn("source_ref") && hasColumn("member_refs")
+        this.hasSourceRef = hasColumn("source_ref");
+        this.hasListingState = hasColumn("listing_state");
+        this.columns = BASE_COLUMNS + (hasSourceRef && hasColumn("member_refs")
                 ? ", list_prepend(source_ref, member_refs) AS source_refs" : ", []::VARCHAR[] AS source_refs")
                 + (hasColumn("wikidata_checked") ? ", coalesce(wikidata_checked, false) AS wikidata_checked"
                         : ", false AS wikidata_checked");
+        this.archiveColumns = "embedding, " + optionalText("opening_hours") + ", "
+                + optionalText("opening_hours_source") + ", " + optionalText("recognized_evidence_json");
         this.twinColumns = columns + (hasColumn("readings") ? ", readings" : ", []::VARCHAR[] AS readings")
                 + (hasColumn("latin") ? ", latin" : ", []::VARCHAR[] AS latin");
     }
@@ -90,6 +98,10 @@ public class PlaceCatalog implements AutoCloseable {
         } catch (SQLException e) {
             return false;
         }
+    }
+
+    private String optionalText(String field) {
+        return hasColumn(field) ? field : "NULL::VARCHAR AS " + field;
     }
 
     /**
@@ -245,26 +257,76 @@ public class PlaceCatalog implements AutoCloseable {
         return currentRows(result);
     }
 
+    /** 이름을 아직 고르지 않은 여행의 후보. 승인된 권역과 역할 안에서 자격이 있는 행만 읽는다. */
+    List<CatalogPlace> regionalCandidates(Destination destination, List<String> roles, int limit) {
+        if (!hasListingState || !current(destination.country()) || roles.isEmpty() || limit <= 0
+                || !Double.isFinite(destination.lat()) || Math.abs(destination.lat()) > 90
+                || !Double.isFinite(destination.lng()) || Math.abs(destination.lng()) > 180
+                || !Double.isFinite(destination.radiusKm()) || destination.radiusKm() < 0) return List.of();
+        double radius = destination.radiusKm();
+        double latitudeDelta = radius == 0 ? 180 : Math.toDegrees(radius / 6371.0);
+        String sql = """
+                WITH scoped AS (
+                    SELECT *, 12742 * asin(sqrt(least(1,
+                        pow(sin(radians(latitude - ?) / 2), 2) + cos(radians(?)) *
+                        cos(radians(latitude)) * pow(sin(radians(longitude - ?) / 2), 2)))) AS distance_km
+                    FROM catalog
+                    WHERE country = ? AND listing_state = 'eligible' AND latitude BETWEEN ? AND ?
+                      AND longitude BETWEEN -180 AND 180 AND place_role IN (%s)
+                      AND (? > 0 OR region = ?)
+                )
+                SELECT %s FROM scoped WHERE ? = 0 OR distance_km <= ?
+                ORDER BY (region = ?) DESC NULLS LAST, %s distance_km, name, address, source
+                LIMIT ?
+                """.formatted(marks(roles.size()), columns,
+                        roles.contains("SIGHT") ? "wikidata_sitelinks DESC NULLS LAST," : "");
+        List<CatalogPlace> out = new ArrayList<>();
+        try (DuckDBConnection c = (DuckDBConnection) connection.duplicate();
+             PreparedStatement ps = c.prepareStatement(sql)) {
+            int i = 1;
+            ps.setDouble(i++, destination.lat());
+            ps.setDouble(i++, destination.lat());
+            ps.setDouble(i++, destination.lng());
+            ps.setString(i++, destination.country());
+            ps.setDouble(i++, Math.max(-90, destination.lat() - latitudeDelta));
+            ps.setDouble(i++, Math.min(90, destination.lat() + latitudeDelta));
+            for (String role : roles) ps.setString(i++, role);
+            ps.setDouble(i++, radius);
+            ps.setString(i++, destination.name());
+            ps.setDouble(i++, radius);
+            ps.setDouble(i++, radius);
+            ps.setString(i++, destination.name());
+            ps.setInt(i, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(row(rs, false));
+            }
+        } catch (SQLException e) {
+            log.warn("장소 카탈로그 권역 후보 조회 실패: {} ({})", destination.name(), e.getMessage());
+            return List.of();
+        }
+        return current(destination.country()) ? List.copyOf(out) : List.of();
+    }
+
     /** 좌표 상자 안 카탈로그 행의 지역 값. 목록 밖 여행지 장소를 광역 지역 값으로 찾을 때 쓴다. 조회가 실패하면 비어 있다. */
-    public List<String> regionsInBox(double lat, double lng, double dLat, double dLng) {
-        if (connection == null) return List.of();
-        String sql = "SELECT DISTINCT region, country FROM catalog WHERE region IS NOT NULL"
+    public List<String> regionsInBox(String country, double lat, double lng, double dLat, double dLng) {
+        if (connection == null || !current(country)) return List.of();
+        String sql = "SELECT DISTINCT region FROM catalog WHERE country = ? AND region IS NOT NULL"
                 + " AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?";
         List<String> out = new ArrayList<>();
         try (DuckDBConnection c = (DuckDBConnection) connection.duplicate(); PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setDouble(1, lat - dLat);
-            ps.setDouble(2, lat + dLat);
-            ps.setDouble(3, lng - dLng);
-            ps.setDouble(4, lng + dLng);
+            ps.setString(1, country);
+            ps.setDouble(2, lat - dLat);
+            ps.setDouble(3, lat + dLat);
+            ps.setDouble(4, lng - dLng);
+            ps.setDouble(5, lng + dLng);
             try (ResultSet rs = ps.executeQuery()) {
-                var excluded = outdated.get();
-                while (rs.next()) if (!excluded.contains(rs.getString(2))) out.add(rs.getString(1));
+                while (rs.next()) out.add(rs.getString(1));
             }
         } catch (SQLException e) {
             log.warn("장소 카탈로그 지역 조회 실패: {}", e.getMessage());
             return List.of();
         }
-        return out.stream().distinct().toList();
+        return current(country) ? List.copyOf(out) : List.of();
     }
 
     /**
@@ -293,24 +355,37 @@ public class PlaceCatalog implements AutoCloseable {
         return current(country) ? out : List.of();
     }
 
-    /** DB에 새로 넣을 행의 임베딩(halfvec 문자열). 없거나 못 읽으면 null이고, 그 행은 임베딩 배치가 채운다. */
-    public String embeddingOf(CatalogPlace c) {
-        if (connection == null) return null;
-        String sql = "SELECT embedding FROM catalog WHERE name = ? AND address IS NOT DISTINCT FROM ? AND source = ?"
-                + " AND latitude = ? AND longitude = ? AND country = ? LIMIT 1";
+    record ArchiveDetails(String embedding, String hours, String hoursSource, String claims) {
+        static final ArchiveDetails EMPTY = new ArchiveDetails(null, null, null, null);
+    }
+
+    public String embeddingOf(CatalogPlace place) {
+        return archiveDetails(place).embedding();
+    }
+
+    /** 후보 순위에서는 읽지 않은 임베딩과 운영 근거를, 신원이 정해진 한 행에서만 읽는다. */
+    ArchiveDetails archiveDetails(CatalogPlace place) {
+        if (connection == null || !current(place.country())) return ArchiveDetails.EMPTY;
+        boolean bySource = hasSourceRef && !place.sourceRefs().isEmpty();
+        String sql = "SELECT " + archiveColumns + " FROM catalog WHERE name = ?"
+                + " AND address IS NOT DISTINCT FROM ? AND source = ? AND latitude = ? AND longitude = ? AND country = ?"
+                + (bySource ? " AND source_ref = ?" : "") + " LIMIT 2";
         try (DuckDBConnection d = (DuckDBConnection) connection.duplicate(); PreparedStatement ps = d.prepareStatement(sql)) {
-            ps.setString(1, c.name());
-            ps.setString(2, c.address());
-            ps.setString(3, c.source());
-            ps.setDouble(4, c.latitude());
-            ps.setDouble(5, c.longitude());
-            ps.setString(6, c.country());
+            ps.setString(1, place.name());
+            ps.setString(2, place.address());
+            ps.setString(3, place.source());
+            ps.setDouble(4, place.latitude());
+            ps.setDouble(5, place.longitude());
+            ps.setString(6, place.country());
+            if (bySource) ps.setString(7, place.sourceRefs().getFirst());
             try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() && current(c.country()) ? rs.getString(1) : null;
+                if (!rs.next()) return ArchiveDetails.EMPTY;
+                var details = new ArchiveDetails(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4));
+                return rs.next() || !current(place.country()) ? ArchiveDetails.EMPTY : details;
             }
         } catch (SQLException e) {
-            log.warn("장소 카탈로그 임베딩 조회 실패: {}", e.getMessage());
-            return null;
+            log.warn("장소 카탈로그 운영 근거 조회 실패: {}", e.getMessage());
+            return ArchiveDetails.EMPTY;
         }
     }
 

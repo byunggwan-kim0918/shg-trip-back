@@ -170,13 +170,13 @@ public class TownResolver {
         try {
             out.addAll(jdbc.queryForList("""
                     SELECT DISTINCT region FROM places
-                    WHERE active AND merged_into_id IS NULL AND region IS NOT NULL
+                    WHERE active AND merged_into_id IS NULL AND region IS NOT NULL AND country = :country
                       AND latitude BETWEEN :minLat AND :maxLat AND longitude BETWEEN :minLng AND :maxLng
-                    """, boxParams(box), String.class));
+                    """, boxParams(box).addValue("country", d.country()), String.class));
         } catch (DataAccessException e) {
             log.warn("목록 밖 여행지 둘레 지역 조회 실패({}): {}", d.name(), e.getMessage());
         }
-        out.addAll(placeCatalog.regionsInBox(d.lat(), d.lng(), box[1] - d.lat(), box[3] - d.lng()));
+        out.addAll(placeCatalog.regionsInBox(d.country(), d.lat(), d.lng(), box[1] - d.lat(), box[3] - d.lng()));
         return List.copyOf(out);
     }
 
@@ -189,13 +189,13 @@ public class TownResolver {
         try {
             jdbc.query("""
                     SELECT place_role, count(*) FROM places
-                    WHERE active AND merged_into_id IS NULL AND place_role IS NOT NULL
+                    WHERE active AND merged_into_id IS NULL AND place_role IS NOT NULL AND country = :country
                       AND latitude BETWEEN :minLat AND :maxLat AND longitude BETWEEN :minLng AND :maxLng
                       AND 6371 * acos(least(1, cos(radians(:lat)) * cos(radians(latitude))
                             * cos(radians(longitude) - radians(:lng)) + sin(radians(:lat)) * sin(radians(latitude)))) <= :km
                     GROUP BY place_role
                     """, boxParams(box(d.lat(), d.lng(), d.radiusKm())).addValue("lat", d.lat()).addValue("lng", d.lng())
-                    .addValue("km", d.radiusKm()), rs -> {
+                    .addValue("km", d.radiusKm()).addValue("country", d.country()), rs -> {
                 out.put(rs.getString(1), rs.getLong(2));
             });
         } catch (DataAccessException e) {
@@ -207,6 +207,49 @@ public class TownResolver {
 
     public static boolean isTown(Destination d) {
         return d != null && KIND.equals(d.kind());
+    }
+
+    /** 목록 밖 여행지의 좌표에 더해 같은 행정 구역의 주소인지 확인한다. */
+    public static boolean matchesTownAddress(Destination town, String address) {
+        List<String> suffixes = MUNICIPALITY_SUFFIXES.getOrDefault(town.country(), List.of());
+        List<String> names = new ArrayList<>(town.aliases());
+        names.add(town.name());
+        var local = tokens(names.stream().map(PlaceNames::exactKey).toList(), town.nameKo(), town.country(), suffixes);
+        return tokenIn(address, local, NAME_BOUNDARY.getOrDefault(town.country(), " ")) != null;
+    }
+
+    /** 광역 지역과 마을 반경의 합집합으로 센다. 겹치는 조건이 여럿이어도 대표 장소 한 행은 한 번만 센다. */
+    public Map<String, Long> rolesInTrip(String country, List<String> regions, List<Destination> towns) {
+        var params = new MapSqlParameterSource("country", country);
+        List<String> filters = new ArrayList<>();
+        if (!regions.isEmpty()) {
+            filters.add("region IN (:regions)");
+            params.addValue("regions", regions);
+        }
+        for (Destination town : towns) {
+            if (!country.equalsIgnoreCase(town.country())) continue;
+            double[] bounds = box(town.lat(), town.lng(), town.radiusKm());
+            int index = filters.size();
+            boxParams(bounds).getValues().forEach((name, value) -> params.addValue(name + index, value));
+            params.addValue("lat" + index, town.lat()).addValue("lng" + index, town.lng())
+                    .addValue("km" + index, town.radiusKm());
+            filters.add("""
+                    (latitude BETWEEN :minLat%1$d AND :maxLat%1$d AND longitude BETWEEN :minLng%1$d AND :maxLng%1$d
+                    AND 6371 * acos(greatest(-1, least(1, cos(radians(:lat%1$d)) * cos(radians(latitude))
+                       * cos(radians(longitude) - radians(:lng%1$d)) + sin(radians(:lat%1$d)) * sin(radians(latitude))))) <= :km%1$d)
+                    """.formatted(index));
+        }
+        if (filters.isEmpty()) return Map.of();
+        Map<String, Long> out = new LinkedHashMap<>();
+        jdbc.query("""
+                SELECT place_role, count(*) FROM places
+                WHERE active AND merged_into_id IS NULL AND country = :country
+                  AND place_role IS NOT NULL AND latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND (%s) GROUP BY place_role
+                """.formatted(String.join(" OR ", filters)), params, rs -> {
+            out.put(rs.getString(1), rs.getLong(2));
+        });
+        return out;
     }
 
     /** [최소 위도, 최대 위도, 최소 경도, 최대 경도]. */

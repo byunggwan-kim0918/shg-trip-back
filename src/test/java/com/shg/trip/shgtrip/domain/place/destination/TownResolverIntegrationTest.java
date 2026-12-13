@@ -60,6 +60,12 @@ class TownResolverIntegrationTest {
         assertThat(town.nameKo()).isEqualTo("즈남해");
         assertThat(towns.regionsAround(town)).contains("ZzGyeongnam");
         assertThat(towns.rolesWithin(town)).containsEntry("SIGHT", 25L).containsEntry("MEAL", 5L);
+        jdbcTemplate.update("""
+                INSERT INTO places (name, address, latitude, longitude, category, region, country, source, active, place_role)
+                VALUES ('같은 권역명 다른 나라', 'other', ?, ?, 'Museum', 'ZzGyeongnam', 'JP', 'test', true, 'SIGHT')""",
+                town.lat(), town.lng());
+        assertThat(towns.rolesInTrip("KR", java.util.List.of("ZzGyeongnam"), java.util.List.of(town, town)))
+                .containsEntry("SIGHT", 25L).containsEntry("MEAL", 5L);
     }
 
     @Test

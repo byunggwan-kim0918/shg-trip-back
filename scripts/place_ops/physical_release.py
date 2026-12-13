@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from apply_release import country_baseline, digest_records, lock_writers, membership, require_idle_queue
 from physical_handoff import catalog_counts, validate_fields
 from report_worker import SHA, encode, report_bundle, require
+from pipeline.archived_facts import archive_projection, hours_source, restore_claims
 
 # 앱을 내리고 실행하는 작업이다. 전체 아카이브를 읽고 쓰는 문장은 일반 상한을 넘는다.
 STATEMENT_TIMEOUT = "900s"
@@ -107,7 +108,8 @@ SEED = """
     category text NOT NULL, region text, source text NOT NULL, fsq text, wd text,
     sitelinks int, role text, cuisine text, tags jsonb NOT NULL, description text,
     enriched_at timestamptz, enrich_input_fp text, embedding_text_fp text, embedding halfvec(768),
-    wikidata_checked boolean, member_refs jsonb NOT NULL
+    wikidata_checked boolean, member_refs jsonb NOT NULL,
+    opening_hours text, opening_hours_source text, claims jsonb
 """
 
 
@@ -138,19 +140,22 @@ def load_selection(conn, spec, catalog, selection):
     # 선정 행마다 임베딩 문자열이 있어 결과가 수백 MB다. 작업 태스크 메모리(4GiB) 안의 값이다.
     with duckdb.connect(config={"threads": 1, "memory_limit": "1500MB"}) as db:
         require(catalog_counts(db, catalog) == (spec["catalog_rows"], spec["selected"]))
-        cursor = db.execute("""
+        evidence = archive_projection({r[0] for r in db.execute("DESCRIBE SELECT * FROM read_parquet(?)",
+                                                                        [str(catalog)]).fetchall()})
+        cursor = db.execute(f"""
           SELECT archive_place_id,source_ref,name,name_ko,coalesce(address,''),latitude,longitude,
             category,region,CASE WHEN source='fsq' THEN 'foursquare' ELSE source END,
             fsq_place_id,wikidata_id,wikidata_sitelinks,place_role,cuisine,to_json(coalesce(tags,[])),
             description,enriched_at,enrich_input_fp,embedding_text_fp,embedding,wikidata_checked,
-            to_json(coalesce(member_refs,[]))
+            to_json(coalesce(member_refs,[])),{evidence}
           FROM read_parquet(?) WHERE in_postgres_core AND country=?
         """, [str(catalog), code])
         count = 0
         with conn.cursor().copy("COPY physical_seed FROM STDIN") as copy:
             while batch := cursor.fetchmany(4096):
                 for row in batch:
-                    copy.write_row(row)
+                    hours, source, claims = row[-3:]
+                    copy.write_row((*row[:-3], hours, hours_source(hours, source), claims))
                 count += len(batch)
     require(count == spec["selected"])
     conn.execute("CREATE INDEX ON physical_seed(name,latitude,longitude)")
@@ -479,10 +484,17 @@ def load_new_places(conn, code):
         LEFT JOIN physical_old o USING(archive_id) LEFT JOIN physical_vectors v ON v.fp=s.embedding_text_fp
     """).format(
         columns=sql.SQL(",").join(map(sql.Identifier, CARRIED_COLUMNS)),
-        carried=sql.SQL(",").join(sql.SQL("o.{}").format(sql.Identifier(c)) for c in CARRIED_COLUMNS),
+        carried=sql.SQL(",").join({
+            "opening_hours": sql.SQL("coalesce(o.opening_hours,s.opening_hours)"),
+            "opening_hours_source": sql.SQL("""CASE WHEN o.opening_hours IS NULL OR
+                (o.opening_hours_source IS NULL AND o.opening_hours=s.opening_hours)
+                THEN s.opening_hours_source ELSE o.opening_hours_source END"""),
+        }.get(c, sql.SQL("o.{}").format(sql.Identifier(c))) for c in CARRIED_COLUMNS),
     ), (code,))
     record_source_refs(conn)
     reattach_carried_rows(conn)
+    restore_claims(conn, sql.SQL("""SELECT g.id AS place_id,s.claims
+        FROM physical_targets g JOIN physical_seed s USING(archive_id) WHERE s.claims IS NOT NULL"""))
 
 
 def active_ids_digest(conn, country):

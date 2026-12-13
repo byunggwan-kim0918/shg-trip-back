@@ -21,6 +21,7 @@ public final class DomesticCities {
             city("Busan", "부산", 35.1589, 129.0796),
             city("Jeju", "제주", 33.4581, 126.5155),
             city("Incheon", "인천", 37.4676, 126.6489),
+            city("Ulsan", "울산", 35.53917, 129.31239),
             city("Daegu", "대구", 35.8655, 128.5999),
             city("Daejeon", "대전", 36.3536, 127.3857),
             city("Gwangju", "광주", 35.1511, 126.8829),
@@ -34,6 +35,7 @@ public final class DomesticCities {
             Map.entry("제주도", "Jeju"), Map.entry("제주특별자치도", "Jeju"),
             Map.entry("済州", "Jeju"),
             Map.entry("부산광역시", "Busan"), Map.entry("釜山", "Busan"), Map.entry("プサン", "Busan"),
+            Map.entry("울산광역시", "Ulsan"), Map.entry("蔚山", "Ulsan"), Map.entry("울산시", "Ulsan"),
             Map.entry("강릉시", "Gangneung"), Map.entry("カンヌン", "Gangneung"));
 
     /** 다른 도시와 오가려면 비행기를 타야 하는 섬. */

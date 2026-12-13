@@ -1,0 +1,348 @@
+[
+  {
+    "country": "KR",
+    "name": "국립한글박물관 (National Hangeul Museum)",
+    "address": "용산구 서빙고로 139",
+    "latitude": 37.52131416,
+    "longitude": 126.9806723,
+    "source": "fsq",
+    "source_record_id": "5434c6c1498ebb3573252cab",
+    "claims": [
+      {
+        "field": "closure_period",
+        "value": {
+          "from": "2025-09-09",
+          "through": "2028-06-30"
+        },
+        "source_ref": "https://www.hangeul.go.kr/news/newsDetail.do?bbs_id=1&bbs_no=827&curr_menu_cd=0106010100",
+        "evidence": "2028년 하반기까지 본관 휴관. 정확한 재개일은 미확인. 하반기 이전까지만 확정 범위로 저장. 외부 전시와 분리.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      }
+    ]
+  },
+  {
+    "country": "JP",
+    "name": "大阪城天守閣",
+    "address": "中央区大阪城1-1",
+    "latitude": 34.68730003,
+    "longitude": 135.52583635,
+    "source": "fsq",
+    "source_record_id": "56935956498e90ef2e8be13f",
+    "claims": [
+      {
+        "field": "opening_hours",
+        "value": {
+          "days": {
+            "mon": [
+              [
+                540,
+                1080
+              ]
+            ],
+            "tue": [
+              [
+                540,
+                1080
+              ]
+            ],
+            "wed": [
+              [
+                540,
+                1080
+              ]
+            ],
+            "thu": [
+              [
+                540,
+                1080
+              ]
+            ],
+            "fri": [
+              [
+                540,
+                1080
+              ]
+            ],
+            "sat": [
+              [
+                540,
+                1080
+              ]
+            ],
+            "sun": [
+              [
+                540,
+                1080
+              ]
+            ]
+          }
+        },
+        "source_ref": "https://www.osakacastle.net/guide/?lang=ja",
+        "evidence": "천수각 일반 관람 09:00–18:00. 성 공원 운영과 분리.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "last_entry",
+        "value": {
+          "time": "17:30",
+          "minute": 1050
+        },
+        "source_ref": "https://www.osakacastle.net/guide/?lang=ja",
+        "evidence": "입장 마감 17:30. 혼잡하면 발권 줄을 그 전에 제한할 수 있음.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "admission_fee",
+        "value": {
+          "amount": 1200,
+          "currency": "JPY",
+          "free": false
+        },
+        "source_ref": "https://www.osakacastle.net/guide/?lang=ja",
+        "evidence": "성인 가격. 고등학생과 대학생은 증빙 시 600엔, 중학생 이하는 증빙 시 무료.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "closure_period",
+        "value": {
+          "from": "2026-12-28",
+          "through": "2027-01-01"
+        },
+        "source_ref": "https://www.osakacastle.net/guide/?lang=ja",
+        "evidence": "공식 연말 휴관 12월 28일–1월 1일의 이번 연도 적용 구간.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      }
+    ]
+  },
+  {
+    "country": "JP",
+    "name": "Hanadako",
+    "address": "北区角田町9-16",
+    "latitude": 34.70316696,
+    "longitude": 135.49795532,
+    "source": "overture",
+    "source_record_id": "dbb02605-70a4-49ca-96f8-e7a51a1f114a",
+    "claims": [
+      {
+        "field": "opening_hours",
+        "value": {
+          "days": {
+            "mon": [
+              [
+                600,
+                1320
+              ]
+            ],
+            "tue": [
+              [
+                600,
+                1320
+              ]
+            ],
+            "wed": [
+              [
+                600,
+                1320
+              ]
+            ],
+            "thu": [
+              [
+                600,
+                1320
+              ]
+            ],
+            "fri": [
+              [
+                600,
+                1320
+              ]
+            ],
+            "sat": [
+              [
+                600,
+                1320
+              ]
+            ],
+            "sun": [
+              [
+                600,
+                1320
+              ]
+            ]
+          }
+        },
+        "source_ref": "https://shinume.com/shop/%E3%81%AF%E3%81%AA%E3%81%A0%E3%81%93/",
+        "evidence": "직접 관리하는 식도거리 점포 안내의 정규 시간. 재고, 주문 마감, 여행일 영업은 미확인.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "menu",
+        "value": {
+          "items": [
+            {
+              "name": "たこ焼き"
+            },
+            {
+              "name": "타코야키"
+            },
+            {
+              "name": "ねぎマヨ"
+            },
+            {
+              "name": "たこせん"
+            }
+          ],
+          "currency": "JPY"
+        },
+        "source_ref": "https://shinume.com/shop/%E3%81%AF%E3%81%AA%E3%81%A0%E3%81%93/",
+        "evidence": "9-16과 9-26 모두 신우메다 식도거리 1층과 같은 전화번호. 품목 가격과 정규 식사 여부는 확정하지 않음.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "reservation",
+        "value": {
+          "scope": "place",
+          "required": false,
+          "accepted": false
+        },
+        "source_ref": "https://shinume.com/shop/%E3%81%AF%E3%81%AA%E3%81%A0%E3%81%93/",
+        "evidence": "카운터만 있고 예약 불가. 단체 수용 불가.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      }
+    ]
+  },
+  {
+    "country": "JP",
+    "name": "V Hotel",
+    "address": "東灘区御影本町7丁目6-17",
+    "latitude": 34.71042633,
+    "longitude": 135.25419617,
+    "source": "overture",
+    "source_record_id": "f0c6fe67-0932-47c7-9069-93b01a696b70",
+    "claims": [
+      {
+        "field": "access_requirements",
+        "value": {
+          "scope": "place",
+          "audience": "family_conditional",
+          "family_room_limited": true,
+          "contact_before_checkin": true
+        },
+        "source_ref": "https://vhotel.jp/faq/",
+        "evidence": "가족·어린이 동반 가능 객실이 제한되어 체크인 전 연락 필수. 동반 불가나 예약 가능으로 일반화하지 않음.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      }
+    ]
+  },
+  {
+    "country": "JP",
+    "name": "大阪中之島美術館",
+    "address": "大阪府大阪市北区中之島４丁目３−１",
+    "latitude": 34.69281387,
+    "longitude": 135.49119568,
+    "source": "overture",
+    "source_record_id": "fd8d1dbc-a702-4391-b1a1-241d901048c4",
+    "claims": [
+      {
+        "field": "opening_hours",
+        "value": {
+          "days": {
+            "tue": [
+              [
+                600,
+                1020
+              ]
+            ],
+            "wed": [
+              [
+                600,
+                1020
+              ]
+            ],
+            "thu": [
+              [
+                600,
+                1020
+              ]
+            ],
+            "fri": [
+              [
+                600,
+                1020
+              ]
+            ],
+            "sat": [
+              [
+                600,
+                1020
+              ]
+            ],
+            "sun": [
+              [
+                600,
+                1020
+              ]
+            ]
+          }
+        },
+        "source_ref": "https://nakka-art.jp/visit/info/",
+        "evidence": "전시실 기본 운영시간. 시설 내 상점과 식당, 전시별 예외, 공휴일 대체일과 분리.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "last_entry",
+        "value": {
+          "time": "16:30",
+          "minute": 990
+        },
+        "source_ref": "https://nakka-art.jp/visit/info/",
+        "evidence": "일반 전시실 입장 마감. 개별 전시 예외는 해당 전시 일정 확인 필요.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "access_requirements",
+        "value": {
+          "scope": "place",
+          "audience": "public",
+          "east_entrance_for_wheelchairs_and_strollers": true,
+          "elevator_at_south_of_main_staircase": true,
+          "assistance_dogs_allowed": true
+        },
+        "source_ref": "https://nakka-art.jp/visit/info/",
+        "evidence": "동쪽 1층 출입구와 엘리베이터를 시설별로 확인. 전 구간 무장애나 전시 관람료는 확약하지 않음.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      }
+    ]
+  },
+  {
+    "country": "JP",
+    "name": "六甲高山植物園",
+    "address": "灘区六甲山町北六甲4512-150",
+    "latitude": 34.76231384,
+    "longitude": 135.24159241,
+    "source": "overture",
+    "source_record_id": "7ac8c02b-e5d5-487c-80fb-7fdeae68eb24",
+    "claims": [
+      {
+        "field": "closure_period",
+        "value": {
+          "from": "2026-11-30",
+          "through": "2027-02-19"
+        },
+        "source_ref": "https://www.rokkosan.com/top/release/27019/",
+        "evidence": "동계 휴원. 2월 20일부터 3월 7일 사이 별도 특별 개장일은 이 휴원 범위에서 제외.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      },
+      {
+        "field": "closure_period",
+        "value": {
+          "from": "2027-03-08",
+          "through": "2027-03-12"
+        },
+        "source_ref": "https://www.rokkosan.com/top/season_event/outdoor/13337/",
+        "evidence": "특별 개장 기간 종료 후 정규 개장 3월 13일 전까지 휴원.",
+        "observed_at": "2026-12-13T00:00:00+09:00"
+      }
+    ]
+  }
+]

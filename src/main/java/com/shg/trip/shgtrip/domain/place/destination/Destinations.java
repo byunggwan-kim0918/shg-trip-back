@@ -131,9 +131,20 @@ public class Destinations {
      * @param country 여행 나라. 모르면 null이고 나라로 거르지 않는다
      */
     public Optional<Destination> resolveArea(String name, String country) {
-        Optional<Destination> d = resolve(name).or(() -> DomesticCities.find(name))
-                .or(() -> withoutUnit(name).flatMap(DomesticCities::find));
-        return d.filter(x -> country == null || country.isBlank() || country.trim().equalsIgnoreCase(x.country()));
+        if (country == null || country.isBlank()) {
+            return resolve(name).or(() -> DomesticCities.find(name))
+                    .or(() -> withoutUnit(name).flatMap(DomesticCities::find));
+        }
+        String normalized = key(name);
+        if (normalized.isEmpty()) return Optional.empty();
+        String code = country.trim();
+        var sameCountry = all.stream().filter(d -> code.equalsIgnoreCase(d.country())).toList();
+        return sameCountry.stream().filter(d -> key(d.name()).equals(normalized) || key(d.nameKo()).equals(normalized))
+                .findFirst()
+                .or(() -> sameCountry.stream().filter(d -> d.aliases().stream().anyMatch(a -> key(a).equals(normalized)))
+                        .findFirst())
+                .or(() -> "KR".equalsIgnoreCase(code) ? DomesticCities.find(name)
+                        .or(() -> withoutUnit(name).flatMap(DomesticCities::find)) : Optional.empty());
     }
 
     private static Optional<String> withoutUnit(String name) {

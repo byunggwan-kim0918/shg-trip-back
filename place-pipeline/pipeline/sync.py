@@ -29,6 +29,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+from .archived_facts import archive_projection, hours_source, restore_claims
 from . import catalog, dedup, names
 
 # 가까운 기존 장소가 없으면 해당 서비스 지역을 정할 수 없다.
@@ -319,19 +320,21 @@ def _classify(con):
 
 
 def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False):
-    from psycopg import Rollback
+    from psycopg import Rollback, sql
     out = select_new(con, config)
     if dry_run or max_new <= 0:
         out["remaining"] = out["new_candidates"] - out["no_region"]
         return out
     checked = _wikidata_check(con, "new_rows", wikidata_matched)
+    evidence = archive_projection({r[0] for r in con.execute("DESCRIBE new_rows").fetchall()})
     rows = con.execute(f"""
         SELECT name, name_ko, address, latitude, longitude, category, db_region, source, fsq_place_id, wikidata_id,
-               wikidata_sitelinks, source_ref, member_refs, {checked}
+               wikidata_sitelinks, source_ref, member_refs, {checked}, {evidence}
         FROM new_rows WHERE db_region IS NOT NULL
         ORDER BY outcome = 'recommend' DESC, role IN ('destination', 'experience') DESC, source_ref
         LIMIT {int(max_new)}""").fetchall()
-    for (name, name_ko, address, lat, lon, category, region, source, fsq, qid, sitelinks, ref, members, checked) in rows:
+    for (name, name_ko, address, lat, lon, category, region, source, fsq, qid, sitelinks, ref, members,
+         checked, hours, hours_kind, claims) in rows:
         source_refs = sorted({ref, *(members or [])})
         lock_refs = [*source_refs, f"fsq:{fsq}"] if fsq else source_refs
         with conn.transaction() as tx:
@@ -346,11 +349,12 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
             # Wikidata 없이 만든 판이면 매칭 배치가 이 장소를 다시 보도록 매칭 시각을 비운다(보강이 매칭을 기다린다).
             inserted = conn.execute("""
                 INSERT INTO places (name, name_ko, address, latitude, longitude, category, region, country, source,
-                                    fsq_place_id, wikidata_id, wikidata_sitelinks, wikidata_matched_at, active)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, true)
+                                    fsq_place_id, wikidata_id, wikidata_sitelinks, wikidata_matched_at,
+                                    opening_hours, opening_hours_source, active)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, %s, %s, true)
                 ON CONFLICT (fsq_place_id) DO NOTHING RETURNING id""",
                                     (name[:255], name_ko, address or "", lat, lon, category, region, config.code, source,
-                                     fsq, qid, sitelinks, checked)).fetchone()
+                                     fsq, qid, sitelinks, checked, hours, hours_source(hours, hours_kind))).fetchone()
             if not inserted:
                 continue
             saved = conn.execute("""INSERT INTO place_source_refs (source, source_record_id, place_id)
@@ -359,6 +363,8 @@ def _insert_new(conn, con, config, max_new, dry_run, log, wikidata_matched=False
                                     ON CONFLICT (source, source_record_id) DO NOTHING""", (inserted[0], source_refs))
             if saved.rowcount != len(source_refs):
                 raise Rollback(tx)
+            if claims and claims != "[]":
+                restore_claims(conn, sql.SQL("SELECT %s AS place_id,%s::jsonb AS claims"), (inserted[0], claims))
             if config.raw.get("build", {}).get("enqueue_promoted", False):
                 conn.execute("""INSERT INTO place_enrich_requests (place_id) VALUES (%s)
                                 ON CONFLICT (place_id) DO NOTHING""", (inserted[0],))

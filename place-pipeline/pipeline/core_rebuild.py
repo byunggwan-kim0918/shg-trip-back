@@ -156,7 +156,10 @@ def _links(conn):
 def _tail_rows(conn):
     evidence = sql.SQL("""
         SELECT c.place_id, jsonb_agg(jsonb_build_object('field',c.field,'value',c.value,
-           'source_kind',c.source_kind,'source_ref',split_part(split_part(c.source_ref,'?',1),'#',1))
+           'source_kind',c.source_kind,'method',c.method,'observed_at',c.observed_at,
+           'evidence',CASE WHEN c.method='reviewed' THEN c.evidence END,
+           'source_ref',CASE WHEN c.method='reviewed' THEN c.source_ref
+                             ELSE split_part(split_part(c.source_ref,'?',1),'#',1) END)
            ORDER BY c.field,c.source_ref,c.id)::text AS claims
         FROM place_fact_claims c JOIN places x ON x.id=c.place_id
         WHERE x.country=%(country)s AND c.source_kind=ANY(%(trusted)s) AND c.superseded_at IS NULL
@@ -177,6 +180,7 @@ def _tail_rows(conn):
                p.category,p.region,p.country,
                CASE p.source WHEN 'foursquare' THEN 'fsq' ELSE coalesce(p.source,'legacy') END AS source,
                p.fsq_place_id,p.wikidata_id,p.wikidata_sitelinks,p.place_role,p.cuisine,p.description,
+               p.opening_hours,p.opening_hours_source,
                to_json(coalesce(p.tags,ARRAY[]::text[]))::text AS tags_json,
                CASE WHEN plan.valid AND NOT plan.selected AND plan.embedded
                     THEN p.embedding::text END AS embedding,
@@ -218,6 +222,7 @@ def export_catalog(conn, plan, params, national, out):
                     'archive_place_id':'BIGINT','latitude':'DOUBLE','longitude':'DOUBLE',
                     'fsq_place_id':'VARCHAR','wikidata_id':'VARCHAR','wikidata_sitelinks':'INTEGER',
                     'name_ko':'VARCHAR','embedding':'VARCHAR','tags_json':'VARCHAR',
+                    'opening_hours':'VARCHAR','opening_hours_source':'VARCHAR',
                     'refs_json':'VARCHAR','aliases_json':'VARCHAR','wikidata_checked':'BOOLEAN',
                     'place_updated_at':'VARCHAR','enriched_at':'VARCHAR','enrich_input_fp':'VARCHAR',
                     'embedding_text_fp':'VARCHAR','recognized_evidence_json':'VARCHAR',
