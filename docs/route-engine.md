@@ -243,6 +243,17 @@ python3 -I -m unittest discover -s scripts/routing -p 'test_*.py'
 
 센다이 11/30 23:50(막차 뒤): 새 도호쿠 그래프는 다음 버스가 12/01 06:00이라 OTP가 도보 대안 없이 `NO_TRANSIT_CONNECTION_IN_SEARCH_WINDOW`를 낸다(옛 그래프는 12월 버스가 없어 도보 113분을 냈다). RouteEngine은 이 결과를 찾음으로 보지 않고 다음 공급자(전국 철도 역→역)로 넘겨 JR 00:02-00:12 + 도보 구간을 01:06 도착으로 냈고, 같은 시각 도보 요청은 Valhalla가 98분으로 낸다. 12/31은 12월판이 끝나 경로가 `UNVERIFIED_SCHEDULE`과 만료 사유로 나온다.
 
+### 정적 OTP 그래프의 요청별 시간표 복사 제한
+
+`scripts/routing/regions.json`의 권역별 `compactTimetable`은 기본값이 `false`다. 계산 슬롯 1개인 정적 그래프에서만 선택할 수 있다. `router-config.json`에 `"updaters": []`가 명시돼야 한다. 기존 실시간 원천을 끄거나 모든 권역에 일괄 적용하지 않는다. 앱·공급자 설정, 그래프 형식, OTP 원본 JAR은 그대로 유지한다.
+
+OTP 2.8.1의 `TripPatternForDates`는 요청마다 정류장 수와 운행편 수의 곱만큼 도착·출발 배열을 각각 만든다. 선택 시 원래 정렬된 운행편과 운행일 오프셋만 보관하고 원본 시각과 접근성 정보를 읽는다. 날짜 범위, 탐색 창, 환승 수와 후보 필터는 유지한다. [라우터 설정](https://docs.opentripplanner.org/en/v2.8.1/RouterConfiguration/)의 환승 캐시 크기로 이 배열을 제어할 수 없다.
+
+1. [OTP 2.8.1 원본](https://github.com/opentripplanner/OpenTripPlanner/blob/v2.8.1/application/src/main/java/org/opentripplanner/routing/algorithm/raptoradapter/transit/request/TripPatternForDates.java)을 바이트 그대로 `build/otp/bin/otp-2.8.1-src/TripPatternForDates.java`에 준비한다. [원본 및 수정분의 LGPL 고지](https://github.com/opentripplanner/OpenTripPlanner/blob/v2.8.1/LICENSE)를 보존한다. 바이너리 배포 시 대응 소스와 패치 제공 조건을 검토한다.
+2. JDK 21과 `patch`가 필요하다. `otp_region.py`는 기동 전에 JAR과 원본 SHA-256을 확인한다. 새 클래스는 임시 경로에서 패치 결과 해시를 확인한 뒤 보호 모듈과 함께 컴파일한다. 원본과 수정본의 클래스 경로는 분리한다. 원본이 다르면 재시작 전에 중단한다.
+3. 같은 입력·그래프에서 기동 후 생존 힙, 요청 할당량, Full GC, 대기시간과 응답을 대조한다. 운행일 전환, 자정 이후, 도착 기한, 승하차 허용, 휠체어 조건 및 정렬 순서가 보존되는지 확인한다. 실시간 갱신이 있거나 이점이 없는 권역은 기본값을 유지한다. 복귀하려면 옵션을 제거하고 해당 프로세스만 재시작한다.
+4. OTP 내부 형식에 의존하므로 업그레이드 시 기본값을 유지하고 공식 구현과 차이를 먼저 확인한다. 같은 측정을 통과하기 전에는 해시만 바꿔 재사용하지 않는다.
+
 ### 그래프 전환
 
 OTP 2.8은 기동할 때만 `graph.obj`를 읽고 실행 중 다시 읽는 API가 없다. 교체(`build`)와 롤백은 폴더만 바꾸고, 그 포트에 서버가 떠 있으면 `restart`를 안내한다.

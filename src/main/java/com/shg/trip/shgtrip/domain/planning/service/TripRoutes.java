@@ -391,8 +391,10 @@ public class TripRoutes {
 
         private final Map<String, LegLookup> memo = new ConcurrentHashMap<>();
         private final Map<DeadlineQuery, DayBuilder.DeadlineLeg> deadlineMemo = new ConcurrentHashMap<>();
-        /** 구간마다 처음 본 거리 추정. 앞 라운드 답으로 지은 구간도 이 수단으로 다시 묻는다. */
-        private final Map<String, TransportLeg> estimates = new ConcurrentHashMap<>();
+        private record EstimateKey(LocalDate date, String hop) {}
+
+        /** 재배치로 원래 추정이 사라진 경우에만 같은 날 같은 구간의 추정을 보완한다. */
+        private final Map<EstimateKey, TransportLeg> estimates = new ConcurrentHashMap<>();
         private final Stats stats = new Stats();
         private final List<String> notes = java.util.Collections.synchronizedList(new ArrayList<>());
 
@@ -540,7 +542,7 @@ public class TripRoutes {
             int departure = TripHubs.latestLeaveOn(f.hubDeadline(), estimate);
             Need need = new Need(f.modeFrom(from), true, true, true);
             if (travelMode(estimate.mode()) == TravelMode.TRANSIT && boardingMode(estimate.mode()) == null) {
-                estimates.putIfAbsent(key, estimate);
+                estimates.putIfAbsent(new EstimateKey(f.date(), key), estimate);
                 Batch issued = batch;
                 arrivals.put(key, issued.submit(owner.executor, () -> arriveBy(f, from, to, estimate, issued))
                         .thenCompose(arrival -> arrival != null || departure < 0 || !owner.clock.instant().isBefore(issued.until())
@@ -1030,11 +1032,14 @@ public class TripRoutes {
                                                     PlaceCandidate to, int departMin, TransportLeg estimate,
                                                     TravelMode askAs, Need need, Batch issued, boolean retry) {
             String key = DayBuilder.hopKey(from, to);
-            if (key != null && estimate != null) estimates.putIfAbsent(key, estimate);
-            TransportLeg base = key == null ? null : estimates.get(key);
+            if (key == null) return CompletableFuture.completedFuture(null);
+            EstimateKey estimateKey = new EstimateKey(date, key);
+            if (estimate != null && askAs == null) estimates.putIfAbsent(estimateKey, estimate);
+            TransportLeg base = estimate != null ? estimate : estimates.get(estimateKey);
             TravelMode mode = base == null ? null : askAs != null ? askAs : travelMode(base.mode());
             if (mode == null || !enabled()) return CompletableFuture.completedFuture(null);
-            String memoKey = mode + "|" + need.key() + "|" + key + "|" + date + "|"
+            // 항공·선박도 TRANSIT으로 조회하지만 각각의 실제 승하차 근거가 필요하다.
+            String memoKey = mode + "|" + base.mode() + "|" + need.key() + "|" + key + "|" + date + "|"
                     + (mode == TravelMode.TRANSIT ? departMin : 0);
             ZonedDateTime departAt = TripCalendar.atLocalMinute(date, departMin, zone);
             if (departAt == null) return CompletableFuture.completedFuture(null);

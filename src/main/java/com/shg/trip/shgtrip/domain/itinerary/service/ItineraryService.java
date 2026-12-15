@@ -1092,6 +1092,18 @@ public class ItineraryService {
             return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), fare.totalWon(), r.withFare(fare));
         }
 
+        /** 이어지는 두 지역 교통 구간은 앞 구간을 반영한 뒤에야 뒤 출발 시각을 안다. */
+        private boolean linkedTransit(List<Pending> ordered) {
+            if (ordered.size() != 2 || retryStepId != null) return false;
+            Pending first = ordered.getFirst();
+            Pending next = ordered.getLast();
+            return first.stepId() != null && first.stepId().equals(next.prevStepId())
+                    && first.date() != null && first.date().equals(next.date())
+                    && ordered.stream().allMatch(p -> !p.overnight() && p.modeHint() == null
+                            && p.estimate() != null && "BUS".equals(p.estimate().mode())
+                            && !"TRANSIT".equals(p.to().placeRole()));
+        }
+
         /** 잠금 밖에서 바뀐 구간을 묻고, 시간표가 없는 구간에도 조회 상태를 남긴다. */
         Map<Long, TransportLeg> routeOutsideLock(boolean reserveForRetime) {
             if (pending.isEmpty()) return Map.of();
@@ -1103,6 +1115,10 @@ public class ItineraryService {
                         && (r.placeId() != null ? r.placeId().equals(p.toPlaceId()) : r.name().equals(p.to().displayName())));
                 return timed || "TRANSIT".equals(p.to().placeRole()) ? 0 : 1;
             })).toList();
+            // 첫 회차에는 뒤 구간을 미조회로 남긴다. 시각이 유지돼도 두 번째 회차에서 반드시 묻는다.
+            if (reserveForRetime && reservations.isEmpty() && linkedTransit(ordered)) {
+                ordered = List.of(ordered.getFirst());
+            }
             List<TripRoutes.Session.EditLeg> edits = ordered.stream()
                     .map(p -> new TripRoutes.Session.EditLeg(p.date(), p.departTime(), p.from(), p.to(), p.estimate(),
                             p.modeHint(), Objects.equals(retryStepId, p.stepId())))
