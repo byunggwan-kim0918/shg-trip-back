@@ -279,7 +279,8 @@ final class TripPlanOptimizer {
 
     private static boolean movable(DayBuilder.Stop stop) {
         if (stop.reservation() != null || stop.requestedMinutes() != null) return false;
-        return visit(stop) && !stop.sunrise() && !stop.evening();
+        return visit(stop) && !stop.protect() && !stop.place().userSelected() && !stop.place().intentProtected()
+                && !stop.sunrise() && !stop.evening();
     }
 
     private static void replacements(List<Proposal> out, TripPlanner.Built plan, int day, List<DayBuilder.Stop> stops,
@@ -343,46 +344,43 @@ final class TripPlanOptimizer {
         for (int i = 0; i + 1 < result.frames().size(); i++) {
             var frame = result.frames().get(i);
             PlaceCandidate stay = frame.endAt();
-            if (frame.endIsHub() || stay == null || stay.userSelected()
+            if (frame.endIsHub() || stay == null || stay.placeId() == null || stay.userSelected()
                     || req.bookedLodging() != null && Objects.equals(stay.placeId(), req.bookedLodging().placeId())) continue;
             int from = i;
             while (i + 2 < result.frames().size() && sameStay(stay, result.frames().get(i + 1))) i++;
             int to = i;
             if (java.util.stream.IntStream.rangeClosed(from + 1, to + 1)
-                    .anyMatch(n -> req.lodgingNeeds().containsKey(n) && req.lodgingNeeds().get(n).hard())) continue;
+                    .anyMatch(n -> result.frames().get(n - 1).checkIn() != null
+                            || req.lodgingNeeds().containsKey(n) && req.lodgingNeeds().get(n).hard())) continue;
+            int access = DraftItineraryPlanner.accessMinutes(stay, stay.placeId(), result.steps(), result.frames(),
+                    lookup::byId, from + 1, to + 1);
             result.steps().stream().filter(s -> s.dayNumber() == from + 1 && s.place() != null
                             && Objects.equals(s.place().placeId(), stay.placeId()) && s.alternatives() != null)
                     .flatMap(s -> s.alternatives().stream()).map(a -> lookup.byId(a.placeId())).filter(Objects::nonNull)
                     .filter(p -> Objects.equals(stay.region(), p.region()) && CandidatePolicy.roleOf(p) == CandidatePolicy.Role.LODGING)
-                    .limit(2).forEach(p -> {
+                    .distinct().limit(2).forEach(p -> {
+                        int alternative = DraftItineraryPlanner.accessMinutes(p, stay.placeId(), result.steps(),
+                                result.frames(), lookup::byId, from + 1, to + 1);
+                        if (alternative == Integer.MAX_VALUE || !overBudget && alternative >= access) return;
                         Map<Integer, DayBuilder.Frame> anchors = new HashMap<>();
                         Map<Integer, List<DayBuilder.Stop>> changed = new HashMap<>();
-                        double gain = 0;
                         for (int d = from; d <= to + 1; d++) {
                             var old = result.frames().get(d);
                             PlaceCandidate start = d > from ? p : old.startAt();
                             PlaceCandidate end = d <= to ? p : old.endAt();
                             anchors.put(d, old.withLodging(start, end));
                             changed.put(d, days.get(d));
-                            if (!days.get(d).isEmpty()) {
-                                if (d > from) gain += toward(days.get(d).getFirst().place(), old.startAt(), p);
-                                if (d <= to) gain += toward(days.get(d).getLast().place(), old.endAt(), p);
-                            }
                         }
-                        if (gain >= 1 || overBudget) {
-                            out.add(new Proposal("연박 숙소 " + stay.displayName() + " → " + p.displayName(), gain,
-                                    changed, anchors, Map.of()));
-                        }
+                        out.add(new Proposal("연박 숙소 " + stay.displayName() + " → " + p.displayName(),
+                                access - alternative, changed, anchors, breakReplacement(days, from, to, stay, p)));
                     });
         }
     }
 
-    private static double toward(PlaceCandidate from, PlaceCandidate old, PlaceCandidate next) {
-        if (from == null || old == null) return 0;
-        double[] a = coordsOf(from);
-        double[] b = coordsOf(old);
-        double[] c = coordsOf(next);
-        return a == null || b == null || c == null ? 0 : GeoUtils.haversine(a, b) - GeoUtils.haversine(a, c);
+    private static Map<Long, Long> breakReplacement(List<List<DayBuilder.Stop>> days, int from, int to,
+                                                     PlaceCandidate stay, PlaceCandidate next) {
+        return days.subList(from, to + 1).stream().flatMap(List::stream).anyMatch(DayBuilder.Stop::hotelBreak)
+                ? Map.of(stay.placeId(), next.placeId()) : Map.of();
     }
 
     private static boolean sameStay(PlaceCandidate stay, DayBuilder.Frame frame) {
@@ -407,16 +405,39 @@ final class TripPlanOptimizer {
             var night = frames.get(i);
             var following = frames.get(i + 1);
             PlaceCandidate stay = night.endAt();
-            PlaceCandidate nextStay = following.endAt();
-            if (stay == null || nextStay == null || !Objects.equals(stay.region(), nextStay.region())
-                    || sameStay(stay, following) || night.checkIn() != null || stay.userSelected()
-                    || request.lodgingNeeds().containsKey(i + 1) || night.lastLeg() != null || following.firstLeg() != null
-                    || Objects.equals(stay, request.bookedLodging())) continue;
-            out.add(new Proposal((i + 1) + "일차 숙소를 다음 날과 연박", 2.0,
-                    Map.of(i, days.get(i), i + 1, days.get(i + 1)),
-                    Map.of(i, night.withLodging(night.startAt(), nextStay),
-                            i + 1, following.withLodging(nextStay, nextStay)), Map.of()));
+            PlaceCandidate next = following.endAt();
+            if (stay == null || next == null || night.endIsHub() || following.endIsHub()
+                    || stay.region() == null || !Objects.equals(stay.region(), next.region())
+                    || !Objects.equals(stay.country(), next.country()) || sameStay(stay, following)
+                    || night.lastLeg() != null || following.firstLeg() != null) continue;
+            // 연박 중 마지막 밤만 옮기면 짐을 싸는 날짜만 달라진다. 양쪽 묶음 전체를 각각 비교한다.
+            int from = i;
+            int to = i + 1;
+            while (from > 0 && sameStay(stay, frames.get(from - 1))) from--;
+            while (to + 2 < frames.size() && sameStay(next, frames.get(to + 1))) to++;
+            mergeStay(out, request, days, frames, from, i, next, i + 2);
+            mergeStay(out, request, days, frames, i + 1, to, stay, i + 1);
         }
+    }
+
+    private static void mergeStay(List<Proposal> out, DraftItineraryPlanner.Request request,
+                                  List<List<DayBuilder.Stop>> days, List<DayBuilder.Frame> frames,
+                                  int first, int last, PlaceCandidate next, int adjacentNight) {
+        var stay = frames.get(first).endAt();
+        if (stay.userSelected() || next.userSelected() || stay.placeId() == null || next.placeId() == null
+                || request.bookedLodging() != null) return;
+        var anchors = new HashMap<Integer, DayBuilder.Frame>();
+        var changed = new HashMap<Integer, List<DayBuilder.Stop>>();
+        for (int i = first; i <= last + 1; i++) {
+            var f = frames.get(i);
+            if (i <= last && (f.checkIn() != null || request.lodgingNeeds().containsKey(i + 1)
+                    || !Objects.equals(request.layout().nights().get(i + 1), request.layout().nights().get(adjacentNight))
+                    || DayTiming.unavailable(next, f.date(), false) != null)) return;
+            anchors.put(i, f.withLodging(i == first ? f.startAt() : next, i > last ? f.endAt() : next));
+            changed.put(i, days.get(i));
+        }
+        out.add(new Proposal((first + 1) + "일차부터 인접 숙소와 연박", 2.0, changed, anchors,
+                breakReplacement(days, first, last, stay, next)));
     }
 
     private record Quality(Set<ItineraryRules.Violation> hard, Set<String> missedMeals, int minutes,
@@ -443,7 +464,7 @@ final class TripPlanOptimizer {
             if (step.costBasis() == CostBasis.UNKNOWN) unknown++;
             if (step.transportationMode() != null && step.transportationCost() == null) unknown++;
             minutes += Objects.requireNonNullElse(step.transportationDuration(), 0);
-            if (gentleArrival && step.dayNumber() == 1 && !first.endIsHub() && first.endAt() != null
+            if (firstCheckIn == null && gentleArrival && step.dayNumber() == 1 && !first.endIsHub() && first.endAt() != null
                     && step.place() != null && Objects.equals(step.place().placeId(), first.endAt().placeId())) {
                 firstCheckIn = ScheduleTimes.toMinutesOrNull(step.startTime());
             }
@@ -530,6 +551,10 @@ final class TripPlanOptimizer {
                 || !after.verifiedAnchors().containsAll(before.verifiedAnchors()))) return "실제 경로 확인 감소";
 
         int gain = before.minutes() - after.minutes();
+        if (after.hotelChanges() < before.hotelChanges() && gain < 0
+                && !ExplicitWishScope.avoidHotelChange(old.skeleton().request().input().description())) {
+            return "연박으로 이동 증가";
+        }
         if (after.hotelChanges() > before.hotelChanges() && (gain < 60
                 || ExplicitWishScope.avoidHotelChange(old.skeleton().request().input().description()))) {
             return "숙소 이동 부담 증가";

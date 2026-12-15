@@ -296,6 +296,13 @@ public final class ExplicitWishScope {
                 && !description.matches("(?s).*(?:연박.{0,6}(?:싫|말고|않)|매일.{0,6}다른\\s*숙소).*");
     }
 
+    private static final Pattern LATE_RETURN = Pattern.compile("늦은\\s*오후|오후\\s*늦게");
+
+    static boolean lateReturn(List<String> clauses) {
+        return !freeAfternoon(clauses) && clauses.stream().anyMatch(s -> HOTEL.matcher(s).find()
+                && RETURN.matcher(s).find() && LATE_RETURN.matcher(s).find());
+    }
+
     static boolean afternoonReturn(List<String> clauses) {
         return clauses.stream().anyMatch(s -> HOTEL.matcher(s).find() && RETURN.matcher(s).find());
     }

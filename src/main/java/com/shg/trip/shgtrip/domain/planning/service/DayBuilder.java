@@ -529,6 +529,50 @@ final class DayBuilder {
         return DayScore.penalty(frame, intended, after) + 1 < DayScore.penalty(frame, intended, before);
     }
 
+    /** 짧게 잡힌 핵심 관람은 저녁 전 휴식과 이후 일정을 지킬 수 있을 때만 본래 체류시간으로 돌린다. */
+    static Built restoreCoreStay(Frame frame, List<Stop> intended, Built before) {
+        if (frame.endAt() == null || frame.endIsHub() || frame.stayFactor() >= 1
+                || frame.firstLeg() != null || frame.lastLeg() != null
+                || before.stops().stream().noneMatch(Stop::hotelBreak)
+                || intended.stream().anyMatch(s -> s.reservation() != null)
+                || needsRecovery(frame, intended, before)) return before;
+        var trial = new ArrayList<>(before.stops());
+        boolean changed = false;
+        for (int i = 0; i < trial.size(); i++) {
+            Stop stop = trial.get(i);
+            if (stop.hotelBreak()) break;
+            if (stop.fullVisit() || stop.durationLimit() != null || stop.sunrise() || stop.meal()) continue;
+            var place = stop.place();
+            var role = CandidatePolicy.roleOf(place);
+            if (!role.isVisit() || !(stop.protect() || place.intentProtected() || place.userSelected()
+                    || role == CandidatePolicy.Role.ACTIVITY || isMuseum(place)
+                    || Objects.toString(place.category(), "").toLowerCase(java.util.Locale.ROOT).contains("aquarium"))) continue;
+            int normal = minutesOf(stop, 1);
+            if (normal <= minutesOf(stop, frame.stayFactor())) continue;
+            trial.set(i, new Stop(place, stop.kind(), stop.slot(), stop.alternatives(), stop.protect(),
+                    stop.plain(), null, null, normal));
+            changed = true;
+        }
+        if (!changed) return before;
+        var after = build(frame, trial, true);
+        if (!after.placed().equals(before.placed()) || after.steps().size() != before.steps().size()
+                || after.steps().stream().anyMatch(DayBuilder::unreachableStep)
+                || needsRecovery(frame, trial, after)) return before;
+        for (int i = 0; i < before.steps().size(); i++) {
+            var prev = before.steps().get(i);
+            var next = after.steps().get(i);
+            if (!Objects.equals(prev.place().placeId(), next.place().placeId())) return before;
+            if (Objects.equals(prev.place().placeId(), frame.endAt().placeId())) {
+                return next.endTime().equals(prev.endTime()) ? after : before;
+            }
+            if (ScheduleTimes.toMinutesOrZero(next.endTime()) - ScheduleTimes.toMinutesOrZero(next.startTime())
+                    < ScheduleTimes.toMinutesOrZero(prev.endTime()) - ScheduleTimes.toMinutesOrZero(prev.startTime())) {
+                return before;
+            }
+        }
+        return before;
+    }
+
     static boolean needsRecovery(Frame frame, List<Stop> intended, Built built) {
         if (missesAnchor(frame, built) || !built.missed().isEmpty()) return true;
         Set<String> meals = mealSlots(built);
@@ -895,6 +939,12 @@ final class DayBuilder {
                 : ordered(stops, f.startAt() != null ? f.startAt() : f.arrivalHub());
         // 휴식은 당일 주간 방문과 저녁 외출 사이에만 둔다. 보호 방문 순서 탐색도 같은 제약을 따른다.
         if (queue.stream().anyMatch(Stop::hotelBreak)) {
+            // 숙소를 교체한 날의 중간 휴식도 그날 밤 묵을 곳으로 이동한다. 예약은 바꾸지 않는다.
+            if (!f.endIsHub() && f.endAt() != null) {
+                queue.replaceAll(s -> s.hotelBreak() && !Objects.equals(s.place().placeId(), f.endAt().placeId())
+                        ? new Stop(f.endAt(), s.kind(), s.slot(), List.of(), true, null, null, null, s.requestedMinutes())
+                        : s);
+            }
             queue.sort(Comparator.comparingInt(s -> s.hotelBreak() ? 1 : slotRank(s) >= 3 ? 2 : 0));
         }
         queue.removeIf(s -> excluded.contains(s.place().placeId()));
@@ -1429,7 +1479,7 @@ final class DayBuilder {
     /** 낮 관광 수. 페이스의 하루 관광 수는 저녁 일정(야경·야시장)을 따로 센다. */
     private static int sights(List<Stop> stops) {
         int n = 0;
-        for (Stop s : stops) if (!s.meal() && !"cafe".equals(s.kind()) && !s.evening()) n++;
+        for (Stop s : stops) if (!s.meal() && !"cafe".equals(s.kind()) && !"checkIn".equals(s.kind()) && !s.evening()) n++;
         return n;
     }
 

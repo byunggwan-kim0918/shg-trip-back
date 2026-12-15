@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -1048,5 +1049,108 @@ class DayBuilderTest {
         assertThat(after.steps().getFirst().endTime()).isEqualTo(before.steps().getFirst().endTime());
         assertThat(after.steps().get(3).startTime()).isBetween("14:01", "14:59");
         assertThat(after.steps().get(3).endTime()).isEqualTo("17:15");
+    }
+
+    @Test
+    void lodgingChangeMovesAfternoonBreakAndOvernightTogether() {
+        var old = place("Old", "Hotel", "LODGING", 35, 128, null);
+        var current = place("Current", "Hotel", "LODGING", 35.002, 128, null);
+        var frame = frame(WEDNESDAY, 11 * 60, 21 * 60, false, List.of(), List.of()).withLodging(null, current);
+        var lunch = stop(restaurant("Lunch", 35.001, 128), "meal", "lunch");
+        var dinner = stop(restaurant("Dinner", 35.003, 128), "meal", "dinner");
+        var rest = new DayBuilder.Stop(old, "checkIn", "afternoon", List.of(), true, null, null, null, 60);
+        var built = DayBuilder.build(frame, List.of(lunch, rest, dinner));
+        assertThat(built.steps()).extracting(s -> s.place().placeId()).containsExactly(
+                lunch.place().placeId(), current.placeId(), dinner.place().placeId(), current.placeId());
+    }
+
+    @Test
+    void recoverOnlyOnTheRequestedOpenDayAndKeepDateWhenEvidenceIsMissing() {
+        var base = TripPlannerTest.request(null, null);
+        var city = base.cities().getFirst();
+        var cities = List.of(city, city);
+        for (String hours : List.of("목요일: 09:00~18:00", "목요일: 휴무", "")) {
+            var gallery = place("Gallery", "Art Museum", "SIGHT", 35, 128, hours);
+            var wish = new TripConditions.Want("둘째 날 Gallery", null, List.of("Gallery"), null, null,
+                    true, false, List.of(), List.of(), java.util.Set.of(gallery.placeId()), true, null);
+            var conditions = new TripConditions(List.of(wish), java.util.Map.of(), List.of(), false,
+                    "walk", null, null, "normal", java.util.Set.of(gallery.placeId()));
+            var req = base.with(null, java.util.Map.of(), java.util.Map.of(), java.util.Set.of(), conditions);
+            var visit = new DayBuilder.Stop(gallery, "sight", "afternoon", List.of(), true);
+            var days = List.<List<DayBuilder.Stop>>of(new java.util.ArrayList<>(List.of(visit)), new java.util.ArrayList<>());
+            DraftItineraryPlanner.moveClosedRequests(days, cities, WEDNESDAY, req, new java.util.ArrayList<>());
+            int expected = hours.contains("09:00") ? 1 : 0;
+            assertThat(days.get(expected)).containsExactly(visit);
+            assertThat(days.get(1 - expected)).isEmpty();
+            assertThat(DraftItineraryPlanner.laterDayFor(gallery, 1, cities, req, 2)).isNull();
+        }
+    }
+
+    @Test
+    void lateReturnBelongsToTheHotelRequestAndNeverOverridesFreeTime() {
+        assertThat(ExplicitWishScope.lateReturn(List.of("늦은 오후에 숙소로 돌아갈래요"))).isTrue();
+        assertThat(ExplicitWishScope.lateReturn(List.of("오후에 호텔로 바로 복귀", "늦은 오후 공연"))).isFalse();
+        assertThat(ExplicitWishScope.lateReturn(List.of("늦은 오후에 호텔로 복귀", "오후 자유시간"))).isFalse();
+        assertThat(ExplicitWishScope.avoidHotelChange("짐이 많아서 같은 숙소에 연박할래요")).isTrue();
+        assertThat(ExplicitWishScope.avoidHotelChange("연박 말고 매일 다른 숙소")).isFalse();
+    }
+
+    @Test
+    void restoreMuseumTimeOnlyIfTheMealAndEveningBreakStillFit() {
+        var hotel = place("Hotel", "Hotel", "LODGING", 35, 128, null);
+        var day = new DayBuilder.Frame(1, WEDNESDAY, 10 * 60, 21 * 60, 22 * 60, 19 * 60, 6 * 60,
+                null, null, hotel, false, false, null, false, "walk", List.of(), List.of(), 3, 0.85, null, "KR", 0);
+        var lunch = new DayBuilder.Stop(restaurant("Booked lunch", 35.001, 128), "meal", "lunch", List.of(), true);
+        var rest = new DayBuilder.Stop(hotel, "checkIn", "afternoon", List.of(), true, null, null, null, 60);
+        var dinner = new DayBuilder.Stop(restaurant("Dinner", 35.002, 128), "meal", "dinner", List.of(), true);
+        for (String hours : List.of("수요일: 10:00~17:00", "수요일: 10:00~11:20")) {
+            var museum = place("Museum", "Art Museum", "SIGHT", 35, 128, hours);
+            var stops = List.of(stop(museum, "sight", "morning"), lunch, rest, dinner);
+            var before = DayBuilder.build(day, stops);
+            var after = DayBuilder.restoreCoreStay(day, stops, before);
+            assertThat(after.placed()).containsExactly(museum, lunch.place(), hotel, dinner.place());
+            if (hours.endsWith("11:20")) assertThat(after).isSameAs(before);
+            else assertThat(after.steps().getFirst().endTime()).isGreaterThan(before.steps().getFirst().endTime());
+            assertThat(after.steps().get(2).endTime()).isEqualTo(before.steps().get(2).endTime());
+        }
+    }
+
+    @Test
+    void lodgingAccessIncludesTheDinnerRoundTripAndNextMorning() {
+        var hotel = place("Original", "Hotel", "LODGING", 35, 128, null);
+        var other = place("Other", "Hotel", "LODGING", 35.009, 128, null);
+        var lunch = stop(restaurant("Lunch", 35.001, 128), "meal", "lunch");
+        var dinner = stop(restaurant("Dinner", 35.009, 128), "meal", "dinner");
+        var rest = new DayBuilder.Stop(hotel, "checkIn", "afternoon", List.of(), true, null, null, null, 60);
+        var first = frame(WEDNESDAY, 11 * 60, 21 * 60, false, List.of(), List.of()).withLodging(null, hotel);
+        var steps = DayBuilder.build(first, List.of(lunch, rest, dinner)).steps();
+        var places = java.util.Map.of(lunch.place().placeId(), lunch.place(), dinner.place().placeId(), dinner.place());
+        int here = DraftItineraryPlanner.accessMinutes(hotel, hotel.placeId(), steps, List.of(first), places::get, 1, 1);
+        int there = DraftItineraryPlanner.accessMinutes(other, hotel.placeId(), steps, List.of(first), places::get, 1, 1);
+        assertThat(there).isLessThan(here);
+        var next = new DayBuilder.Frame(2, WEDNESDAY.plusDays(1), 10 * 60, 16 * 60, 17 * 60, 18 * 60, 5 * 60,
+                hotel, null, null, false, true, null, false, "walk", List.of(), List.of(), 3, 1, null, "KR", 0);
+        var extended = new java.util.ArrayList<>(steps);
+        extended.addAll(DayBuilder.build(next, List.of(lunch)).steps());
+        assertThat(DraftItineraryPlanner.accessMinutes(hotel, hotel.placeId(), extended, List.of(first, next),
+                places::get, 1, 1)).isEqualTo(here + next.leg(hotel, lunch.place()).durationMin());
+    }
+
+    @Test
+    void missingDinnerCanFollowRestAtTheSameHotelWithoutReplacingDaytimeVisits() {
+        var hotel = place("Base", "Hotel", "LODGING", 35, 128, null);
+        var day = frame(WEDNESDAY, 11 * 60, 21 * 60, false, List.of(), List.of()).withLodging(hotel, hotel);
+        var lunch = new DayBuilder.Stop(restaurant("Chosen lunch", 35.001, 128), "meal", "lunch", List.of(), true);
+        var museum = stop(sight("Gallery", 35.002, 128), "sight", "afternoon");
+        var before = DayBuilder.build(day, List.of(lunch, museum), true);
+        var nearby = restaurant("Nearby", 35.001, 128);
+        var after = DraftItineraryPlanner.dinnerOnReturn(day, before, List.of(nearby), "relaxed");
+        assertThat(after.placed()).containsExactly(lunch.place(), museum.place(), hotel, nearby);
+        assertThat(after.stops().get(2).hotelBreak()).isTrue();
+        assertThat(after.steps().get(1).endTime()).isEqualTo(before.steps().get(1).endTime());
+        var remote = restaurant("Distant", 36, 128);
+        assertThat(DraftItineraryPlanner.dinnerOnReturn(day, before, List.of(remote), "relaxed")).isSameAs(before);
+        var move = day.withLodging(place("Other", "Hotel", "LODGING", 35, 128, null), hotel);
+        assertThat(DraftItineraryPlanner.dinnerOnReturn(move, before, List.of(nearby), "relaxed")).isSameAs(before);
     }
 }
