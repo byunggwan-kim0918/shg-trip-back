@@ -326,22 +326,10 @@ final class TripConditionChecks {
     }
 
     static String mealPeriod(PlaceCandidate place, Visit visit, LocalDate startDate) {
-        int start = visit.start();
-        if (startDate != null) {
-            LocalDate date = startDate.plusDays(visit.step().dayNumber() - 1L);
-            var windows = OpeningHoursText.rangesFor(DayTiming.openingHoursOn(place, date), date.getDayOfWeek());
-            if (windows != null) {
-                for (int[] window : windows) {
-                    if (start < window[0] || start >= window[1]) continue;
-                    boolean lunch = window[0] <= ScheduleTuning.LUNCH_END && window[1] > ScheduleTuning.LUNCH_START;
-                    boolean dinner = window[0] <= ScheduleTuning.DINNER_END && window[1] > ScheduleTuning.DINNER_START;
-                    if (lunch != dinner) return lunch ? "lunch" : "dinner";
-                }
-            }
-        }
-        if (InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)) return "lunch";
-        if (InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END)) return "dinner";
-        return "";
+        LocalDate date = startDate == null ? null : startDate.plusDays(visit.step().dayNumber() - 1L);
+        var windows = date == null ? null
+                : OpeningHoursText.rangesFor(DayTiming.openingHoursOn(place, date), date.getDayOfWeek());
+        return DayTiming.mealPeriod(visit.start(), windows);
     }
 
     private static boolean exactWantPlace(TripConditions.Want want, PlaceCandidate place) {

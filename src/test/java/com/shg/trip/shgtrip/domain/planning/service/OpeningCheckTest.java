@@ -64,4 +64,55 @@ class OpeningCheckTest {
         return Place.builder().id(1L).name("장소").address("주소").category(category).region("Seoul").country("KR")
                 .openingHours(hours).build();
     }
+
+    @Test
+    void previewChecksAdmissionNotOnlyClosingTime() {
+        var museum = place("Arts and Entertainment > Museum", "월요일: 09:00~18:00");
+        var facts = new VisitFacts(null, 16 * 60, VisitFacts.Status.CONFIRMED, null, null, false, null, null, List.of());
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY, "16:00", "17:00")).isTrue();
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY, "16:01", "17:00")).isFalse();
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY, "15:30", "18:01")).isFalse();
+    }
+
+    @Test
+    void anotherMealAndMissingHoursRemainDistinctFromAnExpiredOrder() {
+        var diner = place("Dining and Drinking > Restaurant", null);
+        var facts = MealSlotHoursTest.lunchCutoff(12 * 60);
+        assertThat(OpeningCheck.openDuring(diner, facts, MONDAY, "12:01", "13:00")).isFalse();
+        assertThat(OpeningCheck.openDuring(diner, facts, MONDAY, "11:55", "13:00")).isNull();
+        assertThat(OpeningCheck.openDuring(diner, facts, MONDAY, "18:00", "19:00")).isNull();
+    }
+
+    @Test
+    void relativeCutoffFollowsTheDayAndDoesNotInventMissingClosingHours() {
+        var museum = place("Arts and Entertainment > Museum",
+                "월요일: 09:00~12:00, 13:00~18:00, 화요일: 09:00~20:00, 수요일: 휴무");
+        var facts = new VisitFacts(null, null, null, null, null, false, null, null, List.of(), List.of(),
+                List.of(), null, List.of(), null, Set.of(), List.of(), null, List.of(), List.of(), 60);
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY, "17:01", "17:58")).isFalse();
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY.plusDays(1), "17:01", "17:58")).isTrue();
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY.plusDays(2), "11:00", "11:58")).isFalse();
+        assertThat(OpeningCheck.openDuring(museum, facts, MONDAY.plusDays(3), "11:00", "11:58")).isNull();
+    }
+
+    @Test
+    void retailSchedulingDefaultIsNotEvidenceOfOpenDoors() {
+        var mall = place("Shopping Mall", null);
+        assertThat(OpeningCheck.openDuring(mall, MONDAY, "12:00", "13:00")).isNull();
+    }
+
+    @Test
+    void disputedClosingTimeCannotCreateALastAdmission() {
+        String hours = "월요일: 09:00~18:00";
+        var disputed = new VisitFacts(null, null, null, null, null, false, null, null, List.of(), List.of(),
+                List.of(), null, List.of(), null, Set.of(hours), List.of(), null, List.of(), List.of(), 60);
+        var museum = place("Arts and Entertainment > Museum", hours);
+        assertThat(OpeningCheck.openDuring(museum, disputed, MONDAY, "17:05", "17:55")).isNull();
+        var current = new VisitFacts(null, null, null, null, null, false, null, null, List.of(), List.of(),
+                List.of(), null, List.of(), null, Set.of(), List.of(), null, List.of(), List.of(), 60);
+        assertThat(OpeningCheck.openDuring(place("Shopping Mall", null), current, MONDAY, "19:05", "19:55"))
+                .isNull();
+        assertThat(OpeningCheck.openDuring(place("Shopping Mall", ScheduleTuning.RETAIL_COMPLEX_HOURS),
+                current, MONDAY, "19:05", "19:55")).isFalse();
+    }
 }

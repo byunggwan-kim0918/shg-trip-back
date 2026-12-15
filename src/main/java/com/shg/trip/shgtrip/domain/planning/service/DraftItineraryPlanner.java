@@ -96,10 +96,6 @@ public class DraftItineraryPlanner {
     private static final double LODGING_BUDGET_SHARE = 0.5;
     /** 한 밤 예산을 이만큼 넘을 때마다 숙소를 1km 먼 것처럼 본다. */
     private static final long WON_PER_LODGING_KM = 10_000;
-    /** 점심·저녁 가운데 시각. 이 앞뒤 30분에 여는 식당이라야 그 끼니에 들를 수 있다. */
-    private static final int LUNCH_MIDDLE = 12 * 60 + 30;
-    private static final int DINNER_MIDDLE = 19 * 60;
-    private static final int MEAL_HALF_HOUR = 30;
     private static final double CAR_LODGING_SPLIT_KM = 25;
     private static final int MIN_NIGHTS_TO_MOVE = 2;
     /** 일반 여행자가 묵기 어렵거나 동선에서 외진 숙소. */
@@ -1847,7 +1843,7 @@ public class DraftItineraryPlanner {
         String hoursText = DayTiming.openingHoursOn(stop.place(), date);
         var hours = OpeningHoursText.rangesFor(hoursText, date.getDayOfWeek());
         if (earliest > 0 && !stop.meal() && hours != null) {
-            Integer lastEntry = DayTiming.lastEntryOn(stop.place(), hoursText, date.getDayOfWeek());
+            Integer lastEntry = DayTiming.lastEntryOn(stop.place(), date);
             int dwell = DayBuilder.minutesOf(stop, STAY_FACTOR.getOrDefault(Objects.toString(req.input().pace(), "normal"), 1.0));
             boolean fits = hours.stream().anyMatch(r -> {
                 int begin = Math.max(earliest, r[0]);
@@ -2712,20 +2708,29 @@ public class DraftItineraryPlanner {
         return minutes / ScheduleTuning.MEAL_TRAVEL_BAND_MINUTES;
     }
 
-    /** 영업시간 글이 그 끼니 한가운데에 닫혀 있다고 적은 식당. 영업시간을 모르면 연다고 본다. */
+    /** 끼니 중간에 닫혀도 이른 저녁이나 늦은 점심이 가능하다. 실제 도착 시각은 하루 배치에서 검사한다. */
     static boolean closedAtSlot(PlaceCandidate c, String slot, LocalDate date) {
         if (date == null || slot == null) return false;
-        int mid = switch (slot) {
-            case "morning" -> 9 * 60;
-            case "lunch" -> LUNCH_MIDDLE;
-            case "dinner" -> DINNER_MIDDLE;
-            default -> -1;
-        };
-        if (mid < 0) return false;
-        if (!DayTiming.isOpenDuring(c, date, mid - MEAL_HALF_HOUR, mid + MEAL_HALF_HOUR)) return true;
-        // 마지막 주문이 점심 무렵인 식당(점심 영업만 하는 집)은 영업시간 글이 비어 있어도 저녁에 들어갈 수 없다.
-        Integer lastOrder = DayTiming.lastEntryOn(c, DayTiming.openingHoursOn(c, date), date.getDayOfWeek());
-        return lastOrder != null && lastOrder < mid - MEAL_HALF_HOUR;
+        if ("morning".equals(slot)) return !DayTiming.isOpenDuring(c, date, 8 * 60 + 30, 9 * 60 + 30);
+        boolean lunch = "lunch".equals(slot);
+        if (!lunch && !"dinner".equals(slot)) return false;
+        if (DayTiming.unavailable(c, date, false) != null) return true;
+        int first = lunch ? DayBuilder.LUNCH_EARLIEST : DayBuilder.DINNER_EARLIEST;
+        int last = lunch ? DayBuilder.LUNCH_LATEST_START : DayBuilder.DINNER_LATEST_START;
+        var day = date.getDayOfWeek();
+        String hours = DayTiming.openingHoursOn(c, date);
+        Integer entry = DayTiming.lastEntryOn(c, date);
+        Integer order = c.visit() == null ? null : c.visit().lastOrderOn(slot, day);
+        if (entry != null) last = Math.min(last, entry);
+        if (order != null) last = Math.min(last, order);
+        if (last < first) return true;
+        var ranges = OpeningHoursText.rangesFor(hours, day);
+        if (ranges == null) return false;
+        for (var range : ranges) {
+            int at = Math.max(first, range[0]);
+            if (at <= last && at + DayBuilder.MIN_MEAL_MINUTES <= range[1]) return false;
+        }
+        return true;
     }
 
     private static boolean prefersShortWalks(Request req) {
@@ -2767,6 +2772,7 @@ public class DraftItineraryPlanner {
             return before;
         }
         String slot = morning ? "morning" : "afternoon";
+        DayBuilder.Built fillsWait = before;
         for (var spare : spares) {
             if (!slot.equals(spare.slot()) || spare.place().placeId() == null
                     || !CandidatePolicy.roleOf(spare.place()).isVisit()
@@ -2781,13 +2787,30 @@ public class DraftItineraryPlanner {
                         && step.endTime().compareTo("12:00") <= 0)) return after;
             } else {
                 int arrive = hotelArrival(after, frame);
-                if (arrive >= 15 * 60 && arrive <= ScheduleTuning.AFTERNOON_RETURN - ScheduleTuning.HOTEL_BREAK_MINUTES
-                        && travelMinutes(after) <= travelMinutes(before) + ScheduleTuning.MAX_REST_DETOUR_MINUTES) {
-                    return after;
-                }
+                if (arrive > ScheduleTuning.AFTERNOON_RETURN - ScheduleTuning.HOTEL_BREAK_MINUTES
+                        || travelMinutes(after) > travelMinutes(before) + ScheduleTuning.MAX_REST_DETOUR_MINUTES) continue;
+                if (arrive >= 15 * 60) return after;
+                if (fillsWait == before && !frame.slowWalk() && arrive > hotelArrival(before, frame)
+                        && replacesHotelWait(frame, before, after)) fillsWait = after;
             }
         }
-        return before;
+        return fillsWait;
+    }
+
+    /** 늦은 복귀가 어려우면 앞선 관람과 점심을 그대로 두고 체크인 전 대기만 활용한다. */
+    private static boolean replacesHotelWait(DayBuilder.Frame frame, DayBuilder.Built before, DayBuilder.Built after) {
+        for (int i = 0; i < before.steps().size() && i < after.steps().size(); i++) {
+            var step = before.steps().get(i);
+            if (Objects.equals(step.place().placeId(), frame.endAt().placeId())) {
+                if (i == 0 || step.transportationDuration() == null) return false;
+                int ready = ScheduleTimes.toMinutesOrNull(before.steps().get(i - 1).endTime()) + step.transportationDuration();
+                return ScheduleTimes.toMinutesOrNull(step.startTime()) - ready >= DayBuilder.MIN_VISIT;
+            }
+            var kept = after.steps().get(i);
+            if (!Objects.equals(step.place().placeId(), kept.place().placeId())
+                    || !step.startTime().equals(kept.startTime()) || !step.endTime().equals(kept.endTime())) return false;
+        }
+        return false;
     }
 
     private static int hotelArrival(DayBuilder.Built built, DayBuilder.Frame frame) {

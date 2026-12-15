@@ -56,6 +56,7 @@ final class DayBuilder {
     /** 입장 마감 직전이라도 이만큼은 볼 수 있어야 넣는다. */
     static final int MIN_VISIT = 40;
     static final int MEAL_MINUTES = 70;
+    static final int MIN_MEAL_MINUTES = 45;
     /** 출발일에 긴 방문과 식사를 함께 할 수 있는지 비교할 때 쓰는 짧은 관람안. */
     private static final int SHORT_VISIT_MINUTES = 90;
     static final int CAFE_MINUTES = 50;
@@ -1239,7 +1240,8 @@ final class DayBuilder {
         }
         String hours = DayTiming.openingHoursOn(c, f.date());
         List<int[]> ranges = OpeningHoursText.rangesFor(hours, dow);
-        Integer lastEntry = DayTiming.lastEntryOn(c, hours, dow);
+        Integer lastEntry = DayTiming.lastEntryOn(c, f.date());
+        Integer lastOrder = stop.meal() && c.visit() != null ? c.visit().lastOrderOn(stop.slot(), dow) : null;
         boolean breakfast = stop.meal() && "morning".equals(stop.slot());
         if (breakfast && ranges == null) return null;
         if (ranges == null && isMuseumOrPalace(c)) {
@@ -1255,19 +1257,19 @@ final class DayBuilder {
                     .min(Comparator.comparingInt(r -> r[0])).orElse(null);
             if (open == null) return null;
             int s = Math.max(start, open[0]);
-            if (lastEntry != null && s > lastEntry) return null;
+            if ((lastEntry != null && s > lastEntry) || (lastOrder != null && s > lastOrder)) return null;
             if (strictSoft && s - start > MAX_OPENING_WAIT && !stop.meal()) return null;
             int e = Math.min(s + duration, open[1]);
             if (breakfast && (e > BREAKFAST_END || e - s < duration)) return null;
             if (e - s < minimum) return null;
             return daylight(f, stop, new Slot(arrive, s, e, leg));
         }
-        if (lastEntry != null && start > lastEntry) return null;
+        if ((lastEntry != null && start > lastEntry) || (lastOrder != null && start > lastOrder)) return null;
         return daylight(f, stop, new Slot(arrive, start, start + duration, leg));
     }
 
     private static int minimumOpenMinutes(Stop stop, int duration) {
-        if (stop.meal()) return Math.min(duration, 45);
+        if (stop.meal()) return Math.min(duration, MIN_MEAL_MINUTES);
         if (stop.fullVisit()) return duration;
         if (stop.protect() && duration >= 90 && !DayTiming.isOpenSpace(stop.place().name(), stop.place().category())) {
             return (int) Math.ceil(duration * 0.8);
@@ -1287,16 +1289,20 @@ final class DayBuilder {
         if ("checkIn".equals(stop.kind())) return start <= last ? new Slot(arrive, start, start + duration, leg) : null;
         String hours = DayTiming.openingHoursOn(place, frame.date());
         List<int[]> ranges = OpeningHoursText.rangesFor(hours, day);
-        Integer lastEntry = DayTiming.lastEntryOn(place, hours, day);
+        Integer lastEntry = DayTiming.lastEntryOn(place, frame.date());
         if (lastEntry != null) last = Math.min(last, lastEntry);
         if (ranges != null) {
             for (int[] range : ranges) {
                 int at = Math.max(start, range[0]);
-                if (at <= last && at + duration <= range[1]) return new Slot(arrive, at, at + duration, leg);
+                Integer order = DayTiming.orderCutoff(place.visit(), day, at, ranges);
+                if (at <= last && (order == null || at <= order) && at + duration <= range[1]) {
+                    return new Slot(arrive, at, at + duration, leg);
+                }
             }
             return null;
         }
-        return start <= last ? new Slot(arrive, start, start + duration, leg) : null;
+        Integer order = DayTiming.orderCutoff(place.visit(), day, start, null);
+        return start <= last && (order == null || start <= order) ? new Slot(arrive, start, start + duration, leg) : null;
     }
 
     /** 야외 낮 명소는 해 진 뒤까지 머무르지 않는다. 시작이 이미 늦었으면 넣지 않는다. */

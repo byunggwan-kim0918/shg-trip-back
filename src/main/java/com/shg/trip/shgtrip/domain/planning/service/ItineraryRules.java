@@ -584,12 +584,21 @@ public final class ItineraryRules {
             if (DayTiming.unavailable(withVisit, date, booked(s, withVisit, date, ctx)) != null) continue;
             String hoursForEntry = OpeningHoursText.withClosedDays(DayTiming.openingHoursOn(withVisit, date),
                     fact == null ? null : fact.closedDays());
-            Integer lastEntry = fact == null ? null
-                    : DayTiming.lastEntryOn(withVisit, hoursForEntry, dow);
+            Integer lastEntry = DayTiming.lastEntryOn(withVisit, date);
             if (lastEntry != null && toMinutesOrZero(s.startTime()) > lastEntry) {
                 out.add(new Violation(Rule.OUTSIDE_HOURS, day, shownName(s) + " 입장 마감("
                         + ScheduleTimes.formatMinutes(lastEntry) + ") 뒤 도착(" + s.startTime() + ")", List.of(shownName(s))));
                 continue;
+            }
+            if (withVisit.visit() != null && !withVisit.visit().lastOrders().isEmpty()) {
+                int at = toMinutesOrZero(s.startTime());
+                Integer lastOrder = DayTiming.orderCutoff(withVisit.visit(), dow, at,
+                        OpeningHoursText.rangesFor(hoursForEntry, dow));
+                if (lastOrder != null && at > lastOrder) {
+                    out.add(new Violation(Rule.OUTSIDE_HOURS, day, shownName(s) + " 주문 마감("
+                            + ScheduleTimes.formatMinutes(lastOrder) + ") 뒤 도착(" + s.startTime() + ")", List.of(shownName(s))));
+                    continue;
+                }
             }
             boolean seasonal = withVisit.visit() != null && withVisit.visit().seasonalHoursOn(date) != null;
             String hours = !seasonal && DayTiming.estimatedCorrection(c, fact)

@@ -89,14 +89,19 @@ final class VisitFactsParser {
         Integer lastEntry = null;
         Status lastEntryStatus = null;
         Integer opensAt = earliestOpening(claims);
-        Predicate<Claim> usableEntry = c -> !eventPage(c) && !scoped(c) && plausibleLastEntry(minuteOf(c.value()), opensAt);
+        Integer beforeClose = null;
+        Predicate<Claim> usableEntry = c -> !eventPage(c) && !scoped(c)
+                && (plausibleLastEntry(minuteOf(c.value()), opensAt) || beforeClose(c.value()) != null);
         Claim entry = best(claims, "last_entry", usableEntry);
         if (entry != null) {
             lastEntry = minuteOf(entry.value());
-            lastEntryStatus = statusOf(claims, entry, usableEntry);
+            Status status = statusOf(claims, entry, usableEntry);
+            if (lastEntry != null) lastEntryStatus = status;
+            else if (status == Status.CONFIRMED) beforeClose = beforeClose(entry.value());
             sources.add(source(entry));
         }
 
+        List<VisitFacts.LastOrder> orders = lastOrders(claims, sources);
         Set<DayOfWeek> closed = null;
         Status closedStatus = null;
         boolean irregular = false;
@@ -148,14 +153,14 @@ final class VisitFactsParser {
         }
         var access = accessTicket(claims, sources);
         var availability = availabilityBlocks(claims, sources);
-        if (access == null && admission == null && lastEntry == null && closed == null && !irregular && meal == null
+        if (access == null && admission == null && orders.isEmpty() && lastEntry == null && beforeClose == null && closed == null && !irregular && meal == null
                 && reservation == null && regularMeal == null && dishes.isEmpty() && periods.isEmpty() && hours == null
                 && seasonalHours.isEmpty() && disputedHours.isEmpty() && availability.isEmpty()) {
             return VisitFacts.NONE;
         }
         return new VisitFacts(admission, lastEntry, lastEntryStatus, closed, closedStatus, irregular, meal,
                 reservation, sources, dishes, periods, hours, seasonalHours, regularMeal, disputedHours, serviceDishes(claims, sources), access,
-                availability);
+                availability, orders, beforeClose);
     }
 
     private static final Set<String> LISTING_STATES = Set.of(
@@ -610,12 +615,52 @@ final class VisitFactsParser {
     private static Object factOf(Claim c) {
         return switch (c.field()) {
             case "admission_fee" -> java.util.Objects.toString(admissionWon(c));
-            case "last_entry" -> java.util.Objects.toString(minuteOf(c.value()));
+            case "last_entry" -> minuteOf(c.value()) == null ? "before:" + beforeClose(c.value()) : minuteOf(c.value());
             case "closed_days" -> java.util.Objects.toString(closedDaysOf(c.value()))
                     + c.value().path("irregular").asBoolean(false);
             case "opening_hours" -> c.value().path("days");
             default -> c.value();
         };
+    }
+
+    private static List<VisitFacts.LastOrder> lastOrders(List<Claim> claims, List<VisitFacts.Source> sources) {
+        if (claims.stream().noneMatch(c -> "last_order".equals(c.field()))) return List.of();
+        List<VisitFacts.LastOrder> result = new ArrayList<>();
+        for (String period : List.of("lunch", "dinner")) {
+            Claim chosen = best(claims, "last_order", c -> orderOf(c, period) != null);
+            if (chosen == null) continue;
+            var order = orderOf(chosen, period);
+            boolean conflict = claims.stream()
+                    .filter(c -> "last_order".equals(c.field()) && c.rank() == chosen.rank())
+                    .map(c -> orderOf(c, period)).anyMatch(other -> other != null && !other.equals(order));
+            if (!conflict) {
+                result.add(order);
+                if (!sources.contains(source(chosen))) sources.add(source(chosen));
+            }
+        }
+        return result;
+    }
+
+    private static VisitFacts.LastOrder orderOf(Claim c, String period) {
+        if (c.status() != Status.CONFIRMED || eventPage(c) || scoped(c) || c.value().hasNonNull("scope")) return null;
+        JsonNode minute = c.value().path(period);
+        if (!minute.isInt() || minute.intValue() <= 0 || minute.intValue() >= 24 * 60) return null;
+        JsonNode exceptions = c.value().path(period + "_except");
+        if (!exceptions.isMissingNode() && !exceptions.isArray()) return null;
+        Set<DayOfWeek> except = EnumSet.noneOf(DayOfWeek.class);
+        for (JsonNode item : exceptions) {
+            var day = DAYS.get(item.asText().toLowerCase(java.util.Locale.ROOT));
+            if (day == null) return null;
+            except.add(day);
+        }
+        return new VisitFacts.LastOrder(period, minute.intValue(), except);
+    }
+
+    private static Integer beforeClose(JsonNode value) {
+        JsonNode lead = value.path("before_close");
+        // 수집기가 폐점 기준으로 구분한 1~180분만 허용한다.
+        return !value.hasNonNull("minute") && lead.isInt() && lead.intValue() > 0 && lead.intValue() <= 180
+                ? lead.intValue() : null;
     }
 
     private static Integer minuteOf(JsonNode v) {

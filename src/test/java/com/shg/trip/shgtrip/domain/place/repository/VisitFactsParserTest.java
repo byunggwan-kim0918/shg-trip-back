@@ -410,4 +410,42 @@ class VisitFactsParserTest {
         assertThat(PlaceFactsReader.sourceKindOf(VisitFactsParser.ENRICHED,
                 JSON.readTree("{\"free\":true,\"amount\":0}"))).isEqualTo(VisitFactsParser.ENRICHED);
     }
+
+    @Test
+    void mealCutoffsStaySeparateFromLastAdmission() {
+        var facts = VisitFactsParser.parse(List.of(claim("last_order",
+                "{\"lunch\":810,\"dinner\":1200,\"dinner_except\":[\"thu\"]}", "OFFICIAL")));
+        assertThat(facts.confirmedLastEntry()).isNull();
+        assertThat(facts.sources()).extracting(VisitFacts.Source::field).containsExactly("last_order");
+        assertThat(facts.forMeal(9000).lastOrderOn("lunch", DayOfWeek.THURSDAY)).isEqualTo(810);
+        assertThat(facts.lastOrderOn("dinner", DayOfWeek.THURSDAY)).isNull();
+        assertThat(facts.lastOrderOn("dinner", DayOfWeek.FRIDAY)).isEqualTo(1200);
+    }
+
+    @Test
+    void ambiguousOrUnverifiedOrdersDoNotCloseTheRestaurant() {
+        var facts = VisitFactsParser.parse(List.of(
+                claim("last_order", "{\"lunch\":810,\"dinner\":1190}", "OFFICIAL"),
+                claim("last_order", "{\"lunch\":780,\"dinner\":1190}", "OFFICIAL")));
+        assertThat(facts.lastOrderOn("lunch", DayOfWeek.TUESDAY)).isNull();
+        assertThat(facts.lastOrderOn("dinner", DayOfWeek.TUESDAY)).isEqualTo(1190);
+        for (var bad : List.of(
+                claim("last_order", "{\"lunch\":810}", "LISTING"),
+                claim("last_order", "{\"lunch\":810,\"stale\":true}", "OFFICIAL"),
+                claim("last_order", "{\"lunch\":810,\"lunch_except\":[\"unknown\"]}", "OFFICIAL"))) {
+            assertThat(VisitFactsParser.parse(List.of(bad)).lastOrders()).isEmpty();
+        }
+    }
+
+    @Test
+    void lastAdmissionUsesTheClosingTimeOfTheActualDay() {
+        var facts = VisitFactsParser.parse(List.of(claim("last_entry", "{\"before_close\":60}", "OFFICIAL")));
+        assertThat(facts.lastEntryBeforeClose()).isEqualTo(60);
+        assertThat(facts.confirmedLastEntry()).isNull();
+        var conflict = VisitFactsParser.parse(List.of(claim("last_entry", "{\"before_close\":60}", "OFFICIAL"),
+                claim("last_entry", "{\"before_close\":30}", "OFFICIAL")));
+        assertThat(conflict.lastEntryBeforeClose()).isNull();
+        assertThat(VisitFactsParser.parse(List.of(claim("last_entry", "{\"before_close\":75}", "LISTING")))
+                .lastEntryBeforeClose()).isNull();
+    }
 }

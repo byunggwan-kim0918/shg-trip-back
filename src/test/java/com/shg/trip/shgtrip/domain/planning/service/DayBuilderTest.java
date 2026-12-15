@@ -1012,4 +1012,41 @@ class DayBuilderTest {
         assertThat(DraftItineraryPlanner.recoverBeforeBreak(day, List.of(meal), original, List.of(afternoon), true))
                 .isSameAs(original);
     }
+
+    @Test
+    void mealCanFinishAfterOrderingClosesButCannotStartAfterIt() {
+        var diner = place("Kitchen", "Dining and Drinking > Restaurant", "MEAL", 35, 128,
+                "수요일: 11:00~15:00, 17:00~21:00").withVisit(MealSlotHoursTest.lunchCutoff(12 * 60));
+        var fallback = place("Grill", "Dining and Drinking > Restaurant", "MEAL", 35.001, 128, "수요일: 11:00~15:00");
+        var lunch = new DayBuilder.Stop(diner, "meal", "lunch", List.of(fallback), true);
+        var atNoon = frame(WEDNESDAY, 12 * 60, 16 * 60, true, List.of(), List.of());
+        var afterNoon = frame(WEDNESDAY, 12 * 60 + 1, 16 * 60, true, List.of(), List.of());
+        assertThat(DayBuilder.build(atNoon, List.of(lunch)).placed()).containsExactly(diner);
+        assertThat(DayBuilder.build(afterNoon, List.of(lunch)).placed()).containsExactly(fallback);
+        assertThat(DraftItineraryPlanner.closedAtSlot(diner, "dinner", WEDNESDAY)).isFalse();
+    }
+
+    @Test
+    void nearbyAfternoonExperienceCanReplaceEarlyHotelWaitingWithoutShorteningTheMainVisit() {
+        var hotel = place("Hotel", "Hotel", "LODGING", 35, 128, null);
+        var rest = new DayBuilder.Stop(hotel, "checkIn", "afternoon", List.of(), true, null, null, null, 60);
+        var day = frame(WEDNESDAY, 10 * 60, 21 * 60, false, List.of(), List.of(hotel)).withLodging(hotel, hotel);
+        var main = stop(sight("Museum", 35.001, 128), "sight", "morning").forStay(100);
+        var lunch = new DayBuilder.Stop(restaurant("Lunch", 35.002, 128), "meal", "lunch", List.of(), true);
+        var dinner = new DayBuilder.Stop(restaurant("Dinner", 35.001, 128), "meal", "dinner", List.of(), true);
+        var stops = List.of(main, lunch, rest, dinner);
+        var before = DayBuilder.build(day, stops);
+        var closed = stop(place("Closed", "Museum", "SIGHT", 35.001, 128, "수요일: 휴무"), "sight", "afternoon");
+        var distant = stop(sight("Distant", 35.04, 128), "sight", "afternoon");
+        var gallery = place("Gallery", "Arts and Entertainment > Art Gallery", "SIGHT", 35.002, 128.001,
+                "수요일: 13:00~16:00");
+        var visit = stop(gallery, "sight", "afternoon");
+        assertThat(DraftItineraryPlanner.recoverBeforeBreak(day, stops, before, List.of(closed, distant), false))
+                .isSameAs(before);
+        var after = DraftItineraryPlanner.recoverBeforeBreak(day, stops, before, List.of(closed, distant, visit), false);
+        assertThat(after.placed()).containsSubsequence(main.place(), lunch.place(), gallery, hotel, dinner.place());
+        assertThat(after.steps().getFirst().endTime()).isEqualTo(before.steps().getFirst().endTime());
+        assertThat(after.steps().get(3).startTime()).isBetween("14:01", "14:59");
+        assertThat(after.steps().get(3).endTime()).isEqualTo("17:15");
+    }
 }
