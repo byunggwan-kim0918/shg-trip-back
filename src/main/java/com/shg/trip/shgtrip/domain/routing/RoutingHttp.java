@@ -93,6 +93,7 @@ public class RoutingHttp {
             return new Response(r.statusCode(), r.body());
         } catch (TimeoutException e) {
             exchange.cancel(true);
+            cancelOtp(request);
             throw new CallFailed("timeout");
         } catch (InterruptedException e) {
             exchange.cancel(true);
@@ -101,7 +102,10 @@ public class RoutingHttp {
             throw new CallFailed("interrupted");
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
-            if (cause instanceof HttpTimeoutException) throw new CallFailed("timeout");
+            if (cause instanceof HttpTimeoutException) {
+                cancelOtp(request);
+                throw new CallFailed("timeout");
+            }
             throw new CallFailed("io:" + cause.getClass().getSimpleName());
         }
     }

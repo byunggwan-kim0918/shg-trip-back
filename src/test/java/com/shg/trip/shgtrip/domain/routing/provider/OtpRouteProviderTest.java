@@ -45,6 +45,51 @@ class OtpRouteProviderTest {
     }
 
     @Test
+    void 같은_그래프의_첫_조회가_겹쳐도_운행기간은_한번만_묻는다() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var otp = provider(0);
+        when(http.postJson(any(), any(), anyMap(), any())).thenAnswer(call -> {
+            String body = call.getArgument(1);
+            if (!body.contains("serviceTimeRange")) return new RoutingHttp.Response(200, noItinerary("NO_TRANSIT_CONNECTION", ""));
+            entered.countDown();
+            release.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            return new RoutingHttp.Response(200, """
+                    {"data":{"serviceTimeRange":{"start":1,"end":2000000000}}}
+                    """);
+        });
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(() -> otp.route(query(TravelMode.TRANSIT)));
+            assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var waiting = new java.util.concurrent.CountDownLatch(1);
+            var second = pool.submit(() -> {
+                var q = query(TravelMode.TRANSIT);
+                waiting.countDown();
+                return otp.route(new RouteQuery(q.origin(), q.destination(), q.departAt().plusMinutes(3), q.mode()));
+            });
+            assertThat(waiting.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            assertThat(first.get().status()).isEqualTo(RouteStatus.NO_CONNECTION);
+            assertThat(second.get().status()).isEqualTo(RouteStatus.NO_CONNECTION);
+        }
+        verify(http).postJson(any(), argThat(body -> body.contains("serviceTimeRange")), anyMap(), any());
+        verify(http, org.mockito.Mockito.times(2)).postJson(any(), argThat(b -> b.contains("planConnection")), anyMap(), any());
+    }
+
+    @Test
+    void 계산_만료와_깨진_본문은_운행편_없음으로_캐시하지_않는다() throws IOException {
+        var otp = provider(0);
+        for (String json : java.util.List.of("""
+                {"errors":[{"message":"Exception while fetching data (/planConnection) : TIMEOUT!"}]}
+                """, noItinerary("TIMEOUT", ""), """
+                {"data":{"planConnection":null}}
+                """)) {
+            assertThat(otp.parse(mapper.readTree(json), query(TravelMode.TRANSIT)).status())
+                    .isEqualTo(RouteStatus.UNAVAILABLE);
+        }
+    }
+
+    @Test
     void 운행범위_준비_응답을_같은_권역에서_공유한다() {
         when(http.postJson(any(), any(), anyMap(), any())).thenReturn(
                 new RoutingHttp.Response(200, "{\"data\":{\"serviceTimeRange\":{\"start\":100,\"end\":200}}}"));

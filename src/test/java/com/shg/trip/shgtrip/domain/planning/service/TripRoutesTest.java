@@ -570,6 +570,41 @@ class TripRoutesTest {
     }
 
     @Test
+    void 도시를_옮기는_숙소행_열차는_앞_구간을_맞춘_출발시각에_한번만_묻는다() {
+        var nextHotel = place("다음 숙소", "Travel and Transportation > Lodging > Hotel", null, 35.87, 128.60, null);
+        var train = new TransportLeg("TRAIN", 80, BigDecimal.valueOf(100), null);
+        var f = new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15,
+                hotel, null, nextHotel, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE,
+                1.0, train, "KR", 0);
+        var built = DayBuilder.build(f, List.of(sight(museum), sight(market)), true);
+        var oldDeparture = built.hops().getLast().departMin();
+        var approach = built.hops().get(built.hops().size() - 2);
+        var first = built.hops().getFirst();
+        answer = q -> {
+            if (q.destination().lat() == first.to().latitude().doubleValue()) {
+                return bus(q, 0, first.leg().durationMin(), 0, null);
+            }
+            return bus(q, 2, q.destination().lat() > 35.5 ? 73 : 51, 5, null);
+        };
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var day = routes.session("KR").route(f, built).built();
+            var connection = day.hops().getLast();
+            assertThat(asked.getFirst().destination().lat()).isEqualTo(approach.to().latitude().doubleValue());
+            assertThat(asked.get(1).destination().lat()).isEqualTo(nextHotel.latitude().doubleValue());
+            assertThat(connection.departMin()).isNotEqualTo(oldDeparture);
+            var queries = asked.stream().filter(q -> q.destination().lat() > 35.5).toList();
+            assertThat(queries).singleElement().satisfies(q -> {
+                assertThat(q.mode()).isEqualTo(TravelMode.TRANSIT);
+                assertThat(q.departAt().toLocalTime().toSecondOfDay() / 60).isEqualTo(connection.departMin());
+            });
+            assertThat(day.steps().getLast().transportationRoute().estimated()).isFalse();
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
     void 다시_쓴_도보_구간도_근거의_출발_시각은_그_구간이_떠나는_시각이다() {
         PlaceCandidate gallery = place("가까운 전시관", "Arts and Entertainment > Museum", "SIGHT", 35.1600, 129.1590, null);
         PlaceCandidate beach = place("해변 산책로", "Arts and Entertainment > Museum", "SIGHT", 35.1590, 129.1630, null);

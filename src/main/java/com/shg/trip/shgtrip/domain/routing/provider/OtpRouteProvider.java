@@ -31,7 +31,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 지역별 OpenTripPlanner 2.8 서버(GTFS GraphQL API). 그래프 하나가 한 지역이고, 지역마다 설정 항목 하나다.
@@ -146,24 +148,30 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     /** 그래프는 다시 지을 때만 바뀌므로 운행 기간을 이만큼 재사용한다. */
     private static final Duration SERVICE_RANGE_TTL = Duration.ofHours(1);
 
-    private record ServiceRange(Instant start, Instant end, Instant fetchedAt) {}
+    private record ServiceRange(Instant start, Instant end, Instant fetchedAt, String version) {}
+    private record RangeFailure(Instant at, String version) {}
+
+    private final ReentrantLock rangeLock = new ReentrantLock();
 
     private final AtomicReference<ServiceRange> serviceRange = new AtomicReference<>();
-    private final AtomicReference<Instant> serviceRangeFailedAt = new AtomicReference<>();
+    private RangeFailure rangeFailure;
     private final ThreadLocal<Instant> deadline = new ThreadLocal<>();
     private Instant nextReadinessProbe = Instant.MIN;
+    private String readinessVersion;
     private boolean lastReadiness;
 
     /** 같은 권역이 준비되기를 기다리는 생성들이 짧은 확인 응답을 공유한다. */
     public synchronized boolean graphReady() {
         Instant now = clock.instant();
-        if (now.isBefore(nextReadinessProbe)) return lastReadiness;
+        String version = dataVersion();
+        if (now.isBefore(nextReadinessProbe) && java.util.Objects.equals(readinessVersion, version)) return lastReadiness;
         nextReadinessProbe = now.plusSeconds(2);
+        readinessVersion = version;
         lastReadiness = false;
         try {
             var response = http.postJson(RoutingHttp.uri(baseUrl(), PATH, Map.of()),
                     mapper.createObjectNode().put("query", SERVICE_RANGE).toString(), Map.of(), Duration.ofSeconds(1));
-            Optional<ServiceRange> range = readRange(response);
+            Optional<ServiceRange> range = readRange(response, version);
             range.ifPresent(serviceRange::set);
             lastReadiness = range.isPresent();
             return lastReadiness;
@@ -297,37 +305,54 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     /** 운행 기간을 못 읽으면 막지 않고 OTP 판정에 맡긴다. */
     private Optional<ServiceRange> serviceRange() {
+        // 같은 그래프의 첫 병렬 조회가 계산 대기열에 운행 기간 요청을 여러 번 넣지 않는다.
+        try {
+            if (!rangeLock.tryLock(RoutingHttp.clamp(settings.timeout()).toNanos(), TimeUnit.NANOSECONDS)) {
+                throw new RoutingHttp.CallFailed("service range deadline exceeded");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RoutingHttp.CallFailed("interrupted");
+        }
+        try {
+            return refreshRange(dataVersion());
+        } finally {
+            rangeLock.unlock();
+        }
+    }
+
+    private Optional<ServiceRange> refreshRange(String version) {
         ServiceRange cached = serviceRange.get();
+        if (cached != null && !java.util.Objects.equals(version, cached.version())) cached = null;
         Instant now = clock.instant();
         if (cached != null && cached.fetchedAt().plus(SERVICE_RANGE_TTL).isAfter(now)) {
             return Optional.of(cached);
         }
-        Instant failed = serviceRangeFailedAt.get();
-        if (failed != null && failed.plus(SERVICE_RANGE_RETRY).isAfter(now)) return Optional.ofNullable(cached);
+        if (rangeFailure != null && java.util.Objects.equals(version, rangeFailure.version())
+                && rangeFailure.at().plus(SERVICE_RANGE_RETRY).isAfter(now)) return Optional.ofNullable(cached);
         try {
             RoutingHttp.Response r = post(mapper.createObjectNode().put("query", SERVICE_RANGE));
-            var fresh = readRange(r);
-            if (fresh.isEmpty()) {
-                serviceRangeFailedAt.set(now);
-                return Optional.ofNullable(cached);
+            var fresh = readRange(r, version);
+            if (fresh.isPresent()) {
+                rangeFailure = null;
+                serviceRange.set(fresh.get());
+                return fresh;
             }
-            fresh.ifPresent(serviceRange::set);
-            return fresh;
         } catch (IOException | RuntimeException e) {
             if (Thread.currentThread().isInterrupted()) throw new RoutingHttp.CallFailed("interrupted");
-            serviceRangeFailedAt.set(now);
-            return Optional.ofNullable(cached);
         }
+        rangeFailure = new RangeFailure(now, version);
+        return Optional.ofNullable(cached);
     }
 
-    private Optional<ServiceRange> readRange(RoutingHttp.Response response) throws IOException {
+    private Optional<ServiceRange> readRange(RoutingHttp.Response response, String version) throws IOException {
         JsonNode range = response.ok() ? json(response.body()).path("data").path("serviceTimeRange") : null;
         if (range == null || !range.path("start").isIntegralNumber() || !range.path("end").isIntegralNumber()) {
             return Optional.empty();
         }
         Instant start = Instant.ofEpochSecond(range.path("start").asLong());
         Instant end = Instant.ofEpochSecond(range.path("end").asLong());
-        return start.isBefore(end) ? Optional.of(new ServiceRange(start, end, clock.instant())) : Optional.empty();
+        return start.isBefore(end) ? Optional.of(new ServiceRange(start, end, clock.instant(), version)) : Optional.empty();
     }
 
     /** 시간표만 넣은 그래프는 좌표를 길에 붙일 수 없어 양 끝을 가까운 정류장으로 바꿔 묻는다. */
@@ -598,9 +623,16 @@ public class OtpRouteProvider extends AbstractRouteProvider {
 
     RouteResult parse(JsonNode root, RouteQuery q) {
         if (root.path("errors").isArray() && !root.path("errors").isEmpty()) {
+            for (JsonNode error : root.path("errors")) {
+                if (error.path("message").asText("").contains("TIMEOUT")) return unavailable("otp timeout");
+            }
             return unavailable("graphql error");
         }
         JsonNode plan = root.path("data").path("planConnection");
+        if (!plan.path("edges").isArray()) return unavailable("missing itinerary response");
+        for (JsonNode error : plan.path("routingErrors")) {
+            if ("TIMEOUT".equals(error.path("code").asText())) return unavailable("otp timeout");
+        }
         List<RouteItinerary> all = new ArrayList<>();
         for (JsonNode edge : plan.path("edges")) all.add(itinerary(edge.path("node")));
         List<RouteItinerary> itineraries = q.arriveBy()
