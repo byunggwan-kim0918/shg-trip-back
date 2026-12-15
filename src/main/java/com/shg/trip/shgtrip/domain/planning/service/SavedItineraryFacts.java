@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.place.destination.KrwRates;
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
 import com.shg.trip.shgtrip.domain.planning.dto.CostBasis;
@@ -14,6 +15,7 @@ import com.shg.trip.shgtrip.global.util.GeoUtils;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -27,29 +29,35 @@ public final class SavedItineraryFacts {
 
     private SavedItineraryFacts() {}
 
+    /** 같은 장소의 폐기된 행은 다시 선택하지 않는다. 내부 식당 등 PART 관계는 대표 시설과 별개다. */
+    public static boolean available(Place place) {
+        return place != null && Boolean.TRUE.equals(place.getActive()) && place.samePlaceRepresentativeId() == null;
+    }
+
     public static List<StepData> steps(Itinerary itinerary) {
-        return steps(itinerary, null, null, null, null, null);
+        return steps(itinerary, null, null, null, null, null, Map.of());
     }
 
     private static List<StepData> steps(Itinerary itinerary, ItineraryStep target, Place replacement,
                                         GeoUtils.TransportLeg incoming, ItineraryStep next,
-                                        GeoUtils.TransportLeg outgoing) {
+                                        GeoUtils.TransportLeg outgoing, Map<ItineraryStep, ItineraryStep> times) {
         return itinerary.getSteps().stream()
                 .sorted(Comparator.comparingInt(ItineraryStep::getDayNumber)
                         .thenComparingInt(ItineraryStep::getStepOrder))
                 .map(s -> {
+                    ItineraryStep timed = times.getOrDefault(s, s);
                     Place p = s == target ? replacement : s.getPlace();
                     GeoUtils.TransportLeg leg = s == target ? incoming : s == next ? outgoing : null;
                     PlaceData place = p == null ? null
                             : new PlaceData(p.getName(), p.getAddress(), p.getCategory(), p.getRegion(), p.getCountry(),
                                     null, null, p.getId(), p.getNameKo());
                     return leg == null
-                            ? new StepData(s.getStepOrder(), s.getDayNumber(), s.getStartTime(), s.getEndTime(), place,
+                            ? new StepData(s.getStepOrder(), s.getDayNumber(), timed.getStartTime(), timed.getEndTime(), place,
                                     List.of(), s.getTransportationMode(), s.getTransportationDuration(),
                                     s.getTransportationDistance(), s.getTransportationCost(), s.getNotes(),
                                     s.getEstimatedCost(), s == target || s == next ? null
                                             : TransportRoute.fromJson(s.getTransportationRoute()), costBasis(s.getCostBasis()))
-                            : new StepData(s.getStepOrder(), s.getDayNumber(), s.getStartTime(), s.getEndTime(), place,
+                            : new StepData(s.getStepOrder(), s.getDayNumber(), timed.getStartTime(), timed.getEndTime(), place,
                                     List.of(), leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(), s.getNotes(),
                                     s.getEstimatedCost());
                 })
@@ -155,7 +163,37 @@ public final class SavedItineraryFacts {
                                                       GeoUtils.TransportLeg incoming, ItineraryStep next,
                                                       GeoUtils.TransportLeg outgoing, ItineraryRules.Context ctx,
                                                       Map<Long, PlaceFactsReader.PlaceFact> facts) {
-        return new ItineraryRules().evaluate(steps(itinerary, target, replacement, incoming, next, outgoing),
+        return projectSwap(itinerary, target, replacement, incoming, next, outgoing, ctx, facts).verdict();
+    }
+
+    record ProjectedSwap(ItineraryRules.Verdict verdict, String start, String end, boolean overflow) {}
+
+    /** 편집 전과 같은 출발·체류·대기 조건으로 그날의 복사본만 다시 잰다. 저장 엔티티는 건드리지 않는다. */
+    static ProjectedSwap projectSwap(Itinerary itinerary, ItineraryStep target, Place replacement,
+                                     GeoUtils.TransportLeg incoming, ItineraryStep next, GeoUtils.TransportLeg outgoing,
+                                     ItineraryRules.Context ctx, Map<Long, PlaceFactsReader.PlaceFact> facts) {
+        Map<ItineraryStep, ItineraryStep> copies = new java.util.IdentityHashMap<>();
+        Map<Long, String> starts = new HashMap<>();
+        Map<Long, VisitFacts> visits = new HashMap<>();
+        facts.forEach((id, fact) -> visits.put(id, fact.visit()));
+        var day = itinerary.getSteps().stream().filter(s -> s.getDayNumber().equals(target.getDayNumber()))
+                .sorted(Comparator.comparingInt(ItineraryStep::getStepOrder)).map(s -> {
+                    var leg = s == target ? incoming : s == next ? outgoing : null;
+                    var copy = ItineraryStep.builder().id(s.getId()).dayNumber(s.getDayNumber()).stepOrder(s.getStepOrder())
+                            .startTime(s.getStartTime()).endTime(s.getEndTime()).place(s == target ? replacement : s.getPlace())
+                            .transportationDuration(leg == null ? s.getTransportationDuration() : Integer.valueOf(leg.durationMin()))
+                            .build();
+                    copies.put(s, copy);
+                    starts.put(s.getId(), s.getStartTime());
+                    return copy;
+                }).toList();
+        var date = ctx.startDate() == null ? null : ctx.startDate().plusDays(target.getDayNumber() - 1L);
+        var retimed = SavedDayEdits.retimeBeforeRoute(day, date, day.getFirst().getStartTime(),
+                ctx.reservations(), visits, starts);
+        var verdict = new ItineraryRules().evaluate(steps(itinerary, target, replacement, incoming, next, outgoing, copies),
                 candidates(itinerary, replacement), ctx, facts);
+        var timed = copies.get(target);
+        return new ProjectedSwap(verdict, timed.getStartTime(), timed.getEndTime(),
+                retimed == SavedDayEdits.Retimed.PAST_MIDNIGHT);
     }
 }

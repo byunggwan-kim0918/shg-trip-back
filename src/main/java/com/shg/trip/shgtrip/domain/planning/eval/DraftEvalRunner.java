@@ -223,7 +223,7 @@ class DraftEvalRunner implements CommandLineRunner {
                                 "name", o.place().name(), "reason", o.reason(), "cause", o.cause())).toList()),
                         Map.entry("intent", TripPlanner.intentOf(trip)), Map.entry("problems", root.path("problems")),
                         Map.entry("actualViolations", trip.violations()), Map.entry("conditions", trip.skeleton().conditions()),
-                        Map.entry("prepareMs", prepareMs),
+                        Map.entry("ruleVersion", ItineraryRules.VERSION), Map.entry("prepareMs", prepareMs),
                         Map.entry("budgetOption", java.util.Optional.ofNullable(budgetOption)),
                         Map.entry("edits", edits.size()), Map.entry("finished", root.path("finished").asBoolean(true)),
                         Map.entry("ms", buildMs), Map.entry("routes", result.routes() == null ? Map.of()
@@ -439,6 +439,8 @@ class DraftEvalRunner implements CommandLineRunner {
             row.put("lon", c == null ? null : c.longitude());
             row.put("openingHours", c == null ? null : c.visit() == null
                     ? c.openingHours() : c.visit().regularHours(c.openingHours()));
+            row.put("weeklyHoursStatus", c == null || c.visit() == null ? null
+                    : c.visit().weeklyHoursStatus(c.openingHours()));
             row.put("mode", s.transportationMode());
             row.put("minutes", s.transportationDuration());
             row.put("km", s.transportationDistance());

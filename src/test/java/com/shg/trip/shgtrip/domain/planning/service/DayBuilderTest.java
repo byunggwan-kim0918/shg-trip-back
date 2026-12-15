@@ -1153,4 +1153,109 @@ class DayBuilderTest {
         var move = day.withLodging(place("Other", "Hotel", "LODGING", 35, 128, null), hotel);
         assertThat(DraftItineraryPlanner.dinnerOnReturn(move, before, List.of(nearby), "relaxed")).isSameAs(before);
     }
+
+    @Test
+    void dinnerBetweenTwoViewsPreservesTheFirstStartAndExplicitStays() {
+        var hotel = place("Hotel", "Hotel", "LODGING", 35, 128, null);
+        var day = new DayBuilder.Frame(1, WINTER_WEDNESDAY, 17 * 60 + 30, 21 * 60, 22 * 60, 17 * 60 + 40, 6 * 60,
+                null, null, hotel, false, false, null, false, "walk", List.of(), List.of(), 5, 1, null, "KR", 0);
+        var first = new DayBuilder.Stop(place("Pier", "Park", "SIGHT", 35.002, 128, null),
+                "night", "evening", List.of(), true);
+        var second = new DayBuilder.Stop(place("Tower", "Viewpoint", "SIGHT", 35.005, 128, null),
+                "night", "evening", List.of(), true);
+        var dinner = stop(restaurant("Dinner", 35.003, 128), "meal", "dinner");
+        var before = DayBuilder.build(day, List.of(first, second));
+        var after = DayBuilder.dinnerBetweenVisits(day, before, dinner);
+        assertThat(after.stops()).extracting(s -> s.place().placeId())
+                .containsExactly(first.place().placeId(), dinner.place().placeId(), second.place().placeId());
+        assertThat(after.steps().getFirst().startTime()).isEqualTo(before.steps().getFirst().startTime());
+        var longViews = DayBuilder.build(day, List.of(first.forStay(90), second.forStay(90)));
+        assertThat(longViews.stops()).hasSize(2);
+        assertThat(DayBuilder.dinnerBetweenVisits(day, longViews, dinner)).isSameAs(longViews);
+        var fixed = new DayBuilder.Stop(dinner.place(), "meal", "dinner", List.of(), true);
+        assertThat(DayBuilder.dinnerBetweenVisits(day, before, fixed)).isSameAs(before);
+    }
+
+    @Test
+    void waitingAtHotelIsNotAllRequiredRest() {
+        var hotel = place("Hotel", "Hotel", "LODGING", 35, 128, null);
+        var day = new DayBuilder.Frame(1, WEDNESDAY, 12 * 60, 21 * 60, 22 * 60, 19 * 60, 6 * 60,
+                null, null, hotel, false, false, null, false, "walk", List.of(), List.of(), 5, 0.85, null, "KR", 0);
+        var rest = new DayBuilder.Stop(hotel, "checkIn", "afternoon", List.of(), true, null, null, null, 60);
+        var stops = List.of(stop(restaurant("Lunch", 35.001, 128), "meal", "lunch"),
+                stop(sight("Art Museum", 35, 128), "sight", "afternoon"), rest,
+                stop(restaurant("Dinner", 35.002, 128), "meal", "dinner"));
+        var before = DayBuilder.build(day, stops);
+        var after = DayBuilder.restoreCoreStay(day, stops, before);
+        assertThat(after.steps().get(1).endTime()).isGreaterThan(before.steps().get(1).endTime());
+        var pause = after.steps().get(2);
+        assertThat(ScheduleTimes.toMinutesOrZero(pause.endTime()) - ScheduleTimes.toMinutesOrZero(pause.startTime()))
+                .isGreaterThanOrEqualTo(60);
+        assertThat(after.steps().get(3).startTime()).isEqualTo(before.steps().get(3).startTime());
+    }
+
+    @Test
+    void anEveningStrollDoesNotInheritTheWaitForANightView() {
+        var date = WEDNESDAY;
+        var place = place("Promenade", "Landmarks and Outdoors > Park", "SIGHT", 35, 128, null);
+        int sunset = SolarClock.sunset(date, 35, 128, "KR");
+        var day = new DayBuilder.Frame(1, date, 15 * 60, 22 * 60, 22 * 60, sunset, 5 * 60,
+                null, null, null, false, false, null, false, "walk", List.of(), List.of(), 3, 1, null, "KR", 0);
+        var ordinary = stop(place, "night", "evening");
+        var view = stop(place.withIntentTime("evening"), "night", "evening");
+        var stroll = DayBuilder.build(day, List.of(ordinary)).steps().getFirst();
+        var night = DayBuilder.build(day, List.of(view)).steps().getFirst();
+        assertThat(ScheduleTimes.toMinutesOrZero(stroll.startTime())).isLessThan(sunset);
+        assertThat(ScheduleTimes.toMinutesOrZero(night.startTime())).isEqualTo(sunset);
+    }
+
+    @Test
+    void sunsetViewMovesAheadOfDinnerOnlyWhenBothFitAndTheMealIsFlexible() {
+        var view = place("Viewpoint", "Landmarks and Outdoors > Viewpoint", "SIGHT", 35, 128, null);
+        var dusk = new DayBuilder.Stop(view, "night", "sunset", List.of(), true);
+        var date = WINTER_WEDNESDAY;
+        int sunset = SolarClock.sunset(date, 35, 128, "KR");
+        var day = frame(date, 15 * 60, 21 * 60, false, List.of(), List.of());
+        for (boolean fixed : List.of(false, true)) {
+            var dinner = new DayBuilder.Stop(restaurant("Dinner", 35.001, 128), "meal", "dinner", List.of(), fixed);
+            var stops = List.of(dinner, dusk);
+            var before = DayBuilder.build(day, stops, true);
+            var after = DayBuilder.beforeDinnerAtSunset(day, stops, before);
+            if (fixed) assertThat(after).isSameAs(before);
+            else {
+                assertThat(after.stops()).containsExactly(dusk, dinner);
+                assertThat(ScheduleTimes.toMinutesOrZero(after.steps().getFirst().startTime())).isLessThanOrEqualTo(sunset);
+                assertThat(ScheduleTimes.toMinutesOrZero(after.steps().getFirst().endTime())).isGreaterThanOrEqualTo(sunset);
+            }
+        }
+    }
+
+    @Test
+    void scheduledMuseumAndParkAreDistinctButAnotherNameForTheMuseumIsNot() {
+        var museum = sight("Harbor Museum", 35, 128);
+        var park = place("Harbor Park", "Landmarks and Outdoors > Park", "SIGHT", 35.0004, 128, null);
+        var alias = sight("Harbor Museum Annex", 35.0002, 128);
+        var day = frame(WEDNESDAY, 10 * 60, 19 * 60, false, List.of(), List.of());
+        var built = DayBuilder.build(day, List.of(stop(museum, "sight", "morning"),
+                stop(park, "sight", "afternoon"), stop(alias, "sight", "afternoon")), true);
+        assertThat(built.placed()).containsExactly(museum, park);
+        assertThat(DayBuilder.sameSpotAsAny(park, List.of(museum))).isTrue();
+    }
+
+    @Test
+    void longWaitRestoresShortMuseumVisitWithoutDelayingDinnerOrCuttingLunch() {
+        var day = new DayBuilder.Frame(1, WEDNESDAY, 10 * 60, 21 * 60, 22 * 60, 19 * 60, 6 * 60,
+                null, null, null, false, false, null, true, "walk", List.of(), List.of(), 5, 0.85, null, "JP", 0);
+        var lunch = new DayBuilder.Stop(restaurant("Lunch", 35.001, 128), "meal", "lunch", List.of(), true);
+        var dinner = new DayBuilder.Stop(restaurant("Dinner", 35.002, 128), "meal", "dinner", List.of(), true);
+        var stops = List.of(stop(sight("Maritime Museum", 35, 128), "sight", "morning"), lunch, dinner);
+        var before = DayBuilder.build(day, stops);
+        var after = DayBuilder.restoreCoreStay(day, stops, before);
+        assertThat(after.placed()).isEqualTo(before.placed());
+        assertThat(after.steps().getFirst().endTime()).isGreaterThan(before.steps().getFirst().endTime());
+        assertThat(after.steps().getLast().startTime()).isEqualTo(before.steps().getLast().startTime());
+        assertThat(after.steps().get(1).transportationDuration()).isEqualTo(before.steps().get(1).transportationDuration());
+        assertThat(ExplicitWishScope.daytimeRest(List.of("낮에는 쉬다가 저녁에 나가요"))).isTrue();
+        assertThat(ExplicitWishScope.daytimeRest(List.of("오후에 잠깐 쉬고 박물관 관람"))).isFalse();
+    }
 }

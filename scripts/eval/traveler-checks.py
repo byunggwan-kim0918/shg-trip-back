@@ -1,5 +1,8 @@
 """여행자가 보고 바로 문제라고 느끼는 결함을 일정마다 센다. LLM 없이 일정 스텝과 후보 사실만 본다.
 
+python3 -I scripts/eval/traveler-checks.py --replay before.jsonl after.jsonl [--gap-labels labels.json]
+--replay  DraftEvalRunner의 출력 두 개. 국가 필터 없이 실제 위반, 여행 시간, 호출, 공백을 조건별로 비교한다.
+--gap-labels  {"case/1/101/102": "intentional"} 형식. 미분류는 unclassified, 고정 대기는 fixed, 확인한 결함은 unintended.
 python3 -I scripts/eval/traveler-checks.py --traces a.jsonl,b.jsonl [--dump DIR] [--ids 1,2] [--examples 3]
 --traces  EvalRunner files 모드가 읽는 생성 기록(후보 좌표·종류·영업시간). --dump가 없으면 기록의 저장 스텝을 본다.
 --dump    재실행 덤프 디렉터리(steps-<id>.txt의 "== 재실행" 줄). 국내 기록만 센다.
@@ -8,7 +11,7 @@ python3 -I scripts/eval/traveler-checks.py --traces a.jsonl,b.jsonl [--dump DIR]
 어두운 야외: 야외 명소가 그날 해 진 뒤 30분 넘어 끝난다. 저녁 의도·밤 시간대·야경·일몰 장소는 뺀다.
 볼 것 없는 곳: 학교·도서관·경기장·전시장·낚시터·기념품점 같은 곳을 관광으로 넣었다.
 관광 없는 날: 점심과 저녁 시간을 모두 걸치는데 식사·카페·숙소·이동 말고 간 곳이 없다.
-긴 공백: 스텝 사이가 150분 넘게 빈다.
+긴 공백: 같은 날 이동 제외 150분 이상. 이동이 없는 덤프는 단순 간격으로 분리한다.
 늦은 종료: 그날 마지막 스텝이 22:30 넘어 끝난다.
 같은 음식 3번: 같은 음식 종류(cuisine)가 여행에서 3끼 이상이다.
 개점 전 쇼핑: 영업시간을 모르는 백화점·쇼핑몰·상점을 10시 전에 시작한다(시장 제외).
@@ -32,13 +35,15 @@ import argparse
 import datetime
 import json
 import math
+import statistics
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 SAME_SPOT_KM = 0.5
 DETOUR_KM = 1.0
 GAP_MIN = 150
+GAP_THRESHOLDS = (60, 90, 120, GAP_MIN)
 LATE_END = 22 * 60 + 30
 DARK_MARGIN = 30
 OUTDOOR = re.compile(r"Park|Beach|Mountain|Hiking|Trail|Forest|Island|Waterfall|Garden|Nature|Volcano|"
@@ -52,7 +57,7 @@ CAFE = re.compile(r"Cafe|Coffee|Bakery|Dessert|Donut|Tea House|Gelato|Ice Cream|
 NOT_VISIT = re.compile(r"Dining and Drinking|Lodging|Transport Hub|Travel and Transportation")
 SHOP = re.compile(r"Department Store|Shopping Mall|Shopping Plaza|Outlet|Clothing|Boutique|Electronics")
 LINE = re.compile(r"d(\d+) (\d\d):(\d\d)-(\d\d):(\d\d) (.*?) \| (.*?) \|")
-CHECKS = ["같은 곳 쪼개기", "어두운 야외", "볼 것 없는 곳", "관광 없는 날", "긴 공백", "늦은 종료", "같은 음식 3번",
+CHECKS = ["같은 곳 쪼개기", "어두운 야외", "볼 것 없는 곳", "관광 없는 날", "긴 공백", "이동 미상 긴 간격", "늦은 종료", "같은 음식 3번",
           "개점 전 쇼핑", "카페 2곳 이상", "끼니 누락", "영업 안 하는 때 방문", "요청 장소 누락", "도보 과다",
           "되돌아가는 동선", "식사 원정", "이동이 하루 절반", "관광 수 페이스 밖", "이른 시작", "권역 여러 곳",
           "동행에 비해 과함", "출발 여유 없음"]
@@ -128,7 +133,8 @@ def steps_from_trace(d):
         st, en = s.get("startTime"), s.get("endTime")
         if not st or not en:
             continue
-        steps.append(dict(day=s["dayNumber"], start=int(st[:2]) * 60 + int(st[3:5]),
+        steps.append(dict(day=s["dayNumber"], move=s.get("transportationDuration"),
+                          start=int(st[:2]) * 60 + int(st[3:5]),
                           end=int(en[:2]) * 60 + int(en[3:5]), name=p.get("name") or "", category=p.get("category") or ""))
     return steps
 
@@ -157,7 +163,8 @@ def check(d, steps, request=None):
     start = datetime.date.fromisoformat(d["startDate"])
     found = defaultdict(list)
     days = defaultdict(list)
-    for s in sorted(steps, key=lambda s: (s["day"], s["start"])):
+    # export-traces.sql과 재생 덤프는 이미 저장 순서다. 시각 역전도 그 순서대로 관측한다.
+    for s in steps:
         days[s["day"]].append(s)
 
     def coords(s):
@@ -204,8 +211,10 @@ def check(d, steps, request=None):
         if ds and ds[0]["start"] <= 11 * 60 + 30 and ds[-1]["end"] >= 17 * 60 + 30 and not visits:
             found["관광 없는 날"].append(f"{tag} " + ", ".join(s["name"] for s in ds))
         for a, b in zip(ds, ds[1:]):
-            if b["start"] - a["end"] > GAP_MIN:
-                found["긴 공백"].append(f"{tag} {a['name']} {a['end'] // 60}:{a['end'] % 60:02d} → "
+            raw, idle = gap(a["end"], b["start"], b.get("move"))
+            if (raw if idle is None else idle) >= GAP_MIN:
+                key = "이동 미상 긴 간격" if idle is None else "긴 공백"
+                found[key].append(f"{tag} {a['name']} {a['end'] // 60}:{a['end'] % 60:02d} → "
                                        f"{b['name']} {b['start'] // 60}:{b['start'] % 60:02d}")
         if ds and ds[-1]["end"] > LATE_END:
             found["늦은 종료"].append(f"{tag} {ds[-1]['name']} {ds[-1]['end'] // 60}:{ds[-1]['end'] % 60:02d}")
@@ -300,14 +309,238 @@ def check(d, steps, request=None):
     return found
 
 
+def minutes(value):
+    return int(value[:2]) * 60 + int(value[3:5])
+
+
+def gap(previous_end, start, travel):
+    # 이동 정보가 없으면 0분으로 확정하지 않는다. 자정 역전도 대기 시간으로 세지 않는다.
+    raw = start - previous_end
+    return raw, None if travel is None or travel < 0 or raw < 0 else max(0, raw - travel)
+
+
+def replay_metrics(row, labels):
+    """DraftEvalRunner의 실제 판정과 스텝 관측을 분리한다. 저장 성공이나 여행자 만족을 추론하지 않는다."""
+    violations = row["actualViolations"]
+    counts = Counter(v["rule"] for v in violations)
+    unmet = {v["evidence"][0] for v in violations if v.get("evidence")
+             and v["rule"].startswith(("WANT_", "REQUIRED_"))}
+    metrics = Counter()
+    nights = (row["conditions"].get("layout") or {}).get("nights") or {}
+    metrics["requestedNights"] = len(nights)
+    metrics["mismatchedNights"] = len({v["day"] for v in violations if v["rule"] == "STAY_MISMATCH"})
+    for want in row["conditions"]["wants"]:
+        if want.get("accepted"):
+            metrics["accepted"] += 1
+            continue
+        kind = "required" if want.get("required") else "preference" if want.get("preference") else "experience"
+        metrics[kind] += 1
+        metrics[kind + "Unmet"] += want["text"] in unmet
+    gaps = []
+    intervals = []
+    daily = {}
+    basis = Counter()
+    days = defaultdict(list)
+    for s in row["steps"]:
+        days[s["day"]].append(s)
+    for day, steps in days.items():
+        total = 0
+        for i, s in enumerate(steps):
+            role = s["role"]
+            duration = minutes(s["end"]) - minutes(s["start"])
+            if role in ("SIGHT", "ACTIVITY"):
+                metrics["visits"] += 1
+                metrics["visitMinutes"] += duration
+            if role == "MEAL":
+                metrics["meals"] += 1
+                if 0 < i < len(steps) - 1:
+                    prev, after = steps[i - 1], steps[i + 1]
+                    if prev.get("placeId") is not None and prev["placeId"] == after.get("placeId"):
+                        metrics["mealReturnsToSamePlace"] += 1
+            metrics["steps"] += 1
+            metrics["hoursText"] += bool(s.get("openingHours"))
+            if s.get("weeklyHoursStatus"):
+                metrics["hoursRated"] += 1
+                metrics["confirmedWeekly"] += s["weeklyHoursStatus"] == "CONFIRMED"
+            if s.get("minutes") is not None:
+                move = s["minutes"]
+                metrics["travelMinutes"] += move
+                if role == "MEAL" or i and steps[i - 1]["role"] == "MEAL":
+                    metrics["mealLegMinutes"] += move
+                if role == "LODGING":
+                    metrics["hotelReturnMinutes"] += move
+                if move > 0:
+                    route = s.get("route") or {}
+                    basis[(route.get("status") or "UNKNOWN") + "/" + (route.get("basis") or "UNKNOWN")] += 1
+            if not i:
+                continue
+            metrics["pairs"] += 1
+            prev = steps[i - 1]
+            raw, idle = gap(minutes(prev["end"]), minutes(s["start"]), s.get("minutes"))
+            metrics["rawLong"] += raw >= GAP_MIN
+            key = f"{row['id']}/{day}/{prev['placeId']}/{s['placeId']}"
+            label = labels.get(key, "unclassified")
+            if label not in ("unclassified", "intentional", "fixed", "unintended"):
+                raise ValueError(f"공백 판정 오류 {key}")
+            intervals.append(dict(key=key, idle=idle, label=label))
+            if idle is None:
+                metrics["unknownGap"] += 1
+                total = None
+                continue
+            if total is not None:
+                total += idle
+            metrics["allIdleMinutes"] += idle
+            metrics[label + "AllMinutes"] += idle
+            for limit in GAP_THRESHOLDS:
+                metrics[f"atLeast{limit}"] += idle >= limit
+            if idle >= GAP_MIN:
+                metrics["netLong"] += 1
+                metrics["netMinutes"] += idle
+                metrics["meal1730"] += role == "MEAL" and s["start"] == "17:30"
+                metrics[label] += 1
+                metrics[label + "Minutes"] += idle
+                gaps.append(dict(key=key, raw=raw, idle=idle, label=label))
+        daily[day] = total
+    metrics["hasGap"] = int(bool(gaps))
+    metrics["hasUnintendedGap"] = int(metrics["unintended"] > 0)
+    routes = row.get("routes") or {}
+    return dict(hard=sorted({v["rule"] for v in violations if v["severity"] == "HARD"}),
+                rules=counts, observed=metrics, gaps=gaps, intervals=intervals, dailyIdle=daily, legs=basis, prepareMs=row.get("prepareMs"),
+                buildMs=row.get("ms"), routingMs=routes.get("routingMs"), retimes=routes.get("retimes"),
+                cacheHits=routes.get("cacheHits"), providerCalls=routes.get("providerCalls"),
+                ruleVersion=row.get("ruleVersion"))
+
+
+def gap_changes(old, new):
+    """같은 날짜의 고유한 인접 장소 쌍만 직접 비교한다. 분할·병합한 구간을 0분으로 채우지 않는다."""
+    def index(items):
+        out = defaultdict(list)
+        for i in items:
+            out[i["key"]].append(i["idle"])
+        return out
+
+    a, b = index(old), index(new)
+    changes = []
+    for key in sorted(a.keys() | b.keys()):
+        left, right = a[key], b[key]
+        if len(left) > 1 or len(right) > 1 or key.endswith("/None") or "/None/" in key:
+            changes.append(dict(key=key, status="ambiguous"))
+            continue
+        before = left[0] if left else None
+        after = right[0] if right else None
+        if before is not None and after is not None:
+            if before == after:
+                continue
+            status = "crossed" if before < GAP_MIN <= after else "matched"
+        elif not left:
+            status = "added"
+        elif not right:
+            status = "removed"
+        else:
+            status = "unknown"
+        changes.append(dict(key=key, status=status, before=before, after=after,
+                            delta=after - before if before is not None and after is not None else None,
+                            newLong=status in ("added", "crossed") and after is not None and after >= GAP_MIN))
+    return changes
+
+
+def split_gaps(before, after):
+    """중간 방문이 추가되면 같은 시작·끝 장소 사이 모든 대기와 이동을 다시 합산한다."""
+    def by_day(row):
+        days = defaultdict(list)
+        for step in row["steps"]:
+            days[step["day"]].append(step)
+        return days
+
+    result = []
+    later = by_day(after)
+    for day, original in by_day(before).items():
+        current = later[day]
+        ids = [s["placeId"] for s in current]
+        old_count = Counter(s["placeId"] for s in original)
+        new_count = Counter(ids)
+        for left, right in zip(original, original[1:]):
+            ends = left["placeId"], right["placeId"]
+            if not all(p is not None and old_count[p] == new_count[p] == 1 for p in ends):
+                continue
+            start, end = map(ids.index, ends)
+            if end <= start + 1 or any(p is None or p in old_count for p in ids[start+1:end]):
+                continue
+            original_idle = gap(minutes(left["end"]), minutes(right["start"]), right.get("minutes"))[1]
+            segment = current[start:end+1]
+            idle = [gap(minutes(a["end"]), minutes(b["start"]), b.get("minutes"))[1]
+                    for a, b in zip(segment, segment[1:])]
+            if original_idle is None or None in idle:
+                continue
+            result.append(dict(day=day, endpoints=ends, addedVisits=end-start-1,
+                               before=original_idle, after=sum(idle), delta=sum(idle)-original_idle,
+                               travelBefore=right["minutes"], travelAfter=sum(x["minutes"] for x in segment[1:])))
+    return result
+
+
+def gap_summary(pairs, version):
+    """일차별 합계의 중앙값과 최근접 순위 p95. 이동 미상 구간이 있으면 그날은 분포에서 제외한다."""
+    rows = [pair[version] for pair in pairs.values()]
+    daily = [v for row in rows for v in row["dailyIdle"].values()]
+    known = sorted(v for v in daily if v is not None)
+    return dict(knownIdleMinutes=sum(row["observed"]["allIdleMinutes"] for row in rows),
+                completeDays=len(known), incompleteDays=len(daily) - len(known),
+                dailyMedian=statistics.median(known) if known else None,
+                dailyP95=known[math.ceil(.95 * len(known)) - 1] if known else None,
+                thresholds={n: sum(r["observed"][f"atLeast{n}"] for r in rows) for n in GAP_THRESHOLDS})
+
+
+def compare_replays(paths, labels):
+    def load(path):
+        rows = {}
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row["id"] in rows:
+                raise ValueError(f"중복 재생 ID {row['id']}")
+            rows[row["id"]] = row
+        return rows
+
+    a, b = map(load, paths)
+    result = dict(beforeOnly=sorted(a.keys() - b.keys()), afterOnly=sorted(b.keys() - a.keys()),
+                  incomplete=[], pairs={}, newHard=[], newViolations={})
+    for key in sorted(a.keys() & b.keys()):
+        if a[key]["request"] != b[key]["request"]:
+            raise ValueError(f"입력 불일치 {key}")
+        if not all(r.get("finished") and r.get("steps") for r in (a[key], b[key])):
+            result["incomplete"].append(key)
+            continue
+        old, new = (replay_metrics(r, labels) for r in (a[key], b[key]))
+        if set(new["hard"]) - set(old["hard"]):
+            result["newHard"].append(key)
+        added = new["rules"] - old["rules"]
+        if added:
+            result["newViolations"][key] = added
+        changes = gap_changes(old.pop("intervals"), new.pop("intervals"))
+        result["pairs"][key] = dict(before=old, after=new, gapChanges=changes,
+                                    splitGaps=split_gaps(a[key], b[key]))
+    result["gapSummary"] = {v: gap_summary(result["pairs"], v) for v in ("before", "after")}
+    return result
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--traces", required=True)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--traces")
+    source.add_argument("--replay", nargs=2, metavar=("BEFORE", "AFTER"), help="동일 요청의 두 draft-itineraries.jsonl")
+    ap.add_argument("--gap-labels", help="검토자가 판정한 ID/일차/이전장소ID/다음장소ID → 유형 JSON")
     ap.add_argument("--dump")
     ap.add_argument("--ids")
     ap.add_argument("--examples", type=int, default=3)
     ap.add_argument("--requests")
     a = ap.parse_args()
+    if a.gap_labels and not a.replay:
+        ap.error("--gap-labels에는 --replay가 필요합니다")
+    if a.replay:
+        labels = json.loads(Path(a.gap_labels).read_text(encoding="utf-8")) if a.gap_labels else {}
+        print(json.dumps(compare_replays(a.replay, labels), ensure_ascii=False, indent=2))
+        return
     traces = load_traces(a.traces.split(","))
     requests = {}
     if a.requests:

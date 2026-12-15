@@ -47,7 +47,7 @@ public final class SavedDayEdits {
 
     /** @param hubDeadline 출발 허브 도착 마감(분). 모르면 null이고 생성 때 허브 도착 시각보다 늦지 않아야 한다 */
     public static Retimed retime(List<ItineraryStep> daySteps, LocalDate date, String dayStart, Integer hubDeadline) {
-        return retime(daySteps, date, dayStart, hubDeadline, true, List.of(), Map.of());
+        return retime(daySteps, date, dayStart, hubDeadline, true, List.of(), Map.of(), Map.of());
     }
 
     public static Retimed retimeBeforeRoute(List<ItineraryStep> daySteps, LocalDate date, String dayStart) {
@@ -61,11 +61,19 @@ public final class SavedDayEdits {
 
     public static Retimed retimeBeforeRoute(List<ItineraryStep> daySteps, LocalDate date, String dayStart,
                                            List<VisitReservation> reservations, Map<Long, VisitFacts> facts) {
-        return retime(daySteps, date, dayStart, null, false, reservations, facts);
+        return retimeBeforeRoute(daySteps, date, dayStart, reservations, facts, Map.of());
+    }
+
+    /** 한 번 맞춘 시각이 다음 경로 조회의 기준이 되면 같은 편집에서 지연이 누적된다. 편집 전 시각을 사용한다. */
+    public static Retimed retimeBeforeRoute(List<ItineraryStep> steps, LocalDate date, String start,
+                                            List<VisitReservation> reservations, Map<Long, VisitFacts> facts,
+                                            Map<Long, String> originalStarts) {
+        return retime(steps, date, start, null, false, reservations, facts, originalStarts);
     }
 
     private static Retimed retime(List<ItineraryStep> daySteps, LocalDate date, String dayStart, Integer hubDeadline,
-                                  boolean verifyDeparture, List<VisitReservation> reservations, Map<Long, VisitFacts> facts) {
+                                  boolean verifyDeparture, List<VisitReservation> reservations, Map<Long, VisitFacts> facts,
+                                  Map<Long, String> originalStarts) {
         if (daySteps.isEmpty()) return Retimed.OK;
         Integer start = ScheduleTimes.toMinutesOrNull(dayStart);
         if (start == null) return Retimed.OK;
@@ -76,6 +84,16 @@ public final class SavedDayEdits {
             Integer stay = stayOf(step);
             if (stay == null) return Retimed.OK;
             int at = i == 0 ? t : t + (step.getTransportationDuration() == null ? 0 : step.getTransportationDuration());
+            // 구간이 짧아져도 기존 저녁·휴식·관람 시작을 당기지 않는다. 도착이 늦으면 남은 여유만 사용한다.
+            Integer original = step.getId() == null ? null : ScheduleTimes.toMinutesOrNull(originalStarts.get(step.getId()));
+            if (original != null && original > at) {
+                Place place = step.getPlace();
+                VisitFacts known = place == null || place.getId() == null ? null : facts.get(place.getId());
+                if (place == null || date == null || !Boolean.FALSE.equals(OpeningCheck.openDuring(place, known, date,
+                        ScheduleTimes.formatMinutes(original), ScheduleTimes.formatMinutes(original + stay)))) {
+                    at = original;
+                }
+            }
             VisitReservation reserved = reservationForRetime(step, daySteps, date, reservations);
             if (reserved != null) {
                 at = Math.max(at, reserved.earliestStart().getHour() * 60 + reserved.earliestStart().getMinute());
@@ -196,31 +214,74 @@ public final class SavedDayEdits {
         return new NewVisit(minutes, cost.won(), basis == null ? null : basis.name());
     }
 
-    /**
-     * 그날 장소를 끼워 넣을 자리(이 자리 앞에 넣는다). 앞뒤 숙소·허브 바깥에는 넣지 않고, 돌아가는 거리가 가장 짧은 자리다.
-     *
-     * @return 넣을 자리가 없으면(그날이 숙소·허브뿐인 두 스텝 사이도 없으면) 끝 앞
-     */
+    /** 이동은 후보 위치별로 외부에 묻지 않고 기존 구간 기록과 같은 수단의 추정을 비교한다. */
     public static int bestInsertIndex(List<ItineraryStep> daySteps, Place place) {
+        return bestInsertIndex(daySteps, place, newVisit(place).minutes(), null, null, null, List.of());
+    }
+
+    public static int bestInsertIndex(List<ItineraryStep> daySteps, Place place, int minutes, String preference,
+                                      LocalDate date, VisitFacts facts, List<VisitReservation> reservations) {
         int first = 0;
-        while (first < daySteps.size() && isAnchor(daySteps.get(first).getPlace())
-                && first < daySteps.size() - 1) {
-            first++;
-        }
+        while (first + 1 < daySteps.size() && isAnchor(daySteps.get(first).getPlace())) first++;
         int last = daySteps.size();
         while (last > first && isAnchor(daySteps.get(last - 1).getPlace())) last--;
-        int best = last;
-        double bestDetour = Double.MAX_VALUE;
+        if (daySteps.isEmpty()) return 0;
+        int best = -1;
+        int fallback = -1;
+        long bestCost = Long.MAX_VALUE;
         for (int at = first; at <= last; at++) {
-            Place before = at == 0 ? null : daySteps.get(at - 1).getPlace();
-            Place after = at >= daySteps.size() ? null : daySteps.get(at).getPlace();
-            double detour = km(before, place) + km(place, after) - km(before, after);
-            if (detour < bestDetour) {
-                bestDetour = detour;
+            ItineraryStep prev = at == 0 ? null : daySteps.get(at - 1);
+            ItineraryStep next = at == daySteps.size() ? null : daySteps.get(at);
+            var in = prev == null ? null : SavedItineraryFacts.legBetween(prev.getPlace(), place, preference);
+            var out = next == null ? null : SavedItineraryFacts.legBetween(place, next.getPlace(), preference);
+            if ((prev != null && in == null) || (next != null && out == null)) continue;
+            // 추정만으로 모든 자리를 탈락시키지 않는다. 마지막 판정은 편집과 같은 실제 경로와 관문에 맡긴다.
+            fallback = at;
+            int start = prev == null ? ScheduleTimes.toMinutesOrZero(daySteps.getFirst().getStartTime())
+                    : ScheduleTimes.toMinutesOrZero(prev.getEndTime()) + in.durationMin();
+            int open = afterOpening(place, date, start, minutes, facts);
+            if (open + minutes > ScheduleTuning.END_OF_DAY_MINUTES || date != null &&
+                    Boolean.FALSE.equals(OpeningCheck.openDuring(place, facts, date, ScheduleTimes.formatMinutes(open),
+                            ScheduleTimes.formatMinutes(open + minutes)))) continue;
+            int arriving = open + minutes + (out == null ? 0 : out.durationMin());
+            // 실측 한 구간을 추정 두 구간에서 빼면 혼잡한 구간이 공짜 우회처럼 보인다.
+            var direct = prev == null || next == null ? null
+                    : SavedItineraryFacts.legBetween(prev.getPlace(), next.getPlace(), preference);
+            int replaced = direct == null ? 0 : direct.durationMin();
+            long cost = Math.max(0, (in == null ? 0 : in.durationMin()) + (out == null ? 0 : out.durationMin()) - replaced);
+            cost += open - start;
+            for (int j = at; j < daySteps.size(); j++) {
+                var step = daySteps.get(j);
+                int shift = arriving - ScheduleTimes.toMinutesOrZero(step.getStartTime());
+                if (shift <= 0) break;
+                var booking = reservationOf(step, date, reservations);
+                if (booking != null && arriving > booking.lastStart().toSecondOfDay() / 60
+                        || ScheduleTimes.toMinutesOrZero(step.getEndTime()) + shift > ScheduleTuning.END_OF_DAY_MINUTES) {
+                    cost = Long.MAX_VALUE;
+                    break;
+                }
+                // 원래 이동조차 불가능했던 옛 구간의 밀림을 새 방문 탓으로 계산하지 않는다.
+                if (j != at || prev == null || next.getTransportationDuration() == null
+                        || ScheduleTimes.toMinutesOrZero(prev.getEndTime()) + next.getTransportationDuration()
+                        <= ScheduleTimes.toMinutesOrZero(next.getStartTime())) cost += shift;
+                arriving = ScheduleTimes.toMinutesOrZero(step.getEndTime()) + shift;
+                if (j + 1 < daySteps.size()) {
+                    Integer leg = daySteps.get(j + 1).getTransportationDuration();
+                    arriving += leg == null ? 0 : leg;
+                }
+            }
+            // 같은 부담이면 하루를 늘리지 않는 빈칸, 그중 기존 앞부분을 더 많이 유지하는 자리를 쓴다.
+            if (cost != Long.MAX_VALUE && (cost < bestCost || cost == bestCost && next != null)) {
+                bestCost = cost;
                 best = at;
             }
         }
-        return best;
+        return best < 0 ? fallback : best;
+    }
+
+    public static int stayMinutes(ItineraryStep step) {
+        Integer minutes = stayOf(step);
+        return minutes == null ? newVisit(step.getPlace()).minutes() : minutes;
     }
 
     private static Integer stayOf(ItineraryStep step) {
@@ -242,11 +303,5 @@ public final class SavedDayEdits {
             return open - arrive <= MAX_OPENING_WAIT_MINUTES ? open : arrive;
         }
         return arrive;
-    }
-
-    private static double km(Place a, Place b) {
-        if (a == null || b == null || a.getLatitude() == null || b.getLatitude() == null) return 0;
-        return GeoUtils.haversine(a.getLatitude().doubleValue(), a.getLongitude().doubleValue(),
-                b.getLatitude().doubleValue(), b.getLongitude().doubleValue());
     }
 }

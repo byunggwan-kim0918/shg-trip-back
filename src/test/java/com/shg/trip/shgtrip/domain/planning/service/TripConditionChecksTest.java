@@ -666,4 +666,18 @@ class TripConditionChecksTest {
                 .satisfies(v -> assertThat(v.severity()).isEqualTo(Severity.SOFT));
         assertThat(out).extracting(Violation::rule).doesNotContain(Rule.WANT_NO_SLOT, Rule.WANT_MISSING);
     }
+
+    @Test
+    void aNightViewNeedsTimeAfterLocalSunset() {
+        int set = SolarClock.sunset(START, 35.16, 129.16, "KR");
+        var want = new TripConditions.Want("야경 감상", "evening", List.of(), null,
+                TripConditions.Reach.PLACEABLE, false, false, List.of(), List.of(),
+                java.util.Set.of(1L), false, null, true);
+        var c = new TripConditions(List.of(want), Map.of(), List.of(), false, "walk", null, null, "normal",
+                java.util.Set.of(1L));
+        var tooEarly = step(1, 1, ScheduleTimes.formatMinutes(set - 25), ScheduleTimes.formatMinutes(set - 1), BEACH_SPOT);
+        var after = step(1, 1, ScheduleTimes.formatMinutes(set), ScheduleTimes.formatMinutes(set + 50), BEACH_SPOT);
+        assertThat(evaluate(List.of(tooEarly), 1, c)).extracting(Violation::rule).contains(Rule.WANT_NO_SLOT);
+        assertThat(evaluate(List.of(after), 1, c)).extracting(Violation::rule).doesNotContain(Rule.WANT_NO_SLOT);
+    }
 }

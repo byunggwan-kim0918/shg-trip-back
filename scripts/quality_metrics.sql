@@ -7,17 +7,30 @@ SELECT itinerary_id AS id, day_number AS d, round(sum(transportation_distance)) 
 FROM itinerary_steps WHERE itinerary_id IN (:idlist)
 GROUP BY 1,2 ORDER BY 1,2;
 
-\echo '=== 2) 순공백 (이동시간 제외, 60분 이상)'
-WITH s AS (
-  SELECT itinerary_id, day_number, step_order, end_time::time AS et,
-    lead(start_time::time) OVER (PARTITION BY itinerary_id, day_number ORDER BY step_order) AS nst,
-    lead(transportation_duration) OVER (PARTITION BY itinerary_id, day_number ORDER BY step_order) AS nmv
-  FROM itinerary_steps WHERE itinerary_id IN (:idlist))
-SELECT itinerary_id AS id, day_number AS d,
-  (EXTRACT(epoch FROM nst - et)/60)::int - coalesce(nmv,0) AS 순공백분
-FROM s WHERE nst IS NOT NULL
-  AND (EXTRACT(epoch FROM nst - et)/60)::int - coalesce(nmv,0) >= 60
-ORDER BY 3 DESC;
+\echo '=== 2) 일차별 이동 제외 대기 (이동 미상·시각 역전은 미확인, 분포는 누적)'
+WITH ordered AS (
+  SELECT itinerary_id, day_number, step_order, start_time::time AS st, transportation_duration AS travel,
+    row_number() OVER w AS seq, lag(end_time::time) OVER w AS prev
+  FROM itinerary_steps WHERE itinerary_id IN (:idlist)
+  WINDOW w AS (PARTITION BY itinerary_id, day_number ORDER BY step_order)
+), gaps AS (
+  SELECT *, (EXTRACT(epoch FROM st - prev)/60)::int AS raw_gap,
+    CASE WHEN travel >= 0 AND st >= prev THEN greatest(0, (EXTRACT(epoch FROM st - prev)/60)::int - travel) END AS idle
+  FROM ordered
+), daily AS (
+  SELECT itinerary_id AS id, day_number AS d,
+    count(*) FILTER (WHERE seq > 1 AND idle IS NULL) AS unknown_count,
+    coalesce(sum(idle),0) AS known_minutes, count(*) FILTER (WHERE raw_gap >= 150) AS raw150,
+    count(*) FILTER (WHERE idle >= 60) AS n60, count(*) FILTER (WHERE idle >= 90) AS n90,
+    count(*) FILTER (WHERE idle >= 120) AS n120, count(*) FILTER (WHERE idle >= 150) AS n150,
+    coalesce(sum(idle) FILTER (WHERE idle >= 150),0) AS long_minutes
+  FROM gaps GROUP BY 1,2
+)
+SELECT * FROM daily
+CROSS JOIN (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY known_minutes) AS daily_median,
+                   percentile_disc(0.95) WITHIN GROUP (ORDER BY known_minutes) AS daily_p95
+            FROM daily WHERE unknown_count=0) summary
+ORDER BY id, d;
 
 \echo '=== 3) 하루 종료 시각'
 SELECT itinerary_id AS id, day_number AS d, min(start_time) AS 시작, max(end_time) AS 종료

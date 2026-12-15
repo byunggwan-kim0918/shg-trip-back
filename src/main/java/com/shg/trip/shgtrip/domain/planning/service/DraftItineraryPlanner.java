@@ -682,6 +682,12 @@ public class DraftItineraryPlanner {
                 if (item.reason() != null && place.placeId() != null) reasons.putIfAbsent(place.placeId(), item.reason());
                 String kind = kindOf(item, place);
                 String slot = slotOf(item, place);
+                if ("evening".equals(slot) && !isEatery(item) && want != null && WantMatcher.atSunset(want.text())) {
+                    slot = "sunset";
+                } else if (want != null && !isEatery(item) && "evening".equals(TripSkeletonPlanner.timing(want.time()))) {
+                    place = place.withIntentTime("evening");
+                    slot = "evening";
+                }
                 if (want != null && "morning".equals(want.time()) && morningVisits.contains(want.text()) && !isEatery(item)) {
                     place = place.withIntentTime("morning");
                 }
@@ -952,7 +958,8 @@ public class DraftItineraryPlanner {
                     stops = built.stops();
                 }
             }
-            if (flexibleReturn) {
+            if (flexibleReturn || !shortReturnDay && !parkDay && !free && !rest && !stayIn
+                    && !ExplicitWishScope.daytimeRest(clauses)) {
                 var longer = DayBuilder.restoreCoreStay(planned, stops, built);
                 if (longer != built) {
                     built = longer;
@@ -980,6 +987,20 @@ public class DraftItineraryPlanner {
                 var recovered = recoverDinnerOnReturn(planned, built, req, lodging, exclusions, usedEateries, registry);
                 if (recovered != built) {
                     built = recovered;
+                    stops = built.stops();
+                }
+            }
+            if (!stayIn && !rest && !parkDay && !shortReturnDay) {
+                if (!last && built.stops().stream().filter(DayBuilder.Stop::evening).count() >= 2) {
+                    var recovered = recoverEveningDinner(planned, stops, stopsByDay.get(d), built, req, usedEateries, registry);
+                    if (recovered != built) {
+                        built = recovered;
+                        stops = built.stops();
+                    }
+                }
+                var sunsetFirst = DayBuilder.beforeDinnerAtSunset(planned, stops, built);
+                if (sunsetFirst != built) {
+                    built = sunsetFirst;
                     stops = built.stops();
                 }
             }
@@ -1693,6 +1714,36 @@ public class DraftItineraryPlanner {
 
     static boolean nearRestDinner(PlaceCandidate dinner, double[] hotel, List<PlaceCandidate> lunches, boolean tour) {
         if (hotel == null || kmTo(dinner, hotel) > WALK_SEARCH_KM || snackOnly(dinner.name())) return false;
+        return variedDinner(dinner, lunches, tour);
+    }
+
+    /** 저녁이 빠졌을 때만 실제로 남은 두 야경 사이에서 기존 식당과 같은 동선의 후보를 비교한다. */
+    private DayBuilder.Built recoverEveningDinner(DayBuilder.Frame frame, List<DayBuilder.Stop> stops,
+                                                   List<DayBuilder.Stop> tomorrow, DayBuilder.Built built,
+                                                   Request req, MealLedger used, Registry registry) {
+        if (!built.missed().isEmpty() || frame.checkIn() != null || frame.lastLeg() != null
+                || built.stops().stream().anyMatch(s -> s.meal() && "dinner".equals(s.slot())
+                        || s.reservation() != null || s.hotelBreak())) return built;
+        var dinner = stops.stream().filter(s -> s.meal() && "dinner".equals(s.slot())).findFirst().orElse(null);
+        if (dinner == null || keepVisit(dinner) || dinner.fullVisit()) return built;
+        var lunches = java.util.stream.Stream.concat(built.stops().stream(), tomorrow.stream())
+                .filter(DayBuilder::isLunch).map(DayBuilder.Stop::place).toList();
+        boolean tour = ExplicitWishScope.foodTour(req.input().description());
+        var views = built.stops().stream().filter(DayBuilder.Stop::evening).limit(2).toList();
+        var from = views.getFirst().place();
+        var to = views.getLast().place();
+        Predicate<PlaceCandidate> eligible = c -> c.mealEligible() && variedDinner(c, lunches, tour)
+                && !closedAtSlot(c, "dinner", frame.date()) && !built.placed().contains(c);
+        var choice = java.util.stream.Stream.concat(java.util.stream.Stream.of(dinner.place()), dinner.alternatives().stream())
+                .filter(eligible).findFirst().orElseGet(() -> pickEatery("meal", "dinner", Dish.NONE, req.input(), req,
+                        coordsOf(from), req.exclusions(), used, registry, from, to).stream().filter(eligible).findFirst().orElse(null));
+        if (choice == null) return built;
+        var after = DayBuilder.dinnerBetweenVisits(frame, built, new DayBuilder.Stop(choice, "meal", "dinner", List.of()));
+        if (after != built) used.add(choice);
+        return after;
+    }
+
+    private static boolean variedDinner(PlaceCandidate dinner, List<PlaceCandidate> lunches, boolean tour) {
         String kind = CandidatePolicy.cuisineOf(dinner);
         return tour || !CandidateLookup.isSpecificKind(kind) || lunches.stream()
                 .map(CandidatePolicy::cuisineOf).filter(CandidateLookup::isSpecificKind)

@@ -41,7 +41,6 @@ final class TripConditionChecks {
     private static final int SUNRISE_SLACK = 20;
     /** 빡빡하게·보통 여행에서 활동 사이가 이보다 비면 하루의 취지가 깨진 것으로 본다. */
     static final int LONG_GAP = 150;
-    private static final int EVENING_EARLY = 30;
     private static final int STRENUOUS_MINUTES = 90;
     private static final Pattern STRENUOUS = Pattern.compile("Hiking Trail|Mountain|Trail|산$|봉$|오름$|등산");
     /** 출발 허브로 떠나기 전 이보다 짧게 남으면 그날은 관광 없이 떠나는 날이다. */
@@ -261,7 +260,7 @@ final class TripConditionChecks {
                         "'" + want.text() + "'을(를) 일출(" + ScheduleTimes.formatMinutes(solar) + ")이 아닌 "
                                 + hit.step().startTime() + "에 감", List.of(want.text()),
                         "전날 밤을 그 근처에서 묵고 일출 전에 도착한다"));
-            } else if (!sunriseWant && hit.start() < solar - EVENING_EARLY) {
+            } else if (!sunriseWant && !eveningMet(want, hit, solar)) {
                 out.add(new Violation(Rule.WANT_TIME, hit.step().dayNumber(),
                         "'" + want.text() + "'을(를) 해 지기 전 " + hit.step().startTime() + "에 감",
                         List.of(want.text()), "해 진 뒤로 옮긴다"));
@@ -352,7 +351,7 @@ final class TripConditionChecks {
         var date = startDate.plusDays(visit.step().dayNumber() - 1L);
         Integer sunset = SolarClock.sunset(date, at[0], at[1], country);
         return sunset != null && (!beforeDark || visit.end() <= sunset)
-                && (!sunsetView || visit.start() <= sunset + EVENING_EARLY && visit.end() >= sunset - EVENING_EARLY);
+                && (!sunsetView || visit.start() <= sunset + ScheduleTuning.SUNSET_WINDOW_MINUTES && visit.end() >= sunset - ScheduleTuning.SUNSET_WINDOW_MINUTES);
     }
 
     private static boolean timingMet(TripConditions.Want want, Visit v, LocalDate startDate, String country) {
@@ -366,7 +365,14 @@ final class TripConditionChecks {
         LocalDate date = startDate.plusDays(v.step().dayNumber() - 1);
         Integer solar = sunrise ? SolarClock.sunrise(date, at[0], at[1], country)
                 : SolarClock.sunset(date, at[0], at[1], country);
-        return solar != null && (sunrise ? v.start() <= solar + SUNRISE_SLACK : v.start() >= solar - EVENING_EARLY);
+        return solar != null && (sunrise ? v.start() <= solar + SUNRISE_SLACK : eveningMet(want, v, solar));
+    }
+
+    /** 일몰 무렵 방문은 해지기 전부터 가능하다. 야경은 해가 진 뒤에도 실제로 머물러야 한다. */
+    private static boolean eveningMet(TripConditions.Want want, Visit visit, int sunset) {
+        if (visit.start() < sunset - ScheduleTuning.SUNSET_WINDOW_MINUTES) return false;
+        if (WantMatcher.atSunset(want.text())) return true;
+        return visit.end() > sunset;
     }
 
     private static void cityDays(TripConditions conditions, Map<Integer, List<Visit>> days,
@@ -554,7 +560,9 @@ final class TripConditionChecks {
             int gap = timed.get(i).start() - timed.get(i - 1).end() - (leg == null ? 0 : leg);
             if (gap >= LONG_GAP) {
                 out.add(new Violation(Rule.LONG_GAP, d, d + "일차 " + timed.get(i - 1).step().endTime() + "~"
-                        + timed.get(i).step().startTime() + " " + gap + "분 빔", List.of(), "그 사이에 근처 장소를 넣는다"));
+                        + timed.get(i).step().startTime() + " " + gap + "분 빔",
+                        leg == null ? List.of() : List.of(timed.get(i - 1).step().endTime(),
+                                timed.get(i).step().startTime(), String.valueOf(gap)), "이동과 휴식 시간을 확인한다"));
             }
         }
     }
