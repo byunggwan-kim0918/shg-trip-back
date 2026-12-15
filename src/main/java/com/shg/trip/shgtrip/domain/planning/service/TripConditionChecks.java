@@ -175,6 +175,7 @@ final class TripConditionChecks {
                 }
                 continue;
             }
+            String meal = WantMatcher.genericMeal(want);
             WantMatcher.AreaMeal areaMeal = WantMatcher.areaMeal(want, conditions.layout());
             Set<Long> selected = want.placeIds().isEmpty() ? Set.of() : want.placeIds().stream()
                     .filter(conditions.chosenPlaceIds()::contains).collect(java.util.stream.Collectors.toSet());
@@ -184,18 +185,27 @@ final class TripConditionChecks {
                 for (Visit v : activities(day)) {
                     PlaceFactsReader.PlaceFact fact = facts.get(v.place().placeId());
                     PlaceCandidate place = withFacts(v.place(), fact);
-                    boolean satisfied = want.exactPlace() ? WantMatcher.matches(want, place)
+                    if (meal != null) {
+                        if (place.mealEligible() && v.end() - v.start() >= DayBuilder.MIN_MEAL_MINUTES
+                                && requestedMeal(meal, v.start()) && requestedMeal(want.meal(), v.start())) {
+                            hits.add(v);
+                        }
+                        continue;
+                    }
+                    // 선택한 장소 ID가 같아도 일반 카페 활동이나 카페 속성의 근거가 되지는 않는다.
+                    boolean satisfied = want.exactPlace() || roleBasedCafe && want.food() == null
+                            ? WantMatcher.matches(want, place)
                             : !selected.isEmpty() ? place.placeId() != null && selected.contains(place.placeId())
                             : areaMeal != null ? areaMeal.satisfiedBy(place, v.start(), v.end())
                             : WantMatcher.matches(want, place)
                                     || !roleBasedCafe && WantMatcher.partOf(want, fact);
-                    if (satisfied && requestedMeal(want, v.start()) && (want.food() == null
+                    if (satisfied && requestedMeal(want.meal(), v.start()) && (want.food() == null
                             || WantMatcher.servesAt(want.food(), want.foodAliases(), mealPeriod(place, v, startDate), place))) {
                         hits.add(v);
                     }
                 }
             }
-            if (want.food() == null && areaMeal == null && selected.isEmpty()) {
+            if (meal == null && want.food() == null && areaMeal == null && selected.isEmpty()) {
                 List<Visit> exactHits = hits.stream().filter(v -> exactWantPlace(want, v.place())).toList();
                 if (!exactHits.isEmpty()) hits = exactHits;
             }
@@ -238,7 +248,7 @@ final class TripConditionChecks {
                         List.of(want.text(), hit.name())));
             }
             String timing = want.timing();
-            if (timing == null) continue;
+            if (timing == null || dinnerTiming(want)) continue;
             if ("morning".equals(timing) || "afternoon".equals(timing)) {
                 if (!timingMet(want, hit, startDate, country)) {
                     out.add(new Violation(Rule.WANT_TIME, hit.step().dayNumber(), "'" + want.text()
@@ -305,11 +315,14 @@ final class TripConditionChecks {
      */
     private static Rule missingRule(TripConditions.Want want) {
         if (want.accepted()) return Rule.WANT_ACCEPTED_UNMET;
+        if (WantMatcher.genericMeal(want) != null) return want.required() ? Rule.REQUIRED_NO_SLOT : Rule.WANT_NO_SLOT;
+        if (!want.required() && !want.exactPlace() && want.food() == null && WantMatcher.genericCafe(want.text())) {
+            return Rule.WANT_NO_SLOT;
+        }
         if (want.preference()) {
             return want.reach() == TripConditions.Reach.NOT_FOUND ? Rule.WANT_NOT_FOUND : Rule.WANT_NO_SLOT;
         }
         if (want.food() != null) return want.required() ? Rule.REQUIRED_FOOD_MISSING : Rule.WANT_FOOD_MISSING;
-        if (!want.required() && WantMatcher.genericCafe(want.text())) return Rule.WANT_NO_SLOT;
         return switch (want.reach()) {
             case PLACEABLE -> Rule.WANT_MISSING;
             case NOT_FOUND -> want.required() ? Rule.REQUIRED_NOT_FOUND : Rule.WANT_NOT_FOUND;
@@ -317,8 +330,13 @@ final class TripConditionChecks {
         };
     }
 
-    private static boolean requestedMeal(TripConditions.Want want, int start) {
-        return switch (want.meal() == null ? "" : want.meal()) {
+    // 일반 저녁 식사는 끼니 창으로 판정하며 야경·일몰 요청과 구분한다.
+    private static boolean dinnerTiming(TripConditions.Want want) {
+        return "evening".equals(want.timing()) && "저녁".equals(WantMatcher.genericMeal(want));
+    }
+
+    private static boolean requestedMeal(String meal, int start) {
+        return switch (meal == null ? "" : meal) {
             case "아침" -> start < ScheduleTuning.LUNCH_START;
             case "점심" -> InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END);
             case "저녁" -> InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END);
@@ -355,7 +373,7 @@ final class TripConditionChecks {
     }
 
     private static boolean timingMet(TripConditions.Want want, Visit v, LocalDate startDate, String country) {
-        if (want.timing() == null) return true;
+        if (want.timing() == null || dinnerTiming(want)) return true;
         if ("morning".equals(want.timing())) return v.start() < ScheduleTuning.LOCAL_NOON;
         if ("afternoon".equals(want.timing())) return v.start() >= ScheduleTuning.LOCAL_NOON && v.start() < 18 * 60;
         boolean sunrise = "sunrise".equals(want.timing()) || want.text().contains("일출");

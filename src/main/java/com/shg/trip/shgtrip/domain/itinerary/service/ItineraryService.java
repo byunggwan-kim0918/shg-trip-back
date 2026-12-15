@@ -466,7 +466,8 @@ public class ItineraryService {
         String dayStart = dayStartOf(itinerary, dayNumber);
         var fact = placeFactsReader.find(List.of(place.getId())).get(place.getId());
         SavedDayEdits.NewVisit visit = SavedDayEdits.newVisit(place, fact == null ? VisitFacts.NONE : fact.visit());
-        int at = routes.insertion(daySteps, place, visit.minutes(), dayNumber, fact == null ? null : fact.visit());
+        int at = routes.insertion(daySteps, place, visit.minutes(), dayNumber,
+                fact == null ? null : fact.visit(), null);
         String from = at == 0 ? dayStart : daySteps.get(at - 1).getEndTime();
         ItineraryStep added = ItineraryStep.builder()
                 .dayNumber(dayNumber)
@@ -528,9 +529,11 @@ public class ItineraryService {
         String targetStart = dayStartOf(itinerary, toDay);
         source.remove(step);
         routes.loadTimingFacts(itinerary, List.of(step));
-        int at = routes.insertion(target, step.getPlace(), SavedDayEdits.stayMinutes(step), toDay,
-                routes.timingFacts.get(placeIdOf(step)));
-        routes.keepStarts.remove(step.getId());
+        VisitFacts facts = routes.timingFacts.get(placeIdOf(step));
+        String mealStart = SavedDayEdits.mealStartForMove(step, facts);
+        int at = routes.insertion(target, step.getPlace(), SavedDayEdits.stayMinutes(step), toDay, facts, mealStart);
+        if (mealStart == null) routes.keepStarts.remove(step.getId());
+        else routes.keepStarts.put(step.getId(), mealStart);
         target.add(at, step);
         recordEdit(itinerary, userId, ItineraryEditEvent.Type.MOVE_STEP, fromDay, stepId,
                 payload("placeId", placeIdOf(step), "toDay", toDay, "position", at));
@@ -822,10 +825,11 @@ public class ItineraryService {
     private final class EditRoutes {
         private final Map<Long, VisitFacts> timingFacts = new LinkedHashMap<>();
 
-        private int insertion(List<ItineraryStep> day, Place place, int minutes, int number, VisitFacts facts) {
+        private int insertion(List<ItineraryStep> day, Place place, int minutes, int number, VisitFacts facts,
+                              String preferredStart) {
             LocalDate date = itinerary.getStartDate().plusDays(number - 1L);
             int index = SavedDayEdits.bestInsertIndex(day, place, minutes, preference, date, facts,
-                    qualityGate.reservations(itinerary));
+                    qualityGate.reservations(itinerary), preferredStart);
             if (index < 0) throw new BusinessException(ErrorCode.INVALID_INPUT,
                     "이동 시간과 방문 가능한 시간을 함께 맞출 수 없어요. 다른 날짜나 장소를 골라 주세요.");
             day.forEach(s -> keepStarts.put(s.getId(), originalStarts.get(s.getId())));

@@ -708,4 +708,38 @@ class ItineraryEditIntegrationTest {
             assertThat(stepIdOf("edit-it-b")).isEqualTo(step);
         }
     }
+
+    @Test
+    void movingDinnerUsesTheEveningAndNeverReturnsStaleStoryOrLosesPersonalNotes() {
+        Long restaurant = place("edit-it-dinner", 35.1584, 129.1604,
+                "Dining and Drinking > Restaurant > Korean Restaurant");
+        Long moving = stepAt(1, 4, restaurant, "18:14", "19:24");
+        Long evening = place("edit-it-evening", 35.1586, 129.1607, "Landmarks and Outdoors > Scenic Lookout");
+        Long view = stepAt(2, 5, evening, "20:00", "21:00");
+        String story = "전망대에서 항구를 볼 수 있습니다.";
+        jdbc.update("UPDATE places SET description = ? WHERE id = ?", story, evening);
+        jdbc.update("UPDATE itinerary_steps SET notes = ? WHERE id = ?", story, view);
+        jdbc.update("UPDATE itinerary_steps SET notes = ?, user_notes = ? WHERE id = ?",
+                "첫날 저녁에는 다음 장소의 메뉴를 맛보세요.", "예약 번호 메모", moving);
+        jdbc.update("UPDATE places SET description = ? WHERE id = ?", "직접 만든 두부를 파는 곳입니다.", restaurant);
+
+        var saved = itineraryService.moveStep(itineraryId, userId, moving, 2);
+        var read = itineraryService.getItinerary(itineraryId, userId);
+        assertThat(read.steps()).usingRecursiveComparison()
+                .withComparatorForType(java.math.BigDecimal::compareTo, java.math.BigDecimal.class)
+                .isEqualTo(saved.steps());
+        assertThat(read.qualityNotices()).isEqualTo(saved.qualityNotices());
+        assertThat(read.steps()).filteredOn(s -> s.id().equals(view)).singleElement().satisfies(s -> {
+            assertThat(s.startTime()).isEqualTo("20:00");
+            assertThat(s.notes()).isEqualTo(story);
+        });
+        assertThat(read.steps()).filteredOn(s -> s.id().equals(moving)).singleElement().satisfies(s -> {
+            assertThat(s.dayNumber()).isEqualTo(2);
+            assertThat(s.startTime()).isEqualTo("18:14");
+            assertThat(s.endTime()).isEqualTo("19:24");
+            assertThat(s.notes()).isNull();
+            assertThat(s.userNotes()).isEqualTo("예약 번호 메모");
+            assertThat(s.place().description()).contains("두부");
+        });
+    }
 }

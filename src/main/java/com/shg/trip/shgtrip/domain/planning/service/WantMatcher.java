@@ -22,6 +22,8 @@ import java.util.stream.Collectors;
 /** 일정의 장소가 사용자 요구(장소·경험·음식)를 채우는지. 짓는 쪽과 검사가 같은 기준을 써야 넣은 요구가 빠졌다고 판정되지 않는다. */
 public final class WantMatcher {
 
+    private static final Pattern GENERIC_MEAL = Pattern.compile(
+            "^(?:에(?:는)?\\s*)?(아침|점심|저녁)(?:을|를)?\\s*(?:먹기|식사(?:하기)?)$");
     private static final Pattern MEAL_IN_AREA = Pattern.compile(
             "^(.+?)에서\\s*(점심|저녁)(?:을|를)?(?:\\s*따로)?(?:\\s*(?:먹기|식사하기|식사))?$");
 
@@ -247,6 +249,19 @@ public final class WantMatcher {
 
     static boolean roleBasedCafe(String text) {
         return text != null && text.contains("카페") && (genericCafe(text) || QUALIFIED_CAFE.matcher(activityText(text)).matches());
+    }
+
+    /** 날짜·횟수·시각은 visitScope에서 검사한다. 상호나 메뉴가 붙은 요청은 일반 끼니로 바꾸지 않는다. */
+    static String genericMeal(String text, String food) {
+        if (text == null || !(text.contains("먹기") || text.contains("식사"))) return null;
+        var match = GENERIC_MEAL.matcher(withoutVisitScope(text));
+        if (!match.matches()) return null;
+        String meal = match.group(1);
+        return food == null || food.isBlank() || food.equals(text) || food.equals(meal) ? meal : null;
+    }
+
+    static String genericMeal(TripConditions.Want want) {
+        return want.exactPlace() ? null : genericMeal(want.text(), want.food());
     }
 
     static boolean genericCafe(String text) {
