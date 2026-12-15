@@ -499,7 +499,7 @@ class QualityGateTest {
                 TripConditions.Reach.NOT_FOUND, true, false);
         assertThatThrownBy(() -> gate.admit(itinerary(legged(fullDay()), null), conditionsContext(unasked)))
                 .isInstanceOfSatisfying(QualityGate.Rejected.class, e -> assertThat(e.userMessage()).startsWith(
-                        "꼭 가고 싶다고 한 '나카스 야타이'을(를) 장소 데이터에서 찾지 못해 저장하지 않았어요."));
+                        "꼭 가고 싶다고 한 '나카스 야타이' 위치를 확인하지 못해 저장하지 않았어요."));
     }
 
     @Test
@@ -556,7 +556,7 @@ class QualityGateTest {
         gate.reflectEdit(itinerary);
 
         assertThat(itinerary.getQualityNotices())
-                .containsExactly("여행 전체 · 꼭 가고 싶다고 한 '광안리해수욕장'을(를) 일정에 넣지 못했어요.");
+                .containsExactly("여행 전체 · 꼭 가고 싶다고 한 '광안리해수욕장' 방문을 일정에 넣지 못했어요.");
     }
 
     @Test
@@ -600,12 +600,14 @@ class QualityGateTest {
     }
 
     @Test
-    @DisplayName("판정 입력이 없는 일정은 교체 미리보기 판정을 하지 않는다")
-    void swapPreviewNeedsPlanContext() {
+    @DisplayName("옛 일정의 교체 미리보기는 생성 안내를 유지하고 확인 가능한 방문 시각만 계산한다")
+    void previewRespectsLegacyNotices() {
         Itinerary itinerary = itinerary(fullDay(), null);
-
-        assertThat(gate.previewSwap(itinerary, itinerary.getSteps().get(0), place(9, "다른 해변", BEACH, "SIGHT"),
-                null, null, null)).isNull();
+        var first = itinerary.getSteps().getFirst();
+        var preview = gate.previewSwap(itinerary, first, place(9, "다른 해변", BEACH, "SIGHT"), null, null, null);
+        assertThat(preview.notices()).containsExactly("생성 때 안내");
+        assertThat(preview.start()).isEqualTo(first.getStartTime());
+        assertThat(preview.end()).isEqualTo(first.getEndTime());
     }
 
     private static QualityGate.PlanContext context(int days) {

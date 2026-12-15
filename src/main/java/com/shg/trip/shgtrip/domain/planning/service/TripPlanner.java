@@ -349,9 +349,13 @@ public class TripPlanner {
     }
 
     public static Intent intentOf(Built built) {
-        int wants = built.context() == null || built.context().conditions() == null ? 0
-                : built.context().conditions().wants().size();
-        long missed = built.violations().stream().filter(v -> UNMET_WANT_RULES.contains(v.rule())).count();
+        List<TripConditions.Want> requests = built.context() == null || built.context().conditions() == null
+                ? List.of() : built.context().conditions().wants();
+        int wants = requests.size();
+        // 시간 위반도 미충족이다. 같은 요청의 여러 날짜 위반이나 별도 교통 조건을 중복 차감하지 않는다.
+        Set<String> unmet = built.violations().stream().filter(TripPlanner::unmetExperience)
+                .map(v -> v.evidence().getFirst()).collect(java.util.stream.Collectors.toSet());
+        long missed = requests.stream().filter(w -> unmet.contains(w.text())).count();
         int hard = (int) built.violations().stream().filter(v -> v.severity() == ItineraryRules.Severity.HARD).count();
         return new Intent(wants, (int) Math.max(0, wants - missed), hard);
     }

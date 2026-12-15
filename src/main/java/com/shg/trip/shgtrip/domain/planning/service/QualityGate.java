@@ -212,26 +212,26 @@ public class QualityGate {
             verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), currentFacts);
             notices = mergedNotices(verdict, ctx);
         } catch (RuntimeException e) {
-            log.error("저장 전 여행 조건 검증 실패", e);
+            log.error("저장 전 여행 조건 검증 실패 type={}", e.getClass().getSimpleName());
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR,
                     "여행 조건을 검증하지 못해 일정을 저장하지 않았어요. 잠시 뒤 다시 시도해 주세요.");
         }
-        List<String> messages = verdict.violations().stream().map(ItineraryRules.Violation::message).toList();
+        var rules = verdict.violations().stream().map(ItineraryRules.Violation::rule).toList();
         if (verdict.hard()) {
-            log.warn("저장 관문 v{} 거부: {}", verdict.version(), messages);
+            log.warn("저장 관문 v{} 거부: {}", verdict.version(), rules);
             throw new Rejected(verdict, ctx.rules());
         }
         var withdrawn = itinerary.getSteps().stream().map(step -> step.getPlace()).filter(Objects::nonNull)
-                .filter(place -> Boolean.FALSE.equals(place.getActive())).findFirst();
+                .filter(place -> !SavedItineraryFacts.available(place)).findFirst();
         if (withdrawn.isPresent()) {
             throw new Rejected(verdict, new QualityNotices.Rejection("'" + withdrawn.get().getName()
-                    + "'은(는) 사용할 수 있는 장소 목록에서 빠져 일정을 저장하지 않았어요.", "다른 장소를 골라 주세요."));
+                    + "' 방문이 불가능해 일정을 저장하지 않았어요.", "다른 장소를 골라 주세요."));
         }
         String budgetIssue = budgetViolation(itinerary, ctx, currentFacts);
         if (budgetIssue != null) {
             String action = ctx.budgetOption() == null ? "예산이나 원하는 선택 방문을 조정해 주세요."
                     : ctx.budgetOption().removed().stream().map(BudgetComparison.RemovedVisit::name)
-                    .collect(java.util.stream.Collectors.joining(", ")) + "을(를) 빼는 안의 부분 합계는 "
+                    .collect(java.util.stream.Collectors.joining(", ")) + " 제외 시 비용 부분 합계는 "
                     + ctx.budgetOption().projected().total().toPlainString() + "원이에요."
                     + unknownCostsNotice(ctx.budgetOption().projected()) + " 방문 또는 상한을 조정해 주세요.";
             throw new Rejected(verdict, new QualityNotices.Rejection(budgetIssue, action));
@@ -249,7 +249,7 @@ public class QualityGate {
                     "여행일 운행과 탑승 조건을 확인하거나 숙소·출발 시각·이동수단을 조정해 주세요."), review);
         }
         itinerary.applyQuality(notices, write(ctx));
-        log.info("저장 관문 v{}: {}", verdict.version(), messages);
+        log.info("저장 관문 v{}: {}", verdict.version(), rules);
         return verdict;
     }
 
@@ -268,17 +268,21 @@ public class QualityGate {
             else itinerary.applyQuality(notices, write(new PlanContext(ctx.rules(), ctx.fixedNotices(), ctx.partySize(),
                     ctx.budgetPolicy(), null, ctx.consultation(), ctx.separateWantNotices())));
         } catch (RuntimeException e) {
-            log.error("편집 뒤 판정 실패 itineraryId={}", itinerary.getId(), e);
+            log.error("편집 뒤 판정 실패 itineraryId={} type={}", itinerary.getId(), e.getClass().getSimpleName());
         }
     }
 
     /**
-     * 편집이 새로 만들면 받지 않는 위반. 그날 쉬거나 그 시각에 들어갈 수 없거나 일반 관광객이 들어갈 수 없는 곳이다.
-     * 요구를 지운 편집은 여행자의 선택이라 여기 넣지 않는다.
+     * 편집으로 새로 생긴 이용 불가·필수 조건 위반만 거절한다. 선호와 수락한 미충족 조건은 안내로 남긴다.
      */
     private static final java.util.Set<ItineraryRules.Rule> EDIT_BLOCKING = java.util.EnumSet.of(
             ItineraryRules.Rule.CLOSED_DAY, ItineraryRules.Rule.PLACE_UNAVAILABLE, ItineraryRules.Rule.OUTSIDE_HOURS, ItineraryRules.Rule.UNREACHABLE,
-            ItineraryRules.Rule.RESERVATION_MISSED, ItineraryRules.Rule.SCHEDULE_OVERLAP);
+            ItineraryRules.Rule.RESERVATION_MISSED, ItineraryRules.Rule.SCHEDULE_OVERLAP,
+            ItineraryRules.Rule.WANT_TIME, ItineraryRules.Rule.WANT_MISSING, ItineraryRules.Rule.REQUIRED_FOOD_MISSING,
+            ItineraryRules.Rule.REQUIRED_NO_SLOT, ItineraryRules.Rule.REQUIRED_NOT_FOUND,
+            ItineraryRules.Rule.STAY_MISMATCH, ItineraryRules.Rule.AREA_MISSING, ItineraryRules.Rule.CITY_DAYS,
+            ItineraryRules.Rule.DEPARTURE_MISSED, ItineraryRules.Rule.DEPARTURE_UNREACHABLE,
+            ItineraryRules.Rule.AVOID);
 
     /** 예전 일정도 날짜와 장소 사실만으로 확인할 수 있는 제약은 검사한다. */
     public List<ItineraryRules.Violation> editBlocking(Itinerary itinerary) {
@@ -288,7 +292,7 @@ public class QualityGate {
         try {
             return blocking(SavedItineraryFacts.evaluate(itinerary, rules, facts(itinerary, rules)));
         } catch (RuntimeException e) {
-            log.warn("편집 전후 판정 실패 itineraryId={}", itinerary.getId(), e);
+            log.warn("편집 전후 판정 실패 itineraryId={} type={}", itinerary.getId(), e.getClass().getSimpleName());
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR,
                     "방문 가능 시간을 확인하지 못해 일정을 바꾸지 않았어요. 잠시 뒤 다시 시도해 주세요.");
         }
@@ -321,7 +325,11 @@ public class QualityGate {
      * @param blocking 교체 뒤 편집이 받지 않는 위반({@link #editBlocking}과 같은 기준)
      */
     public record SwapPreview(List<String> notices, List<ItineraryRules.Violation> blocking,
-                              VisitFacts replacementFacts) {
+                              VisitFacts replacementFacts, String start, String end, boolean overflow) {
+        public SwapPreview(List<String> notices, List<ItineraryRules.Violation> blocking, VisitFacts facts) {
+            this(notices, blocking, facts, null, null, false);
+        }
+
         public SwapPreview(List<String> notices, List<ItineraryRules.Violation> blocking) {
             this(notices, blocking, null);
         }
@@ -330,24 +338,27 @@ public class QualityGate {
     /**
      * 교체 뒤 편집 재판정이 남길 안내를 미리 만든다. 일정 엔티티는 바꾸지 않는다.
      *
-     * @return 판정 입력이 없거나 판정이 실패하면 null
+     * @return 판정이 실패하면 null. 판정 입력이 없으면 기존 안내를 유지하고 방문 가능성만 확인한다
      */
     public SwapPreview previewSwap(Itinerary itinerary, ItineraryStep target, Place replacement,
                                    GeoUtils.TransportLeg incoming, ItineraryStep next,
                                    GeoUtils.TransportLeg outgoing) {
         PlanContext ctx = read(itinerary);
-        if (ctx == null) return null;
         try {
             List<Long> ids = new ArrayList<>(placeIds(itinerary));
             if (replacement != null && replacement.getId() != null) ids.add(replacement.getId());
-            var facts = factsReader.find(ids);
-            Verdict verdict = SavedItineraryFacts.evaluateSwap(itinerary, target, replacement, incoming, next,
-                    outgoing, ctx.rules(), facts);
+            var rules = ctx == null ? new ItineraryRules.Context(null, null, itinerary.getStartDate(), 0, null) : ctx.rules();
+            var facts = facts(ids, rules);
+            var projection = SavedItineraryFacts.projectSwap(itinerary, target, replacement, incoming, next,
+                    outgoing, rules, facts);
+            Verdict verdict = projection.verdict();
             var replacementFact = replacement == null ? null : facts.get(replacement.getId());
-            return new SwapPreview(mergedNotices(verdict, ctx), blocking(verdict),
-                    replacementFact == null ? null : replacementFact.visit());
+            List<String> notices = ctx == null ? itinerary.getQualityNotices() : mergedNotices(verdict, ctx);
+            return new SwapPreview(notices == null ? List.of() : notices, blocking(verdict),
+                    replacementFact == null ? null : replacementFact.visit(), projection.start(), projection.end(),
+                    projection.overflow());
         } catch (RuntimeException e) {
-            log.error("교체 미리보기 판정 실패 itineraryId={}", itinerary.getId(), e);
+            log.error("교체 미리보기 판정 실패 itineraryId={} type={}", itinerary.getId(), e.getClass().getSimpleName());
             return null;
         }
     }
@@ -368,7 +379,11 @@ public class QualityGate {
     }
 
     private Map<Long, PlaceFactsReader.PlaceFact> facts(Itinerary itinerary, ItineraryRules.Context rules) {
-        var facts = factsReader.find(placeIds(itinerary));
+        return facts(placeIds(itinerary), rules);
+    }
+
+    private Map<Long, PlaceFactsReader.PlaceFact> facts(List<Long> ids, ItineraryRules.Context rules) {
+        var facts = factsReader.find(ids);
         if (rules == null || rules.conditions() == null) return facts;
         var result = new java.util.HashMap<>(facts);
         result.replaceAll((id, f) -> new PlaceFactsReader.PlaceFact(f.value(), f.partOf(), f.reachable(),
@@ -385,7 +400,7 @@ public class QualityGate {
         try {
             return objectMapper.writeValueAsString(ctx);
         } catch (Exception e) {
-            log.warn("판정 입력 기록 실패: {}", e.getMessage());
+            log.warn("판정 입력 기록 실패: {}", e.getClass().getSimpleName());
             return null;
         }
     }
@@ -398,7 +413,7 @@ public class QualityGate {
                     .with(DeserializationFeature.READ_UNKNOWN_ENUM_VALUES_AS_NULL)
                     .readValue(itinerary.getPlanContext());
         } catch (Exception e) {
-            log.warn("판정 입력 읽기 실패 itineraryId={}: {}", itinerary.getId(), e.getMessage());
+            log.warn("판정 입력 읽기 실패 itineraryId={}: {}", itinerary.getId(), e.getClass().getSimpleName());
             return null;
         }
     }

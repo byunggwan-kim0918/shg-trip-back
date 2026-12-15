@@ -22,6 +22,8 @@ public final class ScheduleTuning {
 
     // ── 하루 시간창 ─────────────────────────────────────────────────────────
 
+    /** 일몰 감상은 현지 일몰 전후, 야경은 해 진 뒤까지 머무는지를 따로 확인한다. */
+    static final int SUNSET_WINDOW_MINUTES = 30;
     static final int DAY_START_MINUTES = 9 * 60;
     /** 하루 시각 표기의 상한(분). 누적 시간이 자정을 넘겨 02:16처럼 wrap되는 것을 막는다. */
     static final int END_OF_DAY_MINUTES = 23 * 60 + 59;

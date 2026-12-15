@@ -27,6 +27,7 @@ import com.shg.trip.shgtrip.domain.routing.RouteSource;
 import com.shg.trip.shgtrip.domain.user.entity.User;
 import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
+import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -49,10 +50,14 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -540,5 +545,167 @@ class ItineraryEditIntegrationTest {
     private List<String> events() {
         return jdbc.queryForList("SELECT type FROM itinerary_edit_events WHERE itinerary_id = ? ORDER BY id",
                 String.class, itineraryId);
+    }
+
+    @Test
+    void lunchSwapKeepsAnUnchangedEveningVisitAndItsConnection() throws Exception {
+        String dining = "Dining and Drinking > Restaurant";
+        long lunch = stepIdOf("edit-it-b");
+        jdbc.update("UPDATE places SET category=? WHERE id=(SELECT place_id FROM itinerary_steps WHERE id=?)", dining, lunch);
+        jdbc.update("UPDATE itinerary_steps SET start_time='12:35', end_time='14:05' WHERE id=?", stepIdOf("edit-it-c"));
+        jdbc.update("UPDATE itinerary_steps SET step_order=4 WHERE id=?", stepIdOf("edit-it-d"));
+        Long view = place("edit-it-night", 35.112, 129.042, "Landmarks and Outdoors > Beach");
+        long night = stepAt(1, 3, view, "17:07", "18:07");
+        jdbc.update("UPDATE itinerary_steps SET transportation_duration=13 WHERE id=?", night);
+        Long restaurant = place("edit-it-other", 35.1049, 129.0352, dining);
+        Long option = alternative(lunch, restaurant);
+        var preview = itineraryService.previewAlternative(itineraryId, lunch, option, userId);
+        assertThat(preview.blockedReason()).isNull();
+        assertThat(events()).isEmpty();
+        var next = itineraryService.selectAlternative(itineraryId, lunch, option, userId);
+        assertThat(next.steps()).filteredOn(s -> night == s.id()).singleElement().satisfies(v -> {
+            assertThat(v.startTime()).isEqualTo("17:07");
+            assertThat(v.endTime()).isEqualTo("18:07");
+            assertThat(v.transportationDuration()).isEqualTo(13);
+        });
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps())
+                .usingRecursiveComparison()
+                .withComparatorForType(java.math.BigDecimal::compareTo, java.math.BigDecimal.class)
+                .isEqualTo(next.steps());
+    }
+
+    @Test
+    void previewChecksOpeningAtProjectedTimeAndDoesNotWriteToTheOriginal() {
+        Long lunch = stepIdOf("edit-it-b");
+        Long other = place("edit-it-late", 35.1051, 129.0351, "Dining and Drinking > Restaurant");
+        jdbc.update("UPDATE places SET opening_hours = ? WHERE id = ?", "화요일: 12:00~14:00", other);
+        Long option = alternative(lunch, other);
+        var before = stored();
+        var preview = itineraryService.previewAlternative(itineraryId, lunch, option, userId);
+        assertThat(preview.openAtTime()).isTrue();
+        assertThat(preview.blockedReason()).isNull();
+        assertThat(stored()).isEqualTo(before);
+        assertThat(events()).isEmpty();
+        var result = itineraryService.selectAlternative(itineraryId, lunch, option, userId);
+        assertThat(result.steps().get(1).startTime()).isEqualTo("12:00");
+        assertThat(result.steps().get(1).endTime()).isEqualTo("13:00");
+    }
+
+    @Test
+    void reorderingEarlierVisitsKeepsTheEveningWaitOnTheUnchangedVisit() {
+        Long last = stepIdOf("edit-it-c");
+        jdbc.update("UPDATE itinerary_steps SET start_time='18:30', end_time='20:00' WHERE id=?", last);
+        var result = itineraryService.reorderSteps(itineraryId, userId, 1,
+                List.of(stepIdOf("edit-it-b"), stepIdOf("edit-it-a"), last));
+        assertThat(result.steps().get(2).startTime()).isEqualTo("18:30");
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps().get(2).endTime()).isEqualTo("20:00");
+    }
+
+    @Test
+    void missingRequiredVisitRollsBackTheEditAndEvent() throws Exception {
+        Long step = stepIdOf("edit-it-b");
+        Long id = jdbc.queryForObject("SELECT place_id FROM itinerary_steps WHERE id = ?", Long.class, step);
+        var rules = new ItineraryRules.Context("normal", "walk", LocalDate.of(2027, 3, 2), 2,
+                null, Map.of(id, "전시"), null, "KR", List.of(), List.of());
+        jdbc.update("UPDATE itineraries SET plan_context = CAST(? AS jsonb) WHERE id = ?",
+                objectMapper.writeValueAsString(new QualityGate.PlanContext(rules, List.of())), itineraryId);
+        var before = stored();
+        assertThatThrownBy(() -> itineraryService.deleteStep(itineraryId, userId, step))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("필수 조건");
+        assertThat(stored()).isEqualTo(before);
+        assertThat(events()).isEmpty();
+    }
+
+    private long alternative(long step, long place) {
+        return jdbc.queryForObject("""
+                INSERT INTO alternative_options (step_id, place_id, option_order, generated_at, created_at, updated_at)
+                VALUES (?, ?, 1, now(), now(), now()) RETURNING id
+                """, Long.class, step, place);
+    }
+
+    @Test
+    void anOldAlternativeCannotIntroduceAMergedOrInactivePlace() {
+        long step = stepIdOf("edit-it-b");
+        long target = place("edit-it-replaced", 35.1051, 129.0351, "Museum");
+        long option = alternative(step, target);
+        jdbc.update("UPDATE places SET merged_into_id=(SELECT place_id FROM itinerary_steps WHERE id=?), "
+                + "merge_relation='SAME' WHERE id=?", step, target);
+        assertThatThrownBy(() -> itineraryService.previewAlternative(itineraryId, step, option, userId))
+                .isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> itineraryService.selectAlternative(itineraryId, step, option, userId))
+                .isInstanceOf(BusinessException.class);
+        jdbc.update("UPDATE places SET merged_into_id=NULL, merge_relation=NULL, active=false WHERE id=?", target);
+        assertThatThrownBy(() -> itineraryService.selectAlternative(itineraryId, step, option, userId))
+                .isInstanceOf(BusinessException.class);
+        assertThat(stepIdOf("edit-it-b")).isEqualTo(step);
+        assertThat(events()).isEmpty();
+    }
+
+    @Test
+    void previewAndWriteRejectAnotherOwnerAndAnOptionBelongingToAnotherStep() {
+        long step = stepIdOf("edit-it-b");
+        long other = stepIdOf("edit-it-c");
+        long option = alternative(step, place("edit-it-other", 35.1051, 129.0351, "Museum"));
+        assertThatThrownBy(() -> itineraryService.previewAlternative(itineraryId, step, option, userId + 1))
+                .isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> itineraryService.selectAlternative(itineraryId, step, option, userId + 1))
+                .isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> itineraryService.selectAlternative(itineraryId, other, option, userId))
+                .isInstanceOf(BusinessException.class);
+        assertThat(events()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"edit", "finalize", "delete", "preview"})
+    void aDelayedRouteCannotOverwriteANewerDecision(String action) throws Exception {
+        long step = stepIdOf("edit-it-b");
+        long option = alternative(step, place("edit-it-delayed", 35.1051, 129.0351, "Museum"));
+        var released = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        doReturn(new TripRoutes(mock(RouteEngine.class), Clock.systemUTC()).editSession("KR"))
+                .when(tripRoutes).editSession("KR");
+        doReturn(true).when(tripRoutes).editRoutingEnabled();
+        doAnswer(call -> {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+                    .isActualTransactionActive()).isFalse();
+            released.countDown();
+            assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+            return action.equals("preview");
+        }).when(tripRoutes).editRoutingAllowed(userId);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var slow = executor.submit(() -> {
+                try {
+                    if (action.equals("preview")) itineraryService.previewAlternative(itineraryId, step, option, userId);
+                    else itineraryService.selectAlternative(itineraryId, step, option, userId);
+                    return null;
+                } catch (BusinessException e) {
+                    return e.getErrorCode();
+                }
+            });
+            try {
+                assertThat(released.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(events()).isEmpty();
+                tx.executeWithoutResult(s -> jdbc.queryForObject(
+                        "SELECT id FROM itineraries WHERE id=? FOR UPDATE NOWAIT", Long.class, itineraryId));
+                switch (action) {
+                    case "delete" -> itineraryService.deleteItinerary(itineraryId, userId);
+                    case "edit" -> {
+                        doReturn(false).when(tripRoutes).editRoutingEnabled();
+                        itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-c"));
+                    }
+                    default -> itineraryService.finalizeItinerary(itineraryId, userId);
+                }
+            } finally {
+                resume.countDown();
+            }
+            assertThat(slow.get(10, TimeUnit.SECONDS)).isEqualTo(action.equals("delete")
+                    ? ErrorCode.ITINERARY_NOT_FOUND : ErrorCode.ITINERARY_VERSION_CONFLICT);
+            assertThat(events()).containsExactly(switch (action) {
+                case "delete" -> "DELETE_ITINERARY";
+                case "edit" -> "DELETE_STEP";
+                default -> "FINALIZE";
+            });
+            assertThat(stepIdOf("edit-it-b")).isEqualTo(step);
+        }
     }
 }

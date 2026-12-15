@@ -38,14 +38,14 @@ import static com.shg.trip.shgtrip.domain.planning.service.CandidateGeo.coordsOf
 final class DayBuilder {
 
     static final int LUNCH_EARLIEST = 11 * 60;
-    static final int DINNER_EARLIEST = 17 * 60 + 30;
-    static final int LUNCH_LATEST_START = 13 * 60 + 30;
+    static final int DINNER_EARLIEST = ScheduleTuning.DINNER_START;
+    static final int LUNCH_LATEST_START = ScheduleTuning.LUNCH_END;
     /** 점심이 이보다 더 늦어지면 점심이 아니라 저녁 앞의 한 끼가 되어 끼니가 겹친다. */
     static final int LUNCH_GRACE = 60;
     private static final int BREAKFAST_END = 11 * 60;
     private static final int MIN_BREAKFAST_TO_LUNCH = 120;
-    static final int DINNER_LATEST_START = 19 * 60 + 30;
-    /** 야경은 해 진 직후부터 볼 만하다. */
+    static final int DINNER_LATEST_START = ScheduleTuning.DINNER_END;
+    /** 일반 저녁 방문은 해 지기 직전부터 허용한다. 야경은 일몰 전으로 당기지 않는다. */
     static final int NIGHT_AFTER_SUNSET = -10;
     /** 해 진 뒤 이만큼 지나도록 야외에 있으면 어둠 속이다. */
     static final int OUTDOOR_AFTER_SUNSET = 15;
@@ -55,7 +55,7 @@ final class DayBuilder {
     static final int GAP_TO_FILL = 75;
     /** 입장 마감 직전이라도 이만큼은 볼 수 있어야 넣는다. */
     static final int MIN_VISIT = 40;
-    static final int MEAL_MINUTES = 70;
+    static final int MEAL_MINUTES = ScheduleTuning.DINING_VISIT_MINUTES;
     static final int MIN_MEAL_MINUTES = 45;
     /** 출발일에 긴 방문과 식사를 함께 할 수 있는지 비교할 때 쓰는 짧은 관람안. */
     private static final int SHORT_VISIT_MINUTES = 90;
@@ -110,7 +110,7 @@ final class DayBuilder {
     static final String NO_COORDS = "위치 모름";
 
     private static final Map<String, Integer> SLOT_ORDER = Map.of(
-            "morning", 0, "lunch", 1, "afternoon", 2, "dinner", 3, "evening", 4);
+            "morning", 0, "lunch", 1, "afternoon", 2, "dinner", 3, "evening", 4, "sunset", 4);
 
     private DayBuilder() {
     }
@@ -170,7 +170,7 @@ final class DayBuilder {
         }
 
         boolean evening() {
-            return "evening".equals(slot) || "night".equals(kind);
+            return "evening".equals(slot) || "sunset".equals(slot) || "night".equals(kind);
         }
 
         boolean sunrise() {
@@ -529,24 +529,78 @@ final class DayBuilder {
         return DayScore.penalty(frame, intended, after) + 1 < DayScore.penalty(frame, intended, before);
     }
 
+    /** 일몰을 놓치는 순서일 때만 바로 앞 저녁과 한 번 바꿔 본다. 고정 식사나 예약은 옮기지 않는다. */
+    static Built beforeDinnerAtSunset(Frame frame, List<Stop> intended, Built before) {
+        if (before.stops().stream().noneMatch(s -> "sunset".equals(s.slot()))
+                || frame.endIsHub() || frame.checkIn() != null || frame.lastLeg() != null
+                || before.stops().stream().anyMatch(s -> s.reservation() != null || s.hotelBreak())
+                || needsRecovery(frame, intended, before)) return before;
+        for (int i = 1; i < before.stops().size(); i++) {
+            Stop view = before.stops().get(i);
+            Stop dinner = before.stops().get(i - 1);
+            if (!"sunset".equals(view.slot()) || !dinner.meal() || !"dinner".equals(dinner.slot())
+                    || dinner.protect() || dinner.place().userSelected() || dinner.place().intentProtected()) continue;
+            var point = CandidateGeo.coordsOf(view.place());
+            if (point == null || frame.country() == null) continue;
+            Integer sunset = SolarClock.sunset(frame.date(), point[0], point[1], frame.country());
+            var old = visitStep(before, view);
+            if (sunset == null || old == null || ScheduleTimes.toMinutesOrZero(old.startTime()) <= sunset) continue;
+            var trial = new ArrayList<>(before.stops());
+            java.util.Collections.swap(trial, i - 1, i);
+            var after = build(frame.withSpares(List.of(), frame.earlier()), trial, true);
+            if (!after.stops().equals(trial) || needsRecovery(frame, intended, after)
+                    || after.steps().stream().anyMatch(DayBuilder::unreachableStep)) return before;
+            var timed = visitStep(after, view);
+            var meal = visitStep(after, dinner);
+            if (timed == null || meal == null || ScheduleTimes.toMinutesOrZero(timed.startTime()) > sunset
+                    || ScheduleTimes.toMinutesOrZero(timed.endTime()) < sunset
+                    || ScheduleTimes.toMinutesOrZero(meal.startTime()) > DINNER_LATEST_START) return before;
+            return after;
+        }
+        return before;
+    }
+
+    private static StepData visitStep(Built built, Stop stop) {
+        return built.steps().stream().filter(s -> s.place() != null
+                && Objects.equals(s.place().placeId(), stop.place().placeId())).findFirst().orElse(null);
+    }
+
+    /** 시작 시각이 고정된 다음 방문 전, 이동을 빼고도 오래 기다리는 구간만 찾는다. */
+    private static int longWaitStartsAt(Built day) {
+        List<StepData> steps = day.steps();
+        for (int i = 1; i < steps.size(); i++) {
+            var next = steps.get(i);
+            int end = ScheduleTimes.toMinutesOrZero(steps.get(i - 1).endTime());
+            if (next.transportationDuration() != null && ScheduleTimes.toMinutesOrZero(next.startTime())
+                    - end - next.transportationDuration() >= TripConditionChecks.LONG_GAP) return end;
+        }
+        return -1;
+    }
+
     /** 짧게 잡힌 핵심 관람은 저녁 전 휴식과 이후 일정을 지킬 수 있을 때만 본래 체류시간으로 돌린다. */
     static Built restoreCoreStay(Frame frame, List<Stop> intended, Built before) {
-        if (frame.endAt() == null || frame.endIsHub() || frame.stayFactor() >= 1
+        if (frame.stayFactor() >= 1 || frame.endIsHub() || frame.checkIn() != null
                 || frame.firstLeg() != null || frame.lastLeg() != null
-                || before.stops().stream().noneMatch(Stop::hotelBreak)
                 || intended.stream().anyMatch(s -> s.reservation() != null)
                 || needsRecovery(frame, intended, before)) return before;
+        boolean hotelRest = frame.endAt() != null && before.stops().stream().anyMatch(Stop::hotelBreak);
+        int beforeWait = hotelRest ? Integer.MAX_VALUE : longWaitStartsAt(before);
+        if (beforeWait < 0) return before;
         var trial = new ArrayList<>(before.stops());
         boolean changed = false;
         for (int i = 0; i < trial.size(); i++) {
             Stop stop = trial.get(i);
             if (stop.hotelBreak()) break;
-            if (stop.fullVisit() || stop.durationLimit() != null || stop.sunrise() || stop.meal()) continue;
+            if (stop.fullVisit() || stop.durationLimit() != null || stop.sunrise() || stop.evening() || stop.meal()) continue;
             var place = stop.place();
             var role = CandidatePolicy.roleOf(place);
             if (!role.isVisit() || !(stop.protect() || place.intentProtected() || place.userSelected()
                     || role == CandidatePolicy.Role.ACTIVITY || isMuseum(place)
                     || Objects.toString(place.category(), "").toLowerCase(java.util.Locale.ROOT).contains("aquarium"))) continue;
+            if (!hotelRest) {
+                var visit = visitStep(before, stop);
+                if (visit == null || ScheduleTimes.toMinutesOrZero(visit.endTime()) > beforeWait) continue;
+            }
             int normal = minutesOf(stop, 1);
             if (normal <= minutesOf(stop, frame.stayFactor())) continue;
             trial.set(i, new Stop(place, stop.kind(), stop.slot(), stop.alternatives(), stop.protect(),
@@ -562,15 +616,21 @@ final class DayBuilder {
             var prev = before.steps().get(i);
             var next = after.steps().get(i);
             if (!Objects.equals(prev.place().placeId(), next.place().placeId())) return before;
-            if (Objects.equals(prev.place().placeId(), frame.endAt().placeId())) {
-                return next.endTime().equals(prev.endTime()) ? after : before;
+            if (hotelRest && Objects.equals(prev.place().placeId(), frame.endAt().placeId())) {
+                // 숙소 복귀 시각부터 저녁 외출까지에는 명시한 휴식 외에 식당을 기다리는 시간도 있다.
+                // fitInDay가 휴식 하한을 지킨다. 외출을 늦추지 않고 남는 대기만 관람에 돌린다.
+                if (!next.endTime().equals(prev.endTime())) return before;
+                continue;
             }
+            if (!hotelRest && ScheduleTimes.toMinutesOrZero(prev.startTime()) >= beforeWait
+                    && !prev.startTime().equals(next.startTime())) return before;
             if (ScheduleTimes.toMinutesOrZero(next.endTime()) - ScheduleTimes.toMinutesOrZero(next.startTime())
                     < ScheduleTimes.toMinutesOrZero(prev.endTime()) - ScheduleTimes.toMinutesOrZero(prev.startTime())) {
                 return before;
             }
         }
-        return before;
+        if (!hotelRest && !recoveryImproves(frame, intended, before, after)) return before;
+        return after;
     }
 
     static boolean needsRecovery(Frame frame, List<Stop> intended, Built built) {
@@ -612,6 +672,52 @@ final class DayBuilder {
         if (second.equals(alternate)) return built;
         Built next = build(frame, second);
         return recoveryImproves(frame, meals, built, next) ? next : built;
+    }
+
+    /** 첫 야경의 시작은 그대로 두고, 두 야경 사이에서 누락된 일반 저녁을 한 번 복구한다. */
+    static Built dinnerBetweenVisits(Frame frame, Built before, Stop dinner) {
+        if (frame.endAt() == null || frame.endIsHub() || frame.hardEnd() || frame.checkIn() != null
+                || frame.lastLeg() != null || dinner.protect() || dinner.place().userSelected()
+                || dinner.place().intentProtected() || dinner.fullVisit() || dinner.reservation() != null
+                || before.stops().stream().anyMatch(s -> s.reservation() != null || s.hotelBreak())) return before;
+        var trial = new ArrayList<>(before.stops());
+        for (int i = 1; i < trial.size(); i++) {
+            Stop first = trial.get(i - 1);
+            Stop second = trial.get(i);
+            if (!first.evening() || !second.evening() || "sunset".equals(second.slot())) continue;
+            trial.add(i, dinner);
+            Frame fixed = frame.withSpares(List.of(), frame.earlier());
+            // 온전한 관람과 식사를 먼저 시도하고, 마지막에만 일반 식사의 최소 체류를 쓴다.
+            for (int pass = 0; pass < 3; pass++) {
+                if (pass == 1) {
+                    trial.set(i - 1, shorterNight(first));
+                    trial.set(i + 1, shorterNight(second));
+                    if (trial.get(i - 1) == first && trial.get(i + 1) == second) continue;
+                }
+                if (pass == 2) trial.set(i, limitedStay(dinner, MIN_MEAL_MINUTES));
+                Built after = build(fixed, List.copyOf(trial), true);
+                if (!after.stops().equals(trial) || !recoveryImproves(frame, trial, before, after)) continue;
+                StepData meal = visitStep(after, dinner);
+                if (meal != null && ScheduleTimes.toMinutesOrZero(meal.startTime()) <= DINNER_LATEST_START
+                        && ScheduleTimes.toMinutesOrZero(after.steps().getLast().startTime()) <= frame.lodgingBy()) {
+                    return after;
+                }
+            }
+            break;
+        }
+        return before;
+    }
+
+    private static Stop shorterNight(Stop stop) {
+        if (!"night".equals(stop.kind()) || "sunset".equals(stop.slot()) || stop.fullVisit()
+                || stop.place().userSelected() || stop.place().intentProtected()) return stop;
+        return limitedStay(stop, MIN_VISIT);
+    }
+
+    private static Stop limitedStay(Stop stop, int minutes) {
+        if (stop.durationLimit() != null && stop.durationLimit() <= minutes) return stop;
+        return new Stop(stop.place(), stop.kind(), stop.slot(), stop.alternatives(), stop.protect(),
+                stop.plain(), minutes, stop.reservation(), stop.requestedMinutes());
     }
 
     private static Stop replacementMeal(Stop source, PlaceCandidate place) {
@@ -994,7 +1100,9 @@ final class DayBuilder {
                 stop = alt;
             }
             if (stop.place().placeId() != null) used.add(stop.place().placeId());
-            if (!stop.meal() && !stop.protect() && sameSpotAsAny(stop.place(), seen)) {
+            // 가까운 별도 시설을 초안에서 각각 골랐다면 관람과 야외 활동을 한 방문으로 합치지 않는다.
+            if (!stop.meal() && !stop.protect()
+                    && sameSpotAsAny(stop.place(), seen, f.spares() == null || !f.spares().contains(stop))) {
                 dropped.add(new Drop(stop, "이미 간 곳"));
                 continue;
             }
@@ -1280,8 +1388,17 @@ final class DayBuilder {
         if (lunch && start > latestLunch) return null;
         if ("dinner".equals(stop.slot()) && stop.meal()) start = Math.max(start, DINNER_EARLIEST);
         if (stop.evening() && !stop.meal()) {
-            if (f.sunset() == null) return null;
-            start = Math.max(start, f.sunset() + NIGHT_AFTER_SUNSET);
+            Integer sunset = f.sunset();
+            boolean dusk = "sunset".equals(stop.slot());
+            // 일반 상점도 모델이 저녁 칸에 넣으면 night가 된다. 일몰을 기다리는 것은 시간 의도가 있을 때만이다.
+            boolean nightView = "evening".equals(stop.place().intentTime());
+            double[] point = CandidateGeo.coordsOf(c);
+            if ((dusk || nightView) && point != null && f.date() != null && f.country() != null) {
+                sunset = SolarClock.sunset(f.date(), point[0], point[1], f.country());
+            }
+            if (sunset == null) return null;
+            int offset = dusk ? -ScheduleTuning.SUNSET_WINDOW_MINUTES : nightView ? 0 : NIGHT_AFTER_SUNSET;
+            start = Math.max(start, sunset + offset);
         }
         int duration = minutesOf(stop, f.stayFactor());
 
@@ -1603,19 +1720,39 @@ final class DayBuilder {
 
     /** 이름만 다른 같은 장소(첨성대/경주 첨성대, 경포호/경포호(철새도래지)). */
     static boolean sameSpotAsAny(PlaceCandidate c, List<PlaceCandidate> seen) {
+        return sameSpotAsAny(c, seen, false);
+    }
+
+    private static boolean sameSpotAsAny(PlaceCandidate c, List<PlaceCandidate> seen, boolean planned) {
         String k = PlaceNames.exactKey(c.displayName());
         for (PlaceCandidate s : seen) {
             if (c.placeId() != null && c.placeId().equals(s.placeId())) return true;
             if (distanceKm(c, s) > SAME_SPOT_KM) continue;
             if (CandidatePolicy.roleOf(s) == CandidatePolicy.Role.MEAL) continue;
-            if (distanceKm(c, s) <= SAME_GROUNDS_KM) return true;
             String o = PlaceNames.exactKey(s.displayName());
+            if (planned && differentVisits(c, s, k, o)) continue;
+            if (distanceKm(c, s) <= SAME_GROUNDS_KM) return true;
             if (k.isEmpty() || o.isEmpty()) continue;
             if (k.contains(o) || o.contains(k) || (k.length() >= 2 && o.length() >= 2 && k.substring(0, 2).equals(o.substring(0, 2)))) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 같은 ID, 별칭·지점명, 분류가 모호한 장소는 기존 중복 방지를 유지한다. */
+    private static boolean differentVisits(PlaceCandidate a, PlaceCandidate b, String ka, String kb) {
+        if (a.placeId() == null || b.placeId() == null || ka.contains(kb) || kb.contains(ka)
+                || !CandidatePolicy.roleOf(a).isVisit() || !CandidatePolicy.roleOf(b).isVisit()) return false;
+        String left = PlaceNames.bareKey(a.name());
+        String right = PlaceNames.bareKey(b.name());
+        if (left.contains(right) || right.contains(left)) return false;
+        String first = PlaceCategoryConstants.leafCategory(a.category());
+        String second = PlaceCategoryConstants.leafCategory(b.category());
+        if (PlaceCategoryConstants.isGenericLeaf(first) || PlaceCategoryConstants.isGenericLeaf(second)) return false;
+        return isMuseum(a) != isMuseum(b) && !first.equals(second)
+                && (PlaceCategoryConstants.isDaytimeSubType(first) || PlaceCategoryConstants.isDaytimeSubType(second)
+                || Set.of("viewpoint", "tower").contains(first) || Set.of("viewpoint", "tower").contains(second));
     }
 
     /** 명절 당일 휴관이 흔한 박물관·미술관·과학관·기념관. */

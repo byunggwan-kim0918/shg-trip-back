@@ -210,6 +210,17 @@ public class ItineraryService {
         });
     }
 
+    private static AlternativeOption availableAlternative(ItineraryStep step, Long alternativeId) {
+        AlternativeOption option = step.getAlternatives().stream()
+                .filter(a -> a.getId().equals(alternativeId))
+                .findFirst()
+                .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "대안 장소를 찾을 수 없습니다."));
+        if (!SavedItineraryFacts.available(option.getPlace())) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "더 이상 이용할 수 없는 대안이에요. 다른 장소를 골라 주세요.");
+        }
+        return option;
+    }
+
     private void selectAlternative(Itinerary itinerary, Long stepId, Long alternativeId, Long userId, EditRoutes routes) {
 
         ItineraryStep step = itinerary.getSteps().stream()
@@ -217,20 +228,13 @@ public class ItineraryService {
                 .findFirst()
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "일정 단계를 찾을 수 없습니다."));
 
-        AlternativeOption selected = step.getAlternatives().stream()
-                .filter(a -> a.getId().equals(alternativeId))
-                .findFirst()
-                .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
-                        "대안 장소를 찾을 수 없습니다. 이미 선택된 대안이거나 유효하지 않은 요청입니다."));
-        if (selected.getPlace() != null && Boolean.FALSE.equals(selected.getPlace().getActive())) {
-            throw new BusinessException(ErrorCode.INVALID_INPUT, "사용할 수 있는 장소 목록에서 빠진 대안이에요. 다른 장소를 골라 주세요.");
-        }
-
+        AlternativeOption selected = availableAlternative(step, alternativeId);
         Long fromPlaceId = placeIdOf(step);
-        boolean lodging = SavedDayEdits.isLodging(step.getPlace()) && selected.getPlace() != null;
+        boolean lodging = SavedDayEdits.isLodging(step.getPlace());
         List<ItineraryStep> nights = lodging ? sameStay(itinerary, step) : List.of(step);
         Map<Integer, String> starts = new java.util.TreeMap<>();
         nights.forEach(night -> starts.put(night.getDayNumber(), dayStartOf(itinerary, night.getDayNumber())));
+        routes.keepStarts.putAll(routes.originalStarts);
         step.selectAlternative(selected);
         // 연박 숙소는 밤마다 다른 숙소가 되면 짐을 매일 옮기는 일정이 된다.
         for (ItineraryStep night : nights) {
@@ -264,7 +268,8 @@ public class ItineraryService {
         if (routes.pending.isEmpty() || !tripRoutes.editRoutingAllowed(userId)) return estimated;
         Map<Long, TransportLeg> routed = routes.routeOutsideLock(false);
         return transactionTemplate.execute(s ->
-                previewAlternative(itineraryId, stepId, alternativeId, userId, new EditRoutes(null), routed));
+                previewAlternative(itineraryId, stepId, alternativeId, userId,
+                        new EditRoutes(itineraryId, userId, routes.originalVersion), routed));
     }
 
     /**
@@ -275,15 +280,13 @@ public class ItineraryService {
                                                           Map<Long, TransportLeg> routed) {
         Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
         routes.itinerary = itinerary;
+        routes.checkVersion();
         routes.preference = qualityGate.transportPreference(itinerary);
         ItineraryStep step = itinerary.getSteps().stream()
                 .filter(s -> s.getId().equals(stepId))
                 .findFirst()
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "일정 단계를 찾을 수 없습니다."));
-        AlternativeOption selected = step.getAlternatives().stream()
-                .filter(a -> a.getId().equals(alternativeId))
-                .findFirst()
-                .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "대안 장소를 찾을 수 없습니다."));
+        AlternativeOption selected = availableAlternative(step, alternativeId);
         Place to = selected.getPlace();
 
         List<ItineraryStep> sorted = byStepOrder(itinerary.getSteps());
@@ -311,12 +314,18 @@ public class ItineraryService {
                 .orElse(null);
         int nights = SavedDayEdits.isLodging(step.getPlace()) ? sameStay(itinerary, step).size() : 1;
         VisitFacts replacementFacts = quality == null ? null : quality.replacementFacts();
+        if (routed.values().stream().anyMatch(TransportLeg::unreachable)) {
+            blocked = "변경한 구간에 해당 시각에 이용할 수 있는 교통편이 없어요.";
+        }
+        if (quality != null && quality.overflow()) blocked = "변경하면 그날 일정이 자정을 넘겨요.";
+        String start = quality == null || quality.start() == null ? step.getStartTime() : quality.start();
+        String end = quality == null || quality.end() == null ? step.getEndTime() : quality.end();
 
         return new AlternativePreviewResponse(
                 prev == null ? null : legChange(step, incoming),
                 next == null ? null : legChange(next, outgoing),
                 step.getEstimatedCost(), selected.getEstimatedCost(),
-                OpeningCheck.openDuring(to, replacementFacts, date, step.getStartTime(), step.getEndTime()),
+                OpeningCheck.openDuring(to, replacementFacts, date, start, end),
                 OpeningCheck.closedOn(to, replacementFacts, date),
                 alreadyOnDay,
                 now.stream().filter(n -> !after.contains(n)).toList(),
@@ -375,7 +384,9 @@ public class ItineraryService {
                     payload("before", placesBefore, "after", placesAfter));
         }
         for (int i = 0; i < orderedStepIds.size(); i++) {
-            byId.get(orderedStepIds.get(i)).assignOrder(slots.get(i));
+            ItineraryStep step = byId.get(orderedStepIds.get(i));
+            if (!Objects.equals(step.getStepOrder(), slots.get(i))) routes.keepStarts.remove(step.getId());
+            step.assignOrder(slots.get(i));
         }
         entityManager.flush();
 
@@ -453,9 +464,9 @@ public class ItineraryService {
         }
         TransferLeg transfer = transferLegOf(daySteps);
         String dayStart = dayStartOf(itinerary, dayNumber);
-        int at = SavedDayEdits.bestInsertIndex(daySteps, place);
         var fact = placeFactsReader.find(List.of(place.getId())).get(place.getId());
         SavedDayEdits.NewVisit visit = SavedDayEdits.newVisit(place, fact == null ? VisitFacts.NONE : fact.visit());
+        int at = routes.insertion(daySteps, place, visit.minutes(), dayNumber, fact == null ? null : fact.visit());
         String from = at == 0 ? dayStart : daySteps.get(at - 1).getEndTime();
         ItineraryStep added = ItineraryStep.builder()
                 .dayNumber(dayNumber)
@@ -494,6 +505,9 @@ public class ItineraryService {
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "일정 단계를 찾을 수 없습니다."));
         Integer fromDay = step.getDayNumber();
         if (fromDay.equals(toDay)) return;
+        if (!SavedItineraryFacts.available(step.getPlace())) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "더 이상 이용할 수 없는 장소예요. 다른 장소로 교체해 주세요.");
+        }
         if (SavedDayEdits.isAnchor(step.getPlace())) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "숙소와 공항·역은 다른 날로 옮길 수 없어요.");
         }
@@ -513,7 +527,10 @@ public class ItineraryService {
         String sourceStart = dayStartOf(itinerary, fromDay);
         String targetStart = dayStartOf(itinerary, toDay);
         source.remove(step);
-        int at = SavedDayEdits.bestInsertIndex(target, step.getPlace());
+        routes.loadTimingFacts(itinerary, List.of(step));
+        int at = routes.insertion(target, step.getPlace(), SavedDayEdits.stayMinutes(step), toDay,
+                routes.timingFacts.get(placeIdOf(step)));
+        routes.keepStarts.remove(step.getId());
         target.add(at, step);
         recordEdit(itinerary, userId, ItineraryEditEvent.Type.MOVE_STEP, fromDay, stepId,
                 payload("placeId", placeIdOf(step), "toDay", toDay, "position", at));
@@ -595,6 +612,17 @@ public class ItineraryService {
             return v.day() + "일차에 이전 방문을 끝낸 뒤 " + v.evidence().get(1)
                     + "에 제때 도착할 수 없어 일정을 바꾸지 않았어요.";
         }
+        if (v.rule() == ItineraryRules.Rule.DEPARTURE_MISSED || v.rule() == ItineraryRules.Rule.DEPARTURE_UNREACHABLE) {
+            return "출발편에 맞춰 도착할 수 없어요. 앞 일정을 줄이거나 다른 날을 골라 주세요.";
+        }
+        if (switch (v.rule()) {
+            case WANT_MISSING, WANT_TIME, REQUIRED_FOOD_MISSING, REQUIRED_NO_SLOT, REQUIRED_NOT_FOUND,
+                 STAY_MISMATCH, CITY_DAYS, AREA_MISSING, AVOID -> true;
+            default -> false;
+        }) {
+            String reason = v.evidence().isEmpty() ? "" : " '" + v.evidence().getFirst() + "'";
+            return "이렇게 바꾸면 필수 조건을 지킬 수 없어요." + reason + " 관련 장소나 날짜를 확인해 주세요.";
+        }
         return "이렇게 바꾸면 " + v.day() + "일차에 들어갈 수 없는 곳이 생겨 바꾸지 않았어요(" + v.message() + ").";
     }
 
@@ -646,7 +674,7 @@ public class ItineraryService {
         List<ItineraryStep> steps = daySteps(itinerary, dayNumber);
         routes.loadTimingFacts(itinerary, steps);
         if (SavedDayEdits.retimeBeforeRoute(steps, date, dayStart,
-                qualityGate.reservations(itinerary), routes.timingFacts) != SavedDayEdits.Retimed.OK) {
+                qualityGate.reservations(itinerary), routes.timingFacts, routes.keepStarts) != SavedDayEdits.Retimed.OK) {
             throw new BusinessException(ErrorCode.INVALID_INPUT,
                     dayNumber + "일차가 자정을 넘겨요. 다른 장소를 빼거나 다른 날에 넣어 주세요.");
         }
@@ -794,6 +822,16 @@ public class ItineraryService {
     private final class EditRoutes {
         private final Map<Long, VisitFacts> timingFacts = new LinkedHashMap<>();
 
+        private int insertion(List<ItineraryStep> day, Place place, int minutes, int number, VisitFacts facts) {
+            LocalDate date = itinerary.getStartDate().plusDays(number - 1L);
+            int index = SavedDayEdits.bestInsertIndex(day, place, minutes, preference, date, facts,
+                    qualityGate.reservations(itinerary));
+            if (index < 0) throw new BusinessException(ErrorCode.INVALID_INPUT,
+                    "이동 시간과 방문 가능한 시간을 함께 맞출 수 없어요. 다른 날짜나 장소를 골라 주세요.");
+            day.forEach(s -> keepStarts.put(s.getId(), originalStarts.get(s.getId())));
+            return index;
+        }
+
         private void loadTimingFacts(Itinerary itinerary, List<ItineraryStep> steps) {
             List<Long> missing = steps.stream().map(ItineraryStep::getPlace).filter(Objects::nonNull)
                     .map(Place::getId).filter(Objects::nonNull).filter(id -> !timingFacts.containsKey(id)).distinct().toList();
@@ -815,6 +853,8 @@ public class ItineraryService {
         private final Map<Integer, Morning> mornings = new LinkedHashMap<>();
         private final Map<Integer, String> changedFirstArrivals = new LinkedHashMap<>();
         private final Map<Long, String> originalStarts = new LinkedHashMap<>();
+        private final Map<Long, String> keepStarts = new LinkedHashMap<>();
+
         private final Set<Integer> retimedDays = new LinkedHashSet<>();
         private final Map<Long, Pending> unreachable = new LinkedHashMap<>();
         private record ScheduledLeg(String start, String mode, Integer duration) {
@@ -854,16 +894,26 @@ public class ItineraryService {
         private Set<String> blockingBefore = Set.of();
         private List<CriticalConnectionReview> connectionsBefore = List.of();
 
-        Itinerary lock() {
-            itinerary = findEditableForUpdate(itineraryId, userId);
+        void checkVersion() {
             originalVersion = itinerary.getVersion();
             if (expectedVersion != null && !expectedVersion.equals(originalVersion)) {
                 throw new BusinessException(ErrorCode.ITINERARY_VERSION_CONFLICT);
             }
+        }
+
+        Itinerary lock() {
+            itinerary = findEditableForUpdate(itineraryId, userId);
+            checkVersion();
             preference = qualityGate.transportPreference(itinerary);
             ItineraryStep previous = null;
             for (ItineraryStep step : byStepOrder(itinerary.getSteps())) {
                 originalStarts.put(step.getId(), step.getStartTime());
+                if (previous != null && previous.getDayNumber().equals(step.getDayNumber())
+                        && step.getStartTime() != null && previous.getEndTime() != null
+                        && step.getStartTime().compareTo(SavedDayEdits.plusMinutes(previous.getEndTime(),
+                        step.getTransportationDuration() == null ? 0 : step.getTransportationDuration())) > 0) {
+                    keepStarts.put(step.getId(), step.getStartTime());
+                }
                 if (previous != null && previous.getDayNumber() + 1 == step.getDayNumber()
                         && SavedDayEdits.isLodging(previous.getPlace()) && step.getStartTime() != null) {
                     String departure = morningDeparture(previous, step);

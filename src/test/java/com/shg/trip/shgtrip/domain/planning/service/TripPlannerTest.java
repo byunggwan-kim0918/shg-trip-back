@@ -23,6 +23,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TripPlannerTest {
 
     @Test
+    void missingTheSunsetCountsOnceAndDoesNotEraseTheOtherExperience() {
+        var wants = List.of(new TripConditions.Want("해질 무렵 전망", "evening", List.of(), null),
+                new TripConditions.Want("아침 산책", "morning", List.of(), null));
+        var conditions = new TripConditions(wants, Map.of(), List.of(), false, "walk", null, null, "normal");
+        var context = new ItineraryRules.Context("normal", "walk", LocalDate.of(2027, 4, 10),
+                2, null, Map.of(), conditions, "JP", List.of());
+        var first = new Violation(Rule.WANT_TIME, 1, "일몰 후 도착", List.of("해질 무렵 전망"));
+        var second = new Violation(Rule.WANT_TIME, 2, "일몰 후 도착", List.of("해질 무렵 전망"));
+        var built = new TripPlanner.Built(null, null, context, Map.of(), List.of(first, second), Map.of(), List.of());
+        assertThat(TripPlanner.intentOf(built)).isEqualTo(new TripPlanner.Intent(2, 1, 2));
+    }
+
+
+    @Test
     @DisplayName("편집은 지킬 수 없는 위반이 있을 때만 부르고, 그때 못 찾은 장소 메모를 함께 넘긴다")
     void editProblemsAreHardOnly() {
         DraftItineraryPlanner.Result result = new DraftItineraryPlanner.Result(List.of(), List.of(),

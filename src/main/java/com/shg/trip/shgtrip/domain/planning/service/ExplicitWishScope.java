@@ -266,6 +266,8 @@ public final class ExplicitWishScope {
             "(?:저녁|외식|외출).{0,8}(?:생략|없이|안\\s*할|건너|하지\\s*않|안\\s*먹|안\\s*나가|나가지\\s*않)|(?:더|다시)\\s*(?:안\\s*나|나가지\\s*않)");
     private static final Pattern AFTERNOON_FREE = Pattern.compile(
             "오후.{0,14}(?:자유\\s*시간|일정\\s*없이|비워|비워줘|비울)");
+    private static final Pattern DAYTIME_REST = Pattern.compile(
+            "(?:낮|오후)(?:에|에는|은|는)?\\s*(?:숙소에서\\s*)?(?:쉬다가|푹\\s*쉬고|쉬고\\s*(?:저녁|밤)\\s*에)");
     enum Evening { NORMAL, REST, OUT, IN, END }
 
     static Evening evening(String text, LocalDate start, int days, int day, List<String> clauses) {
@@ -288,6 +290,10 @@ public final class ExplicitWishScope {
         if (in) return Evening.IN;
         if (end) return Evening.END;
         return rest ? Evening.REST : Evening.NORMAL;
+    }
+
+    static boolean daytimeRest(List<String> clauses) {
+        return clauses.stream().anyMatch(s -> DAYTIME_REST.matcher(s).find());
     }
 
     static boolean freeAfternoon(List<String> clauses) {

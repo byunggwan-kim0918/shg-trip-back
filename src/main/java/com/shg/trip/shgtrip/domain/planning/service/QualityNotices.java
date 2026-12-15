@@ -35,10 +35,10 @@ public final class QualityNotices {
         return switch (v.rule()) {
             case DAY_MISSING -> d + "일차 일정이 비어 있어요.";
             case PLACE_UNAVAILABLE -> d + "일차 " + quoted(v, 0) + " 이용 불가(" + quoted(v, 1) + ")";
-            case CLOSED_DAY -> d + "일차 " + quoted(v, 0) + "은(는) 휴무일이에요. 다른 곳으로 바꿔 주세요.";
+            case CLOSED_DAY -> d + "일차 " + quoted(v, 0) + " 휴무일이에요. 다른 곳으로 바꿔 주세요.";
             case DEPARTURE_MISSED, DEPARTURE_UNREACHABLE -> d + "일차 출발 시각에 맞추기 어려워요. 출발 시간을 다시 확인해 주세요.";
             case AREA_MISSING -> "들르기로 한 " + quoted(v, 0) + "에 가는 일정이 없어요.";
-            case STAY_MISMATCH -> d + "일차 밤 숙소가 묵기로 한 " + quoted(v, 0) + "이(가) 아니에요.";
+            case STAY_MISMATCH -> d + "일차 밤 숙소가 묵기로 한 " + quoted(v, 0) + " 지역과 달라요.";
             case LUNCH_MISSING -> lunchNotice(v);
             case RENTAL_HANDOFF -> d + "일차 " + quoted(v, 0) + "에서 렌터카와 다른 교통편을 바꿔 타요. 차를 빌리고 반납할 곳을 확인해 주세요.";
             case DINNER_MISSING -> d + "일차에 저녁 식사가 없어요.";
@@ -53,24 +53,24 @@ public final class QualityNotices {
             case CAFE_PER_DAY -> d + "일차에 카페·디저트가 " + v.evidence().size() + "곳이에요. 한 곳을 대안으로 바꿔 보세요.";
             case NO_NON_FOOD_ACTIVITY -> d + "일차에 식사·카페 말고 둘러볼 곳이 없어요.";
             case ADDRESS_REGION_MISMATCH -> d + "일차 " + quoted(v, 0) + "의 주소가 여행지와 달라요. 대안으로 바꾸거나 빼 주세요.";
-            case WANT_MISSING -> scoped(d) + requestLabel(v, ctx) + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
-            case WANT_NOT_FOUND -> scoped(d) + "장소 정보를 확인하지 못해 " + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
+            case WANT_MISSING -> scoped(d) + requestLabel(v, ctx) + quoted(v, 0) + " 방문을 일정에 넣지 못했어요.";
+            case WANT_NOT_FOUND -> scoped(d) + "장소 정보를 확인하지 못해 " + quoted(v, 0) + " 방문을 일정에 넣지 못했어요.";
             case WANT_NO_SLOT -> scoped(d) + "요청하신 활동 " + quoted(v, 0) + "의 방문 조건을 충족하지 못했어요.";
             case WANT_ACCEPTED_UNMET -> scoped(d) + "그대로 두기로 한 요청을 일정에 넣지 못했어요. " + quoted(v, 0);
-            case WANT_FOOD_MISSING -> scoped(d) + "요청하신 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
+            case WANT_FOOD_MISSING -> scoped(d) + "요청하신 음식 " + quoted(v, 0) + " 메뉴를 제공하는 식당을 확인하지 못했어요.";
             case REQUIRED_NOT_FOUND, REQUIRED_NO_SLOT ->
-                    scoped(d) + "꼭 가고 싶다고 한 " + quoted(v, 0) + "을(를) 일정에 넣지 못했어요.";
-            case REQUIRED_FOOD_MISSING -> scoped(d) + "필수 음식 " + quoted(v, 0) + "을(를) 먹을 식사를 확인하지 못했어요.";
-            case HOURS_UNKNOWN -> d + "일차 " + quoted(v, 1) + "은(는) 영업시간을 확인하지 못했어요. 가기 전에 확인해 주세요.";
+                    scoped(d) + "꼭 가고 싶다고 한 " + quoted(v, 0) + " 방문을 일정에 넣지 못했어요.";
+            case REQUIRED_FOOD_MISSING -> scoped(d) + "필수 음식 " + quoted(v, 0) + " 메뉴를 제공하는 식당을 확인하지 못했어요.";
+            case HOURS_UNKNOWN -> d + "일차 " + quoted(v, 1) + " 영업시간을 확인하지 못했어요. 가기 전에 확인해 주세요.";
             case SOLAR_TIME_UNKNOWN -> d + "일차 " + quoted(v, 0) + "의 현지 일출·일몰 시각을 확인하지 못했어요.";
             case BOOKING_MUST_BE_CONFIRMED -> d + "일차 " + quoted(v, 0)
-                    + "은(는) 사전 예약이 필요해요. 방문 전에 예약 가능 여부를 확인해 주세요.";
+                    + " 방문에는 사전 예약이 필요해요. 방문 전에 예약 가능 여부를 확인해 주세요.";
             case RESERVATION_MISSED -> quoted(v, 0) + " 예약(" + quoted(v, 1) + ")을 지킬 수 없어요. " + v.message();
-            case WANT_TIME -> d + "일차 " + quoted(v, 0) + "을(를) 원한 시간대에 가지 않아요. 순서를 바꿔 주세요.";
+            case WANT_TIME -> d + "일차 " + quoted(v, 0) + " 방문이 요청하신 시간대와 달라요. 방문 순서를 확인해 주세요.";
             case CITY_DAYS -> quoted(v, 0) + "에서 " + (v.evidence().size() > 1 ? v.evidence().get(1) : "")
                     + "일을 보내기로 했는데 " + (v.evidence().size() > 2 ? v.evidence().get(2) : "") + "일이에요.";
-            case AVOID -> d + "일차 " + quoted(v, 0) + "은(는) 피하고 싶다고 한 조건에 걸려요. 대안으로 바꿔 주세요.";
-            case UNREACHABLE -> d + "일차 " + quoted(v, 0) + "은(는) 일반 관광객이 들어갈 수 없는 곳이에요. 대안으로 바꿔 주세요.";
+            case AVOID -> d + "일차 " + quoted(v, 0) + " 방문이 피하고 싶다고 한 조건에 걸려요. 대안으로 바꿔 주세요.";
+            case UNREACHABLE -> d + "일차 " + quoted(v, 0) + " 방문에는 별도 출입 자격이 필요해요. 대안으로 바꿔 주세요.";
             case SCHEDULE_OVERLAP -> d + "일차 " + quoted(v, 0) + " 방문 후 " + quoted(v, 1)
                     + "에 제시간에 도착할 수 없어요. " + v.fix();
             case TRAVEL_MISSING -> v.evidence().size() > 2 && !v.evidence().get(2).isEmpty()
@@ -84,7 +84,10 @@ public final class QualityNotices {
             // 시설 안·환승 대기 식사는 일정 카드가 시각과 장소를 보인다.
             case MEAL_VENUE_UNKNOWN -> null;
             // 거리·시각 배치는 사용자가 대안 하나를 바꿔서는 고칠 수 없다.
-            case LEG_OVER_CAP, DAY_DISTANCE_OVER_CAP, MEALS_BACK_TO_BACK, PACE_SHORT, LONG_GAP, LONG_LEG -> null;
+            case LEG_OVER_CAP, DAY_DISTANCE_OVER_CAP, MEALS_BACK_TO_BACK, PACE_SHORT, LONG_LEG -> null;
+            case LONG_GAP -> v.evidence().size() == 3
+                    ? d + "일차 " + v.evidence().get(0) + "~" + v.evidence().get(1) + " 사이 예정 이동을 빼면 약 "
+                    + v.evidence().get(2) + "분이 남아요. 다음 방문 시각에 맞춰 휴식 시간을 정해 보세요." : null;
             // 근거가 이름·분류 추정이라 경고로 띄우면 잘못 본 것까지 사용자에게 보인다.
             case CONSECUTIVE_MEAL_KIND, SAME_DAY_MEAL_GROUP, MEAL_GROUP_REPEATED, STRENUOUS, DUPLICATE -> null;
             // 생성 때 이유를 붙인 고정 안내(TripPlanner.tripNotes)로 남는다.
@@ -219,38 +222,38 @@ public final class QualityNotices {
                     + "저장하지 않았어요.", "출발 시각을 늦춰 다시 만들어 주세요.");
             case STAY_MISMATCH -> new Rejection(v.day() + "일차 밤을 묵기로 한 " + quoted(v, 0) + "에서 묵을 숙소를 찾지 못해 "
                     + "저장하지 않았어요.", "숙박 계획을 바꿔 다시 만들어 주세요.");
-            case AREA_MISSING -> new Rejection("들르기로 한 " + quoted(v, 0) + "을(를) 일정에 넣지 못해 저장하지 않았어요.",
+            case AREA_MISSING -> new Rejection("들르기로 한 " + quoted(v, 0) + " 요청을 반영하지 못해 저장하지 않았어요.",
                     changeRequest);
             case DAY_MISSING -> causedByDeparture(v, ctx)
                     ? new Rejection("마지막 날 출발 시각이 일러 그날 일정을 넣지 못해 저장하지 않았어요.", checkDeparture)
                     : new Rejection(v.day() + "일차 일정을 채우지 못해 저장하지 않았어요.", retry);
             case PLACE_UNAVAILABLE -> new Rejection(v.day() + "일차 " + quoted(v, 0)
-                    + "을(를) 이용할 수 없어 저장하지 않았어요. " + quoted(v, 1), retry);
-            case CLOSED_DAY -> new Rejection(v.day() + "일차에 휴무일인 " + quoted(v, 0) + "이(가) 들어가 저장하지 않았어요.", retry);
-            case OUTSIDE_HOURS -> new Rejection(v.day() + "일차 " + quoted(v, 0) + "을(를) 영업시간 안에 넣지 못해 저장하지 않았어요.",
+                    + " 이용이 불가능해 저장하지 않았어요. " + quoted(v, 1), retry);
+            case CLOSED_DAY -> new Rejection(v.day() + "일차에 휴무일인 " + quoted(v, 0) + " 방문이 포함돼 저장하지 않았어요.", retry);
+            case OUTSIDE_HOURS -> new Rejection(v.day() + "일차 " + quoted(v, 0) + " 방문을 영업시간 안에 배치하지 못해 저장하지 않았어요.",
                     retry);
-            case WANT_MISSING -> new Rejection(requestLabel(v, ctx) + quoted(v, 0) + "을(를) 일정에 넣지 못해 저장하지 않았어요.",
+            case WANT_MISSING -> new Rejection(requestLabel(v, ctx) + quoted(v, 0) + " 요청을 반영하지 못해 저장하지 않았어요.",
                     changeRequest);
             case RESERVATION_MISSED -> new Rejection(
                     quoted(v, 0) + " 예약(" + quoted(v, 1) + ")을 지킬 수 없어 저장하지 않았어요. " + v.message(),
                     v.fix());
-            case WANT_TIME -> new Rejection(quoted(v, 0) + "을(를) 원한 시간대에 넣지 못해 저장하지 않았어요.", changeRequest);
+            case WANT_TIME -> new Rejection(quoted(v, 0) + " 방문이 요청하신 시간대와 맞지 않아 저장하지 않았어요.", changeRequest);
             case CITY_DAYS -> new Rejection(quoted(v, 0) + "에서 보내기로 한 날 수를 맞추지 못해 저장하지 않았어요.",
                     changeRequest);
-            case AVOID -> new Rejection(v.day() + "일차에 피하고 싶다고 한 " + quoted(v, 0) + "이(가) 들어가 저장하지 않았어요.", retry);
-            case UNREACHABLE -> new Rejection(v.day() + "일차에 들어갈 수 없는 " + quoted(v, 0) + "이(가) 들어가 저장하지 않았어요.",
+            case AVOID -> new Rejection(v.day() + "일차에 피하고 싶다고 한 " + quoted(v, 0) + " 방문이 포함돼 저장하지 않았어요.", retry);
+            case UNREACHABLE -> new Rejection(v.day() + "일차에 들어갈 수 없는 " + quoted(v, 0) + " 방문이 포함돼 저장하지 않았어요.",
                     retry);
             case SCHEDULE_OVERLAP -> new Rejection(v.day() + "일차 " + quoted(v, 0) + " 방문 후 " + quoted(v, 1)
                     + "에 제시간에 도착할 수 없어 저장하지 않았어요.", v.fix());
             case TRAVEL_MISSING -> new Rejection(v.day() + "일차에 이동 시간을 계산할 수 없는 구간이 있어 저장하지 않았어요.", retry);
             case NOT_ENDING_AT_LODGING -> new Rejection(v.day() + "일차 밤에 묵을 숙소를 찾지 못해 저장하지 않았어요.", retry);
             case REQUIRED_NOT_FOUND -> new Rejection("꼭 가고 싶다고 한 " + quoted(v, 0)
-                    + "을(를) 장소 데이터에서 찾지 못해 저장하지 않았어요.", "다른 곳으로 바꾸거나 빼고 다시 만들어 주세요.");
+                    + " 위치를 확인하지 못해 저장하지 않았어요.", "다른 곳으로 바꾸거나 빼고 다시 만들어 주세요.");
             case REQUIRED_FOOD_MISSING -> new Rejection("필수 음식 " + quoted(v, 0)
-                    + "을(를) 먹을 수 있는 식사를 확인하지 못해 저장하지 않았어요.",
+                    + " 메뉴를 제공하는 식당을 확인하지 못해 저장하지 않았어요.",
                     v.fix() == null ? "이용할 식당과 메뉴를 확인해 주세요." : v.fix());
             case REQUIRED_NO_SLOT -> new Rejection("꼭 하고 싶다고 한 " + quoted(v, 0)
-                    + "을(를) 방문할 수 있는 시간과 동선을 확보하지 못해 저장하지 않았어요.",
+                    + " 일정에 필요한 시간과 동선을 확보하지 못해 저장하지 않았어요.",
                     "도착을 앞당기거나 하룻밤 더 묵는 방법이 있어요. 출발편을 바꿀 수 있다면 출발 시각을 늦춰 주세요.");
             case LUNCH_MISSING, DINNER_MISSING, MEALS_BACK_TO_BACK, DEPARTURE_LATE, SAME_DAY_MEAL_KIND,
                  MEAL_KIND_REPEATED, CAFE_PER_DAY, NO_NON_FOOD_ACTIVITY, ADDRESS_REGION_MISMATCH, WANT_FOOD_MISSING,

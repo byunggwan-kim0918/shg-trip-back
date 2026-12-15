@@ -79,9 +79,9 @@ class QualityNoticesTest {
                 new Violation(Rule.CLOSED_DAY, 1, "day1 휴무일 방문(국립부산과학관)", List.of("국립부산과학관")));
 
         assertThat(QualityNotices.of(verdict, context(5, null))).containsExactly(
-                "1일차 '국립부산과학관'은(는) 휴무일이에요. 다른 곳으로 바꿔 주세요.",
+                "1일차 '국립부산과학관' 휴무일이에요. 다른 곳으로 바꿔 주세요.",
                 "4일차 '타타스베이글'의 주소가 여행지와 달라요. 대안으로 바꾸거나 빼 주세요.",
-                "여행 전체 · 꼭 가고 싶다고 한 '광안리해수욕장'을(를) 일정에 넣지 못했어요.");
+                "여행 전체 · 꼭 가고 싶다고 한 '광안리해수욕장' 방문을 일정에 넣지 못했어요.");
     }
 
     @Test
@@ -116,7 +116,7 @@ class QualityNoticesTest {
                 new Violation(Rule.CLOSED_DAY, 2, "day2 휴무일 방문(국립부산과학관)", List.of("국립부산과학관")));
 
         assertThat(QualityNotices.rejection(verdict, null)).isEqualTo(new QualityNotices.Rejection(
-                "2일차에 휴무일인 '국립부산과학관'이(가) 들어가 저장하지 않았어요.", "다시 만들어 주세요."));
+                "2일차에 휴무일인 '국립부산과학관' 방문이 포함돼 저장하지 않았어요.", "다시 만들어 주세요."));
     }
 
     @Test
@@ -155,5 +155,23 @@ class QualityNoticesTest {
 
     private static ItineraryRules.Context context(int days, Integer hubDeadline) {
         return new ItineraryRules.Context("normal", "car", START, days, hubDeadline);
+    }
+
+    @Test
+    void timeAndHoursNoticesReadNaturallyAcrossLanguages() {
+        for (var name : List.of("야경 보기", "수변공원", "Riverside", "第2展望台", "101")) {
+            var verdict = verdict(new Violation(Rule.WANT_TIME, 1, "", List.of(name)),
+                    new Violation(Rule.HOURS_UNKNOWN, 1, "", List.of("1", name)));
+            assertThat(QualityNotices.of(verdict, null)).hasSize(2)
+                    .allSatisfy(s -> assertThat(s).contains(name).doesNotContain("을(를)", "은(는)", "이(가)"));
+        }
+    }
+
+    @Test
+    void idleTimeNoticeNeedsTheTravelEstimate() {
+        var known = new Violation(Rule.LONG_GAP, 2, "", List.of("14:05", "17:07", "169"));
+        var unknown = new Violation(Rule.LONG_GAP, 1, "", List.of());
+        assertThat(QualityNotices.of(verdict(known, unknown), null)).singleElement().asString()
+                .contains("2일차", "14:05", "17:07", "169분");
     }
 }

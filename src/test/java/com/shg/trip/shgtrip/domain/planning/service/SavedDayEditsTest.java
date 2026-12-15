@@ -106,4 +106,26 @@ class SavedDayEditsTest {
         return ItineraryStep.builder().dayNumber(1).stepOrder(0).startTime(start).endTime(end).place(place)
                 .transportationDuration(leg).build();
     }
+
+    @Test
+    void prefersExistingSlackOverMovingTheFirstVisitAtEqualDistance() {
+        var a = step("공원", null, "09:30", "10:30", null);
+        var b = step("전시", null, "10:40", "12:00", 10);
+        var view = step("전망대", null, "17:30", "18:30", 5);
+        var extra = step("별관", null, "13:00", "14:00", null).getPlace();
+        assertThat(SavedDayEdits.bestInsertIndex(List.of(a, b, view), extra)).isEqualTo(2);
+    }
+
+    @Test
+    void insertionRejectsUnmeasurableLegAndUsesAnOpenWindowBeforeTheLastStop() {
+        var first = step("정원", null, "09:00", "10:00", null);
+        var last = step("전망", null, "17:00", "18:00", 15);
+        var day = List.of(first, last);
+        var exhibition = step("전시", "화요일: 10:00~13:00", "10:00", "11:00", null).getPlace();
+        assertThat(SavedDayEdits.bestInsertIndex(day, exhibition, 60, "walk",
+                LocalDate.of(2027, 3, 2), null, List.of())).isEqualTo(1);
+        var missing = Place.builder().id(88L).name("위치 미확인").build();
+        assertThat(SavedDayEdits.bestInsertIndex(day, missing, 60, "walk",
+                LocalDate.of(2027, 3, 2), null, List.of())).isNegative();
+    }
 }
