@@ -485,6 +485,26 @@ class ItineraryServiceTest {
         return asked;
     }
 
+    @Test
+    @DisplayName("대안 교체의 연속 대중교통은 앞 구간 재검증 뒤 실제 출발 시각으로 뒤 구간을 묻는다")
+    void connectedTransitWaitsForTheSecondPassEvenIfTheFirstRouteIsNotCovered() {
+        mockFind();
+        when(qualityGate.transportPreference(itinerary)).thenReturn("transit");
+        var phase = new java.util.concurrent.atomic.AtomicInteger();
+        List<Integer> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        var asked = routeWithEngine(() -> calls.add(phase.get()));
+        mockPreviewRollback(phase::incrementAndGet);
+        Place alternative = step(99L, 1, 1, "다른 방문지", 33.46, 126.55).getPlace();
+        stepById(11L).addAlternative(com.shg.trip.shgtrip.domain.itinerary.entity.AlternativeOption.builder()
+                .id(6L).place(alternative).optionOrder(1).build());
+
+        var result = byId(itineraryService.selectAlternative(ITINERARY_ID, 11L, 6L, USER_ID));
+
+        assertThat(calls).containsExactly(1, 2);
+        assertThat(asked.getLast().departAt().toLocalTime().toString()).isEqualTo(result.get(11L).endTime());
+        assertThat(result.get(12L).transportationRoute().status()).isEqualTo("NOT_COVERED");
+    }
+
     private void mockPreviewRollback(Runnable onTransaction) {
         lenient().doAnswer(inv -> {
             onTransaction.run();
