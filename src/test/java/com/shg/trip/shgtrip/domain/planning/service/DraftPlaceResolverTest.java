@@ -143,4 +143,56 @@ class DraftPlaceResolverTest {
         assertThat(resolver.resolveNamed("고요정원", List.of(), "sight", regions, List.of(), near).place())
                 .isEqualTo(garden);
     }
+
+    @Test
+    void requiredVisitCanUseAUniqueCityQualifiedNameButNotAnAmbiguousBranch() {
+        var repo = mock(PlaceRepository.class);
+        var resolver = new DraftPlaceResolver(repo, Destinations.fromClasspath(), new PlaceCatalog(""), null);
+        var regions = List.of("Gangneung");
+        var market = Place.builder().id(41L).country("KR").name("강릉중앙시장").region("Gangneung")
+                .category("Market").placeRole("SIGHT").latitude(BigDecimal.valueOf(37.75)).longitude(BigDecimal.valueOf(128.9)).build();
+        var other = Place.builder().id(42L).country("KR").name("강릉중앙시장").region("Gangneung")
+                .category("Market").placeRole("SIGHT").latitude(BigDecimal.valueOf(37.76)).longitude(BigDecimal.valueOf(128.9)).build();
+        when(repo.findActiveByCompactName(org.mockito.ArgumentMatchers.eq("강릉중앙시장"), org.mockito.ArgumentMatchers.eq(6),
+                org.mockito.ArgumentMatchers.eq(regions), org.mockito.ArgumentMatchers.anyList()))
+                .thenReturn(List.of(market)).thenReturn(List.of(market, other));
+        assertThat(resolver.requiredVisit("중앙시장", "sight", regions, List.of("강릉"))).isEqualTo(market);
+        assertThat(resolver.requiredVisit("중앙시장", "sight", regions, List.of("강릉"))).isNull();
+        assertThat(resolver.requiredVisit("중앙시장", "sight", regions, List.of("강릉", "이웃도시"))).isNull();
+    }
+
+    @Test
+    void requiredNameNeedsOneRepresentativeInTheRequestedRegionEvenAcrossTheStreet() {
+        var repo = mock(PlaceRepository.class);
+        var resolver = new DraftPlaceResolver(repo, Destinations.fromClasspath(), new PlaceCatalog(""), null);
+        var regions = List.of("Busan");
+        var city = List.of("부산");
+        var one = garden(71L, "Busan", "KR");
+        var two = garden(72L, "Busan", "KR");
+        when(repo.findActiveByCompactName(org.mockito.ArgumentMatchers.eq("수변정원"), org.mockito.ArgumentMatchers.eq(4),
+                org.mockito.ArgumentMatchers.eq(regions), org.mockito.ArgumentMatchers.anyList()))
+                .thenReturn(List.of(one, two)).thenReturn(List.of(garden(73L, "Seoul", "KR")))
+                .thenReturn(List.of(garden(74L, "Busan", "XX"))).thenReturn(List.of(one, one));
+        assertThat(resolver.requiredVisit("수변정원", "sight", regions, city)).isNull();
+        assertThat(resolver.requiredVisit("수변정원", "sight", regions, city)).isNull();
+        assertThat(resolver.requiredVisit("수변정원", "sight", regions, city)).isNull();
+        assertThat(resolver.requiredVisit("수변정원", "sight", regions, city)).isSameAs(one);
+    }
+
+    private static Place garden(long id, String region, String country) {
+        return Place.builder().id(id).country(country).region(region).name("수변정원").placeRole("SIGHT")
+                .category("Landmarks and Outdoors > Garden").latitude(BigDecimal.valueOf(35.1))
+                .longitude(BigDecimal.valueOf(129.1)).build();
+    }
+
+    @Test
+    void cityQualifiedVisitDoesNotLoseTheCityInAMultiCitySearch() {
+        var repo = mock(PlaceRepository.class);
+        var resolver = new DraftPlaceResolver(repo, Destinations.fromClasspath(), new PlaceCatalog(""), null);
+        var regions = List.of("Seoul", "Busan");
+        when(repo.findActiveByCompactName(org.mockito.ArgumentMatchers.eq("수변정원"), org.mockito.ArgumentMatchers.eq(4),
+                org.mockito.ArgumentMatchers.eq(regions), org.mockito.ArgumentMatchers.anyList()))
+                .thenReturn(List.of(garden(73L, "Seoul", "KR")));
+        assertThat(resolver.requiredVisit("부산 수변정원", "sight", regions, List.of("부산", "서울"))).isNull();
+    }
 }

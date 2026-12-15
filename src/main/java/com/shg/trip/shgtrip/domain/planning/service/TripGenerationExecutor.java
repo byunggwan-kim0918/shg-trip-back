@@ -128,6 +128,7 @@ public class TripGenerationExecutor {
         VectorEnrichedInput input = prepared.input();
         String prompt = DraftItineraryPlanner.prompt(base) + (request.revision() == null ? ""
                 : "\n[이전 일정] 요청한 변경을 반영하고 직접 선택한 날짜·순서와 제외 장소를 지켜 주세요.\n"
+                + "순서 유지는 방문 경험이 아니므로 wants에 넣지 마세요. 추가 선호는 별도 항목으로 다루세요.\n"
                 + request.revision().summary());
 
         if (cancellationRegistry.isCancelled(jobId)) return;

@@ -157,8 +157,11 @@ public class PlaceMatcher {
         for (String variant : names) {
             var found = findExactly(variant, destination, true, searched);
             if (found.isEmpty()) continue;
-            if ("ATTRACTION".equals(found.get().major())) return found;
-            if (nonSight == null) nonSight = found.get();
+            var choice = unique(found, allowRelatedNames);
+            if (choice.isEmpty()) return Optional.empty();
+            var match = choice.get();
+            if ("ATTRACTION".equals(match.major())) return Optional.of(match);
+            if (nonSight == null) nonSight = match;
         }
         if (nonSight != null || avoiding) return Optional.ofNullable(nonSight);
         var city = cityOf(destination);
@@ -166,17 +169,17 @@ public class PlaceMatcher {
             String cityName = city.get().nameKo();
             if (place.startsWith(cityName + " ")) {
                 var municipal = findExactly(cityName + "시" + place.substring(cityName.length()), destination, true, searched);
-                if (municipal.isPresent()) return municipal;
+                if (!municipal.isEmpty()) return unique(municipal, allowRelatedNames);
             }
             for (String alias : PlaceNames.spellingVariants(place, "JP".equalsIgnoreCase(city.get().country()))) {
                 var hit = findExactly(alias, destination, true, searched);
-                if (hit.isPresent()) return hit;
+                if (!hit.isEmpty()) return unique(hit, allowRelatedNames);
             }
         }
         if (!allowRelatedNames) return Optional.empty();
         for (String variant : names) {
             var found = findExactly(variant, destination, false, searched);
-            if (found.isPresent()) return found;
+            if (!found.isEmpty()) return Optional.of(found.getFirst());
         }
         return Optional.empty();
     }
@@ -193,24 +196,25 @@ public class PlaceMatcher {
      * @param strict   같은 이름이나 이름 뒤에 종류만 붙은 관광지("광안리해수욕장")만 맞춘다
      * @param searched 같은 질의를 다시 조회하지 않게 결과를 담아 둔다
      */
-    private java.util.Optional<PlaceMatch> findExactly(String name, String destination, boolean strict,
-                                                       Map<String, List<PlaceResponse>> searched) {
+    private List<PlaceMatch> findExactly(String name, String destination, boolean strict,
+                                          Map<String, List<PlaceResponse>> searched) {
         String query = TextNormalizer.key(name);
-        if (!searchable(name)) return java.util.Optional.empty();
+        if (!searchable(name)) return List.of();
         Set<String> regions = destination == null ? Set.of() : destinationRegions(destination);
         if (!regions.isEmpty()) {
-            java.util.Optional<PlaceMatch> inRegion = pick(searched.computeIfAbsent("r|" + name,
-                    k -> placeService.searchPlacesInRegions(name.strip(), regions, SEARCH_SIZE)), query, null, strict);
-            if (inRegion.isPresent()) return inRegion;
+            var inRegion = pick(searched.computeIfAbsent("r|" + name,
+                    k -> placeService.searchPlacesInRegions(name.strip(), regions, SEARCH_SIZE)), query, destination, regions, strict);
+            // 같은 권역에 동명 지점이 여럿이면 전국 검색의 짧은 결과로 하나를 확정하지 않는다.
+            if (!inRegion.isEmpty()) return inRegion;
         }
         return pick(searched.computeIfAbsent("n|" + name,
                         k -> placeService.searchPlaces(name.strip(), PageRequest.of(0, SEARCH_SIZE)).getContent()),
-                query, destination, strict);
+                query, destination, regions, strict);
     }
 
-    private java.util.Optional<PlaceMatch> pick(List<PlaceResponse> results, String query, String destination,
-                                                boolean strict) {
-        PlaceMatch nonSightMatch = null;
+    private List<PlaceMatch> pick(List<PlaceResponse> results, String query, String destination,
+                                  Set<String> regions, boolean strict) {
+        Map<Long, PlaceMatch> matches = new LinkedHashMap<>();
         for (PlaceResponse p : results) {
             String placeName = TextNormalizer.key(p.name());
             String placeNameKo = TextNormalizer.key(p.nameKo());
@@ -221,16 +225,22 @@ public class PlaceMatcher {
             boolean kindSuffix = "ATTRACTION".equals(major)
                     && (endsWithKind(placeName, query) || endsWithKind(placeNameKo, query));
             if (strict && !exact && !kindSuffix) continue;
-            if (destination != null && !matchesDestination(p, destination)) continue;
+            if (p.id() == null) continue;
+            if (!regions.isEmpty() && p.region() != null && !p.region().isBlank()) {
+                if (!regions.contains(p.region())) continue;
+            } else if (destination != null && !matchesDestination(p, destination)) continue;
             String shown = p.nameKo() != null && !p.nameKo().isBlank() ? p.nameKo() : p.name();
             PlaceMatch match = new PlaceMatch(p.id(), shown, major, p.openingHours(), null);
-            if (strict && !"ATTRACTION".equals(major)) {
-                if (nonSightMatch == null) nonSightMatch = match;
-                continue;
-            }
-            return java.util.Optional.of(match);
+            matches.putIfAbsent(match.placeId(), match);
         }
-        return java.util.Optional.ofNullable(nonSightMatch);
+        return List.copyOf(matches.values());
+    }
+
+    private static Optional<PlaceMatch> unique(List<PlaceMatch> matches, boolean preferSight) {
+        if (matches.size() == 1) return Optional.of(matches.getFirst());
+        if (!preferSight) return Optional.empty();
+        var sights = matches.stream().filter(m -> "ATTRACTION".equals(m.major())).toList();
+        return sights.size() == 1 ? Optional.of(sights.getFirst()) : Optional.empty();
     }
 
     /** "용지봉 (634m)"·"강릉 경포대"도 "용지봉"·"경포대"와 같은 이름이다. */

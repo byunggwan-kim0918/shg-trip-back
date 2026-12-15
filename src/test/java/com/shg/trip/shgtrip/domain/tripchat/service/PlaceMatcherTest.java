@@ -289,4 +289,25 @@ class PlaceMatcherTest {
         assertThat(matcher.find("송정해변", "부산", true)).get().extracting(PlaceMatch::placeId).isEqualTo(4L);
         assertThat(matcher.find("송정해변", "부산", false)).get().extracting(PlaceMatch::placeId).isEqualTo(4L);
     }
+
+    @Test
+    void requiredHomonymsAreNotResolvedByResultOrderOrANarrowerSecondSearch() {
+        var places = mock(PlaceService.class);
+        var local = inRegion(31, "수변정원", "해안로", "Busan", "Landmarks and Outdoors > Garden");
+        var other = inRegion(32, "수변정원", "공원로", "Busan", "Landmarks and Outdoors > Garden");
+        var outside = inRegion(33, "수변정원", "부산길", "Seoul", "Landmarks and Outdoors > Garden");
+        var restaurant = inRegion(34, "수변정원", "공원로", "Busan", "Dining and Drinking > Restaurant");
+        when(places.searchPlacesInRegions(eq("수변정원"), eq(Set.of("Busan")), anyInt()))
+                .thenReturn(List.of(local, other)).thenReturn(List.of(other, local))
+                .thenReturn(List.of(outside, local, local)).thenReturn(List.of()).thenReturn(List.of(restaurant, local));
+        when(places.searchPlaces(any(), any(Pageable.class))).thenReturn(new PageImpl<>(List.of(outside)));
+        var matcher = new PlaceMatcher(places, Destinations.fromClasspath(), mock(PlaceFactsReader.class));
+        var draft = Events.of().user(DraftField.DESTINATION, "부산").user(DraftField.MUST_VISIT, "수변정원").draft();
+        assertThat(matcher.match(draft)).isEmpty();
+        assertThat(matcher.match(draft)).isEmpty();
+        assertThat(matcher.match(draft)).extractingByKey(PlaceMatcher.key(DraftField.MUST_VISIT, "수변정원"))
+                .extracting(PlaceMatch::placeId).isEqualTo(31L);
+        assertThat(matcher.match(draft)).isEmpty();
+        assertThat(matcher.match(draft)).isEmpty();
+    }
 }

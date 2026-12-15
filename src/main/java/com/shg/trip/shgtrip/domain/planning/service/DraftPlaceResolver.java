@@ -5,6 +5,7 @@ import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.destination.Destinations;
+import com.shg.trip.shgtrip.domain.place.destination.DomesticCities;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.name.LocalNameCheck;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
@@ -393,23 +394,64 @@ public class DraftPlaceResolver {
         List<String> roles = new ArrayList<>(kind == null ? ROLES.get("sight") : ROLES.getOrDefault(kind, ROLES.get("sight")));
         ANY_VISIT.stream().filter(r -> !roles.contains(r)).forEach(roles::add);
         Map<String, List<Hit>> fetched = new java.util.HashMap<>();
-        for (String query : new java.util.LinkedHashSet<>(List.of(PlaceNames.exactKey(trimmed(name)),
-                queryKey(name, cityNames)))) {
+        String full = PlaceNames.exactKey(trimmed(name));
+        // 여러 권역을 함께 검색할 때 요청에서 도시명을 떼면 다른 도시의 동명 지점만 남을 수 있다.
+        String local = rejectAmbiguous && (regions.size() != 1 || cityNames.size() != 1) ? full : queryKey(name, cityNames);
+        for (String query : new LinkedHashSet<>(List.of(full, local))) {
             if (query.length() < 2) continue;
-            Resolution hit = resolveKey(lookup, query, roles, regions, anchor, 0, fetched, p -> true, rejectAmbiguous);
+            Resolution hit = resolveKey(lookup, query, roles, regions, anchor, 0, fetched,
+                    h -> !rejectAmbiguous || inRequestedRegion(h.place(), regions), rejectAmbiguous);
             if (strong(hit) || rejectAmbiguous && "ambiguous".equals(hit.status())) return hit;
         }
         return Resolution.miss("none");
+    }
+
+    private boolean inRequestedRegion(Place place, Collection<String> regions) {
+        String region = place.getRegion();
+        if (region == null || !regions.contains(region)) return false;
+        String country = countryOfRegion(region);
+        if (country == null) country = DomesticCities.find(region).map(Destination::country).orElse(null);
+        return country != null && country.equals(place.getCountry());
     }
 
     /** 사용자가 지목한 방문지는 근사 결과나 모델이 낸 다른 이름으로 바꾸지 않는다. */
     Place requiredVisit(String name, String kind, Collection<String> regions, Collection<String> cityNames) {
         Resolution found = resolveExact(dbLookup(), name, kind, regions, cityNames, null, true);
         if (strong(found)) return found.place();
-        if (!catalog.enabled() || "ambiguous".equals(found.status())) return null;
-        CatalogLookup lookup = new CatalogLookup(catalog);
-        Resolution fromCatalog = resolveExact(lookup, name, kind, regions, cityNames, null, true);
-        return strong(fromCatalog) ? promoted(lookup, fromCatalog, found).place() : null;
+        if ("ambiguous".equals(found.status())) return null;
+        CatalogLookup lookup = catalog.enabled() ? new CatalogLookup(catalog) : null;
+        if (lookup != null) {
+            Resolution fromCatalog = resolveExact(lookup, name, kind, regions, cityNames, null, true);
+            if (strong(fromCatalog)) return promoter.promote(lookup.source(fromCatalog.place()))
+                    .filter(p -> inRequestedRegion(p, regions)).orElse(null);
+            if ("ambiguous".equals(fromCatalog.status())) return null;
+        }
+        // 한 도시에서 정식 명칭 앞의 도시명만 생략한 경우. 지점·메뉴나 부분 일치를 허용하지 않는다.
+        if (!"sight".equals(kind) || regions.size() != 1 || cityNames.size() != 1) return null;
+        String region = regions.iterator().next();
+        var city = destinations.find(region).or(() -> DomesticCities.find(region)).orElse(null);
+        String key = PlaceNames.exactKey(name);
+        String prefix = PlaceNames.exactKey(cityNames.iterator().next());
+        if (city == null || prefix.isEmpty() || !prefix.equals(PlaceNames.exactKey(city.nameKo()))
+                || key.length() < MIN_CONTAINED_NAME || key.startsWith(prefix) || LocalNameCheck.isGenericWord(key)) return null;
+        String full = prefix + key;
+        var rows = qualifiedNames(dbLookup(), full, city);
+        if (!rows.isEmpty()) return rows.size() == 1 ? rows.getFirst() : null;
+        if (lookup == null) return null;
+        var sources = qualifiedNames(lookup, full, city);
+        if (sources.size() != 1) return null;
+        return promoter.promote(lookup.source(sources.getFirst()))
+                .filter(p -> inRequestedRegion(p, regions) && CandidatePolicy.roleOf(SavedItineraryFacts.candidateOf(p)).isVisit())
+                .orElse(null);
+    }
+
+    private List<Place> qualifiedNames(Lookup lookup, String full, Destination city) {
+        return hits(lookup.byExactKey(full, List.of(city.name()), ANY_VISIT), ANY_VISIT).stream()
+                .filter(h -> h.forms().stream().anyMatch(f -> full.equals(f.full())))
+                .map(Hit::place)
+                .filter(p -> city.name().equals(p.getRegion()) && city.country().equals(p.getCountry()))
+                .filter(p -> CandidatePolicy.roleOf(SavedItineraryFacts.candidateOf(p)).isVisit())
+                .limit(2).toList();
     }
 
     private static boolean strong(Resolution r) {
@@ -780,10 +822,12 @@ public class DraftPlaceResolver {
         Hit best = ranked.get(0);
         Form bestForm = best.best(query);
         int bestTier = tier(bestForm.key(), query);
-        if (anchor == null && (bestTier > 0 || rejectAmbiguous)) {
+        // hits에서 같은 대표 ID는 이미 합쳐졌다. 지점 거리가 가깝다는 이유로 사용자의 필수 장소를 추정하지 않는다.
+        if (rejectAmbiguous && ranked.size() > 1) return Resolution.miss("ambiguous");
+        if (anchor == null && bestTier > 0) {
             boolean ambiguous = ranked.stream().skip(1)
                     .filter(h -> tier(h.best(query).key(), query) == bestTier
-                            && (rejectAmbiguous || sitelinks(h.place()) >= sitelinks(best.place())))
+                            && sitelinks(h.place()) >= sitelinks(best.place()))
                     .anyMatch(h -> distanceKm(coords(best.place()), h.place()) > AMBIGUOUS_KM);
             if (ambiguous) return Resolution.miss("ambiguous");
         }

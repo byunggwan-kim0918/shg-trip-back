@@ -210,13 +210,13 @@ final class TripConditionChecks {
                         .filter(v -> fitsSunset(v, startDate, country, beforeDark, sunsetView)).toList();
                 if (!requested.isEmpty() && (daylight.isEmpty() || beforeDark && daylight.size() != requested.size())) {
                     var missed = requested.stream().filter(v -> !daylight.contains(v)).findFirst().orElseThrow();
-                    out.add(new Violation(Rule.WANT_TIME, missed.step().dayNumber(),
+                    out.add(new Violation(want.preference() && !beforeDark ? Rule.WANT_NO_SLOT : Rule.WANT_TIME, missed.step().dayNumber(),
                             "현지 일몰에 맞춘 방문을 확인할 수 없음", List.of(want.text())));
                     continue;
                 }
                 hits = daylight;
             }
-            if (want.preference() && selected.isEmpty()) {
+            if (want.preference()) {
                 hits = hits.stream().filter(v -> timingMet(want, v, startDate, country)).toList();
             }
             if (scope.restricted()) {
@@ -306,7 +306,9 @@ final class TripConditionChecks {
      */
     private static Rule missingRule(TripConditions.Want want) {
         if (want.accepted()) return Rule.WANT_ACCEPTED_UNMET;
-        if (want.preference()) return Rule.WANT_NO_SLOT;
+        if (want.preference()) {
+            return want.reach() == TripConditions.Reach.NOT_FOUND ? Rule.WANT_NOT_FOUND : Rule.WANT_NO_SLOT;
+        }
         if (want.food() != null) return want.required() ? Rule.REQUIRED_FOOD_MISSING : Rule.WANT_FOOD_MISSING;
         if (!want.required() && WantMatcher.genericCafe(want.text())) return Rule.WANT_NO_SLOT;
         return switch (want.reach()) {

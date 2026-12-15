@@ -214,4 +214,41 @@ class UpdateSanitizerTest {
                 .isEmpty();
     }
 
+
+    @Test
+    void shortModelEvidenceCannotDiscardTheScopeOfTheAnswer() {
+        var answer = "시립미술관은 꼭 방문할래요. 가능하면 수변공원도 들러 주세요. 예를 들어 산책로 같은 곳이요.";
+        var events = run(answer, "answered",
+                u("MUST_VISIT", "add", "시립미술관", "user", "시립미술관"),
+                u("MUST_VISIT", "add", "수변공원", "user", "수변공원"),
+                u("MUST_VISIT", "add", "산책로", "user", "산책로"));
+        assertThat(events).filteredOn(e -> e.field() == DraftField.MUST_VISIT)
+                .extracting(DraftEvent::value).containsExactly("시립미술관");
+        assertThat(events).filteredOn(e -> e.field() == DraftField.PRIORITIES)
+                .extracting(DraftEvent::value).containsExactly("수변공원");
+    }
+
+    @Test
+    void submittedAnswersAreClassifiedByWording() {
+        var market = u("MUST_VISIT", "add", "중앙시장", "user", "중앙시장");
+        assertThat(run("강릉 안목해변 쪽에서 커피 마시고 돌아오는 길에 중앙시장도 들르려고요.", "answered", market))
+                .extracting(DraftEvent::field).contains(DraftField.PRIORITIES).doesNotContain(DraftField.MUST_VISIT);
+        assertThat(run("강릉 안목해변 쪽에서 커피 마시고 돌아오는 길에 중앙시장도 꼭 들르려고요.", "answered", market))
+                .extracting(DraftEvent::field).containsExactly(DraftField.MUST_VISIT);
+        assertThat(run("첫날 중앙시장도 꼭 넣어줘", "answered", market))
+                .extracting(DraftEvent::field).contains(DraftField.MUST_VISIT);
+    }
+
+    @Test
+    void keepsTheScopeOfEachClauseWithoutInventingEvidence() {
+        var events = run("예를 들어, 별관 같은 곳. 정원은 반드시 가고, 가능하면, 미술관도 들러 주세요.", "answered",
+                u("MUST_VISIT", "add", "별관", "user", "별관"),
+                u("MUST_VISIT", "add", "정원", "user", "정원"),
+                u("MUST_VISIT", "add", "미술관", "user", "미술관"),
+                u("PRIORITIES", "add", "미술관 기획전", "user", "기획전"));
+        assertThat(events).extracting(DraftEvent::value).containsExactly("정원", "미술관", "미술관 기획전");
+        assertThat(events.get(0).field()).isEqualTo(DraftField.MUST_VISIT);
+        assertThat(events.get(1).field()).isEqualTo(DraftField.PRIORITIES);
+        assertThat(events.get(2).source()).isEqualTo(FieldSource.INFERRED);
+    }
 }

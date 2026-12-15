@@ -100,7 +100,11 @@ public final class TripRequestMapper {
         tasteNotes(draft, themes, pace, notes);
         if (themes.stream().allMatch(WizardOptionIds.QUIET_THEME::equals)) themes.addAll(GeneratorSupport.DEFAULT_THEMES);
         if (categories.isEmpty()) categories.addAll(deriveCategories(themes));
-        List<Item> wishes = draft.items(DraftField.PRIORITIES);
+        // 이전 상담의 필수 장소 목록에도 선택·예시 표현이 섞여 있을 수 있다.
+        List<Item> wishes = new ArrayList<>(draft.items(DraftField.PRIORITIES));
+        draft.items(DraftField.MUST_VISIT).stream().filter(i -> i.source().fromUser())
+                .filter(i -> ExplicitWishScope.preference(i.raw(), i.text())).forEach(wishes::add);
+        wishes.removeIf(i -> ExplicitWishScope.example(ExplicitWishScope.optionalClause(i.raw(), i.text())));
         List<Item> kept = latestWithin(wishes, MAX_PRIORITIES_TEXT);
         List<String> priorityTexts = kept.stream().map(TripRequestMapper::priorityText)
                 .filter(Objects::nonNull).distinct().toList();
@@ -313,6 +317,8 @@ public final class TripRequestMapper {
     private static String priorityText(Item item) {
         String raw = item.source().fromUser() && item.raw() != null && !item.raw().isBlank()
                 ? item.raw().strip() : null;
+        String clause = ExplicitWishScope.optionalClause(raw, item.text());
+        if (clause != null) return TextNormalizer.cap(clause, MAX_PRIORITIES_TEXT);
         if (ExplicitWishScope.hasExplicitMealRequirement(item.text())
                 || ExplicitWishScope.hasExplicitMealRequirement(raw)) return raw;
         return item.text();
@@ -470,6 +476,7 @@ public final class TripRequestMapper {
             if (matched != null && timing == null) {
                 // 장소와 "그곳 야경 보기"가 서로 다른 답변 필드로 해석돼도 여행자가 지정한 시간대를 남긴다.
                 for (Item priority : userItems(draft, DraftField.PRIORITIES)) {
+                    if (ExplicitWishScope.optionalClause(priority.raw(), priority.text()) != null) continue;
                     if (PlaceNames.mentions(priority.text(), item.text()) && GeneratorSupport.experienceTiming(priority.text()) != null) {
                         wish = priority.text();
                         timing = GeneratorSupport.experienceTiming(wish);
@@ -619,7 +626,7 @@ public final class TripRequestMapper {
         List<Item> kept = new ArrayList<>();
         int length = 0;
         for (int i = items.size() - 1; i >= 0; i--) {
-            int added = items.get(i).text().length() + (kept.isEmpty() ? 0 : 2);
+            int added = Objects.toString(priorityText(items.get(i)), "").length() + (kept.isEmpty() ? 0 : 2);
             if (!kept.isEmpty() && length + added > max) break;
             kept.add(0, items.get(i));
             length += added;
@@ -639,7 +646,9 @@ public final class TripRequestMapper {
     }
 
     static List<Item> userItems(Draft draft, DraftField field) {
-        return draft.items(field).stream().filter(i -> i.source().fromUser()).toList();
+        return draft.items(field).stream().filter(i -> i.source().fromUser())
+                .filter(i -> field != DraftField.MUST_VISIT || ExplicitWishScope.optionalClause(i.raw(), i.text()) == null)
+                .toList();
     }
 
     private static List<String> whitelisted(List<Item> items, Set<String> allowed) {

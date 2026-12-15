@@ -2,11 +2,15 @@ package com.shg.trip.shgtrip.domain.tripchat.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
+import com.shg.trip.shgtrip.domain.tripchat.model.ChatState;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
 import com.shg.trip.shgtrip.domain.tripchat.model.FieldStatus;
+import com.shg.trip.shgtrip.domain.tripchat.model.Interpretation;
 import com.shg.trip.shgtrip.domain.tripchat.model.PlaceMatch;
+import com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
@@ -729,5 +733,45 @@ class TripRequestMapperTest {
 
         assertThat(r.request().avoidPlaceNames()).isNull();
         assertThat(r.request().selectedPlaceIds()).containsExactly(5L);
+    }
+
+    @Test
+    void restoredConsultationDoesNotPinIllustrationsAndOptionalVisits() {
+        var trip = Events.busanTrip().clearSlot(Slot.ANCHORS)
+                .user(DraftField.MUST_VISIT, "수변공원", "예를 들어 수변공원 같은 곳")
+                .user(DraftField.MUST_VISIT, "하늘정원", "시간 되면 하늘정원도 들러 주세요")
+                .user(DraftField.MUST_VISIT, "시립전시장", "시립전시장은 반드시 방문할래요");
+        var request = map(trip).request();
+        assertThat(request.requiredExperiences()).extracting(ItineraryGenerateRequest.RequiredExperience::text)
+                .containsExactly("시립전시장");
+        assertThat(request.description()).contains("하늘정원").doesNotContain("수변공원");
+    }
+
+    @Test
+    void submittedTextKeepsTheSameRequiredVisitWhenStartingAndReplanning() {
+        var initial = Events.busanTrip().clearSlot(Slot.ANCHORS).draft();
+        var saved = SavedConsultation.from(initial, new ChatState());
+        var revision = new SavedTripRevision(42L, 3, List.of(new SavedTripRevision.Visit(
+                LocalDate.of(2026, 11, 20), 91L, "기존 정원", "10:00", true)), Map.of(92L, "교체 전 정원"));
+        String text = "해안미술관은 꼭 방문하고 싶어요. 가능하면 전망대도 들러 주세요.";
+        var parsed = new Interpretation(List.of(
+                new Interpretation.Update("MUST_VISIT", "add", "해안미술관", "known", "user", "해안미술관", "", ""),
+                new Interpretation.Update("MUST_VISIT", "add", "전망대", "known", "user", "전망대", "", "")),
+                "answered", null, "answer", null);
+        for (boolean revising : List.of(false, true)) {
+            var state = saved.resume();
+            if (revising) state.setSavedTrip(revision);
+            state.getEvents().addAll(UpdateSanitizer.toEvents(parsed, Slot.ANCHORS, text, state::nextSeq));
+            var draft = DraftFolder.fold(state.getEvents());
+            var matches = Map.of(PlaceMatcher.key(DraftField.MUST_VISIT, "해안미술관"),
+                    new PlaceMatch(41L, "해안미술관", "ATTRACTION"));
+            var mapped = TripRequestMapper.map(draft, matches, TODAY, Set.of());
+            assertThat(mapped.ready()).isTrue();
+            var request = mapped.request().fromConsultation(state.getSavedTrip(), SavedConsultation.from(draft, state));
+            assertThat(request.selectedPlaceIds()).containsExactlyElementsOf(revising ? List.of(41L, 91L) : List.of(41L));
+            assertThat(request.description()).contains("가능하면 전망대도");
+            assertThat(request.requiredExperiences()).isNullOrEmpty();
+            if (revising) assertThat(request.avoidPlaceIds()).contains(92L);
+        }
     }
 }

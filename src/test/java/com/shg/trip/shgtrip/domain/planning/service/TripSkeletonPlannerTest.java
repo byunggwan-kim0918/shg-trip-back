@@ -750,6 +750,13 @@ class TripSkeletonPlannerTest {
     }
 
     private static TripSkeletonPlanner.Skeleton planDraft(String description, DraftPlan draft) {
+        var resolver = mock(DraftPlaceResolver.class);
+        given(resolver.resolveNamed(anyString(), anyList(), anyString(), any(), any(), any()))
+                .willReturn(DraftPlaceResolver.Resolution.miss("none"));
+        return planDraft(description, draft, resolver);
+    }
+
+    private static TripSkeletonPlanner.Skeleton planDraft(String description, DraftPlan draft, DraftPlaceResolver resolver) {
         var input = new VectorEnrichedInput("오사카", List.of("food"), List.of("restaurant"),
                 "normal", "walk", null, LocalDate.of(2027, 8, 12), LocalDate.of(2027, 8, 12).plusDays(draft.days().size() - 1),
                 description, List.of(),
@@ -757,9 +764,6 @@ class TripSkeletonPlannerTest {
                 VectorEnrichedInput.CompanionType.SOLO, 1, List.of());
         var base = new DraftItineraryPlanner.Request(input, draft, List.of(REGISTRY.findByName("오사카").orElseThrow()),
                 null, null, null, null, List.of(), List.of(), Map.of(), null, null, Map.of(), Set.of(), List.of());
-        var resolver = mock(DraftPlaceResolver.class);
-        given(resolver.resolveNamed(anyString(), anyList(), anyString(), any(), any(), any()))
-                .willReturn(DraftPlaceResolver.Resolution.miss("none"));
         return new TripSkeletonPlanner(resolver, mock(TripHubs.class), REGISTRY,
                 mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class)).build(base);
     }
@@ -852,5 +856,101 @@ class TripSkeletonPlannerTest {
             assertThat(item.name()).isEqualTo("채소 정식");
             assertThat(item.want()).isNull();
         });
+    }
+
+    @Test
+    void aSuggestedVisitDoesNotTurnAnEstimatedSunsetIntoAnAppointment() {
+        String request = "첫날 밤에 야경 볼 수 있는 곳도 넣어줘";
+        String activity = "12월 20일 첫날 밤 경포호에서 일몰(17:08) 이후 야경 보기";
+        assertThat(ExplicitWishScope.preference(request, activity)).isTrue();
+        assertThat(ExplicitWishScope.preference("첫날 밤에 야경 명소 한 곳은 반드시 넣어줘", activity)).isFalse();
+        assertThat(WantMatcher.withoutSolarEstimate(activity, request)).doesNotContain("17:08").contains("첫날");
+        assertThat(WantMatcher.withoutSolarEstimate(activity, request + " / 도착 11:20")).doesNotContain("17:08");
+        assertThat(WantMatcher.withoutSolarEstimate(activity, "첫날 17:08부터 꼭 관람")).contains("17:08");
+    }
+
+    @Test
+    void optionalNamedPlaceKeepsAlternativesAndDoesNotBecomeMandatoryIfResolvable() {
+        var wish = new DraftPlan.Want("bonus", "place", "수변공원", "수변공원", null, null, List.of("수변공원"));
+        var draft = new DraftPlan("산책", List.of(wish), List.of(
+                new DraftPlan.Day(1, "시내", null, List.of(), List.of())));
+        var result = planDraft("시간이 되면 수변공원에도 들러 주세요.", draft);
+        assertThat(result.conditions().wants()).singleElement().matches(TripConditions.Want::preference);
+        assertThat(result.request().draft().days().getFirst().items()).extracting(DraftPlan.Item::want).contains("bonus");
+        assertThat(planDraft("예를 들어 수변공원 같은 곳", draft).conditions().wants()).isEmpty();
+    }
+
+    @Test
+    void revisingSeparatesOrderFromVisitsAndPreservesLinkedItems() {
+        var template = departing("오사카", null, null);
+        var order = new DraftPlan.Want("route", "activity", "첫날 정원 → 별관 → 갤러리 순서 유지",
+                null, null, null, List.of("정원", "별관", "갤러리"));
+        var item = new DraftPlan.Item("morning", "sight", "정원", "시내", true, "route", null, null);
+        var draft = new DraftPlan("관람", List.of(order), List.of(new DraftPlan.Day(1, "시내", "시내",
+                List.of(item), List.of()), template.draft().days().getLast()));
+        var revision = new DraftItineraryPlanner.Request(template.input(), null, template.cities(), null,
+                null, null, null, List.of(), List.of(), Map.of(), null, null, Map.of(), Set.of(), List.of(),
+                DraftItineraryPlanner.Layout.NONE, List.of(), null, List.of(), true);
+        var resolver = mock(DraftPlaceResolver.class);
+        given(resolver.resolveNamed(anyString(), anyList(), anyString(), any(), any(), any()))
+                .willReturn(DraftPlaceResolver.Resolution.miss("none"));
+        var planner = new TripSkeletonPlanner(resolver, mock(TripHubs.class), REGISTRY,
+                mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class));
+        var result = planner.build(revision.withDraft(draft));
+        assertThat(result.conditions().wants()).isEmpty();
+        assertThat(result.request().draft().days().getFirst().items()).singleElement().satisfies(i -> {
+            assertThat(i.name()).isEqualTo("정원");
+            assertThat(i.want()).isNull();
+        });
+    }
+
+    @Test
+    void triesTheOtherSuggestedSiteForAnOptionalActivity() {
+        var view = new DraftPlan.Want("view", "activity", "첫날 밤 전망 감상", null, null, "evening",
+                List.of("호수전망대", "강변전망대"));
+        var draft = new DraftPlan("산책", List.of(view), List.of(
+                new DraftPlan.Day(1, "시내", null, List.of(), List.of())));
+        var resolver = mock(DraftPlaceResolver.class);
+        var place = confirmedSight(61L, "강변전망대", REGISTRY.findByName("오사카").orElseThrow());
+        given(resolver.resolveNamed(anyString(), anyList(), anyString(), any(), any(), any())).willAnswer(call ->
+                "강변전망대".equals(call.getArgument(0))
+                        ? new DraftPlaceResolver.Resolution(place, "ok", PlaceNames.Match.EXACT)
+                        : DraftPlaceResolver.Resolution.miss("none"));
+        var result = planDraft("가능하면, 첫날 밤 전망 감상도 하고 싶어요", draft, resolver);
+        assertThat(result.conflicts()).isEmpty();
+        assertThat(result.conditions().wants()).singleElement().satisfies(w -> {
+            assertThat(w.preference()).isTrue();
+            assertThat(w.placeIds()).contains(61L);
+            assertThat(w.timing()).isEqualTo("evening");
+        });
+    }
+
+    @Test
+    void aSavedSelectionIsRequiredButItsNewPreferredTimeDoesNotBecomeAnAppointment() {
+        var wish = new DraftPlan.Want("evening", "activity", "첫날 밤 수변정원에서 전망 감상", "수변정원",
+                null, "night", List.of("수변정원"));
+        var draft = new DraftPlan("산책", List.of(wish), List.of(new DraftPlan.Day(1, "시내", null, List.of(), List.of())));
+        var template = planDraft("가능하면 첫날 밤에 전망 감상도 해요", draft).request();
+        var sight = confirmedSight(82L, "수변정원", template.cities().getFirst());
+        var selected = new DraftItineraryPlanner.UserWant(sight.getName(), sight.getName(), null,
+                PlaceCandidates.of(sight, 0).asUserSelected(), false);
+        var revision = new DraftItineraryPlanner.Request(template.input(), draft, template.cities(), null,
+                null, null, null, List.of(), List.of(selected), Map.of(), null, null, Map.of(), Set.of(), List.of(),
+                DraftItineraryPlanner.Layout.NONE, List.of(), null, List.of(), true);
+        var planner = new TripSkeletonPlanner(mock(DraftPlaceResolver.class), mock(TripHubs.class), REGISTRY,
+                mock(com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader.class));
+        var result = planner.build(revision);
+        assertThat(result.conditions().wants()).filteredOn(TripConditions.Want::required).singleElement().satisfies(w -> {
+            assertThat(w.exactPlace()).isTrue();
+            assertThat(w.placeIds()).containsExactly(82L);
+            assertThat(w.timing()).isNull();
+        });
+        assertThat(result.conditions().wants()).filteredOn(TripConditions.Want::preference).singleElement()
+                .satisfies(w -> assertThat(w.timing()).isEqualTo("evening"));
+        assertThat(result.request().draft().days().getFirst().items()).singleElement().satisfies(item -> {
+            assertThat(item.name()).isEqualTo(sight.getName());
+            assertThat(item.slot()).isNotEqualTo("evening");
+        });
+        assertThat(result.conflicts()).isEmpty();
     }
 }

@@ -2,10 +2,16 @@ package com.shg.trip.shgtrip.domain.itinerary.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryResponse;
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryStepResponse;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryRepository;
+import com.shg.trip.shgtrip.domain.planning.dto.EnrichedInput;
+import com.shg.trip.shgtrip.domain.planning.dto.ItineraryData;
+import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
+import com.shg.trip.shgtrip.domain.planning.dto.StepData;
+import com.shg.trip.shgtrip.domain.planning.service.ItinerarySaveHelper;
 import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.domain.planning.service.QualityGate;
@@ -62,6 +68,7 @@ class ItineraryEditIntegrationTest {
     @MockBean S3Client s3Client;
     @MockitoSpyBean TripRoutes tripRoutes;
 
+    @Autowired private ItinerarySaveHelper saveHelper;
     @Autowired private ItineraryService itineraryService;
     @Autowired private ItineraryRepository itineraryRepository;
     @Autowired private UserRepository userRepository;
@@ -456,6 +463,45 @@ class ItineraryEditIntegrationTest {
         assertThat(fromFar).as("먼 숙소에서 나서는 구간").isGreaterThan(10);
         assertThat(day3First.startTime()).as("원래 출발 09:55에 새 숙소에서 출발")
                 .isEqualTo(java.time.LocalTime.of(9, 55).plusMinutes(fromFar).toString());
+    }
+
+    @Test
+    @DisplayName("대안 선택 후 필수 방문을 빠뜨린 재생성이 거부돼도 저장된 장소·시각·버전과 편집 기록이 유지된다")
+    void failedRegenerationKeepsTheEditedTrip() {
+        Long step = stepIdOf("edit-it-b");
+        Long old = jdbc.queryForObject("SELECT place_id FROM itinerary_steps WHERE id = ?", Long.class, step);
+        String category = "Landmarks and Outdoors > Scenic Lookout";
+        Long replacement = place("edit-it-replacement", 35.1052, 129.0352, category);
+        Long mustVisit = place("edit-it-required", 35.1091, 129.0342, category);
+        Long alternative = jdbc.queryForObject("""
+                INSERT INTO alternative_options (step_id, place_id, option_order, generated_at, created_at, updated_at)
+                VALUES (?, ?, 1, now(), now(), now()) RETURNING id
+                """, Long.class, step, replacement);
+        itineraryService.selectAlternative(itineraryId, step, alternative, userId);
+        var original = itineraryRepository.findById(itineraryId).orElseThrow();
+        var before = itineraryService.getItinerary(itineraryId, userId).steps();
+        assertThat(stepIdOf("edit-it-replacement")).isEqualTo(step);
+
+        LocalDate start = original.getStartDate();
+        var revision = new SavedTripRevision(itineraryId, original.getVersion(), List.of(
+                new SavedTripRevision.Visit(start, replacement, "edit-it-replacement", "11:30", true)),
+                Map.of(old, "edit-it-b"));
+        var input = new EnrichedInput("부산", List.of(), List.of(), "normal", "walk", null, start,
+                start.plusDays(1), null, null, List.of(replacement, mustVisit));
+        var place = new PlaceData("edit-it-replacement", "주소", category, "Busan", "KR", null, null, replacement, null);
+        var proposal = new ItineraryData("변경안", "부산", null, List.of(),
+                List.of(new StepData(0, 1, "11:30", "12:30", place, List.of(), null, null, null, null, null, null)));
+        var rules = new ItineraryRules.Context("normal", "walk", start, 2, null, Map.of(mustVisit, "edit-it-required"));
+        var context = new QualityGate.PlanContext(rules, List.of());
+        assertThatThrownBy(() -> saveHelper.save(proposal, input, userId, null, context, revision))
+                .isInstanceOfSatisfying(QualityGate.Rejected.class, failure ->
+                        assertThat(failure.verdict().violations()).extracting(ItineraryRules.Violation::rule)
+                                .contains(ItineraryRules.Rule.WANT_MISSING));
+
+        assertThat(itineraryRepository.findById(itineraryId).orElseThrow().getVersion()).isEqualTo(original.getVersion());
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps()).isEqualTo(before);
+        assertThat(events()).containsExactly("SELECT_ALTERNATIVE");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM itineraries WHERE user_id = ?", Long.class, userId)).isOne();
     }
 
     private Long stepAt(int day, int order, Long placeId, String start, String end) {

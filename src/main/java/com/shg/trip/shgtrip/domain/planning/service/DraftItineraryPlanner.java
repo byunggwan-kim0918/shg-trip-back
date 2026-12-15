@@ -156,7 +156,19 @@ public class DraftItineraryPlanner {
                           Map<String, PlaceCandidate> pinned, PlaceCandidate bookedLodging, TripExclusions exclusions,
                           Map<Integer, LodgingNeed> lodgingNeeds, Set<Integer> eveningTransfers,
                           List<String> avoidPlaceNames, Layout layout, List<Reservation> reservations, TripConditions conditions,
-                          List<String> explicitWishLists) {
+                          List<String> explicitWishLists, boolean revising) {
+
+        public Request(VectorEnrichedInput input, DraftPlan draft, List<Destination> cities,
+                       LocalTime arrival, LocalTime departure, PlaceCandidate arrivalHub,
+                       PlaceCandidate departureHub, List<String> mustDo, List<UserWant> userWants,
+                       Map<String, PlaceCandidate> pinned, PlaceCandidate bookedLodging, TripExclusions exclusions,
+                       Map<Integer, LodgingNeed> lodgingNeeds, Set<Integer> eveningTransfers,
+                       List<String> avoidPlaceNames, Layout layout, List<Reservation> reservations, TripConditions conditions,
+                       List<String> explicitWishLists) {
+            this(input, draft, cities, arrival, departure, arrivalHub, departureHub, mustDo, userWants, pinned,
+                    bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames, layout, reservations,
+                    conditions, explicitWishLists, false);
+        }
 
         public Request(VectorEnrichedInput input, DraftPlan draft, List<Destination> cities,
                        LocalTime arrival, LocalTime departure, PlaceCandidate arrivalHub, PlaceCandidate departureHub,
@@ -203,19 +215,19 @@ public class DraftItineraryPlanner {
         public Request withInput(VectorEnrichedInput newInput) {
             return new Request(newInput, draft, cities, arrival, departure, arrivalHub, departureHub, mustDo,
                     userWants, pinned, bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames,
-                    layout, reservations, conditions, explicitWishLists);
+                    layout, reservations, conditions, explicitWishLists, revising);
         }
 
         public Request withDraft(DraftPlan newDraft) {
             return new Request(input, newDraft, cities, arrival, departure, arrivalHub, departureHub, mustDo,
                     userWants, pinned, bookedLodging, exclusions, lodgingNeeds, eveningTransfers, avoidPlaceNames,
-                    layout, reservations, conditions, explicitWishLists);
+                    layout, reservations, conditions, explicitWishLists, revising);
         }
 
         public Request with(DraftPlan newDraft, Map<String, PlaceCandidate> newPinned,
                             Map<Integer, LodgingNeed> needs, Set<Integer> transfers, TripConditions conditions) {
             return new Request(input, newDraft, cities, arrival, departure, arrivalHub, departureHub, mustDo,
-                    userWants, newPinned, bookedLodging, exclusions, needs, transfers, avoidPlaceNames, layout, reservations, conditions, explicitWishLists);
+                    userWants, newPinned, bookedLodging, exclusions, needs, transfers, avoidPlaceNames, layout, reservations, conditions, explicitWishLists, revising);
         }
 
         /** 도시 한국어 이름. 초안 이름 앞의 도시명을 떼는 데 쓴다. */

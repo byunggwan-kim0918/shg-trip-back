@@ -121,6 +121,7 @@ public final class WantMatcher {
     }
 
     private static final Pattern HOUR_MENTION = Pattern.compile("(?:[0-9]|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\\s*시(?!간)");
+    private static final Pattern SUNSET_CLOCK = Pattern.compile("(일몰)\\s*\\(([0-9]{1,2}:[0-9]{2})\\)");
     private static final Pattern SOLAR_ESTIMATE = Pattern.compile(
             "\\((?=[^()]{0,100}일몰)(?=[^()]{0,100}[0-9]:[0-9]{2})[0-9년월일몰,·~: .-]{5,110}\\)");
     private static final Pattern END_BEFORE_DARK = Pattern.compile(
@@ -138,6 +139,10 @@ public final class WantMatcher {
     /** 초안이 덧붙인 날짜별 일몰표는 예약 시각이 아니다. 실제 일몰은 방문 장소와 날짜로 검증한다. */
     static String withoutSolarEstimate(String text, String original) {
         if (text == null || original == null || !text.contains("일몰")) return text;
+        if (!HOUR_MENTION.matcher(original).find()) {
+            // 도착·출발 시각 등 다른 숫자가 섞인 요청에서도 원문에 없는 일몰 추정치만 걷어 낸다.
+            text = SUNSET_CLOCK.matcher(text).replaceAll(m -> original.contains(m.group(2)) ? m.group() : m.group(1));
+        }
         if (CLOCK.matcher(original).find() || HOUR_MENTION.matcher(original).find()
                 || ISO_DATE.matcher(original).find() || MONTH_DAY.matcher(original).find()
                 || ORDINAL_DAY.matcher(original).find() || DAY.matcher(original).find()) return text;
