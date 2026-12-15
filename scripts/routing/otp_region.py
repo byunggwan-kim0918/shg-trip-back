@@ -1152,19 +1152,58 @@ SMOKE_PORT_OFFSET = 1000
 SMOKE_START_SECONDS = 600
 
 
+# OTP 내부 시간표 API는 공개 확장점이 아니다. 버전이 바뀌면 원본과 날짜별 정렬을 다시 검증한다.
+_TIMES_SOURCE = "TripPatternForDates.java"
+_TIMES_JAR_SHA = "8ddd736db68846c5d40797d62a6a76dde5d9e6076f23b711311fb8c5b0082749"
+_TIMES_SOURCE_SHA = "096627900a3d808d020be79ce015fe94ea25936cca904071158177a84edb4bcf"
+_TIMES_PATCHED_SHA = "ea572742cad9893ef7a93bf16843cc219452dfc2091a8ef5535ab67cee95af31"
+
+
+def compact_timetable_source(region, graph):
+    """정적 그래프에서만 원본 TripTimes를 참조한다. 실행 중 원천 다운로드나 jar 수정은 없다."""
+    enabled = region.get("compactTimetable", False)
+    if type(enabled) is not bool:
+        raise ValueError("compactTimetable must be boolean")
+    if not enabled:
+        return None
+    if OTP_VERSION != "2.8.1" or region.get("routingSlots", 1) != 1:
+        raise ValueError("compactTimetable requires OTP 2.8.1 and one routing slot")
+    router = json.loads(pathlib.Path(graph, "router-config.json").read_text())
+    if router.get("updaters") != [] or router.get("vehicleRentalServiceDirectory"):
+        raise ValueError("compactTimetable requires a static graph without updaters")
+    original = pathlib.Path(ROOT, "bin", f"otp-{OTP_VERSION}-src", _TIMES_SOURCE)
+    if sha256(OTP_JAR) != _TIMES_JAR_SHA or sha256(original) != _TIMES_SOURCE_SHA:
+        raise ValueError("OTP jar or timetable source checksum mismatch")
+    return original
+
+
 def guarded_server(region, graph, port):
     """한 그래프를 공유하는 앱 전체에서 계산 수를 제한한다. 빌드와 조회는 같은 OTP jar를 쓴다."""
     slots = region.get("routingSlots", 1)
     if type(slots) is not int or not 1 <= slots <= 3:
         raise ValueError("routingSlots must be 1..3")
     source = pathlib.Path(HERE, "OtpGuard.java")
-    key = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    original = compact_timetable_source(region, graph)
+    digest = hashlib.sha256(source.read_bytes())
+    if original:
+        patch = pathlib.Path(HERE, "otp-2.8.1-times.patch").read_bytes()
+        digest.update(patch)
+        digest.update(_TIMES_PATCHED_SHA.encode())
+    key = digest.hexdigest()[:16]
     classes = pathlib.Path(ROOT, "bin", f"guard-{OTP_VERSION}-{key}")
     if not classes.is_dir():
         classes.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=classes.parent) as stage:
+            sources = [str(source)]
+            if original:
+                patched = pathlib.Path(stage, _TIMES_SOURCE)
+                subprocess.run(["patch", "-s", "-f", "-F", "0", "-o", str(patched), str(original)],
+                               input=patch, cwd=stage, check=True)
+                if sha256(patched) != _TIMES_PATCHED_SHA:
+                    raise ValueError("OTP timetable patch checksum mismatch")
+                sources.append(str(patched))
             subprocess.run(["javac", "-J-XX:ActiveProcessorCount=2", "--release", "21", "-proc:none", "-cp",
-                            OTP_JAR, "-d", stage, str(source)], check=True)
+                            OTP_JAR, "-d", stage, *sources], check=True)
             services = pathlib.Path(stage, "META-INF", "services")
             services.mkdir(parents=True)
             (services / "org.glassfish.jersey.internal.spi.ForcedAutoDiscoverable").write_text("OtpGuard\n")

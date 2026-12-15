@@ -393,6 +393,30 @@ class TripRoutesTest {
     }
 
     @Test
+    void 같은_시각과_장소라도_버스와_항공과_선박은_각각의_탑승_근거를_묻는다() {
+        answer = q -> bus(q, 0, 15, 5, 1500);
+        when(engine.boardingRoute(any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(call -> RouteResult.of(RouteStatus.NOT_COVERED, "schedule",
+                        call.<LegMode>getArgument(5).name()));
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var session = routes.editSession("KR");
+            var legs = List.of("BUS", "FLIGHT", "FERRY", "BUS").stream()
+                    .map(mode -> new TripRoutes.Session.EditLeg(WEDNESDAY, "11:00", hotel, museum,
+                            new GeoUtils.TransportLeg(mode, 20, BigDecimal.ONE, null), mode, false)).toList();
+            var found = session.betweenAll(legs, false);
+            assertThat(found).extracting(l -> l.route().status())
+                    .containsExactly("FOUND", "NOT_COVERED", "NOT_COVERED", "FOUND");
+            assertThat(found).extracting(TransportLeg::mode).containsExactly("BUS", "FLIGHT", "FERRY", "BUS");
+            assertThat(asked).hasSize(1);
+            verify(engine).boardingRoute(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.eq(LegMode.AIR), any());
+            verify(engine).boardingRoute(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.eq(LegMode.FERRY), any());
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
     void temporaryFailureIsReusedInTheBatchAndCanBeCheckedInTheNextBatch() {
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         answer = query -> calls.incrementAndGet() == 1

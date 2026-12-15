@@ -60,7 +60,9 @@ public class RouteCache {
             for (int back = 0; back <= lookback; back++) keys.add(key(provider, q, version, back));
             // 재배치 전후 출발이 같은 칸에서 서로의 결과를 밀어내지 않도록 보조 칸 하나만 함께 읽는다.
             boolean extra = hasAlternate(provider, q, version);
-            if (extra) keys.add(1, keys.getFirst() + ":alternate");
+            // 정확한 출발 시각의 답을 먼저 확인한다. 다른 시각의 본 칸에 탈 수 있는 편이 있어도
+            // 그 후보가 실제 요청 시각에 찾은 편보다 빠르다는 보장은 없다.
+            if (extra) keys.addFirst(keys.getFirst() + ":alternate");
             List<String> found = redis.opsForValue().multiGet(keys);
             if (found == null) return Optional.empty();
             Instant now = Instant.now();
@@ -68,7 +70,7 @@ public class RouteCache {
                 String json = found.get(index);
                 if (json == null) continue;
                 Entry e = mapper.readValue(json, Entry.class);
-                if (extra && index == 1 && !e.queriedAt().isEqual(q.departAt().toOffsetDateTime())) continue;
+                if (extra && index == 0 && !e.queriedAt().isEqual(q.departAt().toOffsetDateTime())) continue;
                 if (!cacheable(e.result(), now)) continue;
                 Optional<RouteResult> fitted = fitTo(e.result(), e.queriedAt(), q);
                 if (fitted.isPresent()) return fitted;
@@ -98,8 +100,9 @@ public class RouteCache {
             String key = key(provider, q, version);
             String json = mapper.writeValueAsString(e);
             var values = redis.opsForValue();
-            if (hasAlternate(provider, q, version) && result.status() == RouteStatus.FOUND
-                    && result.itineraries().stream().anyMatch(it -> onRequestedTimetable(it, q))) {
+            // 재배치 전후 몇 분 차이로 계산한 정적 결과를 서로 덮어쓰지 않는다. 도보만 찾은 응답과
+            // 미확인 시간표도 동일 시각에 한해 원래 신뢰도로 돌려준다. 다른 시각은 fitTo에서 검증한다.
+            if (hasAlternate(provider, q, version) && result.status() == RouteStatus.FOUND) {
                 if (Boolean.TRUE.equals(values.setIfAbsent(key, json, ttl))) return;
                 // 보조 칸은 같은 출발 시각의 단기 재계산에만 사용하고 기존 TTL을 연장하지 않는다.
                 Duration bucket = provider.settings().cacheBucket();

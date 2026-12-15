@@ -49,6 +49,52 @@ class FeedLifecycleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 otp_region.guarded_server({"heap": "3G", "routingSlots": slots}, "/other", 8080)
 
+    def test_compact_timetable_requires_explicit_static_configuration_and_pinned_inputs(self):
+        graph = pathlib.Path(self.root, "kr/graph")
+        config = graph / "router-config.json"
+        region = {"heap": "6200m", "compactTimetable": True}
+        for enabled in ("true", 1, None):
+            with self.assertRaises(ValueError):
+                otp_region.guarded_server(dict(region, compactTimetable=enabled), graph, 8090)
+        for router in ({}, {"updaters": [{"type": "stop-time-updater"}]}):
+            config.write_text(json.dumps(router))
+            with self.assertRaisesRegex(ValueError, "static graph"):
+                otp_region.guarded_server(region, graph, 8090)
+        config.write_text('{"updaters":[]}')
+        with self.assertRaises(ValueError):
+            otp_region.guarded_server(dict(region, routingSlots=2), graph, 8090)
+        with mock.patch.object(otp_region, "OTP_VERSION", "next"), self.assertRaises(ValueError):
+            otp_region.guarded_server(region, graph, 8090)
+        with mock.patch.object(otp_region, "OTP_JAR", str(config)), self.assertRaisesRegex(ValueError, "checksum"):
+            otp_region.guarded_server(region, graph, 8090)
+
+    def test_compact_timetable_separates_classpath_and_rechecks_updaters_on_restart(self):
+        jar = os.environ.get("OTP_TEST_JAR", otp_region.OTP_JAR)
+        original = os.environ.get("OTP_TEST_SOURCE")
+        if not os.path.isfile(jar) or not original:
+            self.skipTest("local OTP 2.8.1 jar and source required")
+        graph = pathlib.Path(self.root, "kr/graph")
+        config = graph / "router-config.json"
+        config.write_text('{"updaters":[]}')
+        source = pathlib.Path(self.root, "bin/otp-2.8.1-src/TripPatternForDates.java")
+        source.parent.mkdir(parents=True)
+        source.write_bytes(pathlib.Path(original).read_bytes())
+        region = {"heap": "6200m", "compactTimetable": True}
+        with mock.patch.object(otp_region, "OTP_JAR", jar):
+            command = otp_region.guarded_server(region, graph, 8090)
+            stock = otp_region.guarded_server({"heap": "6200m"}, graph, 8090)
+            def timetable_classes(cmd):
+                directory = pathlib.Path(cmd[cmd.index("-cp") + 1].split(os.pathsep)[0])
+                return list(directory.rglob("TripPatternForDates.class"))
+            self.assertEqual(len(timetable_classes(command)), 1)
+            self.assertFalse(timetable_classes(stock))
+            source.write_bytes(b"modified")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                otp_region.guarded_server(region, graph, 8090)
+            config.write_text('{"updaters":[{}]}')
+            with self.assertRaisesRegex(ValueError, "static graph"):
+                otp_region.guarded_server(region, graph, 8090)
+
     def test_restart_preserves_current_server_when_guard_cannot_compile(self):
         with mock.patch.object(otp_region, "regions", return_value={"r": {"port": 8020}}), \
                 mock.patch.object(otp_region, "guarded_server", side_effect=OSError), \

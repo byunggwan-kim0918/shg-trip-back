@@ -1,0 +1,68 @@
+# OpenTripPlanner 2.8.1, SPDX-License-Identifier: LGPL-3.0-or-later
+# https://github.com/opentripplanner/OpenTripPlanner/blob/v2.8.1/application/src/main/java/org/opentripplanner/routing/algorithm/raptoradapter/transit/request/TripPatternForDates.java
+# Modified 2026-12-15: read immutable graph times instead of copying both stop matrices.
+--- TripPatternForDates.java
++++ TripPatternForDates.java
+@@ -20,0 +21 @@
++import org.opentripplanner.transit.model.timetable.TripTimes;
+@@ -46,6 +47,4 @@
+-  /**
+-   * The arrival times in a nStops * numberOfTripSchedules sized array. The trips are stored first
+-   * by the stop position and then by trip index, so with stops 1 and 2, and trips A and B, the
+-   * order is [1A, 1B, 2A, 2B]
+-   */
+-  private final int[] arrivalTimes;
++  // Keep OTP's sorted trip order and service-day offsets. Read times from
++  // the graph instead of expanding every stop of every trip per request.
++  private final TripTimes[] schedules;
++  private final int[] serviceOffsets;
+@@ -53,8 +51,0 @@
+-  /**
+-   * The arrival times in a nStops * numberOfTripSchedules sized array. The order is the same as in
+-   * arrivalTimes.
+-   */
+-  private final int[] departureTimes;
+-
+-  private final Accessibility[] wheelchairBoardings;
+-
+@@ -94,6 +85,2 @@
+-    this.wheelchairBoardings = new Accessibility[numberOfTripSchedules];
+-
+-    final int nStops = tripPattern.numberOfStopsInPattern();
+-    this.arrivalTimes = new int[nStops * numberOfTripSchedules];
+-    this.departureTimes = new int[nStops * numberOfTripSchedules];
+-
++    this.schedules = new TripTimes[numberOfTripSchedules];
++    this.serviceOffsets = new int[numberOfTripSchedules];
+@@ -101 +87,0 @@
+-
+@@ -104,8 +90,2 @@
+-      int offset = this.offsets[day];
+-      var tt = tripPatternForDates[day].tripTimes().get(tripIndex.tripIndexForDay(i));
+-
+-      wheelchairBoardings[i] = tt.getWheelchairAccessibility();
+-      for (int s = 0; s < nStops; s++) {
+-        this.arrivalTimes[s * numberOfTripSchedules + i] = tt.getArrivalTime(s) + offset;
+-        this.departureTimes[s * numberOfTripSchedules + i] = tt.getDepartureTime(s) + offset;
+-      }
++      schedules[i] = tripPatternForDates[day].getTripTimes(tripIndex.tripIndexForDay(i));
++      serviceOffsets[i] = offsets[day];
+@@ -214,2 +194 @@
+-    final int base = stopPositionInPattern * numberOfTripSchedules;
+-    return (int tripIndex) -> arrivalTimes[base + tripIndex];
++    return tripIndex -> schedules[tripIndex].getArrivalTime(stopPositionInPattern) + serviceOffsets[tripIndex];
+@@ -220,2 +199 @@
+-    final int base = stopPositionInPattern * numberOfTripSchedules;
+-    return (int tripIndex) -> departureTimes[base + tripIndex];
++    return tripIndex -> schedules[tripIndex].getDepartureTime(stopPositionInPattern) + serviceOffsets[tripIndex];
+@@ -225,2 +203 @@
+-    return (int stopPositionInPattern) ->
+-      arrivalTimes[stopPositionInPattern * numberOfTripSchedules + tripIndex];
++    return stopPosition -> schedules[tripIndex].getArrivalTime(stopPosition) + serviceOffsets[tripIndex];
+@@ -230,2 +207 @@
+-    return (int stopPositionInPattern) ->
+-      departureTimes[stopPositionInPattern * numberOfTripSchedules + tripIndex];
++    return stopPosition -> schedules[tripIndex].getDepartureTime(stopPosition) + serviceOffsets[tripIndex];
+@@ -279 +255 @@
+-    return wheelchairBoardings[tripIndex];
++    return schedules[tripIndex].getWheelchairAccessibility();
