@@ -56,6 +56,7 @@ final class DayBuilder {
     /** 입장 마감 직전이라도 이만큼은 볼 수 있어야 넣는다. */
     static final int MIN_VISIT = 40;
     static final int MEAL_MINUTES = 70;
+    static final int MIN_MEAL_MINUTES = 45;
     /** 출발일에 긴 방문과 식사를 함께 할 수 있는지 비교할 때 쓰는 짧은 관람안. */
     private static final int SHORT_VISIT_MINUTES = 90;
     static final int CAFE_MINUTES = 50;
@@ -528,6 +529,50 @@ final class DayBuilder {
         return DayScore.penalty(frame, intended, after) + 1 < DayScore.penalty(frame, intended, before);
     }
 
+    /** 짧게 잡힌 핵심 관람은 저녁 전 휴식과 이후 일정을 지킬 수 있을 때만 본래 체류시간으로 돌린다. */
+    static Built restoreCoreStay(Frame frame, List<Stop> intended, Built before) {
+        if (frame.endAt() == null || frame.endIsHub() || frame.stayFactor() >= 1
+                || frame.firstLeg() != null || frame.lastLeg() != null
+                || before.stops().stream().noneMatch(Stop::hotelBreak)
+                || intended.stream().anyMatch(s -> s.reservation() != null)
+                || needsRecovery(frame, intended, before)) return before;
+        var trial = new ArrayList<>(before.stops());
+        boolean changed = false;
+        for (int i = 0; i < trial.size(); i++) {
+            Stop stop = trial.get(i);
+            if (stop.hotelBreak()) break;
+            if (stop.fullVisit() || stop.durationLimit() != null || stop.sunrise() || stop.meal()) continue;
+            var place = stop.place();
+            var role = CandidatePolicy.roleOf(place);
+            if (!role.isVisit() || !(stop.protect() || place.intentProtected() || place.userSelected()
+                    || role == CandidatePolicy.Role.ACTIVITY || isMuseum(place)
+                    || Objects.toString(place.category(), "").toLowerCase(java.util.Locale.ROOT).contains("aquarium"))) continue;
+            int normal = minutesOf(stop, 1);
+            if (normal <= minutesOf(stop, frame.stayFactor())) continue;
+            trial.set(i, new Stop(place, stop.kind(), stop.slot(), stop.alternatives(), stop.protect(),
+                    stop.plain(), null, null, normal));
+            changed = true;
+        }
+        if (!changed) return before;
+        var after = build(frame, trial, true);
+        if (!after.placed().equals(before.placed()) || after.steps().size() != before.steps().size()
+                || after.steps().stream().anyMatch(DayBuilder::unreachableStep)
+                || needsRecovery(frame, trial, after)) return before;
+        for (int i = 0; i < before.steps().size(); i++) {
+            var prev = before.steps().get(i);
+            var next = after.steps().get(i);
+            if (!Objects.equals(prev.place().placeId(), next.place().placeId())) return before;
+            if (Objects.equals(prev.place().placeId(), frame.endAt().placeId())) {
+                return next.endTime().equals(prev.endTime()) ? after : before;
+            }
+            if (ScheduleTimes.toMinutesOrZero(next.endTime()) - ScheduleTimes.toMinutesOrZero(next.startTime())
+                    < ScheduleTimes.toMinutesOrZero(prev.endTime()) - ScheduleTimes.toMinutesOrZero(prev.startTime())) {
+                return before;
+            }
+        }
+        return before;
+    }
+
     static boolean needsRecovery(Frame frame, List<Stop> intended, Built built) {
         if (missesAnchor(frame, built) || !built.missed().isEmpty()) return true;
         Set<String> meals = mealSlots(built);
@@ -894,6 +939,12 @@ final class DayBuilder {
                 : ordered(stops, f.startAt() != null ? f.startAt() : f.arrivalHub());
         // 휴식은 당일 주간 방문과 저녁 외출 사이에만 둔다. 보호 방문 순서 탐색도 같은 제약을 따른다.
         if (queue.stream().anyMatch(Stop::hotelBreak)) {
+            // 숙소를 교체한 날의 중간 휴식도 그날 밤 묵을 곳으로 이동한다. 예약은 바꾸지 않는다.
+            if (!f.endIsHub() && f.endAt() != null) {
+                queue.replaceAll(s -> s.hotelBreak() && !Objects.equals(s.place().placeId(), f.endAt().placeId())
+                        ? new Stop(f.endAt(), s.kind(), s.slot(), List.of(), true, null, null, null, s.requestedMinutes())
+                        : s);
+            }
             queue.sort(Comparator.comparingInt(s -> s.hotelBreak() ? 1 : slotRank(s) >= 3 ? 2 : 0));
         }
         queue.removeIf(s -> excluded.contains(s.place().placeId()));
@@ -1239,7 +1290,8 @@ final class DayBuilder {
         }
         String hours = DayTiming.openingHoursOn(c, f.date());
         List<int[]> ranges = OpeningHoursText.rangesFor(hours, dow);
-        Integer lastEntry = DayTiming.lastEntryOn(c, hours, dow);
+        Integer lastEntry = DayTiming.lastEntryOn(c, f.date());
+        Integer lastOrder = stop.meal() && c.visit() != null ? c.visit().lastOrderOn(stop.slot(), dow) : null;
         boolean breakfast = stop.meal() && "morning".equals(stop.slot());
         if (breakfast && ranges == null) return null;
         if (ranges == null && isMuseumOrPalace(c)) {
@@ -1255,19 +1307,19 @@ final class DayBuilder {
                     .min(Comparator.comparingInt(r -> r[0])).orElse(null);
             if (open == null) return null;
             int s = Math.max(start, open[0]);
-            if (lastEntry != null && s > lastEntry) return null;
+            if ((lastEntry != null && s > lastEntry) || (lastOrder != null && s > lastOrder)) return null;
             if (strictSoft && s - start > MAX_OPENING_WAIT && !stop.meal()) return null;
             int e = Math.min(s + duration, open[1]);
             if (breakfast && (e > BREAKFAST_END || e - s < duration)) return null;
             if (e - s < minimum) return null;
             return daylight(f, stop, new Slot(arrive, s, e, leg));
         }
-        if (lastEntry != null && start > lastEntry) return null;
+        if ((lastEntry != null && start > lastEntry) || (lastOrder != null && start > lastOrder)) return null;
         return daylight(f, stop, new Slot(arrive, start, start + duration, leg));
     }
 
     private static int minimumOpenMinutes(Stop stop, int duration) {
-        if (stop.meal()) return Math.min(duration, 45);
+        if (stop.meal()) return Math.min(duration, MIN_MEAL_MINUTES);
         if (stop.fullVisit()) return duration;
         if (stop.protect() && duration >= 90 && !DayTiming.isOpenSpace(stop.place().name(), stop.place().category())) {
             return (int) Math.ceil(duration * 0.8);
@@ -1287,16 +1339,20 @@ final class DayBuilder {
         if ("checkIn".equals(stop.kind())) return start <= last ? new Slot(arrive, start, start + duration, leg) : null;
         String hours = DayTiming.openingHoursOn(place, frame.date());
         List<int[]> ranges = OpeningHoursText.rangesFor(hours, day);
-        Integer lastEntry = DayTiming.lastEntryOn(place, hours, day);
+        Integer lastEntry = DayTiming.lastEntryOn(place, frame.date());
         if (lastEntry != null) last = Math.min(last, lastEntry);
         if (ranges != null) {
             for (int[] range : ranges) {
                 int at = Math.max(start, range[0]);
-                if (at <= last && at + duration <= range[1]) return new Slot(arrive, at, at + duration, leg);
+                Integer order = DayTiming.orderCutoff(place.visit(), day, at, ranges);
+                if (at <= last && (order == null || at <= order) && at + duration <= range[1]) {
+                    return new Slot(arrive, at, at + duration, leg);
+                }
             }
             return null;
         }
-        return start <= last ? new Slot(arrive, start, start + duration, leg) : null;
+        Integer order = DayTiming.orderCutoff(place.visit(), day, start, null);
+        return start <= last && (order == null || start <= order) ? new Slot(arrive, start, start + duration, leg) : null;
     }
 
     /** 야외 낮 명소는 해 진 뒤까지 머무르지 않는다. 시작이 이미 늦었으면 넣지 않는다. */
@@ -1423,7 +1479,7 @@ final class DayBuilder {
     /** 낮 관광 수. 페이스의 하루 관광 수는 저녁 일정(야경·야시장)을 따로 센다. */
     private static int sights(List<Stop> stops) {
         int n = 0;
-        for (Stop s : stops) if (!s.meal() && !"cafe".equals(s.kind()) && !s.evening()) n++;
+        for (Stop s : stops) if (!s.meal() && !"cafe".equals(s.kind()) && !"checkIn".equals(s.kind()) && !s.evening()) n++;
         return n;
     }
 

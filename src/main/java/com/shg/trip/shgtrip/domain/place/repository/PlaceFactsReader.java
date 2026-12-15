@@ -86,7 +86,7 @@ public class PlaceFactsReader {
                     select c.place_id, c.field, c.value::text, c.source_kind, c.source_ref, c.observed_at
                     from place_fact_claims c join places p on p.id = c.place_id
                     where c.place_id in (:ids) and c.superseded_at is null
-                      and c.field in ('admission_fee', 'last_entry', 'closed_days', 'price_range', 'menu', 'meal_service', 'reservation',
+                      and c.field in ('admission_fee', 'last_entry', 'last_order', 'closed_days', 'price_range', 'menu', 'meal_service', 'reservation',
                                     'opening_hours', 'description', 'closure_period', 'seasonal_hours', 'transport_access', 'venue_membership',
                                     'listing_status', 'access_requirements', 'lodging_type')
                       and (c.field <> 'lodging_type' or p.place_role = 'LODGING')

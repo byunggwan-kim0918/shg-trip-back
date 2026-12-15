@@ -637,4 +637,33 @@ class TripConditionChecksTest {
         assertThat(evaluate(List.of(lunch, dinner), 1, c))
                 .extracting(Violation::rule).contains(Rule.LONG_GAP);
     }
+
+    @Test
+    void unmetEveningPreferenceIsScopedAndClearsAfterAValidEveningVisit() {
+        var morning = step(1, 1, "10:00", "11:00", BEACH_SPOT);
+        var evening = step(1, 1, "20:00", "21:00", BEACH_SPOT);
+        var wish = new TripConditions.Want("첫날 밤 전망 감상", "evening", List.of(), null,
+                TripConditions.Reach.PLACEABLE, false, false, List.of(), List.of(),
+                java.util.Set.of(1L), false, null, true);
+        var c = new TripConditions(List.of(wish), Map.of(), List.of(), false, "transit", null, null, "normal",
+                java.util.Set.of(1L));
+        var misses = evaluate(List.of(morning), 1, c);
+        assertThat(misses).extracting(Violation::rule).doesNotContain(Rule.WANT_TIME, Rule.WANT_MISSING);
+        assertThat(misses).filteredOn(v -> v.rule() == Rule.WANT_NO_SLOT).singleElement()
+                .satisfies(v -> assertThat(v.day()).isOne());
+        assertThat(evaluate(List.of(evening), 1, c)).extracting(Violation::rule)
+                .doesNotContain(Rule.WANT_NO_SLOT, Rule.WANT_MISSING, Rule.WANT_TIME);
+    }
+
+    @Test
+    void anUnknownOptionalSiteAndAnUnavailableTimeHaveDifferentNotices() {
+        var wish = new TripConditions.Want("근처 독립 서점", null, List.of(), null,
+                TripConditions.Reach.NOT_FOUND, false, false, List.of(), List.of(),
+                java.util.Set.of(), false, null, true);
+        var out = evaluate(List.of(step(1, 1, "09:00", "10:00", BEACH_SPOT)), 1,
+                conditions(List.of(wish), null, null, List.of()));
+        assertThat(out).filteredOn(v -> v.rule() == Rule.WANT_NOT_FOUND).singleElement()
+                .satisfies(v -> assertThat(v.severity()).isEqualTo(Severity.SOFT));
+        assertThat(out).extracting(Violation::rule).doesNotContain(Rule.WANT_NO_SLOT, Rule.WANT_MISSING);
+    }
 }

@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import org.junit.jupiter.api.DisplayName;
@@ -47,5 +48,28 @@ class MealSlotHoursTest {
         return new PlaceCandidate(1, 1L, name, null, "Dining and Drinking > Restaurant > Sushi Restaurant", List.of(),
                 "Kanazawa", "JP", BigDecimal.valueOf(36.56), BigDecimal.valueOf(136.65), null, null, 0.0, null, hours,
                 null, null, false, null, null, null, null, "MEAL", null, false, null, null, null, null);
+    }
+
+    @Test
+    void keepRealServiceWindowsWhenNoonOrSevenIsNotAnOption() {
+        var diner = restaurant("Kitchen", "화요일: 13:00~14:15, 17:30~18:20");
+        assertThat(DraftItineraryPlanner.closedAtSlot(diner, "lunch", TUESDAY)).isFalse();
+        assertThat(DraftItineraryPlanner.closedAtSlot(diner, "dinner", TUESDAY)).isFalse();
+        var shortService = restaurant("Grill", "화요일: 10:00~11:40, 19:40~21:00");
+        assertThat(DraftItineraryPlanner.closedAtSlot(shortService, "lunch", TUESDAY)).isTrue();
+        assertThat(DraftItineraryPlanner.closedAtSlot(shortService, "dinner", TUESDAY)).isTrue();
+    }
+
+    @Test
+    void anotherWeekdayIsNotEvidenceThatLunchIsAvailableToday() {
+        var diner = restaurant("Kitchen", "월요일: 11:00~14:00");
+        assertThat(DayTiming.hoursUnknown(diner, null, TUESDAY)).isTrue();
+        assertThat(DraftItineraryPlanner.closedAtSlot(diner, "lunch", TUESDAY)).isFalse();
+        assertThat(DayTiming.hoursUnknown(diner, null, TUESDAY.minusDays(1))).isFalse();
+    }
+    static VisitFacts lunchCutoff(int minute) {
+        return new VisitFacts(null, null, null, null, null, false, null, null, List.of(), List.of(), List.of(),
+                null, List.of(), null, java.util.Set.of(), List.of(), null, List.of(),
+                List.of(new VisitFacts.LastOrder("lunch", minute, java.util.Set.of())), null);
     }
 }

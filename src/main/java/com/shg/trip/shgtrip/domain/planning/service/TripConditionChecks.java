@@ -210,13 +210,13 @@ final class TripConditionChecks {
                         .filter(v -> fitsSunset(v, startDate, country, beforeDark, sunsetView)).toList();
                 if (!requested.isEmpty() && (daylight.isEmpty() || beforeDark && daylight.size() != requested.size())) {
                     var missed = requested.stream().filter(v -> !daylight.contains(v)).findFirst().orElseThrow();
-                    out.add(new Violation(Rule.WANT_TIME, missed.step().dayNumber(),
+                    out.add(new Violation(want.preference() && !beforeDark ? Rule.WANT_NO_SLOT : Rule.WANT_TIME, missed.step().dayNumber(),
                             "현지 일몰에 맞춘 방문을 확인할 수 없음", List.of(want.text())));
                     continue;
                 }
                 hits = daylight;
             }
-            if (want.preference() && selected.isEmpty()) {
+            if (want.preference()) {
                 hits = hits.stream().filter(v -> timingMet(want, v, startDate, country)).toList();
             }
             if (scope.restricted()) {
@@ -306,7 +306,9 @@ final class TripConditionChecks {
      */
     private static Rule missingRule(TripConditions.Want want) {
         if (want.accepted()) return Rule.WANT_ACCEPTED_UNMET;
-        if (want.preference()) return Rule.WANT_NO_SLOT;
+        if (want.preference()) {
+            return want.reach() == TripConditions.Reach.NOT_FOUND ? Rule.WANT_NOT_FOUND : Rule.WANT_NO_SLOT;
+        }
         if (want.food() != null) return want.required() ? Rule.REQUIRED_FOOD_MISSING : Rule.WANT_FOOD_MISSING;
         if (!want.required() && WantMatcher.genericCafe(want.text())) return Rule.WANT_NO_SLOT;
         return switch (want.reach()) {
@@ -326,22 +328,10 @@ final class TripConditionChecks {
     }
 
     static String mealPeriod(PlaceCandidate place, Visit visit, LocalDate startDate) {
-        int start = visit.start();
-        if (startDate != null) {
-            LocalDate date = startDate.plusDays(visit.step().dayNumber() - 1L);
-            var windows = OpeningHoursText.rangesFor(DayTiming.openingHoursOn(place, date), date.getDayOfWeek());
-            if (windows != null) {
-                for (int[] window : windows) {
-                    if (start < window[0] || start >= window[1]) continue;
-                    boolean lunch = window[0] <= ScheduleTuning.LUNCH_END && window[1] > ScheduleTuning.LUNCH_START;
-                    boolean dinner = window[0] <= ScheduleTuning.DINNER_END && window[1] > ScheduleTuning.DINNER_START;
-                    if (lunch != dinner) return lunch ? "lunch" : "dinner";
-                }
-            }
-        }
-        if (InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)) return "lunch";
-        if (InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END)) return "dinner";
-        return "";
+        LocalDate date = startDate == null ? null : startDate.plusDays(visit.step().dayNumber() - 1L);
+        var windows = date == null ? null
+                : OpeningHoursText.rangesFor(DayTiming.openingHoursOn(place, date), date.getDayOfWeek());
+        return DayTiming.mealPeriod(visit.start(), windows);
     }
 
     private static boolean exactWantPlace(TripConditions.Want want, PlaceCandidate place) {

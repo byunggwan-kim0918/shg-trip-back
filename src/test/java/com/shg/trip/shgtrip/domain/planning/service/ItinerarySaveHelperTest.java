@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary;
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
 import com.shg.trip.shgtrip.domain.itinerary.repository.ItineraryRepository;
@@ -110,5 +111,30 @@ class ItinerarySaveHelperTest {
         Place place = Place.builder().id(id).name("place " + id).address("addr").region(region)
                 .latitude(BigDecimal.ONE).longitude(BigDecimal.ONE).category("Landmarks and Outdoors > Park").build();
         return ItineraryStep.builder().id(id).dayNumber(1).stepOrder((int) id).place(place).build();
+    }
+
+    @Test
+    void rejectedRevisionNeverReplacesTheOriginalOrReordersUserChoices() {
+        var day = java.time.LocalDate.of(2027, 5, 2);
+        var original = Itinerary.builder().id(10L).userId(1L).title("기존 일정").version(3).startDate(day)
+                .steps(new ArrayList<>(List.of(step(1, "A"), step(2, "A")))).build();
+        when(activeUserGuard.lockOwner(1L)).thenReturn(1L);
+        when(itineraryRepository.findByIdForUpdate(10L)).thenReturn(java.util.Optional.of(original));
+        var revision = new SavedTripRevision(10L, 3,
+                List.of(new SavedTripRevision.Visit(day, 1L, "첫 장소", "10:00", true),
+                        new SavedTripRevision.Visit(day, 2L, "둘째 장소", "12:00", true)),
+                java.util.Map.of());
+        var first = step(1, "A");
+        var second = step(2, "A");
+        first.assignOrder(2);
+        second.assignOrder(1);
+        var changed = Itinerary.builder().userId(1L).startDate(day).steps(new ArrayList<>(List.of(first, second))).build();
+        when(itineraryDataMapper.toEntity(any(), any(), anyLong(), any())).thenReturn(changed);
+        assertThatThrownBy(() -> saveHelper.save(null, null, 1L, null, null, revision))
+                .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.QUALITY_GATE_FAILED);
+        assertThat(original.getSteps()).extracting(s -> s.getPlace().getId()).containsExactly(1L, 2L);
+        assertThat(original.getVersion()).isEqualTo(3);
+        verify(itineraryRepository, never()).save(any());
+        verifyNoInteractions(qualityGate);
     }
 }

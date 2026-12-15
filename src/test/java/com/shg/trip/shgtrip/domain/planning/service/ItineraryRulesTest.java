@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
@@ -442,5 +443,25 @@ class ItineraryRulesTest {
     private static ItineraryRules.Context tastingTrip(String description) {
         return new ItineraryRules.Context("normal", "car", START, 1, null, java.util.Map.of(),
                 null, null, List.of(), List.of(), ExplicitWishScope.comparisonDish(description));
+    }
+
+    @Test
+    void confirmedEntrySurvivesAnEmptyFactsLookup() {
+        var facts = new VisitFacts(null, 16 * 60,
+                VisitFacts.Status.CONFIRMED, null, null, false, null, null, List.of());
+        var gallery = at(1, "Gallery", "Arts and Entertainment > Museum", 35.1, 128).withVisit(facts);
+        var late = step(1, 1, "16:05", "17:00", "Gallery", gallery.category(), null);
+        assertThat(rulesOf(rules.evaluate(List.of(late), List.of(gallery), context("normal", 1))))
+                .contains(Rule.OUTSIDE_HOURS);
+    }
+
+    @Test
+    void savingOrMovingLunchCannotBypassItsOrderCutoff() {
+        var meal = mealCandidate(1, "Kitchen", "Soup").withVisit(MealSlotHoursTest.lunchCutoff(12 * 60));
+        for (String start : List.of("12:00", "12:01", "18:00")) {
+            var step = step(1, 1, start, start.equals("18:00") ? "19:00" : "13:10", "Kitchen", KOREAN, null);
+            var verdict = rules.evaluate(List.of(step), List.of(meal), context("normal", 1));
+            assertThat(rulesOf(verdict).contains(Rule.OUTSIDE_HOURS)).as(start).isEqualTo(start.equals("12:01"));
+        }
     }
 }

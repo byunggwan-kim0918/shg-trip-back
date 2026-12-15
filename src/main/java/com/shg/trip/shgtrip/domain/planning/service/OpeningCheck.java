@@ -23,13 +23,15 @@ public final class OpeningCheck {
         Integer start = ScheduleTimes.toMinutesOrNull(startTime);
         Integer end = ScheduleTimes.toMinutesOrNull(endTime);
         if (!keepsHours(place) || date == null || start == null || end == null) return null;
-        if (facts != null) {
-            if (confirmedClosed(facts, date)) return false;
-            if (facts.unresolvedSeasonalHours(place.getOpeningHours(), date)) return null;
-        }
+        if (facts != null && confirmedClosed(facts, date)) return false;
+        var day = date.getDayOfWeek();
         String hours = hoursOf(place, facts, date);
-        return OpeningHoursText.rangesFor(hours, date.getDayOfWeek()) == null ? null
-                : OpeningHoursText.isOpenDuring(hours, date.getDayOfWeek(), start, end);
+        var windows = OpeningHoursText.rangesFor(hours, day);
+        Integer entry = DayTiming.admissionCutoff(facts, hours, day);
+        Integer order = DayTiming.orderCutoff(facts, day, start, windows);
+        if ((entry != null && start > entry) || (order != null && start > order)) return false;
+        if (windows == null || facts != null && facts.unresolvedSeasonalHours(place.getOpeningHours(), date)) return null;
+        return OpeningHoursText.isOpenDuring(hours, day, start, end);
     }
 
     public static boolean closedOn(Place place, LocalDate date) {
@@ -46,7 +48,7 @@ public final class OpeningCheck {
     }
 
     private static String hoursOf(Place place, VisitFacts facts, LocalDate date) {
-        return DayTiming.openingHoursOn(place.getName(), place.getCategory(), place.getOpeningHours(), facts, date);
+        return DayTiming.statedHoursOn(place.getName(), place.getCategory(), place.getOpeningHours(), facts, date);
     }
 
     private static boolean confirmedClosed(VisitFacts facts, LocalDate date) {

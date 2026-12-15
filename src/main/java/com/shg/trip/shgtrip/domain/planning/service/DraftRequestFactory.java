@@ -160,8 +160,7 @@ public class DraftRequestFactory {
             wants.add(new DraftItineraryPlanner.UserWant(food.text(), null, null, null,
                     accepted.containsKey(PlaceNames.exactKey(food.text())), false, food.dish(), food.meal()));
         }
-        List<String> explicitWishLists = request.revision() == null
-                ? ExplicitWishScope.confirmedLists(request.description()) : List.of();
+        List<String> explicitWishLists = ExplicitWishScope.confirmedLists(request.description());
         for (String scope : explicitWishLists) if (!mustDo.contains(scope)) mustDo.add(scope);
         // 지역을 찾지 못했거나 멀다는 판단은 사용자가 누락에 동의했다는 뜻이 아니다.
         for (String area : unlistedAreas) {
@@ -209,7 +208,7 @@ public class DraftRequestFactory {
                         new TripConditions.Endpoints(
                                 explicitEndpoint(arrivalName, request.arrivalTime(), arrivalHub),
                                 explicitEndpoint(departureName, request.departureTime(), departureHub))),
-                reservations, null, explicitWishLists);
+                reservations, null, explicitWishLists, request.revision() != null);
         return new Prepared(draftRequest, input, notices);
     }
 

@@ -75,6 +75,16 @@ final class DayTiming {
         return date.getDayOfWeek().name() + ": " + ScheduleTimes.formatMinutes(window.opens()) + " ~ " + close;
     }
 
+    /** 업종 기본 시간은 배치에만 사용한다. 방문 시각 확인에는 출처에 있는 시간만 쓴다. */
+    static String statedHoursOn(String name, String category, String stored, VisitFacts facts, LocalDate date) {
+        if (facts == null || facts.seasonalHoursOn(date) == null) {
+            if (facts != null && facts.weeklyHoursStatus(stored) == VisitFacts.Status.ESTIMATED) return null;
+            String regular = facts == null ? stored : facts.regularHours(stored);
+            if (regular == null || regular.isBlank()) return null;
+        }
+        return openingHoursOn(name, category, stored, facts, date);
+    }
+
     /** 짓기·검사·대안 미리보기·대화가 같은 영업시간을 봐야 한 곳만 영업 밖으로 판정하지 않는다. */
     static String openingHoursOf(String name, String category, String hours) {
         if (isOpenBeach(name, category)) return null;
@@ -94,9 +104,11 @@ final class DayTiming {
         if (fact != null) c = c.withVisit(fact.visit());
         if (c.visit() != null && c.visit().seasonalHoursOn(date) != null) return false;
         if (estimatedCorrection(c, fact)) return true;
-        if (fact != null && fact.closedDays() != null && !fact.closedDays().isEmpty()) return false;
-        String hours = openingHoursOn(c, date);
-        if (hours != null && !hours.isBlank()) return false;
+        // 다른 요일의 영업이나 정기 휴무만으로 방문일의 개점·폐점을 알 수 없다.
+        String hours = statedHoursOn(c.name(), c.category(), c.openingHours(), c.visit(), date);
+        if (date != null && OpeningHoursText.rangesFor(hours, date.getDayOfWeek()) != null) {
+            return false;
+        }
         return !isOpenSpace(c.name(), c.category());
     }
 
@@ -109,12 +121,49 @@ final class DayTiming {
      * 그날 지켜야 하는 마지막 입장(자정부터 분). 확인된 값만 쓰고, 그날 영업이 마지막 입장보다 늦게 시작하면
      * 두 사실이 서로 맞지 않아(행사 시간을 정기 영업으로 읽은 경우 등) 쓰지 않는다.
      */
-    static Integer lastEntryOn(PlaceCandidate c, String openingHours, DayOfWeek dow) {
-        Integer lastEntry = c == null || c.visit() == null ? null : c.visit().confirmedLastEntry();
-        if (lastEntry == null) return null;
+    static Integer lastEntryOn(PlaceCandidate c, LocalDate date) {
+        if (c == null || date == null || c.visit() == null
+                || (c.visit().confirmedLastEntry() == null && c.visit().lastEntryBeforeClose() == null)) return null;
+        String hours = statedHoursOn(c.name(), c.category(), c.openingHours(), c.visit(), date);
+        return admissionCutoff(c.visit(), hours, date.getDayOfWeek());
+    }
+
+    static Integer admissionCutoff(VisitFacts facts, String openingHours, DayOfWeek dow) {
+        Integer lastEntry = facts == null ? null : facts.confirmedLastEntry();
+        if (lastEntry == null && (facts == null || facts.lastEntryBeforeClose() == null)) return null;
         List<int[]> ranges = OpeningHoursText.rangesFor(openingHours, dow);
-        if (ranges != null && !ranges.isEmpty() && ranges.stream().allMatch(r -> r[0] >= lastEntry)) return null;
-        return lastEntry;
+        if (lastEntry != null) {
+            if (ranges != null && !ranges.isEmpty() && ranges.stream().allMatch(r -> r[0] >= lastEntry)) return null;
+            return lastEntry;
+        }
+        // 중간 휴게시간이 아니라 방문일의 마지막 영업 구간을 기준으로 한다.
+        if (ranges == null || ranges.isEmpty()) return null;
+        int close = ranges.stream().mapToInt(r -> r[1]).max().orElseThrow();
+        return close - facts.lastEntryBeforeClose();
+    }
+
+    static String mealPeriod(int start, List<int[]> windows) {
+        if (windows != null) {
+            for (int[] window : windows) {
+                if (start < window[0] || start >= window[1]) continue;
+                boolean lunch = window[0] <= LUNCH_END && window[1] > LUNCH_START;
+                boolean dinner = window[0] <= DINNER_END && window[1] > DINNER_START;
+                if (lunch != dinner) return lunch ? "lunch" : "dinner";
+            }
+        }
+        if (InvariantChecker.inMealWindow(start, LUNCH_START, LUNCH_END)) return "lunch";
+        if (InvariantChecker.inMealWindow(start, DINNER_START, DINNER_END)) return "dinner";
+        return "";
+    }
+
+    /** 저장·편집은 초안의 끼니 칸이 사라지므로 실제 도착 시각과 영업 구간을 쓴다. */
+    static Integer orderCutoff(VisitFacts facts, DayOfWeek day, int at, List<int[]> windows) {
+        if (facts == null || facts.lastOrders().isEmpty()) return null;
+        String period = mealPeriod(at, windows);
+        if (period.isEmpty() && at >= DayBuilder.LUNCH_EARLIEST
+                && at <= DayBuilder.LUNCH_LATEST_START + DayBuilder.LUNCH_GRACE) period = "lunch";
+        if (period.isEmpty() && at >= DayBuilder.DINNER_EARLIEST) period = "dinner";
+        return facts.lastOrderOn(period, day);
     }
 
     /** 문을 여닫지 않고 입장료가 없는 야외 장소(해변·공원·거리 등). */

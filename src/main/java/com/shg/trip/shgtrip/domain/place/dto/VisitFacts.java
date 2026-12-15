@@ -13,6 +13,8 @@ import java.util.Set;
  * 값이 없는 필드는 null이고, 미확인을 0이나 "휴무 없음"으로 바꾸지 않는다.
  *
  * @param admission          입장료. null이면 미확인이다
+ * @param lastOrders        끼니별로 확인된 주문 마감과 제외 요일
+ * @param lastEntryBeforeClose 확인된 폐점 기준 입장 마감 여유(분). 방문일의 폐점 시각이 있을 때만 사용한다
  * @param lastEntryMinute    마지막 입장(자정부터 분). null이면 미확인이다
  * @param closedDays         정기 휴무 요일. null이면 미확인, 빈 집합이면 정기 휴무가 없다고 적힌 것이다
  * @param closedDaysStatus   휴무 요일의 확인 수준. closedDays가 null이면 null
@@ -40,7 +42,9 @@ public record VisitFacts(
         Set<String> disputedWeeklyHours,
         List<ServiceDish> serviceDishes,
         AccessTicket accessTicket,
-        List<AvailabilityBlock> availabilityBlocks
+        List<AvailabilityBlock> availabilityBlocks,
+        List<LastOrder> lastOrders,
+        Integer lastEntryBeforeClose
 ) {
 
     /** 확인값은 공식·관광기관·공개 데이터 출처의 낡지 않은 값이다. 그 밖의 출처나 낡은 값은 추정값이다. */
@@ -119,7 +123,8 @@ public record VisitFacts(
         }).toList();
         return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
                 irregularClosure, mealWon, reservationRequired, sources, dishes, closures, hoursCorrection,
-                windows, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks);
+                windows, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks,
+                lastOrders, lastEntryBeforeClose);
     }
 
     public HoursWindow seasonalHoursOn(LocalDate date) {
@@ -202,10 +207,26 @@ public record VisitFacts(
     public VisitFacts forMeal(int won) {
         return new VisitFacts(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus,
                 irregularClosure, won, reservationRequired, sources, dishes, closures, hoursCorrection,
-                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks);
+                seasonalHours, regularMeal, disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks,
+                lastOrders, lastEntryBeforeClose);
+    }
+
+    /** 해당 끼니의 주문 마감만 제한한다. 예외 요일은 영업 또는 휴무의 근거가 아니다. */
+    public record LastOrder(String period, int minute, Set<DayOfWeek> except) {
+        public LastOrder {
+            except = Set.copyOf(except);
+        }
+    }
+
+    public Integer lastOrderOn(String period, DayOfWeek day) {
+        for (LastOrder order : lastOrders) {
+            if (order.period().equals(period) && !order.except().contains(day)) return order.minute();
+        }
+        return null;
     }
 
     public VisitFacts {
+        lastOrders = lastOrders == null ? List.of() : List.copyOf(lastOrders);
         availabilityBlocks = availabilityBlocks == null ? List.of() : List.copyOf(availabilityBlocks);
         serviceDishes = serviceDishes == null ? List.of() : List.copyOf(serviceDishes);
         disputedWeeklyHours = disputedWeeklyHours == null ? Set.of() : Set.copyOf(disputedWeeklyHours);
@@ -219,6 +240,16 @@ public record VisitFacts(
     /** 시설 접근에 쓰는 별도 왕복권. 게시 가격으로 여행일 운행이나 구매를 확정하지 않는다. */
     public record AccessTicket(long serviceId, Long venueId, String mode, java.math.BigDecimal adult,
                                String currency) {}
+
+    public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
+                      Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,
+                      List<Source> sources, List<String> dishes, List<Closure> closures, HoursCorrection hoursCorrection,
+                      List<SeasonalHours> seasonalHours, Boolean regularMeal, Set<String> disputedWeeklyHours,
+                      List<ServiceDish> serviceDishes, AccessTicket accessTicket, List<AvailabilityBlock> availabilityBlocks) {
+        this(admission, lastEntryMinute, lastEntryStatus, closedDays, closedDaysStatus, irregularClosure, mealWon,
+                reservationRequired, sources, dishes, closures, hoursCorrection, seasonalHours, regularMeal,
+                disputedWeeklyHours, serviceDishes, accessTicket, availabilityBlocks, List.of(), null);
+    }
 
     public VisitFacts(Fee admission, Integer lastEntryMinute, Status lastEntryStatus, Set<DayOfWeek> closedDays,
                       Status closedDaysStatus, boolean irregularClosure, Integer mealWon, Boolean reservationRequired,

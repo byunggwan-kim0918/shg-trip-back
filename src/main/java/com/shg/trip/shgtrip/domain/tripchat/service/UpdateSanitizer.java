@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.tripchat.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.itinerary.dto.WizardOptionIds;
+import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
 import com.shg.trip.shgtrip.domain.planning.service.TripFeasibility;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftEvent;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
@@ -101,6 +102,14 @@ public final class UpdateSanitizer {
             }
             String value = normalizeValue(field, u.value());
             if (value == null) continue;
+            if (raw != null && op == EventOp.ADD && (field == DraftField.MUST_VISIT || field == DraftField.PRIORITIES)) {
+                String clause = ExplicitWishScope.optionalClause(answer, value);
+                if (ExplicitWishScope.example(clause)) continue;
+                if (clause != null) {
+                    field = DraftField.PRIORITIES;
+                    raw = TextNormalizer.cap(clause, MAX_RAW);
+                }
+            }
             if (field.isList() && perField.merge(field, 1, Integer::sum) > MAX_ITEMS_PER_ANSWER) continue;
 
             FieldSource source = source(u.source(), raw, field);

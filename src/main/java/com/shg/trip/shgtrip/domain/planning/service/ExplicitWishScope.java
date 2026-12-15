@@ -200,30 +200,55 @@ public final class ExplicitWishScope {
     }
 
     private static final Pattern CLAUSE_END = Pattern.compile("[,，;；]|\\s+그리고\\s+");
+    private static final Pattern EXAMPLE = Pattern.compile(
+            "예를\\s*들(?:어|면)|예시(?:로|는|인|일|\\s*[:：])|(?:^|\\s)예\\s*[:：]|(?:은|는)?\\s*예시일\\s*뿐");
+    private static final Pattern EXTRA = Pattern.compile(
+            "(?:곳|데|장소|명소|활동|체험|코스)도\\s*(?:넣어|추가해)|도\\s*(?:들르려|들러|구경하|가\\s*보)"
+                    + "|추천해|추천도|선호해|희망해");
+    private static final Pattern INTRO_COMMA = Pattern.compile(
+            "(예를\\s*들(?:어|면)|예시로|가능하면|가능하다면|시간(?:이)?\\s*(?:되면|남으면|있으면)|여유(?:가)?\\s*있으면)[,，]");
+    private static final Pattern SECTIONS = Pattern.compile("[.!?;；,，\\n]| / |\\s+그리고\\s+");
+    private static final Set<String> COMMON = Set.of("여행", "일정", "하루", "싶어요", "하고", "보고", "가는",
+            "시간", "주변", "방문", "초등학생", "아이", "직접", "부모님", "가능한", "정도", "첫날", "마지막",
+            "이후", "장소", "넣어줘", "주세요", "가기", "들러", "보기", "저녁", "아침", "점심");
+
     private static final Pattern PREFERENCE = Pattern.compile(
             "가능하면|가능하다면|시간(?:이)?\\s*(?:있으면|되면|남으면)|여유(?:가)?\\s*있으면|있다면|있으면|열리면"
                     + "|(?:도|면)\\s*좋(?:아요|겠어요|을 것)|(?:도|면)\\s*괜찮|되도록|가급적");
     private static final Pattern OBLIGATION = Pattern.compile("반드시|필수|무조건|예약|확정|꼭|해야|안\\s*되면");
     private static final Pattern TOPIC = Pattern.compile("[\\p{L}]{2,}");
 
-    /** 선택의 근거는 원문에서 찾는다. 다른 문장의 완곡한 표현은 이 경험의 우선순위를 바꾸지 않는다. */
-    static boolean preference(String description, String wish) {
-        if (description == null || wish == null || !PREFERENCE.matcher(description).find()) return false;
+    /** 모델이 장소명만 인용해도 선택·예시 표현은 같은 절에서 찾는다. 별도의 확정 발언이 우선한다. */
+    public static String optionalClause(String description, String wish) {
+        if (description == null || wish == null || (!PREFERENCE.matcher(description).find()
+                && !EXTRA.matcher(description).find() && !EXAMPLE.matcher(description).find())) return null;
         String target = PlaceNames.exactKey(wish.replaceAll("해\\s*(?:보는|볼)", "체험"));
-        boolean preferred = false;
-        for (String clause : description.split("[.!?;,，\\n]| / ")) {
+        if (target.length() < 2) return null;
+        String found = null;
+        for (String part : SECTIONS.split(INTRO_COMMA.matcher(description).replaceAll("$1 "))) {
+            String clause = part.strip().replaceFirst("^원하는 여행:\\s*", "");
             String subject = PREFERENCE.matcher(clause).replaceAll(" ").replaceAll("해\\s*(?:보는|볼)", "체험");
+            boolean match = PlaceNames.exactKey(subject).contains(target);
             var words = TOPIC.matcher(subject);
-            while (words.find()) {
-                String word = words.group().replaceFirst("(?:에서|으로|에는|은|는|을|를|에|도|이|가)$", "");
-                if (word.length() < 2 || Set.of("여행", "일정", "하루", "싶어요", "하고", "보고", "가는",
-                        "시간", "주변", "방문", "초등학생", "아이", "직접", "부모님", "가능한", "정도").contains(word)
-                        || !target.contains(PlaceNames.exactKey(word))) continue;
-                if (OBLIGATION.matcher(clause).find() && !CONDITIONAL_PREFIX.matcher(clause.strip()).find()) return false;
-                if (PREFERENCE.matcher(clause).find()) preferred = true;
+            while (!match && words.find()) {
+                String word = words.group().replaceFirst("(?:에서|으로|에는|에도|은|는|을|를|에|도|이|가)$", "");
+                match = word.length() >= 2 && !COMMON.contains(word) && target.contains(PlaceNames.exactKey(word));
             }
+            if (!match) continue;
+            if (OBLIGATION.matcher(clause).find() && !CONDITIONAL_PREFIX.matcher(clause).find()) return null;
+            if (PREFERENCE.matcher(clause).find() || EXTRA.matcher(clause).find()) found = clause;
+            else if (found == null && EXAMPLE.matcher(clause).find()) found = clause;
         }
-        return preferred;
+        return found;
+    }
+
+    public static boolean example(String clause) {
+        return clause != null && EXAMPLE.matcher(clause).find();
+    }
+
+    public static boolean preference(String description, String wish) {
+        String clause = optionalClause(description, wish);
+        return clause != null && !example(clause);
     }
 
     private static final Pattern NEGATED = Pattern.compile(
@@ -294,6 +319,13 @@ public final class ExplicitWishScope {
     static boolean avoidHotelChange(String description) {
         return description != null && MINIMIZE_MOVES.matcher(description).find()
                 && !description.matches("(?s).*(?:연박.{0,6}(?:싫|말고|않)|매일.{0,6}다른\\s*숙소).*");
+    }
+
+    private static final Pattern LATE_RETURN = Pattern.compile("늦은\\s*오후|오후\\s*늦게");
+
+    static boolean lateReturn(List<String> clauses) {
+        return !freeAfternoon(clauses) && clauses.stream().anyMatch(s -> HOTEL.matcher(s).find()
+                && RETURN.matcher(s).find() && LATE_RETURN.matcher(s).find());
     }
 
     static boolean afternoonReturn(List<String> clauses) {
