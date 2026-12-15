@@ -119,6 +119,7 @@ public final class ExplicitWishScope {
                 String requested = AREA_PREFIX.matcher(visit.group(1).strip()).replaceFirst("");
                 String name = WantMatcher.scopedPlaceName(requested);
                 if (!name.isBlank() && !NEXT.matcher(name).find() && !WantMatcher.roleBasedCafe(name)
+                        && WantMatcher.genericMeal(name, null) == null
                         && !GENERIC_VISITS.contains(name)) places.add(new NamedPlace(name, null, null, requested));
             }
             if (hasMeal) {
@@ -443,6 +444,7 @@ public final class ExplicitWishScope {
 
     static boolean canIdentifyVisit(String name) {
         return name.equals(WantMatcher.scopedPlaceName(name)) && !WantMatcher.roleBasedCafe(name)
+                && WantMatcher.genericMeal(name, null) == null
                 && !GENERIC_VISITS.contains(name);
     }
 

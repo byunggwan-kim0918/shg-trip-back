@@ -953,4 +953,38 @@ class TripSkeletonPlannerTest {
         });
         assertThat(result.conflicts()).isEmpty();
     }
+
+    @Test
+    void unassignedGenericDinnerUsesMealSlotInsteadOfInventingAnAttraction() {
+        var wish = new DraftPlan.Want("d", "activity", "저녁 먹기", null, null, "evening", List.of());
+        var draft = new DraftPlan("관광", List.of(wish), List.of(
+                new DraftPlan.Day(1, "시내", "시내", List.of(), List.of()),
+                new DraftPlan.Day(2, "시내", null, List.of(), List.of())));
+        var result = planDraft("저녁 먹기", draft);
+        assertThat(result.request().draft().days().getFirst().items()).singleElement().satisfies(item -> {
+            assertThat(item.kind()).isEqualTo("meal");
+            assertThat(item.slot()).isEqualTo("dinner");
+            assertThat(item.placeNamed()).isFalse();
+        });
+        assertThat(result.conditions().wants()).singleElement().satisfies(w ->
+                assertThat(w.reach()).isNotEqualTo(TripConditions.Reach.NOT_FOUND));
+    }
+
+    @Test
+    void scopedDinnerKeepsNamedMealsAndDoesNotDuplicateAnExistingSlot() {
+        var wish = new DraftPlan.Want("d", "activity", "둘째 날 저녁 먹기", null, null, "evening", List.of());
+        var restaurant = new DraftPlan.Item("dinner", "meal", "예약한 식당", "시내", true, null, null, null);
+        for (var existing : List.of(List.<DraftPlan.Item>of(), List.of(restaurant))) {
+            var draft = new DraftPlan("관광", List.of(wish), List.of(
+                    new DraftPlan.Day(1, "시내", "시내", List.of(restaurant), List.of()),
+                    new DraftPlan.Day(2, "시내", null, existing, List.of())));
+            var days = planDraft(wish.text(), draft).request().draft().days();
+            assertThat(days.getFirst().items()).containsExactly(restaurant);
+            assertThat(days.getLast().items()).singleElement().satisfies(item -> {
+                assertThat(item.slot()).isEqualTo("dinner");
+                if (existing.isEmpty()) assertThat(item.want()).isEqualTo("d");
+                else assertThat(item).isEqualTo(restaurant);
+            });
+        }
+    }
 }

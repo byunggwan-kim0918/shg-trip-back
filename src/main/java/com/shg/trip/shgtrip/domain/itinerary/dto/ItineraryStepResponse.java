@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.itinerary.dto;
 import com.shg.trip.shgtrip.domain.place.dto.VisitFacts;
 
 import com.shg.trip.shgtrip.domain.itinerary.entity.ItineraryStep;
+import com.shg.trip.shgtrip.domain.planning.dto.AssemblyItineraryOutput;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.domain.planning.service.EmbeddedMeals;
 import com.shg.trip.shgtrip.domain.planning.service.SavedDayEdits;
@@ -70,7 +71,9 @@ public record ItineraryStepResponse(
                 step.getTransportationDuration(),
                 step.getTransportationDistance(),
                 step.getTransportationCost(),
-                step.getNotes(),
+                // 과거 저장된 설명도 현재 장소의 근거로 확인한다. 사용자 메모는 별도 필드로 보존한다.
+                AssemblyItineraryOutput.groundedStory(step.getNotes(),
+                        step.getPlace() == null ? null : step.getPlace().getDescription()),
                 SavedItineraryFacts.placeNote(step.getPlace()),
                 step.getUserNotes(),
                 step.getEstimatedCost(),

@@ -89,10 +89,7 @@ public final class SavedDayEdits {
             if (original != null && original > at) {
                 Place place = step.getPlace();
                 VisitFacts known = place == null || place.getId() == null ? null : facts.get(place.getId());
-                if (place == null || date == null || !Boolean.FALSE.equals(OpeningCheck.openDuring(place, known, date,
-                        ScheduleTimes.formatMinutes(original), ScheduleTimes.formatMinutes(original + stay)))) {
-                    at = original;
-                }
+                at = preferStart(place, known, date, at, stay, original);
             }
             VisitReservation reserved = reservationForRetime(step, daySteps, date, reservations);
             if (reserved != null) {
@@ -214,6 +211,25 @@ public final class SavedDayEdits {
         return new NewVisit(minutes, cost.won(), basis == null ? null : basis.name());
     }
 
+    /** 날짜 이동은 순서를 바꾸지만 점심과 저녁을 구분하던 시각은 가능한 한 유지한다. */
+    public static String mealStartForMove(ItineraryStep step, VisitFacts facts) {
+        Integer start = ScheduleTimes.toMinutesOrNull(step.getStartTime());
+        if (start == null || step.getPlace() == null
+                || !SavedItineraryFacts.candidate(step.getPlace()).withVisit(facts).mealEligible()) {
+            return null;
+        }
+        return InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)
+                || InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END)
+                ? step.getStartTime() : null;
+    }
+
+    private static int preferStart(Place place, VisitFacts facts, LocalDate date, int arrival, int stay, Integer original) {
+        if (original == null || original <= arrival) return arrival;
+        if (place != null && date != null && Boolean.FALSE.equals(OpeningCheck.openDuring(place, facts, date,
+                ScheduleTimes.formatMinutes(original), ScheduleTimes.formatMinutes(original + stay)))) return arrival;
+        return original;
+    }
+
     /** 이동은 후보 위치별로 외부에 묻지 않고 기존 구간 기록과 같은 수단의 추정을 비교한다. */
     public static int bestInsertIndex(List<ItineraryStep> daySteps, Place place) {
         return bestInsertIndex(daySteps, place, newVisit(place).minutes(), null, null, null, List.of());
@@ -221,6 +237,13 @@ public final class SavedDayEdits {
 
     public static int bestInsertIndex(List<ItineraryStep> daySteps, Place place, int minutes, String preference,
                                       LocalDate date, VisitFacts facts, List<VisitReservation> reservations) {
+        return bestInsertIndex(daySteps, place, minutes, preference, date, facts, reservations, null);
+    }
+
+    public static int bestInsertIndex(List<ItineraryStep> daySteps, Place place, int minutes, String preference,
+                                      LocalDate date, VisitFacts facts, List<VisitReservation> reservations,
+                                      String preferredStart) {
+        Integer original = ScheduleTimes.toMinutesOrNull(preferredStart);
         int first = 0;
         while (first + 1 < daySteps.size() && isAnchor(daySteps.get(first).getPlace())) first++;
         int last = daySteps.size();
@@ -239,7 +262,8 @@ public final class SavedDayEdits {
             fallback = at;
             int start = prev == null ? ScheduleTimes.toMinutesOrZero(daySteps.getFirst().getStartTime())
                     : ScheduleTimes.toMinutesOrZero(prev.getEndTime()) + in.durationMin();
-            int open = afterOpening(place, date, start, minutes, facts);
+            int preferred = preferStart(place, facts, date, start, minutes, original);
+            int open = afterOpening(place, date, preferred, minutes, facts);
             if (open + minutes > ScheduleTuning.END_OF_DAY_MINUTES || date != null &&
                     Boolean.FALSE.equals(OpeningCheck.openDuring(place, facts, date, ScheduleTimes.formatMinutes(open),
                             ScheduleTimes.formatMinutes(open + minutes)))) continue;
@@ -249,7 +273,8 @@ public final class SavedDayEdits {
                     : SavedItineraryFacts.legBetween(prev.getPlace(), next.getPlace(), preference);
             int replaced = direct == null ? 0 : direct.durationMin();
             long cost = Math.max(0, (in == null ? 0 : in.durationMin()) + (out == null ? 0 : out.durationMin()) - replaced);
-            cost += open - start;
+            // 끼니 전의 기존 자유시간을 새 대기로 세면 저녁 방문을 밤 일정 뒤로 밀게 된다.
+            cost += original == null ? open - start : Math.abs(open - original);
             for (int j = at; j < daySteps.size(); j++) {
                 var step = daySteps.get(j);
                 int shift = arriving - ScheduleTimes.toMinutesOrZero(step.getStartTime());

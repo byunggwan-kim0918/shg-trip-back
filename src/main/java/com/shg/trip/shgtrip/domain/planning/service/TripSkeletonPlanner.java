@@ -143,7 +143,7 @@ public class TripSkeletonPlanner {
         Map<String, double[]> spots = wantSpots(withUser, pinned, base);
         DraftPlan withMeals = alignRequestedMeals(withUser, userById, input.startDate(), dayCount);
         DraftPlan withWants = withAllWants(withMeals, dayCount, base.cityNames(), notes, spots, dayAreas(base),
-                input.regionAllocation(), userById);
+                input.regionAllocation(), userById, input.startDate());
         DraftPlan directed = alignTransferVisits(withWants, base, pinned, userById, notes);
         Map<String, DraftPlan.Want> preferredTimes = new HashMap<>();
         for (var wish : nz(visits.wants())) {
@@ -534,13 +534,13 @@ public class TripSkeletonPlanner {
     static DraftPlan withAllWants(DraftPlan draft, int dayCount, List<String> cityNames, List<String> notes,
                                   Map<String, double[]> spots, List<Destination> dayAreas,
                                   Map<String, List<String>> allocation) {
-        return withAllWants(draft, dayCount, cityNames, notes, spots, dayAreas, allocation, Map.of());
+        return withAllWants(draft, dayCount, cityNames, notes, spots, dayAreas, allocation, Map.of(), null);
     }
 
     private static DraftPlan withAllWants(DraftPlan draft, int dayCount, List<String> cityNames, List<String> notes,
                                           Map<String, double[]> spots, List<Destination> dayAreas,
                                           Map<String, List<String>> allocation,
-                                          Map<String, DraftItineraryPlanner.UserWant> userById) {
+                                          Map<String, DraftItineraryPlanner.UserWant> userById, LocalDate startDate) {
         Set<String> placed = new HashSet<>();
         for (DraftPlan.Day day : nz(draft.days())) {
             for (DraftPlan.Item item : nz(day.items())) if (item.want() != null) placed.add(item.want());
@@ -550,13 +550,23 @@ public class TripSkeletonPlanner {
             if (w.id() == null || "city".equals(w.kind()) || placed.contains(w.id())) continue;
             Integer near = namesCity(w, cityNames) ? null : nearestDay(spots.get(w.id()), days, dayCount, dayAreas, allocation);
             int at = near != null ? near : dayFor(w, days, dayCount, cityNames);
-            DraftPlan.Day day = days.stream().filter(x -> x.day() == at).findFirst().orElse(null);
-            if (day == null) continue;
-            List<DraftPlan.Item> items = new ArrayList<>(nz(day.items()));
-            items.add(itemFor(w, day.area(), userById.get(w.id())));
-            days.set(days.indexOf(day), new DraftPlan.Day(day.day(), day.area(), day.lodgingArea(), items,
-                    day.spares()));
-            notes.add(at + "일차에 초안이 빠뜨린 요구를 넣음: " + w.text());
+            var user = userById.get(w.id());
+            boolean meal = (user == null || !user.requiresIdentity() && user.dish() == null)
+                    && WantMatcher.genericMeal(w.text(), w.food()) != null;
+            var scope = meal ? WantMatcher.visitScope(w.text(), startDate, dayCount) : null;
+            boolean scoped = meal && (scope.daily() || !scope.days().isEmpty());
+            for (int i = 0; i < days.size(); i++) {
+                var day = days.get(i);
+                if (scoped ? !scope.daily() && !scope.days().contains(day.day()) : day.day() != at) continue;
+                var item = itemFor(w, day.area(), user);
+                // 특정 메뉴·식당이 이미 들어간 같은 끼니를 일반 식사로 덮어쓰지 않는다.
+                if (meal && days.stream().filter(d -> !scoped || d.day() == day.day())
+                        .anyMatch(d -> hasMeal(nz(d.items()), item.slot()))) continue;
+                List<DraftPlan.Item> items = new ArrayList<>(nz(day.items()));
+                items.add(item);
+                days.set(i, withItems(day, items));
+                notes.add(day.day() + "일차에 초안이 빠뜨린 요구를 넣음: " + w.text());
+            }
         }
         return new DraftPlan(draft.concept(), draft.wants(), days);
     }
@@ -587,7 +597,8 @@ public class TripSkeletonPlanner {
         Map<String, DraftPlan.Want> untimed = new HashMap<>();
         for (DraftPlan.Want w : nz(draft.wants())) {
             String t = timing(w.time());
-            if (w.id() != null && !"food".equals(w.kind()) && t != null) timed.put(w.id(), w);
+            if (w.id() != null && !"food".equals(w.kind()) && t != null
+                    && WantMatcher.genericMeal(w.text(), w.food()) == null) timed.put(w.id(), w);
         }
         if (timed.isEmpty()) return draft;
         List<DraftPlan.Day> days = new ArrayList<>(nz(draft.days()));
@@ -748,19 +759,24 @@ public class TripSkeletonPlanner {
         return fallback;
     }
 
+    private static boolean hasMeal(List<DraftPlan.Item> items, String slot) {
+        return items.stream().anyMatch(i -> "meal".equals(i.kind()) && slot.equals(i.slot()));
+    }
+
     private static DraftPlan.Item itemFor(DraftPlan.Want w, String area, DraftItineraryPlanner.UserWant user) {
         String first = nz(w.satisfy()).stream().findFirst().orElse(null);
         boolean evening = "evening".equals(w.time()) || "night".equals(w.time());
-        if ("food".equals(w.kind())) {
-            boolean named = user != null && user.requiresIdentity();
-            String meal = user == null ? "" : Objects.toString(user.meal(), "");
+        boolean named = user != null && user.requiresIdentity();
+        String generic = named ? null : WantMatcher.genericMeal(w.text(), w.food());
+        if ("food".equals(w.kind()) || generic != null) {
+            String meal = user != null && user.meal() != null ? user.meal() : Objects.toString(generic, "");
             String slot = switch (meal) {
                 case "아침" -> "morning";
                 case "점심" -> "lunch";
                 case "저녁" -> "dinner";
                 default -> evening ? "dinner" : "lunch";
             };
-            String name = named ? w.place() : w.food() != null ? w.food() : w.text();
+            String name = named ? w.place() : generic != null || w.food() == null ? w.text() : w.food();
             return new DraftPlan.Item(slot, "meal", name, area, named, w.id(), null, null);
         }
         String name = w.place() != null ? w.place() : first != null ? first : w.text();
@@ -812,7 +828,8 @@ public class TripSkeletonPlanner {
                           Map<Integer, DraftItineraryPlanner.LodgingNeed> needs, List<String> conflicts,
                           Set<String> infeasible) {
         String time = w.time();
-        if (time == null || "food".equals(w.kind()) || infeasible.contains(w.id())) return;
+        if (time == null || "food".equals(w.kind()) || infeasible.contains(w.id())
+                || WantMatcher.genericMeal(w.text(), w.food()) != null) return;
         String name = w.place() != null ? w.place() : nz(w.satisfy()).stream().findFirst().orElse(null);
         double[] at = pin != null ? CandidateGeo.coordsOf(pin)
                 : name == null ? null : placeCenter(name, w.localNames(), base);
@@ -994,11 +1011,13 @@ public class TripSkeletonPlanner {
                 text = WantMatcher.withoutSolarEstimate(text, base.input().description());
             }
             boolean exactPlace = user != null && user.requiresIdentity();
+            boolean genericMeal = !exactPlace && WantMatcher.genericMeal(text, w.food()) != null;
+            if (genericMeal) food = null;
             boolean genericCafe = food == null && WantMatcher.genericCafe(text);
             if (exactPlace) {
                 PlaceCandidate pin = pinned.get(w.id());
                 if (pin != null && pin.placeId() != null) placeIds.add(pin.placeId());
-            } else if (food == null && !regionalMeal && (!genericCafe || pinned.containsKey(w.id()))) {
+            } else if (food == null && !regionalMeal && !genericMeal && (!genericCafe || pinned.containsKey(w.id()))) {
                 PlaceCandidate pin = pinned.get(w.id());
                 if (pin != null && pin.placeId() != null) {
                     placeIds.add(pin.placeId());
@@ -1013,7 +1032,7 @@ public class TripSkeletonPlanner {
             }
             TripConditions.Reach reach = exactPlace && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
                     : infeasible.contains(w.id()) ? TripConditions.Reach.NO_SLOT
-                    : !regionalMeal && !genericCafe && food == null && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
+                    : !regionalMeal && !genericMeal && !genericCafe && food == null && placeIds.isEmpty() ? TripConditions.Reach.NOT_FOUND
                     : shortStay ? TripConditions.Reach.NO_SLOT
                     : TripConditions.Reach.PLACEABLE;
             String time = user != null && user.time() != null ? user.time() : w.time();

@@ -680,4 +680,58 @@ class TripConditionChecksTest {
         assertThat(evaluate(List.of(tooEarly), 1, c)).extracting(Violation::rule).contains(Rule.WANT_NO_SLOT);
         assertThat(evaluate(List.of(after), 1, c)).extracting(Violation::rule).doesNotContain(Rule.WANT_NO_SLOT);
     }
+
+    @Test
+    void genericDinnerNeedsAMealOnTheRequestedDayAndNotAPlaceName() {
+        var dinner = new TripConditions.Want("둘째 날 저녁 먹기", null, List.of(), null,
+                TripConditions.Reach.NOT_FOUND, false, false);
+        var c = conditions(List.of(dinner), null, null, List.of());
+        var wrong = List.of(step(1, 1, "18:00", "19:10", LUNCH),
+                step(2, 2, "12:00", "13:10", SASHIMI), step(3, 2, "18:00", "19:10", BEACH_SPOT));
+        assertThat(evaluate(wrong, 2, c)).filteredOn(v -> v.evidence().contains(dinner.text()))
+                .singleElement().satisfies(v -> {
+                    assertThat(v.day()).isEqualTo(2);
+                    assertThat(v.rule()).isEqualTo(Rule.WANT_NO_SLOT);
+                });
+        var fulfilled = List.of(step(1, 1, "12:00", "13:10", LUNCH),
+                step(2, 2, "18:00", "19:10", SASHIMI));
+        assertThat(evaluate(fulfilled, 2, c)).filteredOn(v -> v.evidence().contains(dinner.text()))
+                .extracting(Violation::rule).containsExactly(Rule.HOURS_UNKNOWN);
+    }
+
+    @Test
+    void dinnerActivityIsNotASunsetAndCannotReplaceARequiredDishOrRestaurant() {
+        var generic = new TripConditions.Want("저녁 먹기", "evening", List.of(), null,
+                TripConditions.Reach.PLACEABLE, true, false);
+        var restaurant = new TripConditions.Want("저녁 먹기", null, List.of(), null,
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(),
+                java.util.Set.of(LUNCH.placeId()), true, "저녁");
+        var dish = new TripConditions.Want("저녁에 국밥 먹기", null, List.of(), "국밥",
+                TripConditions.Reach.PLACEABLE, true, false);
+        var meal = List.of(step(1, 1, "17:50", "19:00", SASHIMI));
+        assertThat(evaluate(meal, 1, conditions(List.of(generic), null, null, List.of())))
+                .noneMatch(v -> v.severity() == ItineraryRules.Severity.HARD);
+        for (var required : List.of(generic, restaurant, dish)) {
+            var steps = required == generic ? List.of(step(1, 1, "12:00", "13:00", SASHIMI)) : meal;
+            assertThat(evaluate(steps, 1, conditions(List.of(required), null, null, List.of())))
+                    .anyMatch(v -> v.severity() == ItineraryRules.Severity.HARD
+                            && v.evidence().contains(required.text()));
+        }
+    }
+
+    @Test
+    void aSelectedSightDoesNotFulfilALegacyCafePreference() {
+        var cafe = new TripConditions.Want("카페 가기", null, List.of(), null,
+                TripConditions.Reach.NOT_FOUND, false, false, List.of(), List.of(),
+                java.util.Set.of(BEACH_SPOT.placeId()), false, null, true);
+        var conditions = new TripConditions(List.of(cafe), Map.of(), List.of(), false, "walk", null, null,
+                "normal", java.util.Set.of(BEACH_SPOT.placeId()));
+        var visits = List.of(step(1, 1, "14:00", "15:10", BEACH_SPOT));
+        assertThat(evaluate(visits, 1, conditions)).extracting(Violation::rule)
+                .contains(Rule.WANT_NO_SLOT).doesNotContain(Rule.WANT_NOT_FOUND);
+        var actual = candidate(71, "모퉁이 쉼터", "Dining and Drinking > Cafe", "CAFE", null);
+        var fulfilled = List.of(visits.getFirst(), step(2, 1, "15:30", "16:30", actual));
+        assertThat(evaluate(fulfilled, 1, conditions, List.of(BEACH_SPOT, actual))).extracting(Violation::rule)
+                .doesNotContain(Rule.WANT_NO_SLOT, Rule.WANT_NOT_FOUND);
+    }
 }

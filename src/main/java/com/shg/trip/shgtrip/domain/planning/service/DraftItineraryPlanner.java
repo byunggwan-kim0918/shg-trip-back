@@ -1280,6 +1280,10 @@ public class DraftItineraryPlanner {
     }
 
     private static Dish dishOf(DraftPlan.Item item, DraftPlan.Want want, Request req) {
+        if (!item.placeNamed() && "meal".equals(item.kind())
+                && WantMatcher.genericMeal(item.name(), want == null ? null : want.food()) != null) {
+            return Dish.NONE;
+        }
         if (isFoodWant(want)) {
             String food = want.food() != null && !want.food().isBlank() ? want.food() : item.name();
             return new Dish(food, true, true, want.satisfy() == null ? List.of() : want.satisfy(), want.foodAliases());
@@ -2404,8 +2408,9 @@ public class DraftItineraryPlanner {
         var lunchWants = timedItems.stream().filter(i -> "lunch".equals(i.slot()) && isFoodWant(wants.get(i.want())))
                 .map(DraftPlan.Item::want).collect(java.util.stream.Collectors.toSet());
         return timedItems.stream().map(i -> "morning".equals(i.slot()) && "meal".equals(i.kind())
-                && isFoodWant(wants.get(i.want())) && ("breakfast".equals(wants.get(i.want()).time())
-                || lunchWants.stream().anyMatch(w -> !w.equals(i.want())))
+                && ("아침".equals(WantMatcher.genericMeal(i.name(), null))
+                || isFoodWant(wants.get(i.want())) && ("breakfast".equals(wants.get(i.want()).time())
+                || lunchWants.stream().anyMatch(w -> !w.equals(i.want()))))
                 ? i : mealSlot(i)).toList();
     }
 
