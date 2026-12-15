@@ -133,7 +133,7 @@ public final class FeedCoverage {
             this.clock = clock;
         }
 
-        public FeedCoverage get() {
+        public synchronized FeedCoverage get() {
             Instant now = clock.instant();
             if (checkedAt.plus(RECHECK).isAfter(now)) return current;
             checkedAt = now;
@@ -152,7 +152,7 @@ public final class FeedCoverage {
         }
 
         /** 서빙 중인 그래프의 SHA-256. 이전 메타데이터는 빌드 시각을 사용한다. */
-        public String version() {
+        public synchronized String version() {
             FeedCoverage c = get();
             if (c.graphSha256 != null) return c.graphSha256;
             if (c.builtAt() != null) return c.builtAt();

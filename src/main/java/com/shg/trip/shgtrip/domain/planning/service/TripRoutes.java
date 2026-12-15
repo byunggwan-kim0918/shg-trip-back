@@ -633,20 +633,77 @@ public class TripRoutes {
             }
         }
 
+        // 숙소를 옮기는 날에는 직전 방문의 종료 시각이 열차 조회의 입력이다.
+        // 공항·예약 마감, 이미 조회한 구간과 다른 도시 간 이동이 있는 날은 기존 우선순위를 지킨다.
+        private static boolean dependsOnLocalArrival(DayBuilder.Frame frame, List<DayBuilder.Hop> hops) {
+            if (hops.size() < 2 || frame.endIsHub() || frame.hardEnd() || frame.checkIn() != null
+                    || frame.arrivalHub() != null) return false;
+            var last = hops.getLast();
+            var approach = hops.get(hops.size() - 2);
+            return last.to() == frame.endAt() && last.leg().route() == null && "TRAIN".equals(last.leg().mode())
+                    && approach.to() == last.from() && approach.leg().route() == null
+                    && travelMode(approach.leg().mode()) == TravelMode.TRANSIT
+                    && hops.subList(0, hops.size() - 1).stream()
+                    .noneMatch(h -> ScheduleTuning.INTERCITY_LEG_MODES.contains(h.leg().mode()));
+        }
+
+        /** 같은 그래프에서 앞선 시내 이동들이 계산 자리를 다 쓰기 전에 출발이 바뀌는 연결을 먼저 맞춘다. */
+        private Day prepareConnection(DayBuilder.Frame frame, DayBuilder.Built built) {
+            var hops = built.hops();
+            var approach = hops.get(hops.size() - 2);
+            var answers = resolve(frame, built, List.of(approach));
+            var answer = answers.get(approach);
+            if (answer == null || unanswered(answer) || answer.unreachable() || agrees(approach, answer)) return null;
+            var next = withAnswers(frame, built, answers);
+            var adjusted = next.built().hops();
+            if (!built.stops().equals(next.built().stops()) || hops.size() != adjusted.size()
+                    || hops.getLast().departMin() == adjusted.getLast().departMin()) return null;
+            for (int i = 0; i < hops.size(); i++) {
+                var old = hops.get(i);
+                var updated = adjusted.get(i);
+                if (old.from() != updated.from() || old.to() != updated.to()
+                        || i < hops.size() - 1 && old.departMin() != updated.departMin()) return null;
+            }
+            return next;
+        }
+
+        private static Day withAnswers(DayBuilder.Frame frame, DayBuilder.Built current,
+                                       Map<DayBuilder.Hop, TransportLeg> answers) {
+            var routes = new HashMap<>(frame.routes());
+            answers.forEach((h, leg) -> {
+                if (leg != null) routes.put(DayBuilder.hopKey(h.from(), h.to()), leg);
+            });
+            var next = frame.withRoutes(routes);
+            return new Day(next, DayBuilder.retimed(next, current));
+        }
+
         private Day align(DayBuilder.Frame initialFrame, DayBuilder.Built initial, int rounds, boolean compareEstimate) {
             DayBuilder.Frame frame = initialFrame;
             DayBuilder.Built current = initial;
-            Map<String, TransportLeg> routes = new HashMap<>(frame.routes());
+            boolean prioritize = rounds > 0 && dependsOnLocalArrival(frame, current.hops());
+            if (prioritize) {
+                var adjusted = prepareConnection(frame, current);
+                if (adjusted != null) {
+                    frame = adjusted.frame();
+                    current = adjusted.built();
+                    stats.retimes.incrementAndGet();
+                }
+            }
             for (int round = 0; ; round++) {
-                Map<DayBuilder.Hop, TransportLeg> answers = resolve(frame, current, current.hops());
+                var hops = current.hops();
+                Map<DayBuilder.Hop, TransportLeg> answers;
+                if (prioritize && round == 0) {
+                    answers = resolve(frame, current, List.of(hops.getLast()));
+                    answers.putAll(resolve(frame, current, hops.subList(0, hops.size() - 1)));
+                } else {
+                    answers = resolve(frame, current, hops);
+                }
                 if (compareEstimate && round == 0) answers.forEach(stats::compareEstimate);
                 boolean consistent = answers.entrySet().stream().allMatch(e -> agrees(e.getKey(), e.getValue()));
                 if (consistent || round == rounds) return new Day(frame, settled(frame, current, answers));
-                answers.forEach((h, leg) -> {
-                    if (leg != null) routes.put(DayBuilder.hopKey(h.from(), h.to()), leg);
-                });
-                frame = frame.withRoutes(routes);
-                current = DayBuilder.retimed(frame, current);
+                Day next = withAnswers(frame, current, answers);
+                frame = next.frame();
+                current = next.built();
                 stats.retimes.incrementAndGet();
             }
         }

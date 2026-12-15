@@ -17,8 +17,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RoutingHttpTest {
 
-    @Test
-    void 중단된_자체_조회만_같은_요청_ID로_취소한다() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void 중단과_기한_만료_모두_자체_조회만_같은_요청_ID로_취소한다(boolean interrupt) throws Exception {
         var started = new CompletableFuture<String>();
         var cancel = new CompletableFuture<String>();
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
@@ -40,9 +41,11 @@ class RoutingHttpTest {
             server.start();
             var uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/otp/gtfs/v1");
             var caller = pool.submit(() -> new RoutingHttp().postJson(uri, "{}", Map.of("X-SHG-Call", "one"),
-                    Duration.ofSeconds(10)));
+                    interrupt ? Duration.ofSeconds(10) : Duration.ofSeconds(1)));
             assertThat(started.get(3, TimeUnit.SECONDS)).isEqualTo("one");
-            caller.cancel(true);
+            if (interrupt) caller.cancel(true);
+            else assertThatThrownBy(() -> caller.get(3, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(RoutingHttp.CallFailed.class).hasRootCauseMessage("timeout");
             assertThat(cancel.get(3, TimeUnit.SECONDS)).isEqualTo("one");
         } finally {
             server.stop(0);

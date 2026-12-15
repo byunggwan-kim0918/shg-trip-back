@@ -176,6 +176,37 @@ class RouteCacheTest {
         assertThat(read.itineraries().getFirst().departure().getOffset().getTotalSeconds()).isEqualTo(9 * 3600);
     }
 
+    @Test
+    void 같은_시간칸에서_출발이_앞당겨져도_각_시각의_경로와_판을_분리한다() {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        var cache = new RouteCache(redis, new ObjectMapper().findAndRegisterModules());
+        RouteProvider p = mock(RouteProvider.class);
+        when(p.settings()).thenReturn(RoutingTestSettings.settings("otp", Set.of(TravelMode.TRANSIT), 1, null, 0, "Asia/Tokyo"));
+        when(p.id()).thenReturn("p");
+        var later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(4), nine.mode());
+        var first = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 5)));
+        var earlier = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 1)));
+        String key = RouteCache.key(p, later, "v1");
+        var saved = new java.util.HashMap<String, String>();
+        stored(ops, saved);
+        when(ops.setIfAbsent(eq(key), org.mockito.ArgumentMatchers.anyString(), eq(Duration.ofHours(1))))
+                .thenAnswer(inv -> saved.putIfAbsent(key, inv.getArgument(1)) == null);
+        cache.put(p, later, first, "v1");
+        assertThat(cache.get(p, nine, "v1")).isEmpty();
+        cache.put(p, nine, earlier, "v1");
+        var json = ArgumentCaptor.forClass(String.class);
+        verify(ops).set(eq(key + ":alternate"), json.capture(), eq(Duration.ofMinutes(15)));
+        saved.put(key + ":alternate", json.getValue());
+        assertThat(cache.get(p, nine, "v1")).contains(earlier);
+        assertThat(cache.get(p, later, "v1")).contains(first);
+        assertThat(cache.get(p, nine, "v2")).isEmpty();
+        var other = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusSeconds(30), nine.mode());
+        assertThat(cache.get(p, other, "v1")).isEmpty();
+    }
+
     /** 여러 칸을 한 번에 읽는 조회(MGET)에 저장된 값만 돌려준다. */
     private static void stored(ValueOperations<String, String> ops, java.util.Map<String, String> byKey) {
         when(ops.multiGet(org.mockito.ArgumentMatchers.anyList())).thenAnswer(inv -> {

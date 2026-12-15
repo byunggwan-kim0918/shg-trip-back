@@ -3,6 +3,7 @@ package com.shg.trip.shgtrip.domain.routing;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
@@ -43,7 +44,8 @@ public class RouteCache {
     public RouteCache(StringRedisTemplate redis, ObjectMapper objectMapper) {
         this.redis = redis;
         // 기본 설정은 읽을 때 시각을 UTC로 바꿔 현지 시각 표시가 어긋난다.
-        this.mapper = objectMapper.copy().disable(DeserializationFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE);
+        this.mapper = objectMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+                .disable(DeserializationFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE);
     }
 
     public Optional<RouteResult> get(RouteProvider provider, RouteQuery q) {
@@ -56,13 +58,17 @@ public class RouteCache {
             List<String> keys = new java.util.ArrayList<>();
             int lookback = q.arriveBy() || q.stops() != null || q.mode() != TravelMode.TRANSIT ? 0 : LOOKBACK_BUCKETS;
             for (int back = 0; back <= lookback; back++) keys.add(key(provider, q, version, back));
+            // 재배치 전후 출발이 같은 칸에서 서로의 결과를 밀어내지 않도록 보조 칸 하나만 함께 읽는다.
+            boolean extra = hasAlternate(provider, q, version);
+            if (extra) keys.add(1, keys.getFirst() + ":alternate");
             List<String> found = redis.opsForValue().multiGet(keys);
             if (found == null) return Optional.empty();
             Instant now = Instant.now();
-            for (int back = 0; back < found.size(); back++) {
-                String json = found.get(back);
+            for (int index = 0; index < found.size(); index++) {
+                String json = found.get(index);
                 if (json == null) continue;
                 Entry e = mapper.readValue(json, Entry.class);
+                if (extra && index == 1 && !e.queriedAt().isEqual(q.departAt().toOffsetDateTime())) continue;
                 if (!cacheable(e.result(), now)) continue;
                 Optional<RouteResult> fitted = fitTo(e.result(), e.queriedAt(), q);
                 if (fitted.isPresent()) return fitted;
@@ -89,10 +95,27 @@ public class RouteCache {
         if (!cacheable(result, Instant.now())) return;
         try {
             Entry e = new Entry(q.departAt().toOffsetDateTime(), result.withAttempts(List.of()));
-            redis.opsForValue().set(key(provider, q, version), mapper.writeValueAsString(e), ttl);
+            String key = key(provider, q, version);
+            String json = mapper.writeValueAsString(e);
+            var values = redis.opsForValue();
+            if (hasAlternate(provider, q, version) && result.status() == RouteStatus.FOUND
+                    && result.itineraries().stream().anyMatch(it -> onRequestedTimetable(it, q))) {
+                if (Boolean.TRUE.equals(values.setIfAbsent(key, json, ttl))) return;
+                // 보조 칸은 같은 출발 시각의 단기 재계산에만 사용하고 기존 TTL을 연장하지 않는다.
+                Duration bucket = provider.settings().cacheBucket();
+                values.set(key + ":alternate", json, ttl.compareTo(bucket) < 0 ? ttl : bucket);
+            } else {
+                values.set(key, json, ttl);
+            }
         } catch (RuntimeException | JsonProcessingException e) {
             log.warn("route cache write failed provider={} cause={}", provider.id(), e.getClass().getSimpleName());
         }
+    }
+
+    private static boolean hasAlternate(RouteProvider provider, RouteQuery q, String version) {
+        return version != null && !version.isBlank() && "otp".equals(provider.settings().type())
+                && q.mode() == TravelMode.TRANSIT && !q.arriveBy() && q.stops() == null
+                && q.constraints().equals(JourneyConstraints.DEFAULT) && provider.settings().cacheBucket().isPositive();
     }
 
     private static boolean cacheable(RouteResult result, Instant now) {
