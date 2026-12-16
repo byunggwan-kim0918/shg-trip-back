@@ -20,6 +20,11 @@ public interface RouteProvider {
         return false;
     }
 
+    /** 실시간 갱신을 그래프 판으로 확인할 수 없는 공급자는 요청 간 캐시를 건너뛴다. */
+    default boolean bypassRouteCache() {
+        return false;
+    }
+
     /** 응답을 낸 데이터의 판(그래프 빌드 시각 등). 판이 바뀌면 캐시를 새로 채운다. 모르면 null이다. */
     default String dataVersion() {
         return null;

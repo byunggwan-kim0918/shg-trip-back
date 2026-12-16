@@ -99,7 +99,7 @@ public class TripGenerationExecutor {
 
     private void run(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
                      long started) {
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         var conflict = ItineraryRules.bookingConflict(request.startDate(), request.reservations());
         if (conflict != null) {
             throw new QualityGate.Rejected(new ItineraryRules.Verdict(
@@ -120,7 +120,7 @@ public class TripGenerationExecutor {
             return;
         }
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "SEARCHING", 20, "장소를 검색하고 있습니다...");
         DraftRequestFactory.Prepared prepared = withHeartbeat(emitter,
                 () -> requestFactory.prepare(request, enriched.enrichedInput()));
@@ -131,11 +131,11 @@ public class TripGenerationExecutor {
                 + "순서 유지는 방문 경험이 아니므로 wants에 넣지 마세요. 추가 선호는 별도 항목으로 다루세요.\n"
                 + request.revision().summary());
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "SELECTING", 50, "날짜별 장소를 선택하고 있습니다...");
         DraftCallGenerator.Drafted drafted = withHeartbeat(emitter, () -> modelCall(() -> tripPlanner.draft(base, prompt)));
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "OPTIMIZING", 65, "동선과 시간을 확정하고 있습니다...");
         TripPlanner.Planned planned;
         try {

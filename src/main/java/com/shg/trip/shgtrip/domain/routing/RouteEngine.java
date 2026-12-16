@@ -63,10 +63,12 @@ public class RouteEngine {
     private final boolean enabled;
     private static final class SharedQuery {
         final FutureTask<RouteResult> task;
+        final java.time.Instant deadline;
         // 등록과 해제는 같은 키의 inFlight.compute 안에서만 한다.
         int waiters;
 
-        SharedQuery(Callable<RouteResult> lookup) {
+        SharedQuery(java.time.Instant deadline, Callable<RouteResult> lookup) {
+            this.deadline = deadline;
             task = new FutureTask<>(lookup);
         }
     }
@@ -272,10 +274,11 @@ public class RouteEngine {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted").withAttempts(attempts);
             }
             String version = p.dataVersion();
+            boolean bypass = p.bypassRouteCache();
             Optional<RouteResult> cached = cache.get(p, q, version);
             boolean fromCache = cached.isPresent();
             RouteResult r = cached.orElseGet(() -> call(p, q, c, version));
-            if (!java.util.Objects.equals(version, p.dataVersion())) {
+            if (dataChanged(p, version, bypass)) {
                 attempts.add(new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE, VERSION_CHANGED, false, null));
                 continue;
             }
@@ -284,7 +287,7 @@ public class RouteEngine {
                 fallbackFrom(attempts).ifPresent(a -> fallback(a, p));
                 if (connectStops && p.settings().stopToStop() && q.mode() == TravelMode.TRANSIT) {
                     r = connect(q, p, r, c);
-                    if (!java.util.Objects.equals(version, p.dataVersion())) {
+                    if (dataChanged(p, version, bypass)) {
                         attempts.set(attempts.size() - 1, new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE,
                                 VERSION_CHANGED, false, null));
                         continue;
@@ -337,21 +340,31 @@ public class RouteEngine {
 
     private RouteResult cachedOrCall(RouteProvider p, RouteQuery q, Call c) {
         String version = p.dataVersion();
+        boolean bypass = p.bypassRouteCache();
         RouteResult result = cache.get(p, q, version).orElseGet(() -> call(p, q, c, version));
-        return java.util.Objects.equals(version, p.dataVersion()) ? result
-                : RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
+        return dataChanged(p, version, bypass) ? RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED)
+                : result;
+    }
+
+    private static boolean dataChanged(RouteProvider provider, String version, boolean bypass) {
+        return !java.util.Objects.equals(version, provider.dataVersion()) || bypass != provider.bypassRouteCache();
     }
 
     /** 같은 조회를 쓰는 마지막 요청이 떠날 때 공급자 작업도 중단한다. */
     private RouteResult call(RouteProvider p, RouteQuery q, Call c, String version) {
+        return call(p, q, c, version, true);
+    }
+
+    private RouteResult call(RouteProvider p, RouteQuery q, Call c, String version, boolean canRejoin) {
         if (Thread.currentThread().isInterrupted()) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
         }
         if (!clock.instant().isBefore(c.deadline())) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
         }
-        String key = RouteCache.key(p, q, version) + "@" + q.departAt();
-        SharedQuery mine = new SharedQuery(() -> callInSlot(p, q, c, version));
+        boolean bypass = p.bypassRouteCache();
+        String key = RouteCache.key(p, q, version) + "@" + q.departAt() + "@" + bypass;
+        SharedQuery mine = new SharedQuery(c.deadline(), () -> callInSlot(p, q, c, version, bypass));
         SharedQuery shared = inFlight.compute(key, (ignored, current) -> {
             SharedQuery next = current == null ? mine : current;
             next.waiters++;
@@ -360,7 +373,17 @@ public class RouteEngine {
         try {
             if (shared == mine) Thread.startVirtualThread(shared.task);
             long left = Duration.between(clock.instant(), c.deadline()).toNanos();
-            return shared.task.get(Math.max(0, left), TimeUnit.NANOSECONDS);
+            RouteResult answer = shared.task.get(Math.max(0, left), TimeUnit.NANOSECONDS);
+            // 짧은 편집 기한으로 끝난 내부 계산만 남은 요청끼리 한 번 다시 합친다.
+            // 외부 호출은 최초 요청의 예산으로만 실행하고 자동 재시도하지 않는다.
+            if (canRejoin && shared != mine && !p.settings().external()
+                    && answer.status() == RouteStatus.UNAVAILABLE && shared.deadline.isBefore(c.deadline())
+                    && !clock.instant().isBefore(shared.deadline) && clock.instant().isBefore(c.deadline())
+                    && deadlineFailure(answer.reason())) {
+                inFlight.remove(key, shared);
+                return call(p, q, c, version, false);
+            }
+            return answer;
         } catch (TimeoutException e) {
             String reason = shared == mine ? "route deadline exceeded" : "route deadline exceeded waiting for shared query";
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), reason);
@@ -378,8 +401,12 @@ public class RouteEngine {
         }
     }
 
+    private static boolean deadlineFailure(String reason) {
+        return reason != null && (reason.contains("deadline") || reason.equals("otp timeout") || reason.equals("timeout"));
+    }
+
     /** 지연 중인 공급자를 기다리는 질의는 앱의 실제 실행 자리를 차지하지 않는다. */
-    private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c, String version) {
+    private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c, String version, boolean bypass) {
         int max = p.settings().maxConcurrent();
         Semaphore provider = max <= 0 ? null : slots.computeIfAbsent(p.id(), k -> new Semaphore(max, true));
         boolean providerAcquired = false;
@@ -395,7 +422,7 @@ public class RouteEngine {
             if (!activeAcquired || !clock.instant().isBefore(c.deadline())) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
             }
-            if (!java.util.Objects.equals(version, p.dataVersion())) {
+            if (dataChanged(p, version, bypass)) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
             }
             Runnable releaseProbe = health.claim(p.id());
@@ -403,7 +430,7 @@ public class RouteEngine {
             try {
                 // 엔진 시계는 시험에서 고정될 수 있어 HTTP 기한은 남은 시간으로 넘긴다.
                 java.time.Instant httpDeadline = java.time.Instant.now().plus(Duration.between(clock.instant(), c.deadline()));
-                return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline(), version));
+                return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline(), version, bypass));
             } finally {
                 releaseProbe.run();
             }
@@ -432,7 +459,7 @@ public class RouteEngine {
 
     /** @param deadline 이 조회의 기한. 기한에 걸려 끊겼는데 공급자에 준 시간이 짧으면 공급자 장애로 세지 않는다 */
     private RouteResult callOnce(RouteProvider p, RouteQuery q, CallAllowance allowance, java.time.Instant deadline,
-                                 String version) {
+                                 String version, boolean bypass) {
         if (Thread.currentThread().isInterrupted()) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
         }
@@ -457,8 +484,13 @@ public class RouteEngine {
         // 일정의 조회 기한에 걸려 끊긴 질의는 공급자 장애가 아니라 차단기를 열지 않는다.
         boolean cutByDeadline = r.status() == RouteStatus.UNAVAILABLE && !clock.instant().isBefore(deadline)
                 && Duration.ofNanos(elapsed).compareTo(FAILURE_MIN_WAIT) < 0;
-        if (!cutByDeadline) health.record(p.id(), r.status(), r.reason());
-        if (java.util.Objects.equals(version, p.dataVersion())) cache.put(p, q, r, version);
+        if (dataChanged(p, version, bypass)) return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
+        if (OtpRouteProvider.isAdmissionRejection(r)) {
+            meters.counter("routing.provider.admission.rejected", "provider", p.id(), "reason", r.reason()).increment();
+        } else if (!cutByDeadline) {
+            health.record(p.id(), r.status(), r.reason());
+        }
+        if (!bypass) cache.put(p, q, r, version);
         return r;
     }
 

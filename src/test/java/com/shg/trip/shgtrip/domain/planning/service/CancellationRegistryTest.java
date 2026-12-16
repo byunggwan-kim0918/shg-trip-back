@@ -96,6 +96,16 @@ class CancellationRegistryTest {
     }
 
     @Test
+    void 작업_목록에서_이미_빠진_취소_플래그도_만료하면_다시_Redis를_확인한다() {
+        registry.cancel("job-1");
+        registry.evictExpired(java.time.Instant.now().plus(Duration.ofMinutes(12)));
+        when(redisTemplate.hasKey(KEY)).thenReturn(false);
+
+        assertThat(registry.isCancelled("job-1")).isFalse();
+        verify(redisTemplate).hasKey(KEY);
+    }
+
+    @Test
     @DisplayName("TTL 만료 등으로 Redis 키가 없으면(hasKey=null) 미취소로 처리한다")
     void isCancelled_treatsMissingKeyAsNotCancelled() {
         when(redisTemplate.hasKey(KEY)).thenReturn(null);

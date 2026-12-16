@@ -7,6 +7,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -54,15 +55,17 @@ public final class FeedCoverage {
     private final List<Feed> feeds;
     private final String builtAt;
     private final String graphSha256;
+    private final boolean staticTimetable;
 
     FeedCoverage(List<Feed> feeds) {
-        this(feeds, null, null);
+        this(feeds, null, null, false);
     }
 
-    private FeedCoverage(List<Feed> feeds, String builtAt, String graphSha256) {
+    private FeedCoverage(List<Feed> feeds, String builtAt, String graphSha256, boolean staticTimetable) {
         this.feeds = List.copyOf(feeds);
         this.builtAt = builtAt;
         this.graphSha256 = graphSha256;
+        this.staticTimetable = staticTimetable;
     }
 
     public static FeedCoverage empty() {
@@ -89,7 +92,8 @@ public final class FeedCoverage {
                     box.get(2).asDouble(), box.get(3).asDouble(), periods));
         }
         String builtAt = root.path("builtAt").asText(null);
-        return new FeedCoverage(out, builtAt == null || builtAt.isBlank() ? null : builtAt, graphDigest(root));
+        return new FeedCoverage(out, builtAt == null || builtAt.isBlank() ? null : builtAt, graphDigest(root),
+                root.path("staticTimetable").isBoolean() && root.path("staticTimetable").booleanValue());
     }
 
     private static String graphDigest(JsonNode root) {
@@ -122,8 +126,8 @@ public final class FeedCoverage {
         private final ObjectMapper mapper;
         private final Clock clock;
         private volatile FeedCoverage current = empty();
-        private volatile Instant checkedAt = Instant.MIN;
-        private volatile long modifiedAt = -1;
+        private BasicFileAttributes attributes;
+        private boolean unreadable;
         private volatile String graphVersion;
         private volatile Instant graphCheckedAt = Instant.MIN;
 
@@ -134,21 +138,28 @@ public final class FeedCoverage {
         }
 
         public synchronized FeedCoverage get() {
-            Instant now = clock.instant();
-            if (checkedAt.plus(RECHECK).isAfter(now)) return current;
-            checkedAt = now;
             try {
-                long modified = Files.getLastModifiedTime(path).toMillis();
-                if (modified != modifiedAt) {
+                var latest = Files.readAttributes(path, BasicFileAttributes.class);
+                if (attributes == null || !latest.lastModifiedTime().equals(attributes.lastModifiedTime())
+                        || latest.size() != attributes.size()
+                        || !java.util.Objects.equals(latest.fileKey(), attributes.fileKey())) {
                     current = read(mapper.readTree(path.toFile()));
-                    modifiedAt = modified;
+                    attributes = latest;
                 }
+                unreadable = false;
             } catch (IOException | RuntimeException e) {
-                if (modifiedAt != -2) log.warn("feed coverage unreadable path={} cause={}", path, e.getClass().getSimpleName());
+                if (!unreadable) log.warn("feed coverage unreadable path={} cause={}", path, e.getClass().getSimpleName());
                 current = empty();
-                modifiedAt = -2;
+                attributes = null;
+                unreadable = true;
             }
             return current;
+        }
+
+        /** 실행기가 판 해시와 실시간 갱신 여부를 함께 게시한 경우에만 정적 캐시를 사용한다. */
+        public boolean hasVersionedStaticTimetable() {
+            FeedCoverage snapshot = get();
+            return snapshot.staticTimetable && snapshot.graphSha256 != null;
         }
 
         /** 서빙 중인 그래프의 SHA-256. 이전 메타데이터는 빌드 시각을 사용한다. */

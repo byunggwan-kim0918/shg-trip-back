@@ -26,6 +26,55 @@ class RouteCacheTest {
     private final RouteQuery nine = query(TravelMode.TRANSIT);
 
     @Test
+    void 같은_칸의_막차_이후_응답이_정상_운행을_덮지_않고_정확한_응답을_우선한다() throws Exception {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        var mapper = new ObjectMapper().findAndRegisterModules().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        var cache = new RouteCache(redis, mapper);
+        var p = mock(RouteProvider.class);
+        when(p.settings()).thenReturn(RoutingTestSettings.settings("otp", Set.of(TravelMode.TRANSIT), 1, null, 0, "Asia/Tokyo"));
+        when(p.id()).thenReturn("p");
+        var later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(4), nine.mode());
+        var found = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 3)));
+        var none = RouteResult.of(RouteStatus.NO_CONNECTION, "p", "last train");
+        var entries = store(ops);
+        cache.put(p, nine, found, "g");
+        cache.put(p, later, none, "g");
+        assertThat(entries).hasSize(3);
+        assertThat(cache.get(p, nine, "g")).contains(found);
+        assertThat(cache.get(p, later, "g")).contains(none);
+        assertThat(cache.get(p, later, "next")).isEmpty();
+    }
+
+    @Test
+    void 실시간_운행_취소와_미확인_판은_기존_정상편을_사용하지_않는다() throws Exception {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        var mapper = new ObjectMapper().findAndRegisterModules().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        var cache = new RouteCache(redis, mapper);
+        var p = mock(RouteProvider.class);
+        when(p.settings()).thenReturn(RoutingTestSettings.settings("otp", Set.of(TravelMode.TRANSIT), 1, null, 0, "Asia/Tokyo"));
+        when(p.id()).thenReturn("p");
+        var g = "verified";
+        var found = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 3)));
+        store(ops);
+        cache.put(p, nine, found, g);
+        assertThat(cache.get(p, nine, g)).contains(found);
+        org.mockito.Mockito.clearInvocations(redis, ops);
+
+        when(p.bypassRouteCache()).thenReturn(true);
+        assertThat(cache.get(p, nine, g)).isEmpty();
+        cache.put(p, nine, RouteResult.of(RouteStatus.NO_CONNECTION, "p", "cancelled service"), g);
+        cache.put(p, nine, RouteResult.of(RouteStatus.UNAVAILABLE, "p", "timeout"), g);
+        cache.put(p, nine, found, g);
+        org.mockito.Mockito.verifyNoInteractions(redis, ops);
+    }
+
+    @Test
     void 가장_빨리_닿는_편이_요청_시각_전에_떠났으면_남은_편이_있어도_쓰지_않는다() {
         RouteResult cached = RouteResult.found("otp", List.of(itinerary(LegMode.RAIL, 0), itinerary(LegMode.RAIL, 12)));
         RouteQuery later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(5), nine.mode());
@@ -189,17 +238,10 @@ class RouteCacheTest {
         var later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(4), nine.mode());
         var first = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 5)));
         var earlier = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 1)));
-        String key = RouteCache.key(p, later, "v1");
-        var saved = new java.util.HashMap<String, String>();
-        stored(ops, saved);
-        when(ops.setIfAbsent(eq(key), org.mockito.ArgumentMatchers.anyString(), eq(Duration.ofHours(1))))
-                .thenAnswer(inv -> saved.putIfAbsent(key, inv.getArgument(1)) == null);
+        store(ops);
         cache.put(p, later, first, "v1");
         assertThat(cache.get(p, nine, "v1")).isEmpty();
         cache.put(p, nine, earlier, "v1");
-        var json = ArgumentCaptor.forClass(String.class);
-        verify(ops).set(eq(key + ":alternate"), json.capture(), eq(Duration.ofMinutes(15)));
-        saved.put(key + ":alternate", json.getValue());
         assertThat(cache.get(p, nine, "v1")).contains(earlier);
         assertThat(cache.get(p, later, "v1")).contains(first);
         assertThat(cache.get(p, nine, "v2")).isEmpty();
@@ -222,10 +264,9 @@ class RouteCacheTest {
         var later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(4), nine.mode());
         var first = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 12)));
         var exact = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 6)));
-        String key = RouteCache.key(provider, later, "v1");
-        stored(ops, java.util.Map.of(
-                key, mapper.writeValueAsString(new RouteCache.Entry(nine.departAt().toOffsetDateTime(), first)),
-                key + ":alternate", mapper.writeValueAsString(new RouteCache.Entry(later.departAt().toOffsetDateTime(), exact))));
+        store(ops);
+        cache.put(provider, later, exact, "v1");
+        cache.put(provider, nine, first, "v1");
         assertThat(cache.get(provider, later, "v1")).contains(exact);
         assertThat(cache.get(provider, nine, "v1")).contains(first);
     }
@@ -245,21 +286,55 @@ class RouteCacheTest {
                 RouteBasis.UNVERIFIED_SCHEDULE, Instant.MAX)));
         var walk = RouteResult.found("p", List.of(withSource(itinerary(LegMode.WALK, 3),
                 RouteBasis.ROAD_NETWORK, Instant.MAX)));
-        String key = RouteCache.key(provider, nine, "v1");
-        var saved = new java.util.HashMap<String, String>();
-        stored(ops, saved);
-        when(ops.setIfAbsent(eq(key), org.mockito.ArgumentMatchers.anyString(), eq(Duration.ofHours(1))))
-                .thenAnswer(inv -> saved.putIfAbsent(key, inv.getArgument(1)) == null);
+        store(ops);
         cache.put(provider, nine, guessed, "v1");
         cache.put(provider, later, walk, "v1");
-        var json = ArgumentCaptor.forClass(String.class);
-        verify(ops).set(eq(key + ":alternate"), json.capture(), eq(Duration.ofMinutes(15)));
-        saved.put(key + ":alternate", json.getValue());
         assertThat(cache.get(provider, nine, "v1")).contains(guessed);
         assertThat(cache.get(provider, later, "v1")).contains(walk);
         var adjacent = new RouteQuery(nine.origin(), nine.destination(), later.departAt().plusSeconds(1), nine.mode());
         assertThat(cache.get(provider, adjacent, "v1")).isEmpty();
         assertThat(cache.get(provider, later, "v2")).isEmpty();
+    }
+
+    @Test
+    void 정적_시간표도_동일_시각의_갱신본만_남기고_만료_뒤에는_되살리지_않는다() {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        var cache = new RouteCache(redis, new ObjectMapper().findAndRegisterModules());
+        RouteProvider p = mock(RouteProvider.class);
+        when(p.settings()).thenReturn(RoutingTestSettings.settings("otp", Set.of(TravelMode.TRANSIT), 1, null, 0, "Asia/Tokyo"));
+        when(p.id()).thenReturn("p");
+        var entries = store(ops);
+        var old = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 4)));
+        var latest = RouteResult.found("p", List.of(itinerary(LegMode.RAIL, 10)));
+        var none = RouteResult.of(RouteStatus.NO_CONNECTION, "p", "no service");
+        var later = new RouteQuery(nine.origin(), nine.destination(), nine.departAt().plusMinutes(8), nine.mode());
+        cache.put(p, nine, old, "g");
+        cache.put(p, nine, latest, "g");
+        cache.put(p, nine, RouteResult.of(RouteStatus.UNAVAILABLE, "p", "timeout"), "g");
+        assertThat(cache.get(p, nine, "g")).contains(latest);
+        assertThat(cache.get(p, later, "g")).isPresent();
+        cache.put(p, nine, none, "g");
+        assertThat(cache.get(p, nine, "g")).contains(none);
+        assertThat(cache.get(p, later, "g")).isEmpty();
+        entries.keySet().removeIf(k -> k.contains(":at:"));
+        assertThat(cache.get(p, nine, "g")).isEmpty();
+    }
+
+    private static java.util.Map<String, String> store(ValueOperations<String, String> ops) {
+        var entries = new java.util.HashMap<String, String>();
+        stored(ops, entries);
+        when(ops.setIfAbsent(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(Duration.class)))
+                .thenAnswer(inv -> entries.putIfAbsent(inv.getArgument(0), inv.getArgument(1)) == null);
+        org.mockito.Mockito.doAnswer(inv -> {
+            entries.put(inv.getArgument(0), inv.getArgument(1));
+            return null;
+        }).when(ops).set(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(Duration.class));
+        return entries;
     }
 
     /** 여러 칸을 한 번에 읽는 조회(MGET)에 저장된 값만 돌려준다. */

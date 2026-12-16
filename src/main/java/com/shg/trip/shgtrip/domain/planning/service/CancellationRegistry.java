@@ -5,6 +5,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -24,21 +25,23 @@ public class CancellationRegistry {
     private final StringRedisTemplate redisTemplate;
 
     /** 진실의 원천은 Redis 키다. */
-    private final ConcurrentHashMap<String, Boolean> localCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Instant> localCache = new ConcurrentHashMap<>();
 
     public void cancel(String jobId) {
         redisTemplate.opsForValue().set(KEY_PREFIX + jobId, "1", TTL);
-        localCache.put(jobId, Boolean.TRUE);
+        localCache.put(jobId, Instant.now().plus(TTL));
     }
 
     /** 로컬에 없으면 Redis 키로 다른 인스턴스의 취소를 감지해 로컬에도 반영한다. */
     public boolean isCancelled(String jobId) {
-        if (Boolean.TRUE.equals(localCache.get(jobId))) {
-            return true;
+        Instant expires = localCache.get(jobId);
+        if (expires != null) {
+            if (expires.isAfter(Instant.now())) return true;
+            localCache.remove(jobId, expires);
         }
         boolean cancelled = Boolean.TRUE.equals(redisTemplate.hasKey(KEY_PREFIX + jobId));
         if (cancelled) {
-            localCache.put(jobId, Boolean.TRUE);
+            localCache.put(jobId, Instant.now().plus(TTL));
         }
         return cancelled;
     }
@@ -46,6 +49,11 @@ public class CancellationRegistry {
     boolean isCurrent(String jobId, Long userId) {
         return !isCancelled(jobId) && jobId.equals(
                 redisTemplate.opsForValue().get(GenerationAdmission.ACTIVE_USER_KEY + userId));
+    }
+
+    /** 교체로 이미 jobs에서 빠진 요청의 로컬 취소 플래그도 정리한다. */
+    void evictExpired(Instant now) {
+        localCache.values().removeIf(expiry -> !expiry.isAfter(now));
     }
 
     public void remove(String jobId) {
