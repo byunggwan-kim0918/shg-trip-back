@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" width="1240" height="470" viewBox="0 0 1240 470">
+<title id="title">SHG trip의 API 요청과 정적 파일 요청</title><desc id="desc">공개 ALB, Next.js, 내부 ALB를 거쳐 Spring Boot로 연결합니다. 파일 요청은 별도로 CloudFront를 거치며 캐시 미스 시 S3에서 읽습니다.</desc>
+<rect x="0" y="0" width="1240" height="470" rx="0" fill="#0D1117" stroke="none" stroke-width="1.6"/>
+<g id="request-paths">
+<path d="M198 177H249" stroke="#85BBFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(258 177) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#85BBFF"/>
+<path d="M306 177H365" stroke="#85BBFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(374 177) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#85BBFF"/>
+<path d="M564 177H619" stroke="#85BBFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(628 177) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#85BBFF"/>
+<path d="M676 177H727" stroke="#85BBFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(736 177) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#85BBFF"/>
+<path d="M111 221V369Q111 393 135 393H365" stroke="#7A889B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(374 393) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#7A889B"/>
+<path d="M564 393H727" stroke="#7A889B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(736 393) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#7A889B"/>
+<path d="M930 177C973 177 951 65 995 65" stroke="#7A889B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(1004 65) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#7A889B"/>
+<path d="M930 177H995" stroke="#7A889B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(1004 177) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#7A889B"/>
+<path d="M930 177C973 177 951 289 995 289" stroke="#7A889B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(1004 289) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#7A889B"/>
+</g>
+<g id="browser">
+<rect x="24" y="133" width="174" height="88" rx="9" fill="#0D1117" stroke="#3A444F" stroke-width="1.6"/>
+<g transform="translate(66 162) scale(0.875)">
+<rect x="-16" y="-16" width="32" height="32" rx="9" fill="#1C1C1E" stroke="#3A444F" stroke-width="1.6"/>
+<path d="M-7 6C-2 6-3-4 6-6" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<circle cx="6" cy="-6" r="3.4" fill="#C8D158" stroke="none" stroke-width="1.8"/>
+</g>
+<text x="88" y="170" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="700" font-size="23" text-anchor="start" fill="#F0F4F8">SHG trip</text>
+<text x="111" y="202" font-family="Consolas, SFMono-Regular, monospace" font-weight="500" font-size="18.5" text-anchor="middle" fill="#AAB7C6">myshgtrip.com</text>
+</g>
+<g id="public-alb">
+<g transform="translate(282 177) scale(1.0625)">
+<path d="M-9 0H-4q3 0 3-3v-5q0-3 3-3h6M-9 0H8M-4 0q3 0 3 3v5q0 3 3 3h6" stroke="#85BBFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<circle cx="-11" cy="0" r="3.6" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+<circle cx="11" cy="-11" r="3.1" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+<circle cx="11" cy="0" r="3.1" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+<circle cx="11" cy="11" r="3.1" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+</g>
+<text x="282" y="130" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="21.5" text-anchor="middle" fill="#F0F4F8">공개 ALB</text>
+<text x="282" y="253" font-family="Consolas, SFMono-Regular, monospace" font-weight="500" font-size="17.5" text-anchor="middle" fill="#AAB7C6">HTTPS 443</text>
+</g>
+<g id="internal-alb">
+<g transform="translate(652 177) scale(1.0625)">
+<path d="M-9 0H-4q3 0 3-3v-5q0-3 3-3h6M-9 0H8M-4 0q3 0 3 3v5q0 3 3 3h6" stroke="#85BBFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<circle cx="-11" cy="0" r="3.6" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+<circle cx="11" cy="-11" r="3.1" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+<circle cx="11" cy="0" r="3.1" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+<circle cx="11" cy="11" r="3.1" fill="#0D1117" stroke="#85BBFF" stroke-width="2"/>
+</g>
+<text x="652" y="130" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="21.5" text-anchor="middle" fill="#F0F4F8">내부 ALB</text>
+<text x="652" y="253" font-family="Consolas, SFMono-Regular, monospace" font-weight="500" font-size="17.5" text-anchor="middle" fill="#AAB7C6">HTTP 8080</text>
+</g>
+<g id="web">
+<rect x="374" y="133" width="190" height="88" rx="9" fill="#11253C" stroke="#85BBFF" stroke-width="1.8"/>
+<g transform="translate(406 177) scale(0.90625)">
+<circle cx="0" cy="0" r="15.8" fill="#F0F4F8" stroke="none" stroke-width="1.8"/>
+<path d="M-6 6V-7L7 12M5-7V2" stroke="#0D1117" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="431" y="173" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">Next.js BFF</text>
+<text x="431" y="200" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">ECS Fargate</text>
+</g>
+<g id="api">
+<rect x="736" y="133" width="194" height="88" rx="9" fill="#11253C" stroke="#85BBFF" stroke-width="1.8"/>
+<g transform="translate(768 177) scale(0.90625)">
+<path d="M13-13C11-10 9-10 2-12C-10-15-17-7-14 3C-13 7-11 8-9 9C-3 2 7 5 10-6C10 3 0 4-7 10C7 17 19 8 13-13Z" stroke="none" stroke-width="0" stroke-linecap="round" stroke-linejoin="round" fill="#F0F4F8" />
+<circle cx="-11" cy="11.5" r="2" fill="#F0F4F8" stroke="none" stroke-width="1.8"/>
+</g>
+<text x="793" y="173" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">Spring Boot</text>
+<text x="793" y="200" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">ECS Fargate</text>
+</g>
+<text x="469" y="253" font-family="Consolas, SFMono-Regular, monospace" font-weight="500" font-size="17.5" text-anchor="middle" fill="#AAB7C6">HTTP 3000</text>
+<text x="833" y="253" font-family="Consolas, SFMono-Regular, monospace" font-weight="500" font-size="17.5" text-anchor="middle" fill="#AAB7C6">HTTP 8080</text>
+<text x="469" y="106" font-family="Consolas, SFMono-Regular, monospace" font-weight="600" font-size="20" text-anchor="middle" fill="#85BBFF">/api/proxy</text>
+<text x="833" y="106" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="20" text-anchor="middle" fill="#85BBFF">일정 생성 API</text>
+<g id="rds">
+<rect x="1004" y="21" width="215" height="88" rx="9" fill="#0D1117" stroke="#3A444F" stroke-width="1.8"/>
+<g transform="translate(1036 65) scale(0.90625)">
+<path d="M-12-9a12 5 0 1 0 24 0a12 5 0 1 0-24 0M-12-9V9a12 5 0 0 0 24 0V-9M-12 0a12 5 0 0 0 24 0" stroke="#F0F4F8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="1061" y="61" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">Amazon RDS</text>
+<text x="1061" y="88" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">PostgreSQL</text>
+</g>
+<g id="valkey">
+<rect x="1004" y="133" width="215" height="88" rx="9" fill="#0D1117" stroke="#3A444F" stroke-width="1.8"/>
+<g transform="translate(1036 177) scale(0.90625)">
+<path d="M0-13 14-6 0 1-14-6Z M-14 1 0 8 14 1M-14 8 0 15 14 8" stroke="#F0F4F8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="1061" y="173" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">ElastiCache</text>
+<text x="1061" y="200" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">Valkey</text>
+</g>
+<g id="llm">
+<rect x="1004" y="245" width="215" height="88" rx="9" fill="#0D1117" stroke="#3A444F" stroke-width="1.8"/>
+<g transform="translate(1036 289) scale(0.90625)">
+<path d="M-8-6-14 0-8 6M8-6 14 0 8 6M3-12-3 12" stroke="#F0F4F8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="1061" y="285" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">OpenAI API</text>
+<text x="1061" y="312" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">초안 작성 · 수정</text>
+</g>
+<g id="assets">
+<rect x="374" y="349" width="190" height="88" rx="9" fill="#0D1117" stroke="#3A444F" stroke-width="1.8"/>
+<g transform="translate(406 393) scale(0.90625)">
+<circle cx="0" cy="0" r="13" fill="none" stroke="#F0F4F8" stroke-width="2"/>
+<path d="M-13 0H13M0-13Q-12 0 0 13Q12 0 0-13" stroke="#F0F4F8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="431" y="389" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">CloudFront</text>
+<text x="431" y="416" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">정적 파일 배포</text>
+</g>
+<g id="origin">
+<rect x="736" y="349" width="194" height="88" rx="9" fill="#0D1117" stroke="#3A444F" stroke-width="1.8"/>
+<g transform="translate(768 393) scale(0.90625)">
+<path d="M-13-10a13 4 0 0 0 26 0a13 4 0 0 0-26 0M-13-10l4 20q9 6 18 0l4-20M-10 2q10 5 20 0" stroke="#F0F4F8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="793" y="389" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="23" text-anchor="start" fill="#F0F4F8">Amazon S3</text>
+<text x="793" y="416" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="18.5" text-anchor="start" fill="#AAB7C6">JS · CSS · 폰트</text>
+</g>
+<text x="240" y="375" font-family="Consolas, SFMono-Regular, monospace" font-weight="500" font-size="19" text-anchor="middle" fill="#AAB7C6">/_next/static/*</text>
+<text x="651" y="375" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="550" font-size="19" text-anchor="middle" fill="#AAB7C6">캐시 미스</text>
+</svg>
