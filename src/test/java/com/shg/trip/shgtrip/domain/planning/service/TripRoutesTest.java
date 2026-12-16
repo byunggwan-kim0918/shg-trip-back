@@ -626,6 +626,32 @@ class TripRoutesTest {
     }
 
     @Test
+    void 앞_구간과_연결편을_순차_조회해도_다음_날의_몫을_남긴다() {
+        var destination = place("숙소", "Travel and Transportation > Lodging > Hotel", null, 35.87, 128.60, null);
+        var rail = new TransportLeg("TRAIN", 80, BigDecimal.valueOf(100), null);
+        var frame = new DayBuilder.Frame(1, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15,
+                hotel, null, destination, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE,
+                1.0, rail, "KR", 0);
+        var day = DayBuilder.build(frame, List.of(sight(museum), sight(market)), true);
+        var start = now.get();
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var session = routes.session("KR", null, 2, 1);
+            answer = q -> {
+                if (q.destination().lat() == destination.latitude().doubleValue()) now.set(start.plusSeconds(16));
+                return bus(q, 5, 40, 5, null);
+            };
+            session.route(frame, day);
+            var calls = org.mockito.ArgumentCaptor.forClass(CallAllowance.class);
+            verify(engine, org.mockito.Mockito.atLeast(2)).route(any(RouteQuery.class), calls.capture());
+            assertThat(calls.getAllValues()).extracting(CallAllowance::deadline).containsOnly(start.plusSeconds(16));
+            assertThat(session.remainingMillis()).isEqualTo(4_000L);
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
     void 도시를_옮기는_숙소행_열차는_앞_구간을_맞춘_출발시각에_한번만_묻는다() {
         var nextHotel = place("다음 숙소", "Travel and Transportation > Lodging > Hotel", null, 35.87, 128.60, null);
         var train = new TransportLeg("TRAIN", 80, BigDecimal.valueOf(100), null);
