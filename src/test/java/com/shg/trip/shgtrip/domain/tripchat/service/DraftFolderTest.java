@@ -4,6 +4,7 @@ import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
 import com.shg.trip.shgtrip.domain.tripchat.model.FieldSource;
 import com.shg.trip.shgtrip.domain.tripchat.model.FieldStatus;
+import com.shg.trip.shgtrip.domain.tripchat.model.Interpretation;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -77,5 +78,41 @@ class DraftFolderTest {
 
         assertThat(d.items(DraftField.PRIORITIES)).extracting(Draft.Item::text)
                 .containsExactly("흑돼지 먹기", "조용한 카페 가기");
+    }
+
+    @Test
+    void editsDoNotEraseOtherDaysOrRestoreRemovedRequests() {
+        String first = "첫날 저녁에 Varg33을 꼭 먹고 싶어요";
+        String second = "둘째 날 점심에 Varg33을 꼭 먹고 싶어요";
+        var events = Events.busanTrip().user(DraftField.FOOD_LIKES, "Varg33", first)
+                .user(DraftField.FOOD_LIKES, "Varg33", second);
+        var scoped = events.draft().extraRequests().required();
+        assertThat(String.join(" / ", scoped)).contains(first, second);
+        events.clearSlot(Slot.EXTRAS).user(DraftField.FOOD_LIKES, "Varg33");
+        assertThat(events.draft().extraRequests().required()).isEmpty();
+        assertThat(events.draft().extraRequests().likes()).hasSize(1);
+    }
+
+    @Test
+    void aTimeOnlyCorrectionKeepsTheSamePlaceAndDay() {
+        var events = Events.busanTrip().user(DraftField.MUST_VISIT, "Mura32", "둘째 날 18:30에 Mura32를 꼭 방문하고 싶어요")
+                .user(DraftField.MUST_VISIT, "Mura32", "거기는 19:40으로 바꿔 주세요");
+        assertThat(events.draft().items(DraftField.MUST_VISIT).getFirst().requiredVisit())
+                .contains("둘째 날", "19:40", "Mura32").doesNotContain("18:30");
+    }
+
+    @Test
+    void removingOneDayOfTheSameRequestPreservesTheOtherDayAndItsTime() {
+        String first = "첫날 저녁에 Varg33을 꼭 먹고 싶어요";
+        String second = "둘째 날 점심에 12:20에 Varg33을 꼭 먹고 싶어요";
+        var events = Events.busanTrip().user(DraftField.FOOD_LIKES, "Varg33", first)
+                .user(DraftField.FOOD_LIKES, "Varg33", second)
+                .user(DraftField.PRIORITIES, first, first);
+        var remove = new Interpretation.Update("FOOD_LIKES", "remove", "Varg33", "known", "user",
+                "Varg33", "", "");
+        var answer = new Interpretation(java.util.List.of(remove), "answered", null, "answer", null);
+        events.list().addAll(UpdateSanitizer.toEvents(answer, Slot.EXTRAS, "첫날 저녁에 Varg33은 빼 주세요", () -> 101));
+        assertThat(events.draft().extraRequests().required()).containsExactly(second);
+        assertThat(events.draft().items(DraftField.PRIORITIES)).extracting(Draft.Item::text).doesNotContain(first);
     }
 }

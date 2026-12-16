@@ -4,6 +4,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.PlaceRestriction;
 import com.shg.trip.shgtrip.domain.itinerary.dto.WizardOptionIds;
 import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
 import com.shg.trip.shgtrip.domain.planning.service.TripFeasibility;
+import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftEvent;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
 import com.shg.trip.shgtrip.domain.tripchat.model.EventOp;
@@ -62,6 +63,11 @@ public final class UpdateSanitizer {
 
     public static List<DraftEvent> toEvents(Interpretation interpretation, Slot currentSlot, String answer,
                                             LongSupplier seq) {
+        return toEvents(interpretation, currentSlot, answer, seq, null);
+    }
+
+    static List<DraftEvent> toEvents(Interpretation interpretation, Slot currentSlot, String answer,
+                                     LongSupplier seq, Draft previous) {
         List<DraftEvent> events = new ArrayList<>();
         Matcher outOfRange = OUT_OF_RANGE_DATE_EXPRESSION.matcher(answer);
         String outOfRangePhrase = outOfRange.find() ? outOfRange.group() : null;
@@ -78,30 +84,38 @@ public final class UpdateSanitizer {
             // 미정·맡김은 항목 상태라 연산 종류와 상관없이 받는다.
             FieldStatus status = parseStatus(u.status());
             if (field == DraftField.BUDGET_POLICY && (op != EventOp.SET || status != FieldStatus.KNOWN)) continue;
-            if (status != FieldStatus.KNOWN) {
-                // 출발편 취소 등 필드 자체가 없어진 경우, 이전 시각·거점도 접힌 상태에서 지운다.
-                if (status == FieldStatus.NONE && raw != null && "user".equals(lower(u.source()))
-                        && (op == EventOp.CLEAR || op == EventOp.SET)
-                        && (field == DraftField.ARRIVAL_TIME || field == DraftField.DEPARTURE_TIME
-                        || field == DraftField.ARRIVAL_HUB || field == DraftField.DEPARTURE_HUB
-                        || field == DraftField.ARRIVAL_NOTE || field == DraftField.DEPARTURE_NOTE)) {
-                    events.add(DraftEvent.clearField(seq.getAsLong(), field));
+            // 출발편 취소는 해석기가 SET/NONE으로 보내던 형식도 지원한다.
+            if (status == FieldStatus.NONE && op == EventOp.SET && endpoint(field)) op = EventOp.CLEAR;
+            if (op == EventOp.CLEAR || op == EventOp.REMOVE) {
+                if (!"user".equals(lower(u.source())) || raw == null) continue;
+                String target = op == EventOp.REMOVE ? normalizeValue(field, u.value()) : null;
+                if (op == EventOp.REMOVE && (!field.isList() || target == null)) continue;
+                String evidence = withdrawal(answer, raw, target, field, previous);
+                if (evidence == null) continue;
+                events.add(op == EventOp.CLEAR ? DraftEvent.clearField(seq.getAsLong(), field)
+                        : new DraftEvent(seq.getAsLong(), field.slot(), field, op, target,
+                        FieldStatus.KNOWN, FieldSource.USER, evidence, null, null));
+                if (status == FieldStatus.NONE) {
+                    events.add(DraftEvent.slotOutcome(seq.getAsLong(), field.slot(), status, evidence));
                 }
+                continue;
+            }
+            if (status != FieldStatus.KNOWN) {
                 events.add(DraftEvent.slotOutcome(seq.getAsLong(), field.slot(), status, raw));
                 continue;
             }
-            if (field.isList() ? op == EventOp.SET : (op == EventOp.ADD || op == EventOp.REMOVE)) continue;
-            if (op == EventOp.CLEAR || op == EventOp.REMOVE) {
-                // 모델 추론만으로 여행자 값을 지우지 않는다. 지우게 한 말은 이번 답에 있으므로 근거가 답에 없으면 답 전체를 남긴다.
-                if ("inferred".equals(lower(u.source()))) continue;
-                if (raw == null) raw = TextNormalizer.cap(answer, MAX_RAW);
-            }
-            if (op == EventOp.CLEAR) {
-                events.add(DraftEvent.clearField(seq.getAsLong(), field));
-                continue;
-            }
+            if (field.isList() ? op == EventOp.SET : op == EventOp.ADD) continue;
             String value = normalizeValue(field, u.value());
             if (value == null) continue;
+            // 원문 일부를 인용한 것만으로 다른 지점을 고정하지 않는다. 지시어로 시각만 바꾸는 경우는 기존 대상만 허용한다.
+            if (op == EventOp.ADD && field == DraftField.MUST_VISIT && raw != null
+                    && !TextNormalizer.containsKey(answer, value)) {
+                boolean existing = previous != null && previous.items(field).size() == 1
+                        && CHANGE.matcher(answer).find() && !QUESTION.matcher(answer).find()
+                        && previous.items(field).stream()
+                        .anyMatch(i -> i.source() == FieldSource.USER && TextNormalizer.key(i.text()).equals(TextNormalizer.key(value)));
+                if (!existing) continue;
+            }
             if (raw != null && op == EventOp.ADD && (field == DraftField.MUST_VISIT || field == DraftField.PRIORITIES)) {
                 String clause = ExplicitWishScope.optionalClause(answer, value);
                 if (ExplicitWishScope.example(clause)) continue;
@@ -110,18 +124,40 @@ public final class UpdateSanitizer {
                     raw = TextNormalizer.cap(clause, MAX_RAW);
                 }
             }
+            // 모델이 음식명만 인용해도 같은 답의 날짜·끼니를 잃지 않는다. 추론이나 삭제를 승격하지 않는다.
+            if (op == EventOp.ADD && raw != null && "user".equals(lower(u.source()))
+                    && Draft.WISH_FIELDS.contains(field)) {
+                String scoped = ExplicitWishScope.requiredText(answer, value);
+                if (scoped != null && scoped.length() <= MAX_RAW) raw = scoped;
+            }
             if (field.isList() && perField.merge(field, 1, Integer::sum) > MAX_ITEMS_PER_ANSWER) continue;
 
             FieldSource source = source(u.source(), raw, field);
+            if (op == EventOp.SET && previous != null && (previous.fact(field)
+                    .filter(f -> f.source().fromUser() && !f.value().equals(value)).isPresent()
+                    || field == DraftField.LODGING_STATE && "none".equals(value) && previous.value(DraftField.LODGING) != null)) {
+                if (source != FieldSource.USER || !supportsValue(field, value, answer, raw, field.slot() == currentSlot)) continue;
+            }
             if (field == DraftField.BUDGET_POLICY && (source != FieldSource.USER || !budgetPolicySupported(value, raw))) continue;
             String date = field == DraftField.BOOKED ? isoDate(u.date()) : null;
             String time = field == DraftField.BOOKED ? normalizeTime(u.time()) : null;
             String latestTime = time == null ? null : normalizeTime(u.latestTime());
             Integer duration = field == DraftField.BOOKED ? reservationDuration(u.durationMinutes()) : null;
+            if (previous != null && field == DraftField.BOOKED) {
+                var booked = previous.items(field);
+                var prior = booked.stream().filter(i -> TextNormalizer.key(i.text()).equals(TextNormalizer.key(value)))
+                        .findFirst().orElse(null);
+                if (prior != null && prior.source().fromUser()) {
+                    if (source != FieldSource.USER || !bookingChange(answer, booked.size(), prior,
+                            date, time, latestTime, duration)) continue;
+                    if (time != null && time.equals(prior.time()) && latestTime == null) time = null;
+                }
+            }
             events.add(new DraftEvent(seq.getAsLong(), field.slot(), field, op, value, FieldStatus.KNOWN, source,
                     source.fromUser() ? raw : null, date, time, latestTime, duration));
         }
 
+        recoverExplicitClauses(answer, events, seq);
         FieldStatus outcome = switch (lower(interpretation.slotOutcome())) {
             case "undecided" -> FieldStatus.UNDECIDED;
             case "any" -> FieldStatus.ANY;
@@ -150,6 +186,150 @@ public final class UpdateSanitizer {
         return events.stream().filter(e -> !(e.op() == EventOp.REMOVE
                 && (e.field() == DraftField.FOOD_LIKES || e.field() == DraftField.PRIORITIES)
                 && TripFeasibility.dishConflict(e.value(), avoid) != null)).toList();
+    }
+
+    // 금액 천 단위 표기는 보존하고 서로 다른 명령의 근거를 합치지 않는다.
+    private static final Pattern CLAUSES = Pattern.compile("[.!;；，\\n]+|,(?![0-9]{3})");
+    private static final Pattern QUESTION = Pattern.compile("[?？]|(?:나요|까요|는지|된다면|하면|말아|하지\\s*마|않|아니|그대로)");
+    private static final Pattern CHANGE = Pattern.compile("바꿔|바꿀|변경|옮겨|수정|정정|대신|말고");
+    private static final Pattern WITHDRAWAL = Pattern.compile(
+            "^(.+?)(?:빼|제외|삭제|취소|철회|없애|지워|말고|안가|안갈)"
+                    + "(?:해|해줘|해주|해줄|할|합니다|했어|하|줘|주|고|게|래|겠다|겠어|세요|요|니다){0,5}$");
+    private static final Pattern VISIT_OBJECT = Pattern.compile(
+            "(?:에|은|는|을|를|만)?(?:이번(?:에는|(?:여행|일정)에서)?|가는)?(?:방문|관람|일정)?(?:은|는|을|를|만)?");
+
+    private static boolean supportsValue(DraftField field, String value, String answer, String quote, boolean answering) {
+        for (String clause : CLAUSES.split(answer)) {
+            if (!TextNormalizer.containsKey(clause, quote) && !TextNormalizer.containsKey(quote, clause)) continue;
+            if (supportsValueInClause(field, value, clause.strip(), answering)) return true;
+        }
+        return false;
+    }
+
+    private static boolean supportsValueInClause(DraftField field, String value, String answer, boolean answering) {
+        if (QUESTION.matcher(answer).find()) return false;
+        String key = TextNormalizer.key(answer);
+        String expected = switch (field) {
+            case PARTY_SIZE -> value + "명";
+            case NIGHTS -> value + "박";
+            case PACE -> GeneratorSupport.PACE_LABELS.get(value).split(" ")[0];
+            case TRANSPORT -> GeneratorSupport.TRANSPORT_LABELS.get(value).split(" ")[0];
+            case COMPANION -> GeneratorSupport.COMPANION_LABELS.get(value).split(" ")[0].replaceFirst("[과와]$", "");
+            case BUDGET -> value.endsWith("0000") ? value.substring(0, value.length() - 4) + "만" : value + "원";
+            default -> value;
+        };
+        if (field == DraftField.BUDGET_POLICY) return budgetPolicySupported(value, answer);
+        if (field == DraftField.BUDGET_SCOPE) {
+            return switch (value) {
+                case "total" -> key.matches(".*(?:전체|총액|총예산|합계|모두합).*");
+                case "per_person" -> key.matches(".*(?:1인당|한명당|각자).*");
+                default -> false;
+            };
+        }
+        if (field == DraftField.LODGING_STATE && "none".equals(value)) {
+            return key.matches("(?:숙소|숙박)(?:는|은|가|이)?(?:없어요|없이|취소했어요|없음)");
+        }
+        if (field == DraftField.START_DATE || field == DraftField.END_DATE) return dateMentioned(value, answer);
+        if (field == DraftField.PARTY_SIZE || field == DraftField.NIGHTS || field == DraftField.BUDGET) {
+            return mentionsNumber(key, expected) || field == DraftField.BUDGET && mentionsNumber(key, value + "원");
+        }
+        if (endpoint(field) && !endpointDirectionMatches(field, answer) && !key.equals(TextNormalizer.key(value))) return false;
+        return TextNormalizer.containsKey(answer, expected)
+                && (answering && (field == DraftField.COMPANION || field == DraftField.TRANSPORT || field == DraftField.PACE)
+                || CHANGE.matcher(answer).find() || key.equals(TextNormalizer.key(expected))
+                || key.equals(TextNormalizer.key(value)));
+    }
+
+    private static boolean mentionsNumber(String text, String amount) {
+        return Pattern.compile("(?<![0-9])" + Pattern.quote(amount) + "(?![0-9])").matcher(text).find();
+    }
+
+    private static boolean dateMentioned(String value, String clause) {
+        var date = LocalDate.parse(value);
+        return mentionsNumber(clause, value)
+                || mentionsNumber(TextNormalizer.key(clause), date.getMonthValue() + "월" + date.getDayOfMonth() + "일");
+    }
+
+    private static boolean bookingChange(String answer, int count, Draft.Item item, String date,
+                                         String time, String latest, Integer duration) {
+        for (String clause : CLAUSES.split(answer)) {
+            if (QUESTION.matcher(clause).find()) continue;
+            String key = TextNormalizer.key(clause);
+            String name = TextNormalizer.key(item.text());
+            boolean refers = count == 1 && key.startsWith("그예약");
+            if (!refers && !key.startsWith(name)) continue;
+            String changes = key.substring(refers ? 3 : name.length());
+            if (!changes.matches("(?:의|은|는|에)?(?:예약|시간|일시|날짜|시각|을|를|만|은|는)*[0-9].*")) continue;
+            if (time != null && !time.equals(item.time()) && !clause.contains(time)) continue;
+            if (latest != null && !latest.equals(item.latestTime()) && !clause.contains(latest)) continue;
+            if (date != null && !date.equals(item.date()) && !dateMentioned(date, clause)) continue;
+            if (duration != null && !duration.equals(item.durationMinutes()) && !mentionsNumber(key, duration + "분")) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /** 한 절의 목적어와 종결된 철회 동작을 묶는다. 모델의 일부 인용이 부정이나 질문을 가릴 수 없다. */
+    private static String withdrawal(String answer, String quote, String target, DraftField field, Draft previous) {
+        for (String part : CLAUSES.split(answer)) {
+            if (QUESTION.matcher(part).find() || !TextNormalizer.containsKey(part, quote)
+                    && !TextNormalizer.containsKey(quote, part)) continue;
+            var command = WITHDRAWAL.matcher(TextNormalizer.key(part));
+            if (!command.matches()) continue;
+            String object = command.group(1);
+            if (target == null) {
+                if (field == DraftField.MUST_VISIT && object.matches("필수방문(?:지|목록)?[을를은는]?(?:모두|전부|전체)")) return part;
+                if (endpoint(field) && endpointDirectionMatches(field, object)
+                        && object.matches("(?:도착|출발|귀국|출국|입국|복귀)(?:편|시간|시각)?[을를은는]?")) return part;
+                if (field.isList()) continue;
+                if (previous == null && field == DraftField.DESTINATION && part.endsWith("말고")) return part;
+                if (previous == null || previous.value(field) == null) continue;
+                String prior = Pattern.quote(TextNormalizer.key(previous.value(field)));
+                if (object.matches(prior + "[을를은는만]?")) return part;
+                continue;
+            }
+            String name = TextNormalizer.key(target);
+            if (field == DraftField.BOOKED) {
+                if (object.matches(Pattern.quote(name) + "(?:의)?예약[을를은는만]?")) return part;
+                continue;
+            }
+            String subject = ExplicitWishScope.removalSubject(object, name);
+            if (subject != null && (Draft.WISH_FIELDS.contains(field)
+                    ? VISIT_OBJECT.matcher(subject).matches() : subject.matches("[을를은는만]?"))) return TextNormalizer.cap(part, MAX_RAW);
+            if (previous != null && Draft.WISH_FIELDS.contains(field) && object.endsWith("모두")) {
+                var group = object.substring(0, object.length() - 2).replaceFirst("[을를]$", "");
+                var names = List.of(group.split("와|과"));
+                if (names.size() > 1 && names.contains(name) && previous.items(field).stream()
+                        .anyMatch(i -> name.equals(TextNormalizer.key(i.text())))) return part;
+            }
+        }
+        return null;
+    }
+
+    private static boolean endpoint(DraftField field) {
+        return switch (field) {
+            case ARRIVAL_TIME, ARRIVAL_HUB, ARRIVAL_NOTE, DEPARTURE_TIME, DEPARTURE_HUB, DEPARTURE_NOTE -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean endpointDirectionMatches(DraftField field, String part) {
+        return field.name().startsWith("ARRIVAL_") ? part.matches(".*(?:도착|입국).*")
+                : part.matches(".*(?:출발|출국|귀국|복귀).*");
+    }
+
+    private static void recoverExplicitClauses(String answer, List<DraftEvent> events, LongSupplier seq) {
+        long count = events.stream().filter(e -> e.field() == DraftField.PRIORITIES).count();
+        for (String clause : ExplicitWishScope.explicitClauses(answer)) {
+            if (count >= MAX_ITEMS_PER_ANSWER) break;
+            String value = normalizeValue(DraftField.PRIORITIES, clause);
+            if (!clause.equals(value)) continue;
+            if (events.stream().anyMatch(e -> e.op() == EventOp.ADD && e.source() == FieldSource.USER
+                    && Draft.WISH_FIELDS.contains(e.field()) && TextNormalizer.containsKey(e.raw(), clause))) continue;
+            events.add(new DraftEvent(seq.getAsLong(), Slot.MOOD, DraftField.PRIORITIES, EventOp.ADD, value,
+                    FieldStatus.KNOWN, FieldSource.USER, clause, null, null));
+            count++;
+        }
     }
 
     /** 원문 조각이 실제 답에 없으면 사용자 발언이 아니라 모델 추론으로 본다. 테마·카테고리는 분류어라 늘 추론이다. */

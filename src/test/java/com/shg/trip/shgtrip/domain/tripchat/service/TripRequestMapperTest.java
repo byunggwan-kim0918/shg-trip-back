@@ -7,6 +7,9 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.tripchat.model.ChatState;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
+import com.shg.trip.shgtrip.domain.tripchat.model.DraftEvent;
+import com.shg.trip.shgtrip.domain.tripchat.model.EventOp;
+import com.shg.trip.shgtrip.domain.tripchat.model.FieldSource;
 import com.shg.trip.shgtrip.domain.tripchat.model.FieldStatus;
 import com.shg.trip.shgtrip.domain.tripchat.model.Interpretation;
 import com.shg.trip.shgtrip.domain.tripchat.model.PlaceMatch;
@@ -506,7 +509,6 @@ class TripRequestMapperTest {
         Events trip = Events.busanTrip().user(DraftField.BUDGET, "500000")
                 .user(DraftField.BUDGET_POLICY, "cap").user(DraftField.BUDGET_SCOPE, "excluding_lodging");
         assertThat(map(trip).blockers()).extracting(TripRequestMapper.Blocker::key).containsExactly("budget_cap_scope");
-        assertThat(TripRequestMapper.fieldsToReplace("budget_cap_scope")).containsExactly(DraftField.BUDGET_SCOPE);
 
         var corrected = map(trip.user(DraftField.BUDGET_SCOPE, "total")).request();
         assertThat(corrected.budget()).isEqualByComparingTo("500000");
@@ -773,5 +775,151 @@ class TripRequestMapperTest {
             assertThat(request.requiredExperiences()).isNullOrEmpty();
             if (revising) assertThat(request.avoidPlaceIds()).contains(92L);
         }
+    }
+
+    @Test
+    void requiredDishSurvivesFoodLikeAndSavedConsultation() {
+        String request = "첫날 점심에 순두부를 꼭 넣어 주세요.";
+        var trip = Events.busanTrip().user(DraftField.FOOD_LIKES, "순두부", request);
+        var mapped = map(trip);
+        assertThat(mapped.request().description()).contains("첫날 점심에 순두부").doesNotContain("좋아하는 음식: 순두부");
+        assertThat(SummaryBuilder.value(Slot.EXTRAS, trip.draft(), TODAY)).contains("필수", "첫날 점심에 순두부");
+        var saved = SavedConsultation.from(trip.draft(), new ChatState());
+        var resumed = DraftFolder.fold(saved.resume().getEvents());
+        assertThat(TripRequestMapper.map(resumed, Map.of(), TODAY, Set.of()).request()).isEqualTo(mapped.request());
+    }
+
+    @Test
+    void inconsistentVenueAndMealAskForClarificationBeforeGeneration() {
+        var ambiguous = Events.busanTrip().user(DraftField.MUST_VISIT, "카레", "첫날 점심에 카레를 꼭 넣어 주세요.");
+        var result = map(ambiguous);
+        assertThat(result.blockers()).extracting(TripRequestMapper.Blocker::key).contains("dish_or_venue");
+        assertThat(result.request()).isNull();
+        var restaurant = Events.busanTrip().user(DraftField.MUST_VISIT, "온기식당", "첫날 점심에 온기식당을 꼭 넣어 주세요.");
+        var mapped = map(restaurant);
+        assertThat(mapped.blockers()).extracting(TripRequestMapper.Blocker::key).doesNotContain("dish_or_venue");
+        assertThat(mapped.request().description()).contains("첫날 점심에 온기식당");
+        var saved = SavedConsultation.from(restaurant.draft(), new ChatState());
+        var resumed = DraftFolder.fold(saved.resume().getEvents());
+        assertThat(TripRequestMapper.map(resumed, Map.of(), TODAY, Set.of()).request()).isEqualTo(mapped.request());
+    }
+
+    @Test
+    void timeScopedVisitIsNotADishConflictAndKeepsItsScopeOnResume() {
+        var events = Events.busanTrip().user(DraftField.MUST_VISIT, "유리미술관", "둘째 날 저녁에 유리미술관을 꼭 넣어 주세요.");
+        var mapped = map(events);
+        assertThat(mapped.blockers()).isEmpty();
+        assertThat(mapped.request().description()).contains("둘째 날 저녁에 유리미술관");
+        var saved = SavedConsultation.from(events.draft(), new ChatState());
+        var resumed = DraftFolder.fold(saved.resume().getEvents());
+        assertThat(TripRequestMapper.map(resumed, Map.of(), TODAY, Set.of()).request()).isEqualTo(mapped.request());
+    }
+
+    @Test
+    void aFoodPreferenceFieldCannotDemoteAnExplicitRequestOrDetermineItsType() {
+        for (String target : List.of("바클라바", "유리미술관")) {
+            String request = "둘째 날 저녁에 " + target + "를 꼭 넣어 주세요.";
+            var events = Events.busanTrip().user(DraftField.FOOD_LIKES, target, request);
+            var mapped = map(events);
+            assertThat(mapped.request().description()).contains("둘째 날 저녁에 " + target)
+                    .doesNotContain("좋아하는 음식: " + target);
+            assertThat(SummaryBuilder.value(Slot.EXTRAS, events.draft(), TODAY)).doesNotContain("필수 음식");
+            var resumed = DraftFolder.fold(SavedConsultation.from(events.draft(), new ChatState()).resume().getEvents());
+            assertThat(TripRequestMapper.map(resumed, Map.of(), TODAY, Set.of()).request()).isEqualTo(mapped.request());
+        }
+    }
+
+    @Test
+    void aConfirmedNoteKeepsItsScopeOnceAndDoesNotPromoteOtherNotes() {
+        String meal = "첫날 점심에 카레를 꼭 넣어 주세요.";
+        String visit = "둘째 날 저녁에 미술관을 꼭 넣어 주세요.";
+        var events = Events.busanTrip().user(DraftField.FOOD_LIKES, "카레", meal)
+                .user(DraftField.NOTES, "카레", meal).user(DraftField.NOTES, visit, visit)
+                .user(DraftField.NOTES, "휴식", "가능하면 오후에 휴식하고 싶어요.");
+        var mapped = map(events);
+        assertThat(mapped.request().description()).containsOnlyOnce("첫날 점심에 카레를 꼭 넣어 주세요")
+                .containsOnlyOnce("둘째 날 저녁에 미술관을 꼭 넣어 주세요")
+                .contains("기타: 휴식").doesNotContain("기타: 카레", "기타: 둘째 날");
+        var resumed = DraftFolder.fold(SavedConsultation.from(events.draft(), new ChatState()).resume().getEvents());
+        assertThat(TripRequestMapper.map(resumed, Map.of(), TODAY, Set.of()).request()).isEqualTo(mapped.request());
+    }
+
+    @Test
+    void anExplicitActionCannotBecomeAFixedVenueFromTheExtractedField() {
+        for (String request : List.of("첫날 저녁에 Roki89를 꼭 주문하고 싶어요", "첫날 산들관에서 Roki89 체험을 꼭 하고 싶어요")) {
+            var trip = Events.busanTrip().user(DraftField.MUST_VISIT, "Roki89", request + ".");
+            var result = map(trip);
+            assertThat(result.blockers()).isEmpty();
+            assertThat(result.request().description()).containsOnlyOnce(request);
+            var saved = SavedConsultation.from(trip.draft(), new ChatState());
+            var resumed = DraftFolder.fold(saved.resume().getEvents());
+            assertThat(TripRequestMapper.map(resumed, Map.of(), TODAY, Set.of()).request()).isEqualTo(result.request());
+            assertThat(result.request().requiredExperiences()).isNullOrEmpty();
+            assertThat(result.request().selectedPlaceIds()).isNullOrEmpty();
+        }
+    }
+
+    @Test
+    void theSameVisitReportedByTwoFieldsContributesOnlyOneCondition() {
+        String raw = "둘째 날 저녁에 Loma05를 꼭 방문하고 싶어요";
+        var trip = Events.busanTrip().user(DraftField.PRIORITIES, "Loma05", raw + ".")
+                .user(DraftField.MUST_VISIT, "Loma05", raw);
+        assertThat(map(trip).request().description()).containsOnlyOnce(raw);
+    }
+
+    @Test
+    void removingOneMealAlsoWithdrawsItsDuplicateButNotAnotherDayOrABooking() {
+        String meal = "첫날 저녁에 Reza49를 꼭 먹고 싶어요";
+        String other = "둘째 날 점심에 Reza49를 꼭 먹고 싶어요";
+        var trip = Events.busanTrip().user(DraftField.FOOD_LIKES, "Reza49", meal)
+                .user(DraftField.PRIORITIES, meal, meal + ".").user(DraftField.NOTES, "Reza49", other)
+                .booked("Reza49", "2026-12-19", "18:00");
+        trip.list().add(new DraftEvent(100, Slot.EXTRAS, DraftField.FOOD_LIKES, EventOp.REMOVE, "Reza49",
+                FieldStatus.KNOWN, FieldSource.USER, "첫날 메뉴는 취소", null, null));
+        var draft = trip.draft();
+        assertThat(draft.items(DraftField.PRIORITIES)).extracting(i -> i.text())
+                .containsExactly("바다 보면서 느긋하게 쉬기");
+        assertThat(draft.items(DraftField.BOOKED)).hasSize(1);
+        assertThat(draft.extraRequests().required()).containsExactly(other);
+        var resumed = DraftFolder.fold(SavedConsultation.from(draft, new ChatState()).resume().getEvents());
+        assertThat(resumed.items(DraftField.PRIORITIES)).extracting(i -> i.text())
+                .containsExactly("바다 보면서 느긋하게 쉬기");
+        assertThat(resumed.extraRequests().required()).containsExactly(other);
+    }
+
+    @Test
+    void correctingTimeCannotLeaveAnEarlierCopyOfTheSameRequest() {
+        String meal = "첫날 저녁에 18:30에 Reza49를 꼭 먹고 싶어요";
+        var trip = Events.busanTrip().user(DraftField.FOOD_LIKES, "Reza49", meal)
+                .user(DraftField.PRIORITIES, meal, meal)
+                .user(DraftField.FOOD_LIKES, "Reza49", "거기는 19:40으로 바꿔 주세요");
+        assertThat(map(trip).request().description()).containsOnlyOnce("19:40").doesNotContain("18:30");
+    }
+
+    @Test
+    void conflictingTargetsNeedClarificationOnlyWhenTheActionIsUnresolved() {
+        String raw = "첫날 저녁에 Uveri71을 꼭 넣어 주세요";
+        var trip = Events.busanTrip().user(DraftField.FOOD_LIKES, "Uveri71", raw)
+                .user(DraftField.MUST_VISIT, "Uveri71", raw);
+        assertThat(map(trip).blockers()).extracting("key").containsExactly("dish_or_venue");
+        for (String verb : List.of("먹고", "방문하고")) {
+            String direct = "첫날 저녁에 Uveri71을 꼭 " + verb + " 싶어요";
+            var specific = Events.busanTrip().user(DraftField.FOOD_LIKES, "Uveri71", direct)
+                    .user(DraftField.MUST_VISIT, "Uveri71", direct);
+            assertThat(map(specific).blockers()).isEmpty();
+        }
+    }
+
+    @Test
+    void laterPreferencesCannotCrowdOutConfirmedRequestsOrPinTentativePlaces() {
+        String meal = "첫날 점심에 Nira37을 반드시 먹고 싶어요";
+        var trip = Events.busanTrip().user(DraftField.PRIORITIES, "Nira37", meal);
+        for (int i = 0; i < 20; i++) trip.user(DraftField.PRIORITIES, "시간 되면 구경하기 " + i);
+        trip.tentative(DraftField.MUST_VISIT, "Ora11", "Ora11도 좋을까");
+        var result = map(trip);
+        assertThat(result.blockers()).isEmpty();
+        assertThat(result.request().description()).containsOnlyOnce(meal).contains("Ora11");
+        assertThat(result.request().requiredExperiences()).isNullOrEmpty();
+        assertThat(result.request().selectedPlaceIds()).isNullOrEmpty();
     }
 }

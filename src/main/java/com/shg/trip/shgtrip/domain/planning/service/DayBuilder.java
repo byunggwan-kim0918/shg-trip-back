@@ -4,6 +4,7 @@ import com.shg.trip.shgtrip.domain.itinerary.dto.VisitReservation;
 
 import com.shg.trip.shgtrip.domain.place.destination.Destination;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.AlternativeData;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.SelectionOutput;
@@ -123,7 +124,18 @@ final class DayBuilder {
      * @param plain   요청 음식을 내는 식당(place·alternatives)이 모두 그 칸에 맞지 않을 때 끼니를 지킬 일반 식당. 없으면 null
      */
     record Stop(PlaceCandidate place, String kind, String slot, List<PlaceCandidate> alternatives, boolean protect,
-                PlaceCandidate plain, Integer durationLimit, VisitReservation reservation, Integer requestedMinutes) {
+                PlaceCandidate plain, Integer durationLimit, VisitReservation reservation, Integer requestedMinutes,
+                TripConditions.VisitScope window) {
+
+        Stop(PlaceCandidate place, String kind, String slot, List<PlaceCandidate> alternatives, boolean protect,
+             PlaceCandidate plain, Integer durationLimit, VisitReservation reservation, Integer requestedMinutes) {
+            this(place, kind, slot, alternatives, protect, plain, durationLimit, reservation, requestedMinutes, null);
+        }
+
+        Stop withSlot(String newSlot) {
+            return new Stop(place, kind, newSlot, alternatives, protect, plain, durationLimit, reservation,
+                    requestedMinutes, window);
+        }
 
         Stop(PlaceCandidate place, String kind, String slot, List<PlaceCandidate> alternatives, boolean protect,
              PlaceCandidate plain, Integer durationLimit, VisitReservation reservation) {
@@ -135,7 +147,7 @@ final class DayBuilder {
         }
 
         Stop forStay(int minutes) {
-            return new Stop(place, kind, slot, alternatives, true, plain, durationLimit, reservation, minutes);
+            return new Stop(place, kind, slot, alternatives, true, plain, durationLimit, reservation, minutes, window);
         }
 
         boolean parkDay() {
@@ -604,7 +616,7 @@ final class DayBuilder {
             int normal = minutesOf(stop, 1);
             if (normal <= minutesOf(stop, frame.stayFactor())) continue;
             trial.set(i, new Stop(place, stop.kind(), stop.slot(), stop.alternatives(), stop.protect(),
-                    stop.plain(), null, null, normal));
+                    stop.plain(), null, null, normal, stop.window()));
             changed = true;
         }
         if (!changed) return before;
@@ -717,12 +729,12 @@ final class DayBuilder {
     private static Stop limitedStay(Stop stop, int minutes) {
         if (stop.durationLimit() != null && stop.durationLimit() <= minutes) return stop;
         return new Stop(stop.place(), stop.kind(), stop.slot(), stop.alternatives(), stop.protect(),
-                stop.plain(), minutes, stop.reservation(), stop.requestedMinutes());
+                stop.plain(), minutes, stop.reservation(), stop.requestedMinutes(), stop.window());
     }
 
     private static Stop replacementMeal(Stop source, PlaceCandidate place) {
         return new Stop(place, source.kind(), source.slot(), List.of(source.place()), source.protect(),
-                source.plain(), source.durationLimit(), source.reservation());
+                source.plain(), source.durationLimit(), source.reservation(), source.requestedMinutes(), source.window());
     }
 
     private static boolean mayReplaceMissingMeal(Stop stop, Set<String> kept) {
@@ -759,7 +771,7 @@ final class DayBuilder {
             return stop;
         }
         return new Stop(stop.place(), stop.kind(), stop.slot(), stop.alternatives(), stop.protect(), stop.plain(),
-                SHORT_VISIT_MINUTES);
+                SHORT_VISIT_MINUTES, stop.reservation(), null, stop.window());
     }
 
     private static Variant bestOf(Frame f, List<Stop> meals, List<List<Stop>> orders, Variant best) {
@@ -1009,7 +1021,7 @@ final class DayBuilder {
         for (Stop s : stops) {
             out.add(s.meal() && "lunch".equals(s.slot())
                     && s.reservation() == null
-                    ? new Stop(s.place(), s.kind(), "dinner", s.alternatives(), s.protect(), s.plain()) : s);
+                    ? s.withSlot("dinner") : s);
         }
         boolean askedDinner = out.stream().anyMatch(s -> s.meal() && "dinner".equals(s.slot()) && s.protect());
         Set<String> seen = new HashSet<>();
@@ -1081,7 +1093,7 @@ final class DayBuilder {
             TransportLeg override = crossed ? null : f.firstLeg();
             if (!stop.hotelBreak() && stop.place().placeId() != null && used.contains(stop.place().placeId())) {
                 // 앞 끼니의 대안이나 앞날에 쓴 식당이 다시 끼니로 오면 대안으로 바꾼다. 그냥 넘기면 끼니가 기록 없이 빠진다.
-                Stop alt = stop.meal() ? mealAlternative(f, dow, prev, stop, t, used, excluded, override) : null;
+                Stop alt = stop.meal() || !stop.alternatives().isEmpty() ? eligibleAlternative(f, dow, prev, stop, t, used, excluded, override) : null;
                 if (alt == null) {
                     if (stop.meal()) {
                         dropped.add(new Drop(stop, "이미 쓴 식당"));
@@ -1131,10 +1143,11 @@ final class DayBuilder {
                 log.debug("day={} 못 넣음 {} at {} ({})", f.dayNumber(), stop.place().name(),
                         ScheduleTimes.formatMinutes(t), why);
                 dropped.add(new Drop(stop, why));
-                Stop sub = stop.meal() ? mealAlternative(f, dow, prev, stop, t, used, excluded, override)
-                        : pickSpare(f, dow, prev, t, spares, used, seen, Integer.MAX_VALUE, override);
-                // 요청한 음식의 대안은 그 음식을 내는 곳만 고르므로 대안이 들어가면 요청을 지킨 것이다. 일반 식당은 끼니만 지킨다.
-                boolean kept = stop.meal() && sub != null && sub.protect() == stop.protect();
+                Stop sub = eligibleAlternative(f, dow, prev, stop, t, used, excluded, override);
+                boolean kept = sub != null && sub.protect() == stop.protect();
+                if (sub == null && !stop.meal()) {
+                    sub = pickSpare(f, dow, prev, t, spares, used, seen, Integer.MAX_VALUE, override);
+                }
                 if (stop.protect() && !kept && !CLOSED_DAY.equals(why) && !HOLIDAY_CLOSED.equals(why)) {
                     if (lostProtected.isEmpty()) firstLossAt = placed.size();
                     lostProtected.add(stop);
@@ -1284,7 +1297,20 @@ final class DayBuilder {
 
     private static Slot fit(Frame f, DayOfWeek dow, PlaceCandidate prev, Stop stop, int t, TransportLeg override,
                             boolean strictSoft, int notBefore) {
+        var window = stop.window();
+        if (window != null) {
+            if (window.invalidTime() || !window.permitsDay(f.dayNumber())) return null;
+            if (window.earliest() != null) notBefore = Math.max(notBefore, window.earliest());
+            if (window.earliestEnd() != null) {
+                notBefore = Math.max(notBefore, window.earliestEnd() - minutesOf(stop, f.stayFactor()));
+            }
+        }
         Slot slot = fitInDay(f, dow, prev, stop, t, override, strictSoft, notBefore);
+        if (window != null && window.startChoices() != null && !window.startChoices().isEmpty()
+                && (slot == null || !window.includesTime(slot.start(), slot.end()))) {
+            slot = fitInDay(f, dow, prev, stop, t, override, strictSoft, Math.max(notBefore, window.latest()));
+        }
+        if (slot != null && window != null && !window.includesTime(slot.start(), slot.end())) return null;
         if (slot == null || !f.endIsHub()) return slot;
         return slot.end() <= endLimit(f, stop.place()) ? slot : null;
     }
@@ -1387,7 +1413,13 @@ final class DayBuilder {
         int latestLunch = LUNCH_LATEST_START + LUNCH_GRACE;
         if (lunch && start > latestLunch) return null;
         if ("dinner".equals(stop.slot()) && stop.meal()) start = Math.max(start, DINNER_EARLIEST);
-        if (stop.evening() && !stop.meal()) {
+        if (!stop.meal() && "lunch".equals(c.intentTime())) {
+            start = Math.max(start, ScheduleTuning.LUNCH_START);
+            if (start > ScheduleTuning.LUNCH_END) return null;
+        }
+        if (!stop.meal() && "dinner".equals(c.intentTime())) {
+            start = Math.max(start, DINNER_EARLIEST);
+        } else if (stop.evening() && !stop.meal()) {
             Integer sunset = f.sunset();
             boolean dusk = "sunset".equals(stop.slot());
             // 일반 상점도 모델이 저녁 칸에 넣으면 night가 된다. 일몰을 기다리는 것은 시간 의도가 있을 때만이다.
@@ -1475,7 +1507,10 @@ final class DayBuilder {
     /** 야외 낮 명소는 해 진 뒤까지 머무르지 않는다. 시작이 이미 늦었으면 넣지 않는다. */
     private static Slot daylight(Frame f, Stop stop, Slot slot) {
         if ("morning".equals(stop.place().intentTime()) && slot.start() >= ScheduleTuning.LOCAL_NOON) return null;
-        if (stop.evening() || stop.meal() || f.sunset() == null) return slot;
+        if ("lunch".equals(stop.place().intentTime()) && slot.start() > ScheduleTuning.LUNCH_END) return null;
+        // 저녁에 가겠다는 요청만으로 야외 주간 시설의 야간 이용 근거가 생기지는 않는다.
+        if (stop.meal() || stop.evening() && !"dinner".equals(stop.place().intentTime())) return slot;
+        if (f.sunset() == null) return stop.evening() ? null : slot;
         if (CandidateTraits.isLongHike(stop.place())) return slot.end() <= f.sunset() ? slot : null;
         // 늦게만 여는 시설에는 야간 방문 근거가 있다. 필수 방문 여부는 야경 의도가 아니다.
         PlaceCandidate place = stop.place();
@@ -1488,6 +1523,7 @@ final class DayBuilder {
     }
 
     private static String whyNot(Frame f, DayOfWeek dow, PlaceCandidate prev, Stop stop, int t) {
+        if (stop.window() != null && !stop.window().permitsDay(f.dayNumber())) return "지정한 방문일과 다름";
         PlaceCandidate c = stop.place();
         var unavailable = DayTiming.unavailable(c, f.date(), stop.reservation() != null);
         if (unavailable != null) return unavailable == com.shg.trip.shgtrip.domain.place.dto.VisitFacts.Unavailable.CLOSED ? CLOSED_DAY : unavailable.reason();
@@ -1510,15 +1546,17 @@ final class DayBuilder {
         }
         if (ranges != null && ranges.stream().anyMatch(r -> r[0] > t + MAX_OPENING_WAIT)) return LONG_OPENING_WAIT;
         if (ranges != null) return OUTSIDE_HOURS;
+        if (stop.window() != null && stop.window().timed()) return "요청 시간에 배치할 수 없음";
         return AFTER_DARK;
     }
 
-    /** 끼니 식당이 그 시각에 맞지 않으면 함께 골라 둔 대안 식당 가운데 들어가는 곳. 없으면 끼니가 빠진다. */
-    private static Stop mealAlternative(Frame f, DayOfWeek dow, PlaceCandidate prev, Stop stop, int t, Set<Long> used,
+    /** 기존 요청을 이행하는 대안부터 검토한다. 일반 식당으로 바꾸면 끼니만 보존한다. */
+    private static Stop eligibleAlternative(Frame f, DayOfWeek dow, PlaceCandidate prev, Stop stop, int t, Set<Long> used,
                                         Set<Long> excluded, TransportLeg override) {
         for (PlaceCandidate c : stop.alternatives() == null ? List.<PlaceCandidate>of() : stop.alternatives()) {
             if (c.placeId() != null && (used.contains(c.placeId()) || excluded.contains(c.placeId()))) continue;
-            Stop alt = new Stop(c, stop.kind(), stop.slot(), List.of(), stop.protect());
+            Stop alt = new Stop(c, stop.kind(), stop.slot(), List.of(), stop.protect(), null,
+                    stop.durationLimit(), stop.reservation(), stop.requestedMinutes(), stop.window());
             if (fit(f, dow, prev, alt, t, override) != null) return alt;
         }
         PlaceCandidate plain = stop.plain();

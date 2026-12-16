@@ -853,4 +853,32 @@ class TripChatServiceTest {
                 DraftField.STAYS,
                 DraftField.AREA_TRANSPORT);
     }
+
+    @Test
+    void onlyUntouchedStartCanYieldToAnOwnedItinerary() {
+        var review = toReview();
+        var itinerary = org.mockito.Mockito.mock(com.shg.trip.shgtrip.domain.itinerary.entity.Itinerary.class);
+        given(followUps.owned(USER, 42L)).willReturn(itinerary);
+        assertThatThrownBy(() -> service.continueItinerary(USER, 42L)).isInstanceOf(BusinessException.class);
+        var original = db.get(id(review));
+        service.archive(USER, id(review));
+        var blank = service.create(USER, "empty");
+        given(followUps.originalChat(itinerary)).willReturn(original);
+        given(followUps.snapshot(itinerary, null)).willReturn(new com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision(
+                42L, 0, List.of(), Map.of()));
+        var resumed = service.continueItinerary(USER, 42L);
+        assertThat(db.get(id(blank)).isActive()).isFalse();
+        assertThat(resumed.status()).isEqualTo("REVIEW");
+        assertThat(service.continueItinerary(USER, 42L).id()).isEqualTo(resumed.id());
+    }
+
+    @Test
+    void editingOnlyPaceRetainsPriorities() {
+        var review = toReview();
+        var editing = service.edit(USER, id(review), review.version(), Slot.MOOD);
+        String text = "속도만 보통으로 바꿔줘";
+        given(interpreter.interpret(anyString(), eq(text))).willReturn(result(new Interpretation(
+                List.of(upd("PACE", "normal", "user", "보통")), "answered", null, "answer", null)));
+        assertThat(row(answer(editing, text), Slot.MOOD)).contains("바다 보면서 느긋하게 쉬기");
+    }
 }

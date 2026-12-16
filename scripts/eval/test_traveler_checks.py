@@ -9,6 +9,50 @@ checks = runpy.run_path(str(Path(__file__).with_name("traveler-checks.py")))
 
 
 class TravelerChecksTest(unittest.TestCase):
+    def test_authored_ids_and_absent_evidence(self):
+        replay = runpy.run_path(str(Path(__file__).with_name("replay-traveler.py")))
+        hits = replay["expected_identity_hits"]
+        for ids in (7, [7]):
+            want = dict(placeIds=ids, day=2, time="15:00")
+            rows = [dict(placeId=7, day=1, start="15:00"), dict(placeId=7, day=2, start="15:01")]
+            self.assertEqual(hits(dict(required=want), rows)["expected_id_hits"], 0)
+        for ids in (False, None, "7", [-1], [2**63]):
+            with self.assertRaises(ValueError):
+                hits(dict(required=dict(placeIds=ids)), [])
+
+
+    def test_draft_name_is_not_authored_identity_or_an_engine_verdict(self):
+        replay = runpy.run_path(str(Path(__file__).with_name("replay-traveler.py")))
+        step = dict(day=1, placeId=22, name="Annex", start="18:20", end="19:00", role="SIGHT")
+        expect = dict(required=dict(text="visit", day=1, time="18:20", placeIds=[21]))
+        row = dict(request=dict(startDate="2027-04-07", endDate="2027-04-07"), steps=[step],
+                   actualViolations=[], violations=[dict(severity="HARD")], expect=expect)
+        result = replay["score_one"](row, [dict(satisfy=["Annex"])], {})
+        self.assertEqual((result["draft_name_hits"], result["expected_id_hits"]), (1, 0))
+        self.assertEqual((result["gen_hard_itineraries"], result["eval_hard_itineraries"]), (0, 1))
+        for time, hits in [("18:19", 0), ("18:20", 1)]:
+            actual = replay["expected_identity_hits"](expect, [dict(step, placeId=21, start=time)])
+            self.assertEqual(actual["expected_id_hits"], hits)
+
+    def test_relabeling_a_miss_is_not_an_improvement(self):
+        row = dict(id="trip", request={}, finished=True, routes={}, conditions=dict(wants=[dict(text="x")]),
+                   actualViolations=[dict(rule="WANT_NOT_FOUND", evidence=["x"], severity="SOFT")],
+                   steps=[dict(day=1, placeId=1, start="13:00", end="14:00", role="MEAL")])
+        with tempfile.TemporaryDirectory() as folder:
+            old, new = [Path(folder) / name for name in ("old", "new")]
+            old.write_text(json.dumps(row))
+            row["conditions"]["wants"][0]["preference"] = True
+            new.write_text(json.dumps(row))
+            result = checks["compare_replays"]([old, new], {})
+            self.assertEqual(result["changedDenominators"]["trip"]["experience"], [1, 0])
+            self.assertEqual(result["withoutFixedExpectations"], ["trip"])
+            for side in ("before", "after"):
+                self.assertEqual(result["pairs"]["trip"][side]["observed"]["nonRequiredUnmet"], 1)
+            old.write_text(json.dumps(dict(row, expect=dict(day=1))))
+            new.write_text(json.dumps(dict(row, expect=dict(day=2))))
+            with self.assertRaises(ValueError):
+                checks["compare_replays"]([old, new], {})
+
     def test_gap_boundaries(self):
         self.assertEqual(checks["gap"](600, 760, 10), (160, 150))
         self.assertEqual(checks["gap"](600, 760, None), (160, None))

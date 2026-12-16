@@ -261,8 +261,11 @@ public class QualityGate {
         PlanContext ctx = read(itinerary);
         if (ctx == null) return;
         try {
-            Verdict verdict = SavedItineraryFacts.evaluate(itinerary, ctx.rules(), facts(itinerary, ctx.rules()));
+            var steps = SavedItineraryFacts.steps(itinerary);
+            var candidates = SavedItineraryFacts.candidates(itinerary);
+            Verdict verdict = new ItineraryRules().evaluate(steps, candidates, ctx.rules(), facts(itinerary, ctx.rules()));
             List<String> notices = new ArrayList<>(mergedNotices(verdict, ctx));
+            notices.addAll(QualityNotices.mealWindows(steps, candidates, ctx.rules()));
             unreachableNotices(itinerary).stream().filter(n -> !notices.contains(n)).forEach(notices::add);
             if (ctx.budgetOption() == null) itinerary.reflectEdit(notices);
             else itinerary.applyQuality(notices, write(new PlanContext(ctx.rules(), ctx.fixedNotices(), ctx.partySize(),
@@ -353,7 +356,8 @@ public class QualityGate {
                     outgoing, rules, facts);
             Verdict verdict = projection.verdict();
             var replacementFact = replacement == null ? null : facts.get(replacement.getId());
-            List<String> notices = ctx == null ? itinerary.getQualityNotices() : mergedNotices(verdict, ctx);
+            List<String> notices = ctx == null ? itinerary.getQualityNotices() : new ArrayList<>(mergedNotices(verdict, ctx));
+            if (ctx != null) notices.addAll(projection.mealNotices());
             return new SwapPreview(notices == null ? List.of() : notices, blocking(verdict),
                     replacementFact == null ? null : replacementFact.visit(), projection.start(), projection.end(),
                     projection.overflow());

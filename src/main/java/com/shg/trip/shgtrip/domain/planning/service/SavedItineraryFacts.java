@@ -166,7 +166,8 @@ public final class SavedItineraryFacts {
         return projectSwap(itinerary, target, replacement, incoming, next, outgoing, ctx, facts).verdict();
     }
 
-    record ProjectedSwap(ItineraryRules.Verdict verdict, String start, String end, boolean overflow) {}
+    record ProjectedSwap(ItineraryRules.Verdict verdict, String start, String end, boolean overflow,
+                         List<String> mealNotices) {}
 
     /** 편집 전과 같은 출발·체류·대기 조건으로 그날의 복사본만 다시 잰다. 저장 엔티티는 건드리지 않는다. */
     static ProjectedSwap projectSwap(Itinerary itinerary, ItineraryStep target, Place replacement,
@@ -190,10 +191,11 @@ public final class SavedItineraryFacts {
         var date = ctx.startDate() == null ? null : ctx.startDate().plusDays(target.getDayNumber() - 1L);
         var retimed = SavedDayEdits.retimeBeforeRoute(day, date, day.getFirst().getStartTime(),
                 ctx.reservations(), visits, starts);
-        var verdict = new ItineraryRules().evaluate(steps(itinerary, target, replacement, incoming, next, outgoing, copies),
-                candidates(itinerary, replacement), ctx, facts);
+        var steps = steps(itinerary, target, replacement, incoming, next, outgoing, copies);
+        var candidates = candidates(itinerary, replacement);
+        var verdict = new ItineraryRules().evaluate(steps, candidates, ctx, facts);
         var timed = copies.get(target);
         return new ProjectedSwap(verdict, timed.getStartTime(), timed.getEndTime(),
-                retimed == SavedDayEdits.Retimed.PAST_MIDNIGHT);
+                retimed == SavedDayEdits.Retimed.PAST_MIDNIGHT, QualityNotices.mealWindows(steps, candidates, ctx));
     }
 }

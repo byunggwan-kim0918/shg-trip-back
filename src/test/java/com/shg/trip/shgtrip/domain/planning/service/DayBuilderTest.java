@@ -1258,4 +1258,48 @@ class DayBuilderTest {
         assertThat(ExplicitWishScope.daytimeRest(List.of("낮에는 쉬다가 저녁에 나가요"))).isTrue();
         assertThat(ExplicitWishScope.daytimeRest(List.of("오후에 잠깐 쉬고 박물관 관람"))).isFalse();
     }
+
+    @Test
+    void dinnerPeriodForAnIndoorVisitDoesNotWaitForSunsetButNightViewDoes() {
+        var venue = place("공연장", "Arts and Entertainment > Theater", "SIGHT", 35.1, 129.03, null);
+        int sunset = SolarClock.sunset(WEDNESDAY, 35.1, 129.03, "KR");
+        var f = new DayBuilder.Frame(1, WEDNESDAY, 15 * 60, 22 * 60, 22 * 60, sunset,
+                5 * 60, null, null, null, false, false, null, false, "any", List.of(), List.of(), Integer.MAX_VALUE,
+                1.0, null, "KR", 0);
+        var visit = new DayBuilder.Stop(venue.withIntentTime("dinner"), "sight", "evening", List.of(), true);
+        var steps = DayBuilder.build(f, List.of(visit)).steps();
+        assertThat(steps).singleElement().satisfies(s ->
+                assertThat(ScheduleTimes.toMinutesOrZero(s.startTime())).isBetween(DayBuilder.DINNER_EARLIEST, sunset - 1));
+        var night = new DayBuilder.Stop(venue.withIntentTime("evening"), "night", "evening", List.of(), true);
+        assertThat(DayBuilder.build(f, List.of(night)).steps()).singleElement().satisfies(s ->
+                assertThat(ScheduleTimes.toMinutesOrZero(s.startTime())).isGreaterThanOrEqualTo(sunset));
+    }
+
+    @Test
+    void requiredWindowConstrainsActualStartAndCompletionWhenTryingAlternatives() {
+        var closed = place("기록관 A", "Arts and Entertainment > Museum", "SIGHT", 35.1, 129.03, "수요일 휴무");
+        var open = sight("기록관 B", 35.1, 129.03);
+        var window = WantMatcher.visitScope("14:00부터 16:00까지 관람", WEDNESDAY, 1, true);
+        var f = new DayBuilder.Frame(1, WEDNESDAY, 13 * 60, 18 * 60, 18 * 60, null,
+                5 * 60, null, null, null, false, false, null, false, "any", List.of(), List.of(),
+                Integer.MAX_VALUE, 1.0, null, "KR", 0);
+
+        for (var pair : List.of(List.of(closed, open), List.of(open, closed))) {
+            var stop = new DayBuilder.Stop(pair.getFirst(), "sight", "afternoon", List.of(pair.getLast()), true,
+                    null, null, null, 90, window);
+            assertThat(DayBuilder.build(f, List.of(stop)).steps()).singleElement().satisfies(v -> {
+                assertThat(v.startTime()).isEqualTo("14:00");
+                assertThat(v.endTime()).isEqualTo("15:30");
+            });
+        }
+        var nextDay = new DayBuilder.Stop(open, "sight", "afternoon", List.of(), true, null, null, null, 90,
+                WantMatcher.visitScope("둘째 날 관람", WEDNESDAY, 2, true));
+        assertThat(DayBuilder.build(f, List.of(nextDay)).drops()).extracting(DayBuilder.Drop::reason)
+                .containsExactly("지정한 방문일과 다름");
+        assertThat(window.includesTime(839, 900)).isFalse();
+        assertThat(window.includesTime(840, 960)).isTrue();
+        assertThat(window.includesTime(840, 961)).isFalse();
+        assertThat(WantMatcher.visitScope("16:00 이후 14:00까지 관람", WEDNESDAY, 1).includesTime(900))
+                .isFalse();
+    }
 }

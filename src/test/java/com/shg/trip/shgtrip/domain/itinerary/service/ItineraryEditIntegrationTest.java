@@ -12,6 +12,7 @@ import com.shg.trip.shgtrip.domain.planning.dto.ItineraryData;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceData;
 import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.service.ItinerarySaveHelper;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules;
 import com.shg.trip.shgtrip.domain.planning.dto.TransportRoute;
 import com.shg.trip.shgtrip.domain.planning.service.QualityGate;
@@ -741,5 +742,73 @@ class ItineraryEditIntegrationTest {
             assertThat(s.userNotes()).isEqualTo("예약 번호 메모");
             assertThat(s.place().description()).contains("두부");
         });
+    }
+
+    @Test
+    void draggingLunchToTheFrontDoesNotTurnItIntoBreakfast() {
+        Long lunch = stepIdOf("edit-it-b");
+        jdbc.update("UPDATE places SET category=? WHERE name='edit-it-b'",
+                "Dining and Drinking > Restaurant > Korean Restaurant");
+        var result = itineraryService.reorderSteps(itineraryId, userId, 1,
+                List.of(lunch, stepIdOf("edit-it-a"), stepIdOf("edit-it-c")));
+        assertThat(result.steps().getFirst().startTime()).isEqualTo("11:30");
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps().getFirst().startTime()).isEqualTo("11:30");
+    }
+
+    @Test
+    void movingLunchReportsBothDaysAndRecomputesNoticesOnRemoval() throws Exception {
+        var rules = new ItineraryRules.Context("normal", "walk", LocalDate.of(2027, 3, 2), 2,
+                null, Map.of(), null, "KR", List.of(), List.of());
+        jdbc.update("UPDATE itineraries SET plan_context = CAST(? AS jsonb) WHERE id = ?",
+                objectMapper.writeValueAsString(new QualityGate.PlanContext(rules, List.of("고정 안내"))), itineraryId);
+        step(2, 4, "edit-it-e", 35.1581, 129.1601, "11:30", "12:30");
+        jdbc.update("UPDATE places SET category=? WHERE name IN ('edit-it-b','edit-it-e')",
+                "Dining and Drinking > Restaurant > Korean Restaurant");
+        jdbc.update("UPDATE places SET latitude=35.1579, longitude=129.1601 WHERE name='edit-it-b'");
+        Long lunch = stepIdOf("edit-it-b");
+        var moved = itineraryService.moveStep(itineraryId, userId, lunch, 2);
+        assertThat(moved.qualityNotices()).contains("고정 안내")
+                .anyMatch(n -> n.startsWith("1일차에 점심 식사가 없어요"))
+                .anyMatch(n -> n.startsWith("2일차 점심 시간대에 식당 방문이 여러 번"));
+        assertThat(itineraryService.getItinerary(itineraryId, userId).qualityNotices()).isEqualTo(moved.qualityNotices());
+        var removed = itineraryService.deleteStep(itineraryId, userId, lunch);
+        assertThat(removed.qualityNotices()).contains("고정 안내").noneMatch(n -> n.contains("여러 번"));
+        assertThat(itineraryService.getItinerary(itineraryId, userId).qualityNotices()).isEqualTo(removed.qualityNotices());
+    }
+
+    @Test
+    void removingPrecedingStopProtectsLunchEvenWhenThereWasNoSlack() {
+        jdbc.update("UPDATE places SET category=? WHERE name='edit-it-b'",
+                "Dining and Drinking > Restaurant > Korean Restaurant");
+        jdbc.update("UPDATE itinerary_steps SET transportation_duration=30 WHERE id=?", stepIdOf("edit-it-b"));
+        var saved = itineraryService.deleteStep(itineraryId, userId, stepIdOf("edit-it-a"));
+        assertThat(saved.steps().getFirst().startTime()).isEqualTo("11:30");
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps().getFirst().startTime()).isEqualTo("11:30");
+    }
+
+    @Test
+    void movingRequiredMiddayVisitRollsBackBothDaysWithOriginalIdentityAndHistory() throws Exception {
+        Long stepId = stepIdOf("edit-it-b");
+        Long id = jdbc.queryForObject("SELECT place_id FROM itinerary_steps WHERE id = ?", Long.class, stepId);
+        var want = new TripConditions.Want("첫날 점심에 전시관", null, List.of("전시관"), null,
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(), java.util.Set.of(id), true, null,
+                false, new TripConditions.Intent("visit-1", TripConditions.Intent.Origin.SELECTED_PLACE,
+                TripConditions.Intent.Action.VISIT, "전시관", "전시관", List.of(), null, null,
+                new TripConditions.VisitScope(java.util.Set.of(1), false, 1, null, false, null, null, 660, 900)));
+        var conditions = new TripConditions(List.of(want), Map.of(), List.of(), false, "walk", null, null,
+                "normal", java.util.Set.of(id));
+        var rules = new ItineraryRules.Context("normal", "walk", LocalDate.of(2027, 3, 2), 2,
+                null, Map.of(), conditions, "KR", List.of(), List.of());
+        jdbc.update("UPDATE itineraries SET plan_context = CAST(? AS jsonb) WHERE id = ?",
+                objectMapper.writeValueAsString(new QualityGate.PlanContext(rules, List.of())), itineraryId);
+        var before = stored();
+        var read = itineraryService.getItinerary(itineraryId, userId);
+        assertThatThrownBy(() -> itineraryService.moveStep(itineraryId, userId, stepId, 2))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("필수");
+        assertThat(stored()).isEqualTo(before);
+        assertThat(events()).isEmpty();
+        var after = itineraryService.getItinerary(itineraryId, userId);
+        assertThat(after.steps()).isEqualTo(read.steps());
+        assertThat(after.qualityNotices()).isEqualTo(read.qualityNotices());
     }
 }

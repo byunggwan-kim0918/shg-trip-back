@@ -162,21 +162,97 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
         return facts.forExperiences(experiences);
     }
 
+    /** 일차는 여행 시작일 기준이며 시간은 현지 자정부터의 분이다. 편집 중 원문을 다시 해석하지 않는다. */
+    public record VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
+                             Integer minute, String timeQualifier, Integer earliest, Integer latest,
+                             Integer latestEnd, boolean invalidTime, Integer earliestEnd,
+                             Set<Integer> startChoices, boolean anyDay) {
+        public VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
+                          Integer minute, String timeQualifier, Integer earliest, Integer latest) {
+            this(days, daily, minimum, maximum, distinct, minute, timeQualifier, earliest, latest, null, false, null, null, false);
+        }
+
+        public VisitScope {
+            days = days == null ? Set.of() : Set.copyOf(days);
+            // 구형 단일 시각과 확정된 선택지 없음은 구분한다.
+            if (startChoices != null) {
+                startChoices = Set.copyOf(startChoices);
+                if (!startChoices.isEmpty() && latest == null) throw new IllegalArgumentException("방문 선택 시각 상한 누락");
+            }
+        }
+
+        public boolean permitsDay(int day) {
+            return days.isEmpty() || days.contains(day);
+        }
+
+        public boolean timed() {
+            return earliest != null || latest != null || earliestEnd != null || latestEnd != null
+                    || invalidTime || startChoices != null && !startChoices.isEmpty();
+        }
+
+        public boolean countMet(long visits) {
+            return visits >= minimum && (maximum == null || visits <= maximum);
+        }
+
+        public boolean restricted() {
+            return !days.isEmpty() || daily || minimum > 1 || maximum != null || timed();
+        }
+
+        public boolean includesTime(int start) {
+            return includesTime(start, start);
+        }
+
+        public boolean includesTime(int start, int end) {
+            return !invalidTime && end >= start && (earliest == null || start >= earliest)
+                    && (latest == null || start <= latest)
+                    && (startChoices == null || startChoices.isEmpty() || startChoices.contains(start))
+                    && (earliestEnd == null || end >= earliestEnd) && (latestEnd == null || end <= latestEnd);
+        }
+    }
+
+    /** 원문에서 확인한 의미만 저장한다. 장소 ID·메뉴·끼니·수락 여부는 Want의 기존 필드가 소유한다. */
+    public record Intent(String id, Origin origin, Action action, String target, String venue,
+                         List<String> alternatives, Integer minimumMinutes, String after, VisitScope scope) {
+        public Intent(String id, Origin origin, Action action, String target, String venue,
+                      List<String> alternatives, Integer minimumMinutes, String after) {
+            this(id, origin, action, target, venue, alternatives, minimumMinutes, after, null);
+        }
+
+        public Intent withScope(VisitScope value) {
+            return new Intent(id, origin, action, target, venue, alternatives, minimumMinutes, after, value);
+        }
+
+        public enum Action { VISIT, EAT, EXPERIENCE, UNRESOLVED }
+        public enum Origin { USER_TEXT, SELECTED_PLACE, REQUEST_FIELD, EXPECTATION }
+
+        public Intent {
+            alternatives = alternatives == null ? List.of() : List.copyOf(alternatives);
+        }
+    }
+
     /**
      * @param text     요청에 쓴 말("성산일출봉 일출", "고등어회")
      * @param timing   sunrise·evening. 시각이 없는 요청이면 null
-     * @param satisfy  이 요청을 채우는 장소 이름. 식당은 메뉴 정보가 없을 때만 이름으로 본다
-     * @param food     먹어야 하는 음식. 식당 이름·메뉴에 이 말이 있어야 채운 것으로 본다. 음식 요청이 아니면 null
+     * @param satisfy  기존 일정에 저장된 추천 이름. 사용자 근거가 있는 요구의 판정에는 사용하지 않는다
+     * @param food     먹어야 하는 음식. 확정 조건은 같은 방문의 메뉴 근거를 확인한다
      * @param reach    넣을 수 있는지. null이면 {@link Reach#PLACEABLE}
      * @param required 사용자가 꼭 갈 곳·꼭 할 경험으로 직접 정한 요구인지. 초안이 요청 문장에서 읽은 요구는 false다
      * @param accepted 넣지 못한다는 것을 대화에서 듣고도 그대로 진행하기로 했는지
      * @param localNames 채우는 장소의 현지어 표기. 장소 원래 이름과 정확히 같을 때만 채운 것으로 본다
-     * @param foodAliases food와 같은 음식의 다른 표기. 식당 이름·메뉴에 이 중 하나가 있어도 채운 것으로 본다
+     * @param foodAliases 기존 일정에 저장된 음식 표기. 새 확정 조건은 모델이 제안한 별칭을 사용하지 않는다
      * @param placeIds 연결기가 이 요구로 찾은 장소. 이름이 다르게 적힌 대표 행(긴린코 → Lake Kinrin)도 이 id로 채운다
      */
     public record Want(String text, String timing, List<String> satisfy, String food, Reach reach,
                        boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
-                       Set<Long> placeIds, boolean exactPlace, String meal, boolean preference) {
+                       Set<Long> placeIds, boolean exactPlace, String meal, boolean preference, Intent intent) {
+
+        // 이전 PlanContext와 기존 생성자에는 명시적 근거가 없다. 읽을 때 추론으로 채우지 않는다.
+        public Want(String text, String timing, List<String> satisfy, String food, Reach reach,
+                    boolean required, boolean accepted, List<String> localNames, List<String> foodAliases,
+                    Set<Long> placeIds, boolean exactPlace, String meal, boolean preference) {
+            this(text, timing, satisfy, food, reach, required, accepted, localNames, foodAliases,
+                    placeIds, exactPlace, meal, preference, null);
+        }
 
         /** 이전 저장본은 선택이라는 근거가 없으므로 원래 판정을 유지한다. */
         public Want(String text, String timing, List<String> satisfy, String food, Reach reach,

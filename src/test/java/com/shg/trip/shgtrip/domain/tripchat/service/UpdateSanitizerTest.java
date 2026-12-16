@@ -169,18 +169,19 @@ class UpdateSanitizerTest {
     }
 
     @Test
-    @DisplayName("여행자 말로 지운 항목은 근거 조각이 이번 답에 없어도 받고, 근거는 이번 답으로 남긴다")
-    void userRemoveKeepsAnswerAsEvidence() {
+    void rejectsAnUnrelatedOrUnquotedRemoval() {
         String answer = "이번엔 사람 없는 데서 쉬고 싶어요";
-        List<DraftEvent> events = run(answer, "answered",
+        assertThat(run(answer, "answered",
                 u("PRIORITIES", "remove", "사람 많은 핫플 가기", "user", "사람 많은 핫플 좋아해요"),
-                u("PRIORITIES", "remove", "성수 둘러보기", "user", ""));
+                u("PRIORITIES", "remove", "성수 둘러보기", "user", answer))).isEmpty();
 
-        assertThat(events).hasSize(2).allSatisfy(e -> {
-            assertThat(e.op()).isEqualTo(com.shg.trip.shgtrip.domain.tripchat.model.EventOp.REMOVE);
-            assertThat(e.source()).isEqualTo(com.shg.trip.shgtrip.domain.tripchat.model.FieldSource.USER);
-            assertThat(e.raw()).isEqualTo(answer);
-        });
+        String withdrawal = "성수 둘러보기는 이번 일정에서 빼 주세요";
+        assertThat(run(withdrawal, "answered",
+                u("PRIORITIES", "remove", "성수 둘러보기", "user", "성수 둘러보기")))
+                .singleElement().satisfies(e -> {
+                    assertThat(e.op()).isEqualTo(EventOp.REMOVE);
+                    assertThat(e.raw()).isEqualTo(withdrawal);
+                });
     }
 
     @Test
@@ -250,5 +251,100 @@ class UpdateSanitizerTest {
         assertThat(events.get(0).field()).isEqualTo(DraftField.MUST_VISIT);
         assertThat(events.get(1).field()).isEqualTo(DraftField.PRIORITIES);
         assertThat(events.get(2).source()).isEqualTo(FieldSource.INFERRED);
+    }
+
+    @Test
+    void quoteOfOnlyTheMenuRetainsTheMealButNotUnrelatedText() {
+        String answer = "첫날 점심에 카레를 꼭 넣어 주세요. 오후에는 공원에 가요.";
+        var events = run(answer, "answered", u("FOOD_LIKES", "add", "카레", "user", "카레"));
+        assertThat(events).singleElement().satisfies(e -> {
+            assertThat(e.raw()).isEqualTo("첫날 점심에 카레를 꼭 넣어 주세요");
+            assertThat(e.field()).isEqualTo(DraftField.FOOD_LIKES);
+        });
+        var inferred = run(answer, "answered", u("FOOD_LIKES", "add", "카레", "inferred", "카레"));
+        assertThat(inferred).filteredOn(e -> e.field() == DraftField.FOOD_LIKES).singleElement().satisfies(e -> {
+            assertThat(e.source()).isEqualTo(FieldSource.INFERRED);
+            assertThat(e.raw()).isNull();
+        });
+        assertThat(inferred).filteredOn(e -> e.field() == DraftField.PRIORITIES).singleElement()
+                .satisfies(e -> assertThat(e.raw()).isEqualTo("첫날 점심에 카레를 꼭 넣어 주세요"));
+        assertThat(run("가능하면 카레를 넣어 주세요", "answered", u("FOOD_LIKES", "add", "카레", "inferred", "카레")))
+                .singleElement().satisfies(e -> assertThat(e.raw()).isNull());
+    }
+
+    @Test
+    void aChangeMustReferToTheSameClauseAndTheWholeValue() {
+        var seq = new AtomicLong();
+        for (var pair : List.of(
+                List.of("DESTINATION", "마을A", "마을B", "마을B 근처 카페, 예약만 바꿔 줘", "마을B로 변경"),
+                List.of("START_DATE", "2027-03-03", "2027-01-20", "11월 20일로 수정", "2027-01-20로 수정"),
+                List.of("BUDGET", "220000", "30000", "3만 5천원으로 변경", "3만원으로 변경"))) {
+            var field = DraftField.valueOf(pair.get(0));
+            var prior = DraftFolder.fold(List.of(new DraftEvent(seq.incrementAndGet(), field.slot(), field,
+                    EventOp.SET, pair.get(1), FieldStatus.KNOWN, FieldSource.USER, pair.get(1), null, null)));
+            for (String answer : pair.subList(3, 5)) {
+                var update = u(field.name(), "set", pair.get(2), "user", answer);
+                var parsed = new Interpretation(List.of(update), null, null, "answer", null);
+                var events = UpdateSanitizer.toEvents(parsed, Slot.EXTRAS, answer, seq::incrementAndGet, prior);
+                assertThat(events).as(answer).filteredOn(e -> e.field() == field)
+                        .hasSize(answer.equals(pair.get(4)) ? 1 : 0);
+            }
+        }
+    }
+
+    @Test
+    void aRealQuoteCannotBeUsedToPinAnInventedBusiness() {
+        var answer = "첫날에는 공원에서 쉬고 싶어요.";
+        var parsed = new Interpretation(List.of(u("MUST_VISIT", "add", "상상지점", "user", "공원")),
+                "answered", null, "answer", null);
+        assertThat(UpdateSanitizer.toEvents(parsed, Slot.ANCHORS, answer, new AtomicLong()::incrementAndGet))
+                .noneMatch(e -> e.field() == DraftField.MUST_VISIT);
+    }
+
+    @Test
+    void aTentativeOrInvalidSourceCannotWithdrawConfirmedRequests() {
+        for (String source : List.of("tentative", "unknown", "inferred")) {
+            assertThat(run("아직 고민 중이에요", "known",
+                    u("PRIORITIES", "remove", "Q921", source, "고민"),
+                    u("MUST_VISIT", "clear", "", source, "고민"))).isEmpty();
+        }
+    }
+
+    @Test
+    void anOmittedPositiveClauseIsRecoveredWithoutCopyingTheNegativeClause() {
+        String positive = "첫날 저녁에 Vuni24를 꼭 먹고 싶어요";
+        var events = run(positive + ", Nali64는 먹지 않아요", "known",
+                u("FOOD_AVOID", "add", "Nali64", "user", "Nali64"));
+        assertThat(events).filteredOn(e -> e.field() == DraftField.PRIORITIES).singleElement()
+                .satisfies(e -> assertThat(e.raw()).isEqualTo(positive));
+        assertThat(events).filteredOn(e -> e.field() == DraftField.FOOD_AVOID).hasSize(1);
+    }
+
+    @Test
+    void removalRequiresTheRightObjectAndAnAffirmativeInstruction() {
+        for (String place : List.of("Roven 9", "유리마루")) {
+            var command = u("MUST_VISIT", "remove", place, "user", place);
+            for (String suffix : List.of(" 별관만 삭제해 줘", " 앞 택시만 취소해요", " 방문을 취소하지 마세요",
+                    " 방문을 취소할까요?", " 예약을 취소해 주세요", " 방문을 취소하면 환불되나요?")) {
+                assertThat(run(place + suffix, "answered", command)).as(suffix).isEmpty();
+            }
+            assertThat(run(place + " 방문 철회합니다", "answered", command))
+                    .extracting(DraftEvent::op).containsExactly(EventOp.REMOVE);
+        }
+    }
+
+    @Test
+    void changingAnotherBookingOrAskingTheAddressDoesNotReschedule() {
+        var sequence = new AtomicLong();
+        var existing = Events.of().user(DraftField.DESTINATION, "하늘섬").list();
+        var booking = new DraftEvent(12, Slot.ANCHORS, DraftField.BOOKED, EventOp.ADD, "북쪽별",
+                FieldStatus.KNOWN, FieldSource.USER, "북쪽별 예약", "2027-05-07", "14:30");
+        existing.add(booking);
+        var prior = DraftFolder.fold(existing);
+        for (String text : List.of("북쪽별 주소 알려줘", "다른관 16:20 예약", "북쪽별 16:20로 옮길까요?")) {
+            var proposed = new Interpretation.Update("booked", "add", "북쪽별", "known", "user", text, null, "16:20");
+            var answer = new Interpretation(List.of(proposed), null, null, "answer", null);
+            assertThat(UpdateSanitizer.toEvents(answer, Slot.ANCHORS, text, sequence::incrementAndGet, prior)).isEmpty();
+        }
     }
 }

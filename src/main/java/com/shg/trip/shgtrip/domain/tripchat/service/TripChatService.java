@@ -105,12 +105,14 @@ public class TripChatService {
                 if (other.getStatus() != TripChatStatus.CONFIRMED && other.getExpiresAt().isAfter(now())) {
                     ChatState current = readOrConflict(other);
                     var source = current.getSavedTrip();
-                    if (source == null || source.itineraryId() != itineraryId) {
+                    if (source != null && source.itineraryId() == itineraryId) {
+                        if (source.version() == itinerary.getVersion()) return view(other, current);
+                        throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
+                                "상담 중 원본 일정이 바뀌었어요. 진행 중인 상담을 종료한 뒤 최신 일정에서 다시 열어 주세요.");
+                    }
+                    if (!untouchedStart(other, current)) {
                         throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT, "진행 중인 다른 상담을 먼저 마쳐 주세요.");
                     }
-                    if (source.version() == itinerary.getVersion()) return view(other, current);
-                    throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
-                            "상담 중 원본 일정이 바뀌었어요. 진행 중인 상담을 종료한 뒤 최신 일정에서 다시 열어 주세요.");
                 }
                 other.archive();
                 repository.flush();
@@ -244,7 +246,7 @@ public class TripChatService {
             releasePending(userId, id, req.clientTurnId(),
                     e instanceof TripChatInterpreter.InterpretException ie && ie.answeredButTruncated());
             log.warn("대화 턴 실패 session={} q={}:{} 원인={}", id, prepared.question().slot(),
-                    prepared.question().kind(), e.getMessage());
+                    prepared.question().kind(), e.getClass().getSimpleName());
             throw new BusinessException(ErrorCode.TRIP_CHAT_UNAVAILABLE);
         }
         rejectIfNotUsable(userId, id, req.clientTurnId(), prepared.question(), result.interpretation());
@@ -281,7 +283,7 @@ public class TripChatService {
             // 반영이 실패해도 처리 중 표시는 지워야 같은 답을 다시 보낼 수 있다.
             releasePending(userId, id, req.clientTurnId(), prepared.direct() == null);
             if (e instanceof BusinessException be) throw be;
-            log.warn("대화 턴 반영 실패 session={}: {}", id, e.getMessage());
+            log.warn("대화 턴 반영 실패 session={}: {}", id, e.getClass().getSimpleName());
             throw new BusinessException(ErrorCode.TRIP_CHAT_UNAVAILABLE);
         }
         return fillRecommendation(userId, id, applied);
@@ -420,29 +422,44 @@ public class TripChatService {
         log.info("대화 턴 session={} q={}:{} haiku=0 결과={}", session.getId(), q.slot(), q.kind(), kind);
     }
 
-    /** 수정·보완 질문은 새 답에 그 항목 정보가 있을 때만 기존 값을 지운다. 무관한 답으로 원래 값이 사라지면 안 된다. */
+    /** 첫 질문만 보여 준 일반 상담만 같은 소유자의 일정 상담에 자리를 내준다. */
+    private static boolean untouchedStart(TripChatSession session, ChatState state) {
+        OpenQuestion q = state.getOpenQuestion();
+        return session.getStatus() == TripChatStatus.ASKING && session.getJobId() == null
+                && session.getClientRequestId() != null && !session.getClientRequestId().startsWith("itinerary:")
+                && q != null && q.kind() == QuestionKind.BASE && q.slot() == Slot.CITY
+                && state.getSavedTrip() == null && state.getConfirmedVersion() == null
+                && state.getPending() == null && state.getResume() == null && state.getHaikuCalls() == 0
+                && state.getSeq() == 0 && state.getTurns().isEmpty() && state.getEvents().isEmpty()
+                && state.getMatches().isEmpty() && state.getMatchSuggestions().isEmpty()
+                && state.getAcceptedFeasibilityKeys().isEmpty();
+    }
+
+    /** 검증한 변경안에만 의존하는 종속 조건을 먼저 정리하고 같은 변경안을 기록한다. */
     private static List<DraftEvent> appendEvents(ChatState st, OpenQuestion q, String text, Interpretation it) {
         if (!it.isAnswer()) return List.of();
         it = TimedVisitFix.preserveFixedVisit(st.getSavedTrip(), text, it);
         AtomicLong probeSeq = new AtomicLong();
-        List<DraftEvent> probe = UpdateSanitizer.toEvents(it, q.slot(), text, probeSeq::incrementAndGet);
-        if (changesDestination(DraftFolder.fold(st.getEvents()), probe)) clearLayout(st);
+        Draft previous = DraftFolder.fold(st.getEvents());
+        List<DraftEvent> probe = UpdateSanitizer.toEvents(it, q.slot(), text, probeSeq::incrementAndGet, previous);
+        if (changesDestination(previous, probe)) clearLayout(st);
         if (q.kind() == QuestionKind.EDIT && probe.stream().anyMatch(e -> e.slot() == q.slot())) {
+            // 취향과 추가 조건은 개별 필드의 추가·삭제·초기화만 반영한다.
             boolean exactDate = probe.stream().anyMatch(e -> e.field() == DraftField.START_DATE || e.field() == DraftField.END_DATE);
             if (q.slot() == Slot.DATES && exactDate) {
                 st.getEvents().add(DraftEvent.clearField(st.nextSeq(), DraftField.DATE_APPROX));
                 st.getEvents().add(DraftEvent.clearField(st.nextSeq(), DraftField.NIGHTS));
-            } else if (q.slot() != Slot.EXTRAS) {
-                clearSlot(st, q.slot());
+            } else if (q.slot() == Slot.ANCHORS) {
+                // 숙소·필수 장소·예약은 같은 질문에 속한다. 한 항목의 수정이 나머지를 삭제하면 안 된다.
+                if (probe.stream().anyMatch(e -> e.field() == DraftField.LODGING_STATE && e.op() == EventOp.SET
+                        && "none".equals(e.value()))) {
+                    st.getEvents().add(DraftEvent.clearField(st.nextSeq(), DraftField.LODGING));
+                }
             }
         }
-        if (q.kind() == QuestionKind.FIX && q.askKey() != null) {
-            List<DraftField> replace = TripRequestMapper.fieldsToReplace(q.askKey().substring(FIX_PREFIX.length()));
-            if (probe.stream().anyMatch(e -> e.field() != null && replace.contains(e.field()))) {
-                replace.forEach(f -> st.getEvents().add(DraftEvent.clearField(st.nextSeq(), f)));
-            }
-        }
-        List<DraftEvent> events = UpdateSanitizer.toEvents(it, q.slot(), text, st::nextSeq);
+        List<DraftEvent> events = probe.stream().map(e -> new DraftEvent(st.nextSeq(), e.slot(), e.field(),
+                e.op(), e.value(), e.status(), e.source(), e.raw(), e.date(), e.time(), e.latestTime(),
+                e.durationMinutes())).toList();
         st.getEvents().addAll(events);
         return events;
     }
@@ -461,7 +478,7 @@ public class TripChatService {
             Map<String, PlaceMatch> matched = placeMatcher.match(draft);
             return new Matches(signature, matched, placeMatcher.suggestions(draft, matched));
         } catch (JsonProcessingException | RuntimeException e) {
-            log.warn("대화 장소 매칭 건너뜀: {}", e.getMessage());
+            log.warn("대화 장소 매칭 건너뜀: {}", e.getClass().getSimpleName());
             return null;
         }
     }
@@ -556,7 +573,7 @@ public class TripChatService {
             rec = recommender.recommend(target.traveler(), names);
         } catch (RuntimeException e) {
             // 답은 이미 반영됐다. 추천을 못 채워도 여행자는 비어 있는 추천 질문에 직접 답할 수 있다.
-            log.warn("여행지 추천 채우기 실패 session={}: {}", id, e.getMessage());
+            log.warn("여행지 추천 채우기 실패 session={}: {}", id, e.getClass().getSimpleName());
             return current;
         }
         return inTx(() -> {
@@ -719,7 +736,7 @@ public class TripChatService {
                 return null;
             });
         } catch (RuntimeException e) {
-            log.warn("대화 처리 중 표시 해제 실패 session={}: {}", id, e.getMessage());
+            log.warn("대화 처리 중 표시 해제 실패 session={}: {}", id, e.getClass().getSimpleName());
         }
     }
 
@@ -757,7 +774,7 @@ public class TripChatService {
             ChatState st = objectMapper.readValue(session.getState(), ChatState.class);
             return st.migrate() ? st : null;
         } catch (JsonProcessingException e) {
-            log.warn("대화 상태 읽기 실패 session={}: {}", session.getId(), e.getMessage());
+            log.warn("대화 상태 읽기 실패 session={}: {}", session.getId(), e.getClass().getSimpleName());
             return null;
         }
     }

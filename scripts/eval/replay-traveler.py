@@ -18,7 +18,8 @@
   closed_visit        영업시간 글이 그 요일을 휴무로 적은 곳에 간다.
   outside_hours       영업시간 글의 그날 영업 구간 밖에 머문다(15분 허용).
   duplicate_place     같은 장소를 여행 중 두 번 넣는다(숙소·이동 제외).
-  place_wants_met     초안이 장소로 적은 요구(kind=place)가 일정의 장소 이름·한국어 이름에 있다.
+  draft_name_hits     초안과 방문 이름의 유사도 진단. 사용자 요구 충족으로 집계하지 않는다.
+  expected_id_hits    사전 기대 장소 ID와 명시된 일차·시각이 한 방문에서 일치한다. 메뉴·활동 증빙은 별도다.
   unknown_place_cost  장소 비용을 모르는 스텝.
   transport_won       이동 비용 합(원).
 """
@@ -95,10 +96,32 @@ def names_for(db, ids):
     return {d["id"]: [d["name"], d["ko"]] for d in (json.loads(r) for r in rows)}
 
 
-def want_met(want, step_names):
+def draft_name_hit(want, step_names):
     keys = [norm(s) for s in (want.get("satisfy") or []) + [want.get("place")] if s]
     keys = [k for k in keys if len(k) >= 2]
     return any(k in n or (len(n) >= 2 and n in k) for k in keys for n in step_names)
+
+
+def expected_identity_hits(expect, steps):
+    required = (expect or {}).get("required") or []
+    if isinstance(required, dict):
+        required = [required]
+    result = Counter()
+    for want in required:
+        ids = want.get("placeIds", [])
+        if type(ids) is int:
+            ids = [ids]
+        if ids == []:
+            continue
+        if not isinstance(ids, list) or any(type(i) is not int or not 0 < i < 2**63 for i in ids):
+            raise ValueError("기대 장소 ID 형식 오류")
+        result["expected_ids"] += 1
+        result["expected_id_hits"] += any(
+            s.get("placeId") in ids and s.get("role") not in NOT_VISIT
+            and ("day" not in want or s.get("day") == want["day"])
+            and ("time" not in want or s.get("start") == want["time"])
+            for s in steps)
+    return result
 
 
 def score_one(run, wants, names):
@@ -164,14 +187,29 @@ def score_one(run, wants, names):
     step_names = [norm(n) for s in steps if s.get("placeId") for n in names.get(s["placeId"], [s.get("name")]) if n]
     step_names += [norm(s.get("name")) for s in steps if s.get("name")]
     for w in wants:
-        c["place_wants"] += 1
-        c["place_wants_met"] += 1 if want_met(w, step_names) else 0
+        c["draft_places"] += 1
+        c["draft_name_hits"] += draft_name_hit(w, step_names)
+    expect = run.get("expect") or {}
+    c.update(expected_identity_hits(expect, steps))
+    if "required" not in expect or expect["required"] is None:
+        c["requirements_unverified"] += 1
+    elif expect["required"] == []:
+        c["explicit_no_requirements"] += 1
+    for step in steps[1:]:
+        status = (step.get("route") or {}).get("status")
+        c["route_" + (status or "MISSING")] += 1
     intent = run.get("intent") or {}
     c["gen_wants"] += intent.get("wants", 0)
     c["gen_wants_met"] += intent.get("wantsMet", 0)
-    hard = [v for v in run.get("violations") or [] if v.get("severity") == "HARD"]
-    c["gen_hard_itineraries"] += 1 if hard else 0
-    c["gen_soft"] += len(run.get("violations") or []) - len(hard)
+    if "actualViolations" in run:
+        actual = run["actualViolations"]
+        c["gen_hard_itineraries"] += any(v.get("severity") == "HARD" for v in actual)
+        c["gen_soft"] += sum(v.get("severity") == "SOFT" for v in actual)
+    else:
+        c["gen_verdict_missing"] += 1
+    if run.get("expect") and "violations" in run:
+        c["fixed_expectations"] += 1
+        c["eval_hard_itineraries"] += any(v.get("severity") == "HARD" for v in run["violations"])
     c["ms"] += run.get("ms") or 0
     c["itineraries"] += 1
     return c
@@ -188,6 +226,8 @@ def main():
     loaded = {r: load_runs(r) for r in args.runs}
     ids = {s["placeId"] for runs in loaded.values() for run in runs.values() for s in run.get("steps") or []
            if s.get("placeId")}
+    if any(type(i) is not int or i <= 0 for i in ids):
+        raise ValueError("재생 장소 ID 형식 오류")
     names = names_for(args.db, sorted(ids))
     per = {r: {i: score_one(run, wants.get(i, []), names) for i, run in runs.items()} for r, runs in loaded.items()}
     totals = {r: sum(per[r].values(), Counter()) for r in args.runs}

@@ -140,7 +140,8 @@ public final class SummaryBuilder {
         String stays = TripRequestMapper.userValue(draft, DraftField.STAYS);
         if (stays != null) parts.add("숙박: " + pairs(List.of(stays.split(",")), " → ", n -> n + "박"));
         List<Item> visits = TripRequestMapper.userItems(draft, DraftField.MUST_VISIT);
-        if (!visits.isEmpty()) parts.add("꼭 갈 곳: " + String.join(", ", visits.stream().map(Item::text).toList()));
+        if (!visits.isEmpty()) parts.add("꼭 갈 곳: " + String.join(", ", visits.stream()
+                .map(item -> java.util.Objects.toString(item.requiredVisit(), item.text())).toList()));
         for (Item b : TripRequestMapper.userItems(draft, DraftField.BOOKED)) {
             List<String> when = new ArrayList<>();
             LocalDate d = TripRequestMapper.parseDate(b.date());
@@ -165,11 +166,13 @@ public final class SummaryBuilder {
         parts.add(arrival != null ? "첫날 " + arrival + " 도착" : draft.value(DraftField.ARRIVAL_NOTE));
         String departure = draft.value(DraftField.DEPARTURE_TIME);
         parts.add(departure != null ? "마지막 날 " + departure + " 출발" : draft.value(DraftField.DEPARTURE_NOTE));
-        list(parts, "좋아하는 음식", draft.items(DraftField.FOOD_LIKES));
+        var extras = draft.extraRequests();
+        extras.required().forEach(scope -> parts.add("필수 요청: " + scope));
+        list(parts, "좋아하는 음식", extras.likes());
         list(parts, "피할 음식", draft.items(DraftField.FOOD_AVOID));
         list(parts, "피할 곳", draft.items(DraftField.AVOID_PLACES));
         list(parts, "피할 활동", draft.items(DraftField.AVOID_ACTIVITIES));
-        list(parts, "그 밖에", draft.items(DraftField.NOTES));
+        list(parts, "그 밖에", extras.notes());
         List<String> present = parts.stream().filter(p -> p != null && !p.isBlank()).toList();
         return present.isEmpty() ? null : String.join(" · ", present);
     }

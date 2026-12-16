@@ -35,7 +35,7 @@ public record PlaceCandidate(
         String placeRole,       // 일정 속 역할(MEAL/CAFE/SIGHT/…/NOT_VISITABLE), null=미보강
         String cuisine,         // 음식 종류(MEAL만), null=미상
         boolean intentProtected,// 요청 의도의 핵심 장소. 거리·교체·유형 트림에서 빼되 영업시간·휴무 가드는 그대로
-        String intentTime,      // 요청 의도의 시간대(morning/evening), null=의도 없음
+        String intentTime,      // 방문 시간대(morning/lunch/dinner), evening은 일몰 이후, null=의도 없음
         PlaceAttributes attributes, // 보강 속성, null이면 판정 함수가 카테고리·이름으로 추정
         String nameKo,          // 해외 장소의 한국어 이름, null이면 name을 쓴다. 표시용이라 조회 키로 쓰지 않는다
         Short travelerFame,     // 해외 장소의 알려진 정도(0~2, 보강 산출), null=미보강·한국

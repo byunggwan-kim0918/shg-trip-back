@@ -334,6 +334,10 @@ def replay_metrics(row, labels):
             metrics["accepted"] += 1
             continue
         kind = "required" if want.get("required") else "preference" if want.get("preference") else "experience"
+        # 선호로 다시 분류한 경험이 충족된 것처럼 보이지 않게 같은 분모도 남긴다.
+        if kind != "required":
+            metrics["nonRequired"] += 1
+            metrics["nonRequiredUnmet"] += want["text"] in unmet
         metrics[kind] += 1
         metrics[kind + "Unmet"] += want["text"] in unmet
     gaps = []
@@ -490,6 +494,11 @@ def gap_summary(pairs, version):
                 thresholds={n: sum(r["observed"][f"atLeast{n}"] for r in rows) for n in GAP_THRESHOLDS})
 
 
+def hard_occurrences(row):
+    return Counter((v["rule"], v.get("day"), tuple(sorted(v.get("evidence") or [])))
+                   for v in row["actualViolations"] if v.get("severity") == "HARD")
+
+
 def compare_replays(paths, labels):
     def load(path):
         rows = {}
@@ -504,15 +513,27 @@ def compare_replays(paths, labels):
 
     a, b = map(load, paths)
     result = dict(beforeOnly=sorted(a.keys() - b.keys()), afterOnly=sorted(b.keys() - a.keys()),
-                  incomplete=[], pairs={}, newHard=[], newViolations={})
+                  incomplete=[], pairs={}, newHard=[], newViolations={}, changedDenominators={},
+                  withoutFixedExpectations=[])
     for key in sorted(a.keys() & b.keys()):
         if a[key]["request"] != b[key]["request"]:
             raise ValueError(f"입력 불일치 {key}")
-        if not all(r.get("finished") and r.get("steps") for r in (a[key], b[key])):
+        left, right = a[key].get("expect"), b[key].get("expect")
+        if left and right and left != right:
+            raise ValueError(f"기대 조건 불일치 {key}")
+        if not left or not right:
+            result["withoutFixedExpectations"].append(key)
+        if not all(r.get("finished") and r.get("steps")
+                   and isinstance(r.get("actualViolations"), list) for r in (a[key], b[key])):
             result["incomplete"].append(key)
             continue
         old, new = (replay_metrics(r, labels) for r in (a[key], b[key]))
-        if set(new["hard"]) - set(old["hard"]):
+        changed = {kind: [old["observed"][kind], new["observed"][kind]]
+                   for kind in ("required", "preference", "experience", "accepted")
+                   if old["observed"][kind] != new["observed"][kind]}
+        if changed:
+            result["changedDenominators"][key] = changed
+        if hard_occurrences(b[key]) - hard_occurrences(a[key]):
             result["newHard"].append(key)
         added = new["rules"] - old["rules"]
         if added:

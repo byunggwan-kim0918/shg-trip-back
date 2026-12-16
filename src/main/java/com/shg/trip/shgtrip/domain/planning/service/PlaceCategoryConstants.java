@@ -725,6 +725,15 @@ public final class PlaceCategoryConstants {
     private static final Set<String> FOOD_SUB_TYPES = Set.of(
             "meat", "chicken", "seafood", "noodle", "soup", "bakery", "cafe_drink");
 
+    /** 요청의 대상을 판정할 때는 장소명 부분 문자열 대신 음식 어휘 전체가 일치해야 한다. */
+    static boolean isDishTerm(String term) {
+        if (term == null || term.isBlank()) return false;
+        String key = Normalizer.normalize(term.strip(), Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+        return DISH_KINDS.values().stream().anyMatch(words -> words.contains(key))
+                || FOOD_SUB_TYPES.stream().filter(type -> !type.equals("cafe_drink") && !type.equals("bakery"))
+                        .anyMatch(type -> SUB_TYPE_KEYWORDS.get(type).contains(key));
+    }
+
     private static boolean isDiningMajor(String category) {
         String major = majorCategory(category);
         return "DINING".equals(major) || "CAFE".equals(major);

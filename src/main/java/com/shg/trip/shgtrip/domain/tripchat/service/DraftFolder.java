@@ -1,11 +1,13 @@
 package com.shg.trip.shgtrip.domain.tripchat.service;
 
+import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft.Fact;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft.Item;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftEvent;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
 import com.shg.trip.shgtrip.domain.tripchat.model.EventOp;
+import com.shg.trip.shgtrip.domain.tripchat.model.FieldSource;
 import com.shg.trip.shgtrip.domain.tripchat.model.FieldStatus;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 
@@ -57,25 +59,93 @@ public final class DraftFolder {
 
     private static void applyList(Map<DraftField, List<Item>> lists, DraftEvent e) {
         List<Item> items = lists.computeIfAbsent(e.field(), f -> new ArrayList<>());
-        String key = TextNormalizer.key(e.value());
-        switch (e.op()) {
-            case ADD -> {
-                for (int i = 0; i < items.size(); i++) {
-                    Item existing = items.get(i);
-                    if (!TextNormalizer.key(existing.text()).equals(key)) continue;
-                    if (existing.source().fromUser() && !e.source().fromUser()) return;
-                    items.set(i, new Item(e.value(), e.source(), e.raw(),
-                            e.date() != null ? e.date() : existing.date(),
-                            e.time() != null ? e.time() : existing.time(), e.seq(),
-                            e.time() != null ? e.latestTime() : existing.latestTime(),
-                            e.durationMinutes() != null ? e.durationMinutes() : existing.durationMinutes()));
-                    return;
+        if (e.op() == EventOp.CLEAR) {
+            if (e.field() == DraftField.MUST_VISIT) {
+                for (Item item : items) {
+                    if (item.requiredText() != null) removeCopies(lists, e.field(), TextNormalizer.key(item.text()), item.requiredText());
                 }
-                items.add(new Item(e.value(), e.source(), e.raw(), e.date(), e.time(), e.seq(), e.latestTime(), e.durationMinutes()));
             }
-            case REMOVE -> items.removeIf(i -> TextNormalizer.key(i.text()).equals(key));
-            case CLEAR -> items.clear();
-            default -> { }
+            items.clear();
+            return;
+        }
+        String key = TextNormalizer.key(e.value());
+        if (e.op() == EventOp.REMOVE && Draft.WISH_FIELDS.contains(e.field()) && e.source() == FieldSource.USER) {
+            withdrawWish(lists, e);
+            return;
+        }
+        Item previous = items.stream().filter(i -> TextNormalizer.key(i.text()).equals(key)).findFirst().orElse(null);
+        if (previous == null) {
+            if (e.op() == EventOp.ADD) items.add(new Item(e.value(), e.source(), e.raw(), e.date(), e.time(),
+                    e.seq(), e.latestTime(), e.durationMinutes()));
+            return;
+        }
+        if (previous.source().fromUser() && !e.source().fromUser()) return;
+        if (previous.source() == FieldSource.USER && e.source() == FieldSource.TENTATIVE) return;
+
+        int index = items.indexOf(previous);
+        if (e.op() == EventOp.REMOVE) {
+            if (e.source() == FieldSource.USER) items.remove(index);
+            return;
+        }
+        String known = Draft.WISH_FIELDS.contains(e.field()) && e.source() == FieldSource.USER
+                ? previous.requiredText() : null;
+        String raw = e.raw();
+        if (e.op() == EventOp.ADD) {
+            if (known != null) raw = ExplicitWishScope.mergeScope(known, raw, e.value());
+            items.set(index, new Item(e.value(), e.source(), raw,
+                    e.date() != null ? e.date() : previous.date(),
+                    e.time() != null ? e.time() : previous.time(), e.seq(),
+                    e.time() != null ? e.latestTime() : previous.latestTime(),
+                    e.durationMinutes() != null ? e.durationMinutes() : previous.durationMinutes()));
+        }
+        if (known == null || known.equals(raw)) return;
+        for (String clause : known.split(" / ")) {
+            if (raw == null || !raw.contains(clause)) removeCopies(lists, e.field(), key, clause);
+        }
+    }
+
+    private static void withdrawWish(Map<DraftField, List<Item>> lists, DraftEvent event) {
+        String name = event.value();
+        String key = TextNormalizer.key(name);
+        var sources = lists.getOrDefault(event.field(), List.of()).stream()
+                .filter(i -> key.equals(TextNormalizer.key(i.text()))).map(Item::raw)
+                .filter(java.util.Objects::nonNull).toList();
+        for (DraftField field : Draft.WISH_FIELDS) {
+            List<Item> items = lists.get(field);
+            if (items == null) continue;
+            var iterator = items.listIterator();
+            while (iterator.hasNext()) {
+                Item item = iterator.next();
+                boolean namedItem = key.equals(TextNormalizer.key(item.text()));
+                if (field != event.field() && !sources.contains(item.raw())
+                        && (field != DraftField.PRIORITIES || namedItem)) continue;
+                String known = item.requiredText();
+                String target = namedItem ? known : ExplicitWishScope.requiredText(item.raw(), name);
+                if (!namedItem && (known == null || target == null)) continue;
+                String kept = ExplicitWishScope.afterRemoval(target, event.raw());
+                if (target != null && known != null && !target.equals(known)) {
+                    var removed = new ArrayList<>(List.of(target.split(" / ")));
+                    if (kept != null) removed.removeAll(List.of(kept.split(" / ")));
+                    var remaining = new ArrayList<>(List.of(known.split(" / ")));
+                    remaining.removeAll(removed);
+                    kept = remaining.isEmpty() ? null : String.join(" / ", remaining);
+                }
+                if (kept == null) iterator.remove();
+                else iterator.set(item.withRaw(kept));
+            }
+        }
+    }
+
+    // 다른 필드에 남은 같은 발화의 복사본만 지운다. 예약·회피는 독립된 조건이다.
+    private static void removeCopies(Map<DraftField, List<Item>> lists, DraftField field, String name, String clause) {
+        String sentence = TextNormalizer.key(clause);
+        for (DraftField other : Draft.WISH_FIELDS) {
+            if (field == other || !lists.containsKey(other)) continue;
+            lists.get(other).removeIf(copy -> {
+                String key = TextNormalizer.key(copy.text());
+                return (key.equals(name) || key.equals(sentence) || name.equals(sentence))
+                        && clause.equals(copy.requiredText());
+            });
         }
     }
 }
