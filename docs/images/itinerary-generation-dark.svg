@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" width="1240" height="620" viewBox="0 0 1240 620">
+<title id="title">일정 생성과 여수 2인 여행의 예산 검증</title><desc id="desc">일정 검증을 통과하면 저장한 후 날짜별 장소를 전송합니다. 여수 일정은 추정액을 포함한 부분합이 328,242원으로, 30만 원 이하인 대안을 찾지 못해 저장을 보류했습니다.</desc>
+<rect x="0" y="0" width="1240" height="620" rx="0" fill="#0D1117" stroke="none" stroke-width="1.6"/>
+<text x="33" y="56" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="700" font-size="28" text-anchor="start" fill="#F0F4F8">일정 생성</text>
+<path d="M34 79H585" stroke="#3A444F" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path d="M57 134v71" stroke="#435468" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<circle cx="57" cy="124" r="7" fill="#0D1117" stroke="#7A889B" stroke-width="2.6"/>
+<text x="87" y="131" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="24" text-anchor="start" fill="#F0F4F8">여행 조건 확정</text>
+<text x="87" y="163" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="450" font-size="21.5" text-anchor="start" fill="#AAB7C6">날짜, 예산, 꼭 들를 곳을 정한다.</text>
+<path d="M57 225v71" stroke="#435468" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<circle cx="57" cy="215" r="7" fill="#0D1117" stroke="#7A889B" stroke-width="2.6"/>
+<text x="87" y="222" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="24" text-anchor="start" fill="#F0F4F8">날짜별 초안</text>
+<text x="87" y="254" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="450" font-size="21.5" text-anchor="start" fill="#AAB7C6">언어 모델이 방문할 지역과 장소를 제안한다.</text>
+<path d="M57 316v71" stroke="#435468" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<circle cx="57" cy="306" r="7" fill="#0D1117" stroke="#7A889B" stroke-width="2.6"/>
+<text x="87" y="313" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="24" text-anchor="start" fill="#F0F4F8">방문 시각 계산</text>
+<text x="87" y="345" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="450" font-size="21.5" text-anchor="start" fill="#AAB7C6">서버가 영업시간과 이동 시간을 반영한다.</text>
+<circle cx="57" cy="397" r="7" fill="#85BBFF" stroke="#85BBFF" stroke-width="2.6"/>
+<text x="87" y="404" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="24" text-anchor="start" fill="#F0F4F8">저장 전 검증</text>
+<text x="87" y="436" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="450" font-size="21.5" text-anchor="start" fill="#AAB7C6">필수 조건을 어기면 최대 한 번 수정을 요청한다.</text>
+<path d="M57 406V478Q57 490 69 490H84" stroke="#435468" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path d="M174 490H218" stroke="#F0F4F8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(227 490) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#F0F4F8"/>
+<text x="96" y="497" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="20.5" text-anchor="start" fill="#AAB7C6">통과</text>
+<text x="245" y="498" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="22" text-anchor="start" fill="#F0F4F8">저장 후 날짜별 목록 전송</text>
+<path d="M57 474V540Q57 552 69 552H84" stroke="#85BBFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path d="M174 552H218" stroke="#85BBFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path transform="translate(227 552) rotate(0)" d="M0 0 -10 -5.4 -10 5.4Z" fill="#85BBFF"/>
+<text x="96" y="559" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="20.5" text-anchor="start" fill="#85BBFF">미충족</text>
+<text x="245" y="560" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="650" font-size="22" text-anchor="start" fill="#85BBFF">저장 보류 · 조정할 조건 안내</text>
+<g id="yeosu-fare-example">
+<rect x="635" y="22" width="581" height="573" rx="13" fill="#151C24" stroke="none" stroke-width="1.6"/>
+<text x="676" y="76" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="700" font-size="26" text-anchor="start" fill="#F0F4F8">여수 1박 2일</text>
+<text x="1174" y="76" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="20" text-anchor="end" fill="#AAB7C6">2인 기준</text>
+<path d="M676 101H1174" stroke="#3A444F" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<text x="676" y="147" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="21" text-anchor="start" fill="#AAB7C6">디저트를 제외한 예상 비용</text>
+<text x="673" y="205" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="700" font-size="51" text-anchor="start" fill="#F0F4F8">328,242원</text>
+<rect x="680" y="281" width="492" height="43" rx="3" fill="#224978" stroke="none" stroke-width="1.6"/>
+<rect x="680" y="281" width="152.437530846144" height="43" rx="3" fill="#85BBFF" stroke="none" stroke-width="1.6"/>
+<path d="M1129.6682325844956 320l12-35" stroke="#85BBFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path d="M1142.6682325844956 320l12-35" stroke="#85BBFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path d="M1155.6682325844956 320l12-35" stroke="#85BBFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<path d="M1129.6682325844956 266V339" stroke="#F0F4F8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<text x="1129.6682325844956" y="255" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="19" text-anchor="end" fill="#F0F4F8">예산 상한 300,000원</text>
+<rect x="680" y="365" width="12" height="12" rx="2" fill="#85BBFF" stroke="none" stroke-width="1.6"/>
+<text x="706" y="379" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="21" text-anchor="start" fill="#AAB7C6">확인한 비용</text>
+<text x="1173" y="379" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="22.5" text-anchor="end" fill="#F0F4F8">101,700원</text>
+<rect x="680" y="408" width="12" height="12" rx="2" fill="#224978" stroke="none" stroke-width="1.6"/>
+<text x="706" y="422" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="21" text-anchor="start" fill="#AAB7C6">추정 비용</text>
+<text x="1173" y="422" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="600" font-size="22.5" text-anchor="end" fill="#F0F4F8">226,542원</text>
+<path d="M676 456H1174" stroke="#3A444F" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<text x="676" y="506" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="700" font-size="24" text-anchor="start" fill="#85BBFF">저장 보류</text>
+<text x="676" y="546" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="500" font-size="21" text-anchor="start" fill="#F0F4F8">추정액을 더하면 상한을 28,242원 넘는다.</text>
+<text x="676" y="575" font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-weight="450" font-size="20" text-anchor="start" fill="#AAB7C6">가격을 모르는 4건은 계산에서 제외했다.</text>
+</g>
+</svg>
