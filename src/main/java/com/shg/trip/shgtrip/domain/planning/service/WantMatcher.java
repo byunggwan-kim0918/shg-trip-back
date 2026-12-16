@@ -3,8 +3,10 @@ package com.shg.trip.shgtrip.domain.planning.service;
 import com.shg.trip.shgtrip.domain.place.name.LocalNameCheck;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceFactsReader;
+import com.shg.trip.shgtrip.domain.planning.dto.DraftPlan;
 import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
 import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions.VisitScope;
 
 import java.time.DateTimeException;
 import java.time.LocalDate;
@@ -27,33 +29,59 @@ public final class WantMatcher {
     private static final Pattern MEAL_IN_AREA = Pattern.compile(
             "^(.+?)에서\\s*(점심|저녁)(?:을|를)?(?:\\s*따로)?(?:\\s*(?:먹기|식사하기|식사))?$");
 
+    private static final Pattern PERIOD_THEN_AREA = Pattern.compile(
+            "^(점심|저녁)(?:에는|에|은|는)?\\s+(.+?)에서\\s*(?:먹기|식사하기|식사)$");
+
+    private record RegionalRequest(String area, String period) {}
+
+    private static RegionalRequest regionalRequest(String text) {
+        String scoped = withoutVisitScope(text).replaceFirst("^에(?:는)?\\s+", "");
+        var area = MEAL_IN_AREA.matcher(scoped);
+        if (area.matches()) return new RegionalRequest(area.group(1), area.group(2));
+        var period = PERIOD_THEN_AREA.matcher(scoped);
+        return period.matches() ? new RegionalRequest(period.group(2), period.group(1)) : null;
+    }
+
+    static AreaMeal areaMeal(DraftPlan.Want want, TripConditions.Layout layout) {
+        if (want == null || !"activity".equals(want.kind()) || want.place() != null || want.food() != null
+                || want.satisfy() != null && !want.satisfy().isEmpty() || !want.localNames().isEmpty()) return null;
+        return areaMeal(want.text(), layout);
+    }
+
     record AreaMeal(TripConditions.Area area, int windowStart, int windowEnd) {
-        boolean satisfiedBy(PlaceCandidate restaurant, int start, int end) {
+        String period() {
+            return windowStart == ScheduleTuning.LUNCH_START ? "점심" : "저녁";
+        }
+
+        boolean eligible(PlaceCandidate restaurant) {
             return restaurant.mealEligible() && area.region() != null && area.region().equals(restaurant.region())
-                    && area.kmTo(CandidateGeo.coordsOf(restaurant)) <= area.radiusKm()
-                    && InvariantChecker.inMealWindow(start, windowStart, windowEnd)
+                    && area.kmTo(CandidateGeo.coordsOf(restaurant)) <= area.radiusKm();
+        }
+
+        boolean satisfiedBy(PlaceCandidate restaurant, int start, int end) {
+            return eligible(restaurant) && InvariantChecker.inMealWindow(start, windowStart, windowEnd)
                     && end - start >= DayBuilder.MEAL_MINUTES;
         }
     }
 
     /** 특정 메뉴 없이 한 권역에서 별도 한 끼를 요청한 경우만 지명, 장소 역할, 체류시간으로 검증한다. */
     static AreaMeal areaMeal(TripConditions.Want want, TripConditions.Layout layout) {
-        if (want.food() != null || !want.placeIds().isEmpty() || !want.foodAliases().isEmpty()
+        if (want.exactPlace() || want.food() != null || !want.placeIds().isEmpty() || !want.foodAliases().isEmpty()
                 || !want.localNames().isEmpty() || want.satisfy() != null && !want.satisfy().isEmpty()) return null;
         return areaMeal(want.text(), layout);
     }
 
     static AreaMeal areaMeal(String text, TripConditions.Layout layout) {
-        if (text == null) return null;
-        var match = MEAL_IN_AREA.matcher(text.strip());
-        if (!match.matches()) return null;
-        String regionName = PlaceNames.exactKey(match.group(1));
-        for (var area : layout.visitAreas()) {
-            if (!PlaceNames.exactKey(area.name()).equals(regionName)) continue;
-            return "점심".equals(match.group(2)) ? new AreaMeal(area, ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)
-                    : new AreaMeal(area, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END);
-        }
-        return null;
+        if (text == null || !text.contains("에서") || layout == null || layout.visitAreas().isEmpty()) return null;
+        var request = regionalRequest(text);
+        if (request == null) return null;
+        String regionName = PlaceNames.exactKey(request.area());
+        var areas = layout.visitAreas().stream().filter(a -> PlaceNames.exactKey(a.name()).equals(regionName))
+                .limit(2).toList();
+        if (areas.size() != 1) return null;
+        return "점심".equals(request.period())
+                ? new AreaMeal(areas.getFirst(), ScheduleTuning.LUNCH_START, ScheduleTuning.LUNCH_END)
+                : new AreaMeal(areas.getFirst(), ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END);
     }
 
     private static final Set<String> TIME_WORDS = Set.of("일출", "일몰", "야경", "야간", "산책", "구경", "투어", "밤바다");
@@ -88,39 +116,17 @@ public final class WantMatcher {
     private static final Pattern ISO_DATE = Pattern.compile("(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9])");
     private static final Pattern MONTH_DAY = Pattern.compile("(?<![0-9])(?:([0-9]{4})\\s*년\\s*)?([0-9]{1,2})\\s*월\\s*([0-9]{1,2})\\s*일(?!\\s*차)");
     private static final Pattern COUNT = Pattern.compile(
-            "(?<![0-9가-힣])(?:(딱|정확히|최소|최대)\\s*)?([0-9]{1,2}|한|두|세|네)\\s*(번|회|곳)(?![0-9])(?:\\s*(이상|이하))?");
+            "(?<![0-9가-힣])(?:(딱|정확히|최소|최대)\\s*)?([0-9]{1,2}|한|두|세|네)\\s*(번|회|곳|군데)(?![0-9])(?:\\s*(이상|이하))?");
     private static final Pattern DAILY = Pattern.compile("(?<![가-힣])(?:매일|하루에)(?=\\s|$)|(?<![가-힣])하루\\s*(?=[0-9한두세네])");
-    private static final Pattern CLOCK = Pattern.compile(
+    static final Pattern CLOCK = Pattern.compile(
             "(?<![0-9])(?:(오전|오후)\\s*([0-9]{1,2})\\s*시(?!간)(?:\\s*([0-9]{1,2})\\s*분)?|([0-9]{1,2}):([0-9]{2}))(?![0-9])");
-    private static final Pattern ORDINAL_DAY = Pattern.compile("첫\\s*날|둘째\\s*날|셋째\\s*날|마지막\\s*날");
+    private static final Pattern ENGLISH_DAY = Pattern.compile("(?i)\\bon day ([1-9]|one|two|three|four|five|six|seven)\\b");
+    private static final Pattern JAPANESE_DAY = Pattern.compile("^([一二三四五六七八九十]|[0-9]{1,2})日目(?:に|は)");
+    private static final Pattern ORDINAL_DAY = Pattern.compile("첫\\s*날|둘째\\s*날|셋째\\s*날|넷째\\s*날|다섯째\\s*날|여섯째\\s*날|일곱째\\s*날|마지막\\s*날|最終日");
     private static final Pattern PERIOD = Pattern.compile("(?:^|\\s)(오전|오후|아침)(?:에)?(?:\\s|$)");
     private static final Pattern SCOPE_PARTICLE = Pattern.compile(
-            "(?:^|\\s)(?:에|에는|와|과|및|또는|오전에?|오후에?|저녁에?|밤에?|아침에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
+            "(?:^|\\s)(?:에|에는|와|과|및|또는|오전에?|오후에?|(?:아침|점심|저녁)(?:에는|에|은|는)?|밤에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
 
-
-    record VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
-                      Integer minute, String timeQualifier) {
-        boolean countMet(long visits) {
-            return visits >= minimum && (maximum == null || visits <= maximum);
-        }
-
-        boolean restricted() {
-            return !days.isEmpty() || daily || minimum > 1 || maximum != null || minute != null || !timeQualifier.isEmpty();
-        }
-
-        boolean includesTime(int start) {
-            if (minute == null) return switch (timeQualifier) {
-                case "오전", "아침" -> start < ScheduleTuning.LOCAL_NOON;
-                case "오후" -> start >= ScheduleTuning.LOCAL_NOON && start < 18 * 60;
-                default -> true;
-            };
-            return switch (timeQualifier) {
-                case "이후", "부터" -> start >= minute;
-                case "이전", "까지" -> start <= minute;
-                default -> minute == start;
-            };
-        }
-    }
 
     private static final Pattern HOUR_MENTION = Pattern.compile("(?:[0-9]|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\\s*시(?!간)");
     private static final Pattern SUNSET_CLOCK = Pattern.compile("(일몰)\\s*\\(([0-9]{1,2}:[0-9]{2})\\)");
@@ -154,6 +160,10 @@ public final class WantMatcher {
     }
 
     static VisitScope visitScope(String text, LocalDate startDate, int dayCount) {
+        return visitScope(text, startDate, dayCount, false);
+    }
+
+    static VisitScope visitScope(String text, LocalDate startDate, int dayCount, boolean timeOfVisit) {
         String value = Objects.toString(text, "");
         var count = COUNT.matcher(value);
         int minimum = 1;
@@ -172,27 +182,120 @@ public final class WantMatcher {
             boolean exact = "딱".equals(modifier) || "정확히".equals(modifier) || requested == 0;
             minimum = upperOnly ? 0 : requested;
             maximum = upperOnly || exact ? requested : null;
-            distinct = "곳".equals(count.group(3));
+            distinct = "곳".equals(count.group(3)) || "군데".equals(count.group(3));
         }
-        var time = CLOCK.matcher(value);
-        Integer minute = time.find() ? clock(time) : null;
-        String qualifier = minute == null ? "" : value.substring(time.end()).stripLeading().replaceFirst("^에", "").stripLeading();
-        String bound = qualifier.length() >= 2 ? qualifier.substring(0, 2) : "";
-        var period = PERIOD.matcher(value);
-        if (minute == null && period.find()) bound = period.group(1);
-        return new VisitScope(wantedDays(value, startDate, dayCount), DAILY.matcher(value).find(), minimum, maximum,
-                distinct, minute, bound);
+        var clocks = CLOCK.matcher(value).results().toList();
+        Integer minute = clocks.isEmpty() ? null : clock(clocks.getFirst());
+        boolean invalid = clocks.stream().anyMatch(c -> clock(c) == null) || clocks.size() > 2;
+        String bound = clocks.isEmpty() ? "" : clockBound(value.substring(clocks.getFirst().end()));
+        Integer earliest = minute;
+        Integer latest = minute;
+        Integer earliestEnd = null;
+        Integer latestEnd = null;
+        Set<Integer> choices = Set.of();
+        if (!invalid && clocks.size() == 2) {
+            String between = value.substring(clocks.getFirst().end(), clocks.getLast().start()).strip();
+            String suffix = value.substring(clocks.getLast().end()).stripLeading();
+            int second = clock(clocks.getLast());
+            if (CHOICE.matcher(between).matches()) {
+                choices = Set.copyOf(List.of(minute, second));
+                earliest = Math.min(minute, second);
+                latest = Math.max(minute, second);
+            } else if (START_EVENT.matcher(between).find() && END_EVENT.matcher(suffix).find()) {
+                String endBound = clockBound(suffix);
+                if (lowerBound(bound)) latest = null;
+                if (upperBound(bound)) earliest = null;
+                if (!upperBound(endBound)) earliestEnd = second;
+                if (!lowerBound(endBound)) latestEnd = second;
+                invalid = earliest != null && latestEnd != null && earliest >= latestEnd;
+            } else {
+                invalid = minute > second || !(RANGE_CONNECTOR.matcher(between).matches()
+                        || between.isEmpty() && suffix.startsWith("사이"));
+                latest = second;
+                boolean finish = END_EVENT.matcher(suffix).find();
+                boolean entry = START_EVENT.matcher(suffix).find();
+                if (finish || !entry && between.startsWith("부터")) latestEnd = second;
+                if (finish && !entry && !between.startsWith("부터")) {
+                    earliestEnd = earliest;
+                    earliest = null;
+                }
+            }
+            minute = null;
+        } else if (minute != null) {
+            if (lowerBound(bound)) latest = null;
+            if (upperBound(bound)) earliest = null;
+            if (END_EVENT.matcher(value.substring(clocks.getFirst().end())).find()) {
+                earliestEnd = earliest;
+                latestEnd = latest;
+                earliest = latest = minute = null;
+            }
+        } else if (!invalid) {
+            if (value.contains("午後")) bound = "오후";
+            if (value.contains("午前")) bound = "오전";
+            var period = PERIOD.matcher(value);
+            if (period.find()) bound = period.group(1);
+            if (timeOfVisit) {
+                var scoped = ExplicitWishScope.periodTarget(value);
+                if (scoped != null && scoped.period() != null) bound = scoped.period();
+            }
+            switch (bound) {
+                case "오전", "아침" -> latest = ScheduleTuning.LOCAL_NOON - 1;
+                case "오후" -> {
+                    earliest = ScheduleTuning.LOCAL_NOON;
+                    latest = 18 * 60 - 1;
+                }
+                case "점심" -> {
+                    earliest = InvariantChecker.earliestMeal(ScheduleTuning.LUNCH_START);
+                    latest = ScheduleTuning.LUNCH_END;
+                }
+                case "저녁" -> earliest = ScheduleTuning.DINNER_START;
+            }
+        }
+        var days = wantedDays(value, startDate, dayCount);
+        boolean anyDay = days.size() > 1 && DAY_CHOICE.matcher(value).find();
+        if (anyDay && value.contains("하루만")) maximum = 1;
+        return new VisitScope(days, DAILY.matcher(value).find(), minimum, maximum, distinct, minute, bound,
+                earliest, latest, latestEnd, invalid, earliestEnd, choices, anyDay);
     }
 
-    private static Set<Integer> wantedDays(String text, LocalDate startDate, int dayCount) {
+    static VisitScope scopeOf(TripConditions.Want want, LocalDate start, int days, boolean visit) {
+        var intent = want.intent();
+        var scope = intent == null ? null : intent.scope();
+        if (scope == null) return visitScope(want.text(), start, days, visit);
+        if (scope.startChoices() != null || intent.origin() == TripConditions.Intent.Origin.EXPECTATION) return scope;
+        // 구형 단일 시각은 두 번째 시각을 버렸다. 저장 일차와 횟수는 유지한다.
+        if (scope.latestEnd() != null || scope.invalidTime() || !CLOCK.matcher(want.text()).find()) return scope;
+        var time = visitScope(want.text(), start, days, visit);
+        return new VisitScope(scope.days(), scope.daily(), scope.minimum(), scope.maximum(), scope.distinct(),
+                time.minute(), time.timeQualifier(), time.earliest(), time.latest(), time.latestEnd(),
+                time.invalidTime(), time.earliestEnd(), time.startChoices(), scope.anyDay());
+    }
+
+    static Set<Integer> wantedDays(String text, LocalDate startDate, int dayCount) {
         Set<Integer> out = new LinkedHashSet<>();
         DAY.matcher(text).results().mapToInt(m -> Integer.parseInt(m.group(1))).forEach(out::add);
         ORDINAL_DAY.matcher(text).results().map(m -> switch (m.group().replace(" ", "")) {
             case "첫날" -> 1;
             case "둘째날" -> 2;
             case "셋째날" -> 3;
+            case "넷째날" -> 4;
+            case "다섯째날" -> 5;
+            case "여섯째날" -> 6;
+            case "일곱째날" -> 7;
             default -> dayCount;
         }).forEach(out::add);
+        var english = ENGLISH_DAY.matcher(text);
+        if (english.find()) {
+            String day = english.group(1).toLowerCase(Locale.ROOT);
+            int ordinal = List.of("one", "two", "three", "four", "five", "six", "seven").indexOf(day);
+            out.add(ordinal < 0 ? Integer.parseInt(day) : ordinal + 1);
+        }
+        var japanese = JAPANESE_DAY.matcher(text);
+        if (japanese.find()) {
+            String label = japanese.group(1);
+            int kanji = "一二三四五六七八九十".indexOf(label);
+            out.add(kanji < 0 ? Integer.parseInt(label) : kanji + 1);
+        }
         if (startDate == null) return out;
         var iso = ISO_DATE.matcher(text);
         while (iso.find()) {
@@ -218,7 +321,28 @@ public final class WantMatcher {
         return out;
     }
 
-    private static Integer clock(java.util.regex.Matcher time) {
+    private static final Pattern RANGE_CONNECTOR = Pattern.compile("(?:에\\s*)?(?:이후|에서|부터|[~～–—-])");
+    private static final Pattern CHOICE = Pattern.compile("또는|아니면|혹은");
+    private static final Pattern DAY_CHOICE = Pattern.compile("(?:날|일차)\\s*(?:또는|아니면|혹은)");
+    private static final Pattern END_EVENT = Pattern.compile("종료|마치|마쳐|끝내|퇴장|관람\\s*완료");
+    private static final Pattern START_EVENT = Pattern.compile("입장|도착|시작");
+
+    private static boolean lowerBound(String bound) {
+        return "이후".equals(bound) || "부터".equals(bound);
+    }
+
+    private static boolean upperBound(String bound) {
+        return "이전".equals(bound) || "까지".equals(bound);
+    }
+
+    private static final Pattern CLOCK_BOUND = Pattern.compile("^\\s*(?:에\\s*)?(이후|이전|부터|까지)");
+
+    private static String clockBound(String suffix) {
+        var match = CLOCK_BOUND.matcher(suffix);
+        return match.find() ? match.group(1) : "";
+    }
+
+    private static Integer clock(java.util.regex.MatchResult time) {
         if (time.group(1) == null) {
             int h = Integer.parseInt(time.group(4));
             int m = Integer.parseInt(time.group(5));
@@ -288,13 +412,101 @@ public final class WantMatcher {
     private WantMatcher() {}
 
     static boolean matches(TripConditions.Want want, PlaceCandidate place) {
+        return matches(want, place, Set.of());
+    }
+
+    enum Evidence { CONFIRMED, MISMATCH, UNKNOWN }
+
+    /** 추천명·검색어·설명은 후보를 찾는 단서일 뿐 제공 근거로 사용하지 않는다. */
+    static Evidence menuEvidence(String dish, PlaceCandidate place) {
+        if (dish == null || dish.isBlank()) return Evidence.UNKNOWN;
+        var role = CandidatePolicy.roleOf(place);
+        if (role != CandidatePolicy.Role.MEAL && role != CandidatePolicy.Role.CAFE && role != CandidatePolicy.Role.BAR) {
+            return Evidence.MISMATCH;
+        }
+        if (cuisineCategory(dish) != null && serves(dish, place)) return Evidence.CONFIRMED;
+        if (place.attributes() != null) {
+            boolean confirmed = false;
+            for (var field : List.of("firstmenu", "treatmenu")) {
+                switch (place.attributes().provision(field, dish)) {
+                    case UNAVAILABLE, CONDITIONAL, CONFLICT -> { return Evidence.UNKNOWN; }
+                    case AVAILABLE -> confirmed = true;
+                    case UNKNOWN -> { }
+                }
+            }
+            if (confirmed) return Evidence.CONFIRMED;
+        }
+        var visit = place.visit();
+        String key = key(dish);
+        if (key.isBlank()) return Evidence.UNKNOWN;
+        if (visit != null && (visit.dishes().stream().map(WantMatcher::key).anyMatch(key::equals)
+                || visit.serviceDishes().stream().anyMatch(d -> d.names().contains(key)))) return Evidence.CONFIRMED;
+        return Evidence.UNKNOWN;
+    }
+
+    static boolean confirmsMeal(String food, List<String> options, String period, PlaceCandidate place) {
+        if (options == null || options.isEmpty()) {
+            return menuEvidence(food, place) == Evidence.CONFIRMED && servesAt(food, List.of(), period, place);
+        }
+        return options.stream().anyMatch(option -> menuEvidence(option, place) == Evidence.CONFIRMED
+                && servesAt(option, List.of(), period, place));
+    }
+
+    static Evidence evidence(TripConditions.Want want, PlaceCandidate place, Set<Long> selected) {
+        var intent = want.intent();
+        boolean identified = place.placeId() != null && want.placeIds().contains(place.placeId());
+        if (want.exactPlace() && !identified) return want.placeIds().isEmpty() ? Evidence.UNKNOWN : Evidence.MISMATCH;
+        if (!selected.isEmpty() && (place.placeId() == null || !selected.contains(place.placeId()))) return Evidence.MISMATCH;
+        if (want.food() != null) {
+            if (intent.action() == TripConditions.Intent.Action.EAT && !intent.alternatives().isEmpty()) {
+                return intent.alternatives().stream().anyMatch(o -> menuEvidence(o, place) == Evidence.CONFIRMED)
+                        ? Evidence.CONFIRMED : Evidence.UNKNOWN;
+            }
+            return menuEvidence(want.food(), place);
+        }
+        if (intent.action() == TripConditions.Intent.Action.VISIT && identified) return Evidence.CONFIRMED;
+        if (roleBasedCafe(want.text())) return matchesLegacy(want, place, selected) ? Evidence.CONFIRMED : Evidence.MISMATCH;
+        var role = CandidatePolicy.roleOf(place);
+        if (intent.action() == TripConditions.Intent.Action.UNRESOLVED
+                && menuEvidence(intent.target(), place) == Evidence.CONFIRMED) return Evidence.CONFIRMED;
+        if (!role.isVisit()) return Evidence.MISMATCH;
+        if (intent.action() == TripConditions.Intent.Action.UNRESOLVED && place.attributes() != null && place.attributes().confirmsExperience(intent.target())) {
+            return Evidence.CONFIRMED;
+        }
+        if (intent.action() == TripConditions.Intent.Action.EXPERIENCE) {
+            if (intent.venue() != null && !identified && !exactName(intent.venue(), place)) return Evidence.MISMATCH;
+            return place.attributes() != null && place.attributes().confirmsExperience(intent.target()) ? Evidence.CONFIRMED : Evidence.UNKNOWN;
+        }
+        if (!intent.alternatives().isEmpty()) {
+            return intent.alternatives().stream().anyMatch(name -> exactName(name, place))
+                    ? Evidence.CONFIRMED : Evidence.MISMATCH;
+        }
+        if (intent.action() == TripConditions.Intent.Action.VISIT && exactName(intent.target(), place)) {
+            return Evidence.CONFIRMED;
+        }
+        return Evidence.UNKNOWN;
+    }
+
+    private static boolean exactName(String name, PlaceCandidate place) {
+        String target = key(name);
+        return !target.isEmpty() && (target.equals(key(place.name())) || target.equals(key(place.nameKo())));
+    }
+
+    static boolean matches(TripConditions.Want want, PlaceCandidate place, Set<Long> selected) {
+        return want.intent() == null ? matchesLegacy(want, place, selected)
+                : evidence(want, place, selected) == Evidence.CONFIRMED;
+    }
+
+    private static boolean matchesLegacy(TripConditions.Want want, PlaceCandidate place, Set<Long> selected) {
         if (want.exactPlace() && (place.placeId() == null || !want.placeIds().contains(place.placeId()))) return false;
         CandidatePolicy.Role role = CandidatePolicy.roleOf(place);
         if (want.food() != null) {
+            // 사용자가 고른 식당은 메뉴의 증거가 아니다. 한 방문에서 장소와 메뉴가 함께 맞아야 한다.
+            if (!selected.isEmpty() && (place.placeId() == null || !selected.contains(place.placeId()))) return false;
             boolean eatery = role == CandidatePolicy.Role.MEAL || role == CandidatePolicy.Role.CAFE
                     || role == CandidatePolicy.Role.BAR;
             return eatery && serves(want.food(), want.foodAliases(),
-                    want.exactPlace() ? List.of() : want.satisfy(), place);
+                    want.exactPlace() || !selected.isEmpty() ? List.of() : want.satisfy(), place);
         }
         if (want.exactPlace()) return true;
         if (want.text() != null && want.text().contains("카페")) {

@@ -676,6 +676,15 @@ public class ItineraryService {
         if (arrival != null) dayStart = arrival;
         List<ItineraryStep> steps = daySteps(itinerary, dayNumber);
         routes.loadTimingFacts(itinerary, steps);
+        // 순서 변경·앞 방문 삭제로 여유가 생겨도 점심을 아침으로 당기지 않는다.
+        // 최초 편집 전의 시각만 후보로 쓰며 실제 도착·영업·예약 조건은 공통 재배치에서 다시 확인한다.
+        for (ItineraryStep step : steps) {
+            Long id = step.getId();
+            if (routes.keepStarts.containsKey(id) || step.getStartTime() == null
+                    || !step.getStartTime().equals(routes.originalStarts.get(id))) continue;
+            String meal = SavedDayEdits.mealStartForMove(step, routes.timingFacts.get(placeIdOf(step)));
+            if (meal != null) routes.keepStarts.put(id, meal);
+        }
         if (SavedDayEdits.retimeBeforeRoute(steps, date, dayStart,
                 qualityGate.reservations(itinerary), routes.timingFacts, routes.keepStarts) != SavedDayEdits.Retimed.OK) {
             throw new BusinessException(ErrorCode.INVALID_INPUT,

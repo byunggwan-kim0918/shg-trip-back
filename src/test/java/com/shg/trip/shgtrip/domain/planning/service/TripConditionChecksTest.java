@@ -734,4 +734,196 @@ class TripConditionChecksTest {
         assertThat(evaluate(fulfilled, 1, conditions, List.of(BEACH_SPOT, actual))).extracting(Violation::rule)
                 .doesNotContain(Rule.WANT_NO_SLOT, Rule.WANT_NOT_FOUND);
     }
+
+    @Test
+    void cafeCounterRequiresDistinctRealCafes() {
+        var cafe = candidate(71, "마당", "Dining and Drinking > Cafe", "CAFE", null);
+        var other = candidate(72, "책방", "Dining and Drinking > Cafe", "CAFE", null);
+        var want = new TripConditions.Want("카페 두 군데 들르기", null, List.of(), null);
+        var c = conditions(List.of(want), null, null, List.of());
+        var first = step(1, 1, "10:00", "11:00", cafe);
+        for (var second : List.of(cafe, BEACH_SPOT, other)) {
+            var result = evaluate(List.of(first, step(2, 1, "15:00", "16:00", second)), 1, c,
+                    List.of(cafe, BEACH_SPOT, other));
+            assertThat(result.stream().anyMatch(v -> v.rule() == Rule.WANT_NO_SLOT)).isEqualTo(second != other);
+        }
+    }
+
+    @Test
+    void regionalDinnerAcceptsEitherWordOrderButKeepsAreaDayAndTime() {
+        var area = new TripConditions.Area("예술 골목", 35.16, 129.16, 1, 2, LUNCH.region(), null);
+        var layout = new TripConditions.Layout(List.of(area), Map.of(), List.of());
+        for (String text : List.of("첫날 저녁 예술 골목에서 식사", "첫날 예술 골목에서 저녁 식사")) {
+            var want = new TripConditions.Want(text, "evening", List.of(), null,
+                    TripConditions.Reach.PLACEABLE, true, false);
+            var c = new TripConditions(List.of(want), Map.of(), List.of(), false, "walk", null, null,
+                    "normal", java.util.Set.of(), layout);
+            var valid = step(1, 1, "17:50", "19:00", LUNCH);
+            assertThat(evaluate(List.of(valid), 1, c)).noneMatch(v -> v.severity() == ItineraryRules.Severity.HARD);
+            for (var wrong : List.of(step(1, 1, "12:00", "13:10", LUNCH), step(1, 2, "18:00", "19:10", LUNCH),
+                    step(1, 1, "18:00", "19:10", BEACH_SPOT))) {
+                assertThat(evaluate(List.of(wrong), 2, c)).anyMatch(v -> v.severity() == ItineraryRules.Severity.HARD
+                        && v.evidence().contains(text));
+            }
+        }
+        assertThat(WantMatcher.areaMeal("첫날 저녁 식당에서 식사", layout)).isNull();
+    }
+
+    @Test
+    void nonMealHasADayAndTimeButNoRestaurantOrSunsetRequirement() {
+        for (String period : List.of("점심", "저녁")) {
+            String text = "둘째 날 " + period + "에 유리미술관";
+            var want = new TripConditions.Want(text, null, List.of("유리미술관"), null,
+                    TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(),
+                    java.util.Set.of(BEACH_SPOT.placeId()), true, null);
+            var conditions = conditions(List.of(want), null, null, List.of());
+            int hour = "점심".equals(period) ? 12 : 18;
+            for (int day : List.of(1, 2)) for (int h : List.of(10, 12, 18)) {
+                var steps = List.of(step(1, day, h + ":00", (h + 1) + ":00", BEACH_SPOT));
+                var errors = evaluate(steps, 2, conditions).stream().filter(v -> v.evidence().contains(text)
+                        && v.severity() == ItineraryRules.Severity.HARD).toList();
+                assertThat(errors.isEmpty()).as("%s / day %d at %d", text, day, h).isEqualTo(day == 2 && h == hour);
+            }
+        }
+    }
+
+    @Test
+    void selectedIdCannotSubstituteForMenuEvidenceAndAvoidanceCannotHideARequiredSight() {
+        var menu = new TripConditions.Want("첫날 점심에 카레", null, List.of(), "카레",
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(),
+                java.util.Set.of(LUNCH.placeId()), false, "점심");
+        var sight = new TripConditions.Want("첫날 저녁에 해산물 박물관", null, List.of(), null,
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(),
+                java.util.Set.of(BEACH_SPOT.placeId()), true, null);
+        var c = new TripConditions(List.of(menu, sight), Map.of(), List.of(PlaceRestriction.SEAFOOD), false,
+                "walk", null, null, "normal", java.util.Set.of(LUNCH.placeId()));
+        var errors = evaluate(List.of(step(1, 1, "12:00", "13:00", LUNCH)), 1, c);
+        for (var missed : List.of(menu, sight)) {
+            assertThat(errors).anyMatch(v -> v.severity() == ItineraryRules.Severity.HARD
+                    && v.evidence().contains(missed.text()));
+        }
+    }
+
+    @Test
+    void chosenRestaurantAndMenuMustHoldOnTheSameVisit() {
+        var menu = new TripConditions.Want("첫날 점심에 카레", null, List.of(LUNCH.name()), "카레",
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(),
+                java.util.Set.of(LUNCH.placeId()), false, "점심");
+        var conditions = new TripConditions(List.of(menu), Map.of(), List.of(), false,
+                "walk", null, null, "normal", java.util.Set.of(LUNCH.placeId()));
+        var another = candidate(87, "카레 전문점", KOREAN, "MEAL", null);
+        var confirmed = candidate(LUNCH.placeId(), "카레 전문점", KOREAN, "MEAL", null);
+        for (var place : List.of(another, LUNCH, confirmed)) {
+            var errors = evaluate(List.of(step(1, 1, "12:00", "13:00", place)), 1, conditions, List.of(place));
+            assertThat(errors.stream().anyMatch(v -> v.severity() == ItineraryRules.Severity.HARD
+                    && v.evidence().contains(menu.text()))).as(place.name() + place.placeId()).isEqualTo(place != confirmed);
+        }
+    }
+
+    @Test
+    void restaurantBranchMenuAndPeriodMustBeProvenByTheSameStep() {
+        String dish = "Varq82";
+        String text = "둘째 날 저녁에 바람정에서 Varq82를 꼭 먹고 싶어요";
+        var visit = ExplicitWishScope.intent(text, TripConditions.Intent.Origin.USER_TEXT,
+                TripConditions.Intent.Action.EAT, dish, "바람정", List.of())
+                .withScope(WantMatcher.visitScope(text, START, 2));
+        var want = new TripConditions.Want(text, null, List.of("바람정"), dish,
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(), java.util.Set.of(71L),
+                true, "저녁", false, visit);
+        var c = conditions(List.of(want), null, null, List.of());
+        var venue = candidate(71, "바람정", KOREAN, "MEAL", null);
+        var other = candidate(72, "바람정 별관", KOREAN, "MEAL", null);
+        var nameOnly = candidate(71, "Varq82", KOREAN, "MEAL", null);
+        var facts = new com.shg.trip.shgtrip.domain.place.dto.VisitFacts(null, null, null, java.util.Set.of(),
+                null, false, null, null, List.of(), List.of(dish), List.of(), null);
+        var verified = venue.withVisit(facts);
+        for (var p : List.of(venue, nameOnly, other.withVisit(facts), verified)) {
+            for (int day : List.of(1, 2)) for (int hour : List.of(12, 19)) {
+                var steps = List.of(step(1, day, hour + ":00", (hour + 1) + ":00", p));
+                var errors = evaluate(steps, 2, c, List.of(p));
+                assertThat(errors.stream().anyMatch(v -> v.severity() == ItineraryRules.Severity.HARD
+                        && v.evidence().contains(text))).as(p.name() + day + hour)
+                        .isEqualTo(p != verified || day != 2 || hour != 19);
+            }
+        }
+        assertThat(WantMatcher.evidence(want, venue, java.util.Set.of())).isEqualTo(WantMatcher.Evidence.UNKNOWN);
+    }
+
+    @Test
+    void visitingAFacilityIsNotEvidenceForItsWorkshop() {
+        String text = "둘째 날에 산들관에서 Noma92를 꼭 체험하고 싶어요";
+        var intent = ExplicitWishScope.experienceIntent(ExplicitWishScope.experiences(text).getFirst());
+        var want = new TripConditions.Want(text, null, List.of(), null, TripConditions.Reach.PLACEABLE,
+                true, false, List.of(), List.of(), java.util.Set.of(72L), true, null, false, intent);
+        var venue = candidate(72, "산들관", "Arts and Entertainment > Art Museum", "SIGHT", null);
+        var other = candidate(72, "Noma92 체험 식당", KOREAN, "MEAL", null);
+        var data = new com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes(null, null, null, null,
+                null, null, Map.of("expguide", "Noma92"), List.of());
+        var verified = new PlaceCandidate(72, 72L, venue.name(), null, venue.category(), List.of(), "Busan", "KR",
+                venue.latitude(), venue.longitude(), null, null, 0.0, null, null, null, null, false,
+                null, null, null, null, "SIGHT", null, false, null, data);
+        assertThat(WantMatcher.matches(want, venue)).isFalse();
+        assertThat(WantMatcher.matches(want, other)).isFalse();
+        assertThat(WantMatcher.matches(want, verified)).isTrue();
+    }
+
+    @Test
+    void entryAndExitDeadlinesApplyToDifferentEvents() {
+        LocalDate date = LocalDate.of(2027, 4, 19);
+        for (int hour = 10; hour <= 19; hour++) {
+            String upper = hour + ":15";
+            var entry = WantMatcher.visitScope("09:10~" + upper + " 사이에 입장", date, 1);
+            var finish = WantMatcher.visitScope("09:10~" + upper + " 사이에 관람을 마쳐야 해요", date, 1);
+            int deadline = hour * 60 + 15;
+            for (int delta = -1; delta <= 1; delta++) {
+                assertThat(entry.includesTime(deadline + delta, deadline + 50)).isEqualTo(delta <= 0);
+                assertThat(finish.includesTime(deadline - 30, deadline + delta)).isEqualTo(delta <= 0);
+            }
+        }
+        var pair = WantMatcher.visitScope("10:15 입장 후 12:30 퇴장", date, 1);
+        assertThat(pair.includesTime(615, 750)).isTrue();
+        assertThat(pair.includesTime(615, 749)).isFalse();
+        assertThat(pair.includesTime(616, 750)).isFalse();
+        var alternatives = WantMatcher.visitScope("10:15 또는 12:30 입장", date, 1);
+        assertThat(alternatives.includesTime(650, 730)).isFalse();
+        assertThat(alternatives.includesTime(750, 800)).isTrue();
+    }
+
+    @Test
+    void authoredScopeSurvivesContradictoryDescriptionAndRoundTrip() throws Exception {
+        var clock = WantMatcher.visitScope("둘째 날 13:10 입장", LocalDate.of(2027, 3, 1), 2);
+        var intent = new TripConditions.Intent("fixture", TripConditions.Intent.Origin.USER_TEXT,
+                TripConditions.Intent.Action.VISIT, BEACH_SPOT.name(), null, List.of(), null, null, clock);
+        var wish = new TripConditions.Want("첫날 15:00부터 17:00까지 관람", null, List.of(), null,
+                TripConditions.Reach.PLACEABLE, true, false, List.of(), List.of(),
+                java.util.Set.of(BEACH_SPOT.placeId()), true, null, false, intent);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        var copy = json.readValue(json.writeValueAsBytes(wish), TripConditions.Want.class);
+        var c = conditions(List.of(copy), null, null, List.of());
+        for (int day : List.of(1, 2)) {
+            for (String start : List.of("13:10", "15:15")) {
+                var errors = evaluate(List.of(step(1, day, start, "16:10", BEACH_SPOT)), 2, c);
+                assertThat(errors.stream().anyMatch(v -> v.severity() == ItineraryRules.Severity.HARD
+                        && v.evidence().contains(wish.text()))).isEqualTo(day != 2 || !start.equals("13:10"));
+            }
+        }
+    }
+
+    @Test
+    void officialProgramsDoNotShareClosuresAndRestrictions() {
+        for (String name : List.of("Zerano", "바늘세공", "染め絵")) {
+            for (String notice : List.of("현재 운영 안 함", "신청자에 한함", "休止中", "성인만 참여 가능",
+                    "우천 시에만 운영", "겨울철 한정", "사전 예약 필수")) {
+                var data = new com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes(null, null, null,
+                        null, null, null, Map.of("expguide", name + ";" + notice));
+                assertThat(data.confirmsExperience(name)).as(notice).isFalse();
+            }
+            var guide = new com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes(null, null, null,
+                    null, null, null, Map.of("expguide", "다른공예 종료;" + name + " 체험 (30분);다른수업 예약 필수",
+                    "firstmenu", name + ";현재 운영 안 함"));
+            assertThat(guide.confirmsExperience(name)).isTrue();
+            assertThat(guide.provision("firstmenu", name)).isNotEqualTo(
+                    com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes.Provision.AVAILABLE);
+        }
+    }
 }

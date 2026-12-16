@@ -137,7 +137,8 @@ public class DraftRequestFactory {
             wants.add(new DraftItineraryPlanner.UserWant(x.text(), x.areaKeyword(), time, null,
                     accepted.containsKey(PlaceNames.exactKey(x.text())), x.exactPlace(), null, null));
         }
-        for (var named : ExplicitWishScope.namedPlaces(request.description())) {
+        var visits = ExplicitWishScope.visits(request.description());
+        for (var named : visits.places()) {
             if (destinations.resolveArea(named.name(), input.country()).isPresent()) continue;
             if (named.dish() != null && (named.name().matches(".*(?:근처|주변|일대|시내)")
                     || Set.of("숙소", "맛집", "식당", "카페", "호텔").contains(named.name()))) continue;
@@ -149,6 +150,23 @@ public class DraftRequestFactory {
             if (named.dish() != null) {
                 label += "에서 " + (named.meal() == null ? "" : named.meal() + "으로 ") + named.dish();
             }
+            // 사용자가 고른 지점과 날짜·메뉴를 같은 방문에 연결한다. 다른 날의 같은 장소는 합치지 않는다.
+            var same = wants.stream().filter(w -> w.requiresIdentity() && w.dish() == null && w.meal() == null
+                    && w.time() == null && (nameKey.equals(PlaceNames.exactKey(w.place()))
+                    || nameKey.equals(PlaceNames.exactKey(w.text()))))
+                    .filter(w -> w.text().equals(w.place()) || w.pinned() != null && w.text().equals(w.pinned().displayName()))
+                    .toList();
+            if (same.size() > 1) {
+                throw new BusinessException(ErrorCode.INVALID_INPUT, "같은 이름의 장소가 여러 곳이에요. 지점을 확인해 주세요.");
+            }
+            if (same.size() == 1) {
+                var existing = same.getFirst();
+                wants.set(wants.indexOf(existing), new DraftItineraryPlanner.UserWant(label, existing.place(), null,
+                        existing.pinned(), existing.accepted(), true, named.dish(), named.meal()));
+                mustDo.remove(existing.text());
+                mustDo.add(label);
+                continue;
+            }
             mustDo.add(label);
             wants.add(new DraftItineraryPlanner.UserWant(label, named.name(), null, null,
                     accepted.containsKey(nameKey), true, named.dish(), named.meal()));
@@ -156,11 +174,14 @@ public class DraftRequestFactory {
         for (var food : ExplicitWishScope.requiredDishes(request.description())) {
             if (wants.stream().anyMatch(w -> !w.requiresIdentity() && PlaceNames.exactKey(w.text())
                     .equals(PlaceNames.exactKey(food.text())) && food.dish().equals(w.dish()))) continue;
+            var intent = ExplicitWishScope.intent(food.text(),
+                    TripConditions.Intent.Origin.USER_TEXT,
+                    TripConditions.Intent.Action.EAT, food.dish(), null, food.options());
             mustDo.add(food.text());
             wants.add(new DraftItineraryPlanner.UserWant(food.text(), null, null, null,
-                    accepted.containsKey(PlaceNames.exactKey(food.text())), false, food.dish(), food.meal()));
+                    accepted.containsKey(PlaceNames.exactKey(food.text())), false, food.dish(), food.meal(), intent));
         }
-        List<String> explicitWishLists = ExplicitWishScope.confirmedLists(request.description());
+        List<String> explicitWishLists = visits.lists();
         for (String scope : explicitWishLists) if (!mustDo.contains(scope)) mustDo.add(scope);
         // 지역을 찾지 못했거나 멀다는 판단은 사용자가 누락에 동의했다는 뜻이 아니다.
         for (String area : unlistedAreas) {

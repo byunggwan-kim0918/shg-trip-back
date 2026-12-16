@@ -103,20 +103,17 @@ public final class TripRequestMapper {
         // 이전 상담의 필수 장소 목록에도 선택·예시 표현이 섞여 있을 수 있다.
         List<Item> wishes = new ArrayList<>(draft.items(DraftField.PRIORITIES));
         draft.items(DraftField.MUST_VISIT).stream().filter(i -> i.source().fromUser())
-                .filter(i -> ExplicitWishScope.preference(i.raw(), i.text())).forEach(wishes::add);
-        wishes.removeIf(i -> ExplicitWishScope.example(ExplicitWishScope.optionalClause(i.raw(), i.text())));
-        List<Item> kept = latestWithin(wishes, MAX_PRIORITIES_TEXT);
-        List<String> priorityTexts = kept.stream().map(TripRequestMapper::priorityText)
-                .filter(Objects::nonNull).distinct().toList();
-        if (!priorityTexts.isEmpty()) {
-            fragments.add(0, "원하는 여행: " + String.join(", ", priorityTexts));
-            kept.stream().filter(item -> item.source().fromUser()).map(Item::raw).filter(Objects::nonNull)
-                    .map(String::strip).distinct()
-                    .filter(ExplicitWishScope::hasExplicitRequirement)
-                    .filter(raw -> !priorityTexts.contains(raw))
-                    .forEach(fragments::add);
-        }
-        if (kept.size() < wishes.size()) addNote(notes, Slot.MOOD, GeneratorSupport.PRIORITIES_TRIMMED);
+                .filter(i -> i.source() == FieldSource.TENTATIVE || ExplicitWishScope.preference(i.raw(), i.text())
+                        || ExplicitWishScope.actionInsteadOfPlace(i.raw(), i.text())).forEach(wishes::add);
+        List<String> priorities = wishes.stream().filter(i -> i.source().fromUser())
+                .filter(i -> !ExplicitWishScope.example(ExplicitWishScope.optionalClause(i.raw(), i.text())))
+                .map(TripRequestMapper::priorityText).filter(Objects::nonNull).distinct().toList();
+        Set<String> mandatory = new LinkedHashSet<>();
+        priorities.stream().filter(ExplicitWishScope::hasExplicitRequirement).forEach(mandatory::add);
+        String separator = mandatory.isEmpty() ? ", " : SEPARATOR;
+        List<String> priorityTexts = latestWithin(priorities, mandatory, separator);
+        if (!priorityTexts.isEmpty()) fragments.add(0, "원하는 여행: " + String.join(separator, priorityTexts));
+        if (priorityTexts.size() < priorities.size()) addNote(notes, Slot.MOOD, GeneratorSupport.PRIORITIES_TRIMMED);
 
         Fact transport = draft.fact(DraftField.TRANSPORT).orElse(null);
         boolean tentative = transport != null && transport.source() == FieldSource.TENTATIVE;
@@ -128,7 +125,13 @@ public final class TripRequestMapper {
 
         Set<Long> placeIds = new LinkedHashSet<>();
         List<ItineraryGenerateRequest.RequiredExperience> required = requiredExperiences(draft, matches, destination);
-        anchors(draft, matches, required, placeIds, notes, fragments);
+        anchors(draft, matches, required, placeIds, notes, fragments, priorityTexts);
+        // 같은 발화를 필수 상호와 메뉴로 동시에 해석할 때 임의의 동명 식당을 확정하지 않는다.
+        userItems(draft, DraftField.MUST_VISIT).stream().filter(i -> needsMealClarification(draft, matches, i))
+                .findFirst().ifPresent(i -> blockers.add(new Blocker("dish_or_venue", Slot.ANCHORS,
+                        "‘" + i.text() + "’은 음식인가요, 꼭 갈 식당인가요?",
+                        "음식이면 필수 장소에서 빼고 원하는 끼니를, 식당이면 정확한 상호와 지역을 알려 주세요.",
+                        "예: 필수 장소에서 빼고 첫날 점심 메뉴로 넣어 주세요", List.of())));
         if (required.size() > MAX_REQUIRED_EXPERIENCES || placeIds.size() > MAX_SELECTED_PLACES) {
             blockers.add(new Blocker("required_visits_limit", Slot.ANCHORS, "꼭 지킬 방문 조건을 정리해 주세요.",
                     "한 일정에 고정할 장소와 별도로 지정할 경험은 각각 최대 10건이에요. 꼭 갈 곳과 조정해도 되는 곳을 나눠 주세요.",
@@ -148,11 +151,15 @@ public final class TripRequestMapper {
 
         BigDecimal budget = budget(draft, companion, partySize, days, notes, fragments, blockers);
 
-        listFragment("좋아하는 음식", draft.items(DraftField.FOOD_LIKES), fragments, notes);
+        var extras = draft.extraRequests();
+        for (String scope : extras.required()) {
+            if (!fragments.contains(scope) && !priorityTexts.contains(scope)) fragments.add(scope);
+        }
+        listFragment("좋아하는 음식", extras.likes(), fragments, notes);
         List<PlaceRestriction> restrictions = new ArrayList<>();
         restrictionFragment("못 먹거나 피할 음식", draft.items(DraftField.FOOD_AVOID), restrictions, fragments, notes);
         restrictionFragment("피하고 싶은 활동", draft.items(DraftField.AVOID_ACTIVITIES), restrictions, fragments, notes);
-        listFragment("기타", draft.items(DraftField.NOTES), fragments, notes);
+        listFragment("기타", extras.notes(), fragments, notes);
         List<String> avoidPlaceNames = new ArrayList<>();
         List<Long> avoidPlaceIds = avoidPlaces(draft, matches, placeIds, notes, avoidPlaceNames);
 
@@ -267,19 +274,6 @@ public final class TripRequestMapper {
         return n == null ? null : String.valueOf(n);
     }
 
-    /** 확인 화면 보완 질문에 답하면 그 보완 대상 필드만 지우고 새 답을 받는다. */
-    public static List<DraftField> fieldsToReplace(String blockerKey) {
-        if (blockerKey == null) return List.of();
-        if (blockerKey.startsWith("dates_")) return List.of(DraftField.START_DATE, DraftField.END_DATE,
-                DraftField.DATE_APPROX, DraftField.NIGHTS);
-        if (blockerKey.equals("destination_missing")) return List.of(DraftField.DESTINATION);
-        if (blockerKey.equals("budget_cap_scope")) return List.of(DraftField.BUDGET_SCOPE);
-        if (blockerKey.equals("budget_floor")) return List.of(DraftField.BUDGET, DraftField.BUDGET_SCOPE);
-        if (blockerKey.equals("description_too_long")) return List.of(DraftField.FOOD_LIKES, DraftField.FOOD_AVOID,
-                DraftField.AVOID_ACTIVITIES, DraftField.NOTES, DraftField.ARRIVAL_NOTE, DraftField.DEPARTURE_NOTE);
-        return List.of();
-    }
-
     public static Blocker dateBlocker(Draft draft, LocalDate start, LocalDate end, LocalDate today) {
         Integer nights = parseInt(draft.value(DraftField.NIGHTS), 1, 30);
         if (start == null || end == null) {
@@ -314,13 +308,28 @@ public final class TripRequestMapper {
         return null;
     }
 
+    private static boolean needsMealClarification(Draft draft, Map<String, PlaceMatch> matches, Item visit) {
+        if (visit.requiredMeal() != null) return true;
+        if (!ExplicitWishScope.unresolvedInclusion(visit.raw(), visit.text())) return false;
+        var match = matches.get(PlaceMatcher.key(DraftField.MUST_VISIT, visit.text()));
+        if (match != null && ("DINING".equals(match.major()) || "restaurant".equalsIgnoreCase(match.major()))) return true;
+        String clause = visit.requiredText();
+        return clause != null && draft.items(DraftField.FOOD_LIKES).stream()
+                .anyMatch(food -> TextNormalizer.key(food.text()).equals(TextNormalizer.key(visit.text()))
+                        && clause.equals(food.requiredText()));
+    }
+
     private static String priorityText(Item item) {
-        String raw = item.source().fromUser() && item.raw() != null && !item.raw().isBlank()
+        if (item.source() == FieldSource.TENTATIVE && !ExplicitWishScope.hasExplicitRequirement(item.raw())) {
+            return ExplicitWishScope.hasExplicitRequirement(item.text()) ? null : item.text();
+        }
+        String raw = item.raw() != null && !item.raw().isBlank()
                 ? item.raw().strip() : null;
-        String clause = ExplicitWishScope.optionalClause(raw, item.text());
-        if (clause != null) return TextNormalizer.cap(clause, MAX_PRIORITIES_TEXT);
-        if (ExplicitWishScope.hasExplicitMealRequirement(item.text())
-                || ExplicitWishScope.hasExplicitMealRequirement(raw)) return raw;
+        // 전체 발화를 다시 넣으면 다른 항목에서 취소한 조건이 돌아온다.
+        String clause = ExplicitWishScope.scopedEvidence(raw, item.text());
+        if (clause != null) return clause;
+        if (ExplicitWishScope.hasExplicitRequirement(item.text())
+                || ExplicitWishScope.hasExplicitRequirement(raw)) return raw;
         return item.text();
     }
 
@@ -350,7 +359,7 @@ public final class TripRequestMapper {
     /** 모델이 추론한 숙소·장소는 고정하지 않는다. 사용자가 말한 것만 일정에 강제로 넣는다. */
     private static void anchors(Draft draft, Map<String, PlaceMatch> matches,
                                 List<ItineraryGenerateRequest.RequiredExperience> required, Set<Long> placeIds,
-                                Map<Slot, List<String>> notes, List<String> fragments) {
+                                Map<Slot, List<String>> notes, List<String> fragments, List<String> priorities) {
         Set<String> requiredTexts = new java.util.HashSet<>();
         required.forEach(r -> requiredTexts.add(r.text()));
         String lodgingState = userValue(draft, DraftField.LODGING_STATE);
@@ -372,6 +381,11 @@ public final class TripRequestMapper {
 
         List<String> unmatched = new ArrayList<>();
         for (Item item : userItems(draft, DraftField.MUST_VISIT)) {
+            String visit = item.requiredVisit();
+            if (visit != null && priorities.stream().noneMatch(s -> TextNormalizer.key(s).equals(TextNormalizer.key(visit)))
+                    && !fragments.contains(visit)) {
+                fragments.add(visit);
+            }
             PlaceMatch m = matches.get(PlaceMatcher.key(DraftField.MUST_VISIT, item.text()));
             if (m != null && !"LODGING".equals(m.major())) {
                 placeIds.add(m.placeId());
@@ -621,17 +635,19 @@ public final class TripRequestMapper {
         }
     }
 
-    /** 여러 턴에 걸쳐 생각이 바뀌므로 넘치면 오래된 바람부터 뺀다. 남은 것은 말한 순서를 지킨다. */
-    private static List<Item> latestWithin(List<Item> items, int max) {
-        List<Item> kept = new ArrayList<>();
-        int length = 0;
-        for (int i = items.size() - 1; i >= 0; i--) {
-            int added = Objects.toString(priorityText(items.get(i)), "").length() + (kept.isEmpty() ? 0 : 2);
-            if (!kept.isEmpty() && length + added > max) break;
-            kept.add(0, items.get(i));
-            length += added;
+    /** 확정 조건은 모두 전달하고 선호만 최근 순으로 줄인다. 전체 상한 초과는 기존 확인 절차로 돌린다. */
+    private static List<String> latestWithin(List<String> texts, Set<String> mandatory, String separator) {
+        int remaining = MAX_PRIORITIES_TEXT - String.join(separator, mandatory).length();
+        List<String> kept = new ArrayList<>();
+        for (String text : texts.reversed()) {
+            if (!mandatory.contains(text)) {
+                int size = text.length() + (kept.isEmpty() && mandatory.isEmpty() ? 0 : separator.length());
+                if (size > remaining) continue;
+                remaining -= size;
+            }
+            kept.add(text);
         }
-        return kept;
+        return kept.reversed();
     }
 
     private static List<String> deriveCategories(List<String> themes) {
@@ -647,7 +663,9 @@ public final class TripRequestMapper {
 
     static List<Item> userItems(Draft draft, DraftField field) {
         return draft.items(field).stream().filter(i -> i.source().fromUser())
-                .filter(i -> field != DraftField.MUST_VISIT || ExplicitWishScope.optionalClause(i.raw(), i.text()) == null)
+                .filter(i -> field != DraftField.MUST_VISIT || i.source() == FieldSource.USER
+                        && ExplicitWishScope.optionalClause(i.raw(), i.text()) == null
+                        && !ExplicitWishScope.actionInsteadOfPlace(i.raw(), i.text()))
                 .toList();
     }
 

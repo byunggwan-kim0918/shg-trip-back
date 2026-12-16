@@ -84,7 +84,7 @@ public class TripChatInterpreter {
         try {
             response = llm.call(request);
         } catch (RuntimeException e) {
-            log.warn("대화 답 해석 실패: {}", e.getMessage());
+            log.warn("대화 답 해석 실패: {}", e.getClass().getSimpleName());
             throw new InterpretException("대화 답 해석 실패", e);
         }
         Usage usage = new Usage(response.usage().inputTokens(), response.usage().outputTokens(),
@@ -95,7 +95,7 @@ public class TripChatInterpreter {
         try {
             return new Result(parse(response), usage);
         } catch (RuntimeException e) {
-            log.warn("대화 답 해석 실패 ({}): {}", response.status(), e.getMessage());
+            log.warn("대화 답 해석 실패 ({}): {}", response.status(), e.getClass().getSimpleName());
             throw new InterpretException("대화 답 해석 실패", e);
         }
     }

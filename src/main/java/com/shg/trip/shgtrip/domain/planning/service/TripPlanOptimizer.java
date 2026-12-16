@@ -131,6 +131,7 @@ final class TripPlanOptimizer {
         var meals = stops.stream().filter(DayBuilder.Stop::meal).toList();
         if (ExplicitWishScope.foodTour(plan.skeleton().request().input().description())) return;
         if (meals.size() != 2 || meals.stream().anyMatch(m -> m.reservation() != null || m.durationLimit() != null
+                || m.requestedMinutes() != null || m.window() != null && m.window().restricted()
                 || m.place().userSelected()
                 || !m.place().mealEligible() || m.place().intentTime() != null)) return;
         var lunch = meals.getFirst();
@@ -144,7 +145,7 @@ final class TripPlanOptimizer {
         if (req.draft() == null || req.draft().wants() == null
                 || plan.skeleton().conditions().wants().stream().anyMatch(w -> WantMatcher.matches(w, ordinary.place()))) return;
         var matching = req.draft().wants().stream().filter(w -> w.food() != null
-                && WantMatcher.serves(w.food(), w.foodAliases(), w.satisfy(), requested.place())).toList();
+                && WantMatcher.menuEvidence(w.food(), requested.place()) == WantMatcher.Evidence.CONFIRMED).toList();
         if (matching.size() != 1 || matching.getFirst().time() != null) return;
         var want = matching.getFirst();
         Integer price = facts.dishPrice(ordinary.slot(), want.food(), want.foodAliases());

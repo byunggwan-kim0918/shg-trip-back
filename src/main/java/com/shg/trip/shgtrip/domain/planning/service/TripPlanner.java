@@ -87,7 +87,7 @@ public class TripPlanner {
         try {
             edited = draftCallGenerator.edits(prompt, DraftItineraryPlanner.timeline(built.result()), problems);
         } catch (RuntimeException e) {
-            log.warn("일정 편집 실패, 초안 일정을 쓴다: {}", e.getMessage());
+            log.warn("일정 편집 실패, 초안 일정을 쓴다: {}", e.getClass().getSimpleName());
             return new Planned(drafted.plan(), problems, List.of(), built, drafted.inputTokens(),
                     drafted.outputTokens());
         }

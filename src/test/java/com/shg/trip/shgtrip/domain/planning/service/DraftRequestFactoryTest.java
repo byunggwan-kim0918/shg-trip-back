@@ -504,4 +504,57 @@ class DraftRequestFactoryTest {
         assertThatThrownBy(() -> factory.prepare(request("car", List.of()), enriched("KR", "car", "Busan")))
                 .isInstanceOf(BusinessException.class);
     }
+
+    @Test
+    void includedMenuIsRequiredOnceAndLodgingBreakfastIsNotARestaurant() {
+        var base = request("walk", List.of());
+        var request = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                "첫날 점심에 순두부를 꼭 넣어 주세요. 다음 날 아침은 호텔 조식으로 해결할게요.",
+                null, null, base.companion(), base.partySize(), null, null, List.of(), null, base.restrictions());
+        var prepared = factory.prepare(request, enriched("KR", "walk", "Busan")).request();
+        assertThat(prepared.userWants()).singleElement().satisfies(w -> {
+            assertThat(w.requiresIdentity()).isFalse();
+            assertThat(w.dish()).isEqualTo("순두부");
+            assertThat(w.meal()).isEqualTo("점심");
+            assertThat(WantMatcher.visitScope(w.text(), base.startDate(), 2).days()).containsExactly(1);
+        });
+    }
+
+    @Test
+    void aNamedVisitIsNotReinterpretedAsASecondUnresolvedList() {
+        var base = request("walk", List.of());
+        String name = "Vela 공방";
+        var exact = new ItineraryGenerateRequest.RequiredExperience(name, name, null, true);
+        for (String particle : List.of("에", "에는", "을")) {
+            var request = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                    base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                    "첫날 " + name + particle + " 꼭 방문해 주세요. 숲길과 호수를 꼭 넣어 주세요.",
+                    null, null, base.companion(), base.partySize(), null, null, List.of(exact), null, base.restrictions());
+            var prepared = factory.prepare(request, enriched("KR", "walk", "Busan")).request();
+            assertThat(prepared.userWants()).singleElement().satisfies(w -> {
+                assertThat(w.place()).isEqualTo(name);
+                assertThat(w.text()).contains("첫날");
+            });
+            assertThat(prepared.explicitWishLists()).containsExactly("숲길과 호수");
+        }
+    }
+
+    @Test
+    void restaurantScopeExtendsTheExistingIdentityInsteadOfAddingASecondVisit() {
+        var base = request("walk", List.of());
+        var exact = new ItineraryGenerateRequest.RequiredExperience("온기식당", "온기식당", null, true);
+        var request = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(),
+                "둘째 날 저녁에 온기식당을 꼭 넣어 주세요.",
+                null, null, base.companion(), base.partySize(), null, null, List.of(exact), null, base.restrictions());
+        var prepared = factory.prepare(request, enriched("KR", "walk", "Busan")).request();
+        assertThat(prepared.userWants()).singleElement().satisfies(w -> {
+            assertThat(w.requiresIdentity()).isTrue();
+            assertThat(w.place()).isEqualTo("온기식당");
+            assertThat(w.meal()).isEqualTo("저녁");
+            assertThat(w.dish()).isNull();
+            assertThat(w.text()).contains("둘째 날");
+        });
+    }
 }

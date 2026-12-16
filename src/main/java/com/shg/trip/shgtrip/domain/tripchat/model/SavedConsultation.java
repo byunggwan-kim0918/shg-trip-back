@@ -1,6 +1,8 @@
 package com.shg.trip.shgtrip.domain.tripchat.model;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
+import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -17,7 +19,12 @@ public record SavedConsultation(List<DraftEvent> conditions, Map<String, PlaceMa
         draft.values().forEach((field, f) -> kept.add(new DraftEvent(f.seq(), field.slot(), field,
                 EventOp.SET, f.value(), FieldStatus.KNOWN, f.source(), null, null, null)));
         draft.lists().forEach((field, items) -> items.forEach(i -> kept.add(new DraftEvent(i.seq(), field.slot(),
-                field, EventOp.ADD, i.text(), FieldStatus.KNOWN, i.source(), field == DraftField.PRIORITIES ? i.raw() : null, i.date(), i.time(),
+                field, EventOp.ADD, i.text(), FieldStatus.KNOWN, i.source(), switch (field) {
+                    case PRIORITIES -> i.raw();
+                    case FOOD_LIKES, NOTES -> i.requiredText();
+                    case MUST_VISIT -> ExplicitWishScope.scopedEvidence(i.raw(), i.text());
+                    default -> null;
+                }, i.date(), i.time(),
                 i.latestTime(), i.durationMinutes()))));
         kept.sort(Comparator.comparingLong(DraftEvent::seq));
         long seq = state.getSeq();

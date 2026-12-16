@@ -1,8 +1,12 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
+import com.shg.trip.shgtrip.domain.planning.dto.PlaceCandidate;
+import com.shg.trip.shgtrip.domain.planning.dto.StepData;
 import com.shg.trip.shgtrip.domain.planning.service.ItineraryRules.Violation;
 
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -117,6 +121,26 @@ public final class QualityNotices {
             }
         }
         return false;
+    }
+
+    /** 편집·교체 미리보기에서만 실제 방문 시각을 알린다. 연속 식사 판정이나 저장 제한과는 독립이다. */
+    static List<String> mealWindows(List<StepData> steps, List<PlaceCandidate> candidates, ItineraryRules.Context ctx) {
+        if (ctx.comparisonDish() != null) return List.of();
+        CandidateLookup lookup = new CandidateLookup(candidates);
+        var windows = new LinkedHashMap<String, List<String>>();
+        for (StepData step : steps) {
+            Integer start = ScheduleTimes.toMinutesOrNull(step.startTime());
+            if (start == null || !lookup.isMeal(step)) continue;
+            String meal;
+            if (InvariantChecker.inMealWindow(start, ScheduleTuning.LUNCH_START,
+                    DayBuilder.LUNCH_LATEST_START + DayBuilder.LUNCH_GRACE)) meal = "점심";
+            else if (InvariantChecker.inMealWindow(start, ScheduleTuning.DINNER_START, ScheduleTuning.DINNER_END)) meal = "저녁";
+            else continue;
+            windows.computeIfAbsent(step.dayNumber() + "일차 " + meal, k -> new ArrayList<>()).add(step.startTime());
+        }
+        return windows.entrySet().stream().filter(e -> e.getValue().size() > 1)
+                .map(e -> e.getKey() + " 시간대에 식당 방문이 여러 번 있어요(" + String.join(", ", e.getValue())
+                        + "). 계획한 순서와 식사 시간을 확인해 주세요.").toList();
     }
 
     private static String lunchNotice(Violation v) {

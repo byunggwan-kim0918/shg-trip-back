@@ -101,7 +101,7 @@ public final class GeneratorSupport {
     public static final String PLACE_INCLUDED = "일정에 꼭 넣어요.";
     public static final String PLACE_REFERENCE = "이름으로 장소를 찾지 못해 참고만 해요.";
     public static final String KEPT_UNMET = "넣지 못한다는 걸 알고 그대로 뒀어요. 일정에 없으면 따로 알려줘요.";
-    public static final String PLACE_BY_AREA = "이 이름이 들어간 명소를 찾아 넣어요. 못 찾으면 일정을 만든 뒤 알려줘요.";
+    public static final String PLACE_BY_AREA = "필수 방문지를 확인할 수 없으면 일정을 저장할 수 없어요. 지역과 장소명을 확인해 주세요.";
     public static final String PLACE_IS_LODGING = "숙소는 정해둔 숙소로 알려주면 고정할 수 있어요.";
     public static final String PLACES_FULL = "꼭 넣을 장소는 10곳까지라 참고만 해요.";
     public static final String BOOKED_INCLUDED = "일정에 넣지만 예약 시간에 맞춰 고정되지는 않아요.";

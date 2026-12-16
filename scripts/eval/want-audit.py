@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """재생 일정의 요구(장소·음식)를 하나씩 판정하고, 빠진 요구는 원인별로 나눈다.
 
-생성기 판정(위반 WANT_*·REQUIRED_*)과 이름 대조(장소 이름·한국어 이름에 요구 이름이 있는지)를 함께 적어,
-생성기가 신원(장소 id·합쳐진 행)으로 채웠다고 본 것과 이름만으로 채웠다고 보이는 것을 구분한다.
+초안 이름과 후보를 진단한다. 위반이 없거나 이름이 비슷해도 음식 제공·장소 동일성의 근거가 되지 않는다.
+과거 기록에 actualViolations가 없으면 독립 기대 조건 평가를 생성기 판정으로 대체하지 않는다.
 
 빠진 요구의 원인
   data_gap        같은 나라 DB에 그 이름(또는 음식이 이름·메뉴·태그)에 든 장소가 없다
@@ -69,6 +69,8 @@ def main():
     runs = load(args.run)
     ids = {s["placeId"] for r in runs.values() for s in r.get("steps") or [] if s.get("placeId")}
     names = {}
+    if any(type(i) is not int or i <= 0 for i in ids):
+        raise ValueError("재생 장소 ID 형식 오류")
     if ids:
         for line in psql(args.db, "select json_build_object('id', id, 'n', name, 'k', name_ko, 'r', region, 'c', country)::text "
                                   "from places where id in (" + ",".join(map(str, ids)) + ")"):
@@ -82,10 +84,10 @@ def main():
             continue
         with open(draft_path, encoding="utf-8") as f:
             plan = json.load(f).get("plan") or {}
-        violations = run.get("violations") or []
+        violations = run.get("actualViolations") or []
         missing = {}
         for v in violations:
-            if v.get("rule", "").startswith(("WANT_", "REQUIRED_")) and v.get("rule") != "WANT_TIME":
+            if v.get("rule", "").startswith(("WANT_", "REQUIRED_")):
                 for e in v.get("evidence") or []:
                     missing[key(e)] = v["rule"]
         departure_drops = {key(o.get("name")) for o in run.get("omissions") or [] if o.get("cause") == "DEPARTURE"}
@@ -103,11 +105,13 @@ def main():
             by_name = not food and any(len(k) >= 2 and (k in s or s in k) for k in map(key, filter(None, wanted_names))
                                        for s in step_keys)
             if rule is None:
-                status = "met" if by_name or food else "met_by_identity"
-            elif rule in ("REQUIRED_NO_SLOT", "WANT_NO_SLOT") or key(w.get("place")) in departure_drops:
+                status = "name_only" if by_name else "unverified"
+            elif rule in ("REQUIRED_NO_SLOT", "WANT_NO_SLOT", "WANT_TIME") or key(w.get("place")) in departure_drops:
                 status = "time_infeasible"
+            elif not country or not any(wanted_names):
+                status = "unverified"
             else:
-                found = find_rows(args.db, country or "JP", wanted_names, food) if country else []
+                found = find_rows(args.db, country, wanted_names, food)
                 status = "data_gap" if not found else ("generator_miss" if set(found) & regions else "region_gap")
             tally[(w["kind"], status)] += 1
             rows.append((rid, w["kind"], text, status, rule or ""))
@@ -116,8 +120,7 @@ def main():
         print(f"{kind:<9}{status:<17}{n}")
     if args.list:
         for r in rows:
-            if r[3] not in ("met",):
-                print("  ", *r)
+            print("  ", *r)
 
 
 if __name__ == "__main__":

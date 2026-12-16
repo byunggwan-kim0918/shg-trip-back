@@ -202,7 +202,7 @@ class DraftEvalRunner implements CommandLineRunner {
                 ItineraryRules.Context ran = trip.context();
                 ItineraryRules.Context expected = new ItineraryRules.Context(ran.pace(), ran.transportPref(),
                         ran.startDate(), days, ran.lastDayHubDeadline(), Map.of(),
-                        withSatisfy(conditionsOf(root.path("expect"), req), trip.skeleton().conditions()),
+                        conditionsOf(root.path("expect"), req),
                         ran.country(), ran.cities(), ran.reservations());
                 List<ItineraryRules.Violation> violations = new ItineraryRules().evaluate(result.steps(),
                         result.candidates(), expected, trip.facts()).violations();
@@ -217,8 +217,12 @@ class DraftEvalRunner implements CommandLineRunner {
                 md.append('\n');
                 built.put(file, new String[]{md.toString(), objectMapper.writeValueAsString(Map.ofEntries(
                         Map.entry("id", id), Map.entry("request", req),
+                        Map.entry("expectationStatus", root.path("expect").isObject() && !root.path("expect").isEmpty()
+                                ? "AUTHORED" : "UNKNOWN"),
+                        Map.entry("storageStatus", "NOT_ATTEMPTED"),
                         Map.entry("steps", stepRows(result, base.input().partySize())),
                         Map.entry("notes", result.notes()), Map.entry("violations", violations),
+                        Map.entry("expect", root.path("expect").isMissingNode() ? Map.of() : root.path("expect")),
                         Map.entry("omissions", result.omissions().stream().map(o -> Map.of("day", o.day(),
                                 "name", o.place().name(), "reason", o.reason(), "cause", o.cause())).toList()),
                         Map.entry("intent", TripPlanner.intentOf(trip)), Map.entry("problems", root.path("problems")),
@@ -229,8 +233,8 @@ class DraftEvalRunner implements CommandLineRunner {
                         Map.entry("ms", buildMs), Map.entry("routes", result.routes() == null ? Map.of()
                                 : result.routes().stats().summary())))});
             } catch (RuntimeException e) {
-                log.warn("여행 재구성 실패 {}: {}", id, e.toString());
-                built.put(file, new String[]{"## 일정 " + id + "\n실패: " + e + "\n\n", null});
+                log.warn("여행 재구성 실패 {}: {}", id, e.getClass().getSimpleName());
+                built.put(file, new String[]{"## 일정 " + id + "\n실패: " + e.getClass().getSimpleName() + "\n\n", null});
             }
         });
         StringBuilder md = new StringBuilder("각 줄: 시작-끝 장소 | 분류 | 앞 장소에서 이동\n\n");
@@ -247,50 +251,50 @@ class DraftEvalRunner implements CommandLineRunner {
         log.info("여행 재구성 {}건", lines.size());
     }
 
-    /**
-     * 정답 조건마다 초안이 같은 요구로 적은 장소 이름·음식·음식의 다른 표기·데이터에 없음 표시를 붙인다. 음식 요구는 메뉴로
-     * 확인하고, 메뉴 정보가 없는 식당만 이름으로 본다.
-     */
-    private static TripConditions withSatisfy(TripConditions expect, TripConditions designed) {
-        List<TripConditions.Want> wants = new ArrayList<>();
-        for (TripConditions.Want w : expect.wants()) {
-            List<String> satisfy = new ArrayList<>(w.satisfy());
-            List<String> localNames = new ArrayList<>(w.localNames());
-            String food = w.food();
-            boolean matched = false;
-            boolean notFound = true;
-            boolean noSlot = false;
-            boolean required = w.required();
-            boolean accepted = false;
-            List<String> aliases = new ArrayList<>(w.foodAliases());
-            java.util.Set<Long> placeIds = new java.util.HashSet<>(w.placeIds());
-            String k = w.text().replaceAll("\\s", "");
-            for (TripConditions.Want d : designed.wants()) {
-                String dk = d.text().replaceAll("\\s", "");
-                if (!dk.contains(k) && !k.contains(dk)) continue;
-                satisfy.addAll(d.satisfy());
-                localNames.addAll(d.localNames());
-                if (food == null && d.food() != null) food = d.food();
-                aliases.addAll(d.foodAliases());
-                placeIds.addAll(d.placeIds());
-                matched = true;
-                notFound &= d.reach() == TripConditions.Reach.NOT_FOUND;
-                noSlot |= d.reach() == TripConditions.Reach.NO_SLOT;
-                required |= d.required();
-                accepted |= d.accepted();
-            }
-            TripConditions.Reach reach = noSlot ? TripConditions.Reach.NO_SLOT
-                    : matched && notFound ? TripConditions.Reach.NOT_FOUND : TripConditions.Reach.PLACEABLE;
-            wants.add(new TripConditions.Want(w.text(), w.timing(), satisfy, food, reach, required, accepted,
-                    localNames, aliases.stream().distinct().toList(), placeIds));
-        }
-        return new TripConditions(wants, expect.cityDays(), expect.avoid(), expect.lowMobility(), expect.transport(),
-                expect.arrival(), expect.departure(), designed.pace(), designed.chosenPlaceIds(), designed.layout());
-    }
-
     @FunctionalInterface
     private interface FileTask {
         void run(Path file) throws IOException;
+    }
+
+    /** 기대 조건은 표본의 명시값만 사용한다. 생성기가 제안한 ID·별칭·면제는 정답이 아니다. */
+    static TripConditions.Want expectedWant(JsonNode node) {
+        if (!node.path("text").isTextual() || node.path("text").asText().isBlank()) {
+            throw new IllegalArgumentException("missing expected requirement");
+        }
+        String text = node.path("text").asText();
+        String timing = node.path("timing").asText(null);
+        if ("morning".equals(timing) && text.contains("일출")) timing = "sunrise";
+        var ids = new java.util.HashSet<Long>();
+        JsonNode rawIds = node.path("placeIds");
+        if (rawIds.isIntegralNumber()) rawIds = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode().add(rawIds);
+        if (!rawIds.isMissingNode() && !rawIds.isArray()) throw new IllegalArgumentException("invalid expected place IDs");
+        rawIds.forEach(id -> {
+            if (!id.isIntegralNumber() || !id.canConvertToLong() || id.asLong() <= 0) throw new IllegalArgumentException("invalid expected place ID");
+            ids.add(id.asLong());
+        });
+        String dish = node.path("food").asText(null);
+        String activity = node.path("activity").asText(null);
+        if (dish != null && activity != null) throw new IllegalArgumentException("separate meal and activity expectations");
+        var action = dish != null ? TripConditions.Intent.Action.EAT : activity != null
+                ? TripConditions.Intent.Action.EXPERIENCE : TripConditions.Intent.Action.VISIT;
+        var intent = new TripConditions.Intent(text, TripConditions.Intent.Origin.EXPECTATION, action,
+                activity != null ? activity : dish != null ? dish : text, null, List.of(), null, null);
+        // 사전 작성한 범위는 실행 엔진의 자연어 해석 결과를 사용하지 않는다.
+        if (node.has("day") && (!node.get("day").isIntegralNumber() || !node.get("day").canConvertToInt())) {
+            throw new IllegalArgumentException("invalid expected day");
+        }
+        if (node.has("time") && !node.get("time").asText().matches("[0-2][0-9]:[0-5][0-9]")) {
+            throw new IllegalArgumentException("invalid expected time");
+        }
+        if (node.has("day") || node.has("time")) {
+            int day = node.path("day").asInt();
+            if (node.hasNonNull("day") && day < 1) throw new IllegalArgumentException("invalid expected day");
+            Integer minute = node.hasNonNull("time") ? LocalTime.parse(node.path("time").asText()).toSecondOfDay() / 60 : null;
+            intent = intent.withScope(new TripConditions.VisitScope(day == 0 ? java.util.Set.of() : java.util.Set.of(day),
+                    false, 1, null, false, minute, null, minute, minute));
+        }
+        return new TripConditions.Want(text, timing, List.of(), dish, TripConditions.Reach.PLACEABLE, true, false,
+                List.of(), List.of(), ids, !ids.isEmpty(), node.path("meal").asText(null), false, intent);
     }
 
     /** 평가 요청에 적어 둔 정답 조건. */
@@ -298,13 +302,8 @@ class DraftEvalRunner implements CommandLineRunner {
         List<TripConditions.Want> wants = new ArrayList<>();
         expect.path("wanted").forEach(w -> wants.add(new TripConditions.Want(w.asText(), null, List.of(), null)));
         JsonNode required = expect.path("required");
-        if (required.hasNonNull("text")) {
-            String text = required.get("text").asText();
-            String timing = required.path("timing").asText(null);
-            if ("morning".equals(timing) && text.contains("일출")) timing = "sunrise";
-            wants.add(new TripConditions.Want(text, timing, List.of(), null, TripConditions.Reach.PLACEABLE, true,
-                    false));
-        }
+        if (required.isArray()) required.forEach(node -> wants.add(expectedWant(node)));
+        else if (required.hasNonNull("text")) wants.add(expectedWant(required));
         Map<String, Integer> cityDays = new LinkedHashMap<>();
         expect.path("cityDays").fields().forEachRemaining(e -> cityDays.put(e.getKey(), e.getValue().asInt()));
         List<PlaceRestriction> avoid = new ArrayList<>();

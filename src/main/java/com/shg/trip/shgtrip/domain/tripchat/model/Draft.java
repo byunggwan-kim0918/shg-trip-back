@@ -1,5 +1,7 @@
 package com.shg.trip.shgtrip.domain.tripchat.model;
 
+import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -10,12 +12,51 @@ public record Draft(
         Map<DraftField, List<Item>> lists,
         Map<Slot, FieldStatus> outcomes
 ) {
+    public static final List<DraftField> WISH_FIELDS = List.of(DraftField.MUST_VISIT,
+            DraftField.FOOD_LIKES, DraftField.PRIORITIES, DraftField.NOTES);
+
+    /** 상담에서 선택한 항목명과 무관하게 사용자가 확정한 요청은 한 번만 전달한다. */
+    public record ExtraRequests(List<String> required, List<Item> likes, List<Item> notes) {}
+
+    public ExtraRequests extraRequests() {
+        List<String> required = new ArrayList<>();
+        List<Item> likes = remaining(DraftField.FOOD_LIKES, required);
+        List<Item> notes = remaining(DraftField.NOTES, required);
+        return new ExtraRequests(List.copyOf(required), likes, notes);
+    }
+
+    private List<Item> remaining(DraftField field, List<String> required) {
+        List<Item> rest = new ArrayList<>();
+        for (Item item : items(field)) {
+            String scope = item.requiredText();
+            if (scope == null) rest.add(item);
+            else if (!required.contains(scope)) required.add(scope);
+        }
+        return List.copyOf(rest);
+    }
+
     public record Fact(String value, FieldSource source, String raw, long seq) {}
 
     public record Item(String text, FieldSource source, String raw, String date, String time, long seq,
                        String latestTime, Integer durationMinutes) {
         public Item(String text, FieldSource source, String raw, String date, String time, long seq) {
             this(text, source, raw, date, time, seq, null, null);
+        }
+
+        public Item withRaw(String evidence) {
+            return new Item(text, source, evidence, date, time, seq, latestTime, durationMinutes);
+        }
+
+        public String requiredText() {
+            return source == FieldSource.USER ? ExplicitWishScope.requiredText(raw, text) : null;
+        }
+
+        public String requiredMeal() {
+            return source == FieldSource.USER ? ExplicitWishScope.requiredMealText(raw, text) : null;
+        }
+
+        public String requiredVisit() {
+            return source == FieldSource.USER ? ExplicitWishScope.requiredVisitText(raw, text) : null;
         }
 
         public String timeLabel() {

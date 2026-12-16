@@ -44,6 +44,10 @@ final class InvariantChecker {
 
     /** 끼니 시간창은 시작 60분 전부터 본다. 끼니 유무와 끼니 종류 판정이 같은 창을 써야 한다. */
     static boolean inMealWindow(int start, int windowStart, int windowEnd) {
-        return start >= windowStart - 60 && start <= windowEnd;
+        return start >= earliestMeal(windowStart) && start <= windowEnd;
+    }
+
+    static int earliestMeal(int windowStart) {
+        return windowStart - 60;
     }
 }
