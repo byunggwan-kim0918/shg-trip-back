@@ -496,7 +496,15 @@ class PipelineTest(Base):
                                                                today=datetime.date(2026, 11, 27))
         graph = self.path("g")
         os.makedirs(graph)
-        lines = otp_region.clip_feeds(graph, self.cfg["regions"]["r"], self.cfg, out, windows, versions)
+        from unittest.mock import patch
+        class ReferenceDay(datetime.date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 11, 27)
+
+        # 실제 자르기도 판을 고를 때와 같은 기준일을 사용한다.
+        with patch.object(otp_region.datetime, "date", ReferenceDay):
+            lines = otp_region.clip_feeds(graph, self.cfg["regions"]["r"], self.cfg, out, windows, versions)
         self.assertEqual([l.split(":")[0] for l in lines], ["use  core", "use  core-v20261201"])
         self.assertIn("service_days=20261201-20261230", lines[1])
 
@@ -728,17 +736,10 @@ class PipelineTest(Base):
         json.dump({"feeds": [1]}, open(os.path.join(graph, "feeds-coverage.json"), "w"))
         json.dump({"builtAt": "2026-11-27T10:00:00"}, open(os.path.join(graph, "build-metrics.json"), "w"))
         self.cfg["regions"]["r"].update(port=18999, heap="1G")
-        execs = []
-        saved = otp_region.os.execvp
-        otp_region.os.execvp = lambda prog, args: execs.append(args)
-        try:
-            otp_region.serve("r")
-        finally:
-            otp_region.os.execvp = saved
+        otp_region.publish_serving("r", graph, self.cfg, otp_region.verify_graph(graph))
         serving = os.path.join(otp_region.ROOT, "r", "serving")
         self.assertEqual(json.load(open(os.path.join(serving, "feeds-coverage.json"))), {"feeds": [1]})
         self.assertEqual(json.load(open(os.path.join(serving, "graph.json")))["builtAt"], "2026-11-27T10:00:00")
-        self.assertIn(graph, execs[0])
 
     def test_이전_그래프도_실제_적재한_피드의_범위만_복원한다(self):
         graph = os.path.join(otp_region.ROOT, "r", "graph")
@@ -748,9 +749,7 @@ class PipelineTest(Base):
             "bus": {"otpFeedId": "bus", "serviceFrom": "20261201", "serviceTo": "20270228",
                     "loadedTo": "20270131"}})
         self.cfg["regions"]["r"].update(port=18999, heap="1G")
-        from unittest.mock import patch
-        with patch.object(otp_region.os, "execvp"):
-            otp_region.serve("r")
+        otp_region.publish_serving("r", graph, self.cfg, otp_region.verify_graph(graph))
         with open(os.path.join(otp_region.ROOT, "r", "serving", "feeds-coverage.json")) as f:
             feed, = json.load(f)["feeds"]
         self.assertEqual(feed["periods"], [["20261201", "20270131"]])
@@ -758,14 +757,13 @@ class PipelineTest(Base):
 
     def test_재기동은_그_포트를_다른_프로세스가_쓰면_멈춘다(self):
         self.cfg["regions"]["r"].update(port=18999)
-        saved = otp_region.listening_pids, otp_region.regions
-        otp_region.listening_pids = lambda port: [4242]
-        otp_region.regions = lambda: self.cfg["regions"]
-        try:
+        from unittest.mock import patch
+        with patch.object(otp_region, "listening_pids", return_value=[4242]), \
+                patch.object(otp_region, "guarded_server", return_value=["java"]), \
+                patch.object(otp_region.subprocess, "run") as ps:
+            ps.return_value.stdout = "other"
             with self.assertRaises(SystemExit) as e:
                 otp_region.restart("r")
-        finally:
-            otp_region.listening_pids, otp_region.regions = saved
         self.assertIn("used by another process", str(e.exception))
 
     def test_정기_갱신은_실패한_지역을_건너뛰고_나머지를_계속한다(self):

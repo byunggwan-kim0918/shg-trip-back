@@ -1097,6 +1097,7 @@ def build_lock():
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock.close()
         raise SystemExit("another otp_region build or rollback is running")
     return lock
 
@@ -1156,10 +1157,18 @@ SMOKE_START_SECONDS = 600
 _TIMES_SOURCE = "TripPatternForDates.java"
 _TIMES_JAR_SHA = "8ddd736db68846c5d40797d62a6a76dde5d9e6076f23b711311fb8c5b0082749"
 _TIMES_SOURCE_SHA = "096627900a3d808d020be79ce015fe94ea25936cca904071158177a84edb4bcf"
-_TIMES_PATCHED_SHA = "ea572742cad9893ef7a93bf16843cc219452dfc2091a8ef5535ab67cee95af31"
+_TIMES_PATCHED_SHA = "e85319600ba55952ceeeff13763b5ad52a6ef9925aa9d41b25c39c6376fc679c"
 
 
-def compact_timetable_source(region, graph):
+def static_timetable(graph):
+    path = pathlib.Path(graph, "router-config.json")
+    if not path.is_file():
+        return False
+    router = json.loads(path.read_text())
+    return router.get("updaters") == [] and not router.get("vehicleRentalServiceDirectory")
+
+
+def compact_timetable_source(region, graph, verified_digest=None):
     """정적 그래프에서만 원본 TripTimes를 참조한다. 실행 중 원천 다운로드나 jar 수정은 없다."""
     enabled = region.get("compactTimetable", False)
     if type(enabled) is not bool:
@@ -1168,29 +1177,40 @@ def compact_timetable_source(region, graph):
         return None
     if OTP_VERSION != "2.8.1" or region.get("routingSlots", 1) != 1:
         raise ValueError("compactTimetable requires OTP 2.8.1 and one routing slot")
-    router = json.loads(pathlib.Path(graph, "router-config.json").read_text())
-    if router.get("updaters") != [] or router.get("vehicleRentalServiceDirectory"):
+    if not static_timetable(graph):
         raise ValueError("compactTimetable requires a static graph without updaters")
+    # 권역 설정은 다음 그래프에도 남는다. 검증을 마친 바이너리에만 참조 방식을 쓴다.
+    pinned = region.get("compactTimetableGraphSha256")
+    if pinned is not None and (not isinstance(pinned, str) or not re.fullmatch("[0-9a-f]{64}", pinned)):
+        raise ValueError("invalid compactTimetableGraphSha256")
+    if not pinned or pinned != (verified_digest or sha256(os.path.join(graph, "graph.obj"))):
+        print("compactTimetable: graph not pinned, using stock OTP", file=sys.stderr)
+        return None
     original = pathlib.Path(ROOT, "bin", f"otp-{OTP_VERSION}-src", _TIMES_SOURCE)
     if sha256(OTP_JAR) != _TIMES_JAR_SHA or sha256(original) != _TIMES_SOURCE_SHA:
         raise ValueError("OTP jar or timetable source checksum mismatch")
     return original
 
 
-def guarded_server(region, graph, port):
+def guard_files(folder):
+    return {p.relative_to(folder).as_posix(): sha256(p) for p in folder.rglob("*.class")}
+
+
+def guarded_server(region, graph, port, *, verified_digest=None):
     """한 그래프를 공유하는 앱 전체에서 계산 수를 제한한다. 빌드와 조회는 같은 OTP jar를 쓴다."""
     slots = region.get("routingSlots", 1)
     if type(slots) is not int or not 1 <= slots <= 3:
         raise ValueError("routingSlots must be 1..3")
     source = pathlib.Path(HERE, "OtpGuard.java")
-    original = compact_timetable_source(region, graph)
-    digest = hashlib.sha256(source.read_bytes())
+    original = compact_timetable_source(region, graph, verified_digest)
+    digest = hashlib.sha256(b"guard-v2:" + source.read_bytes())
     if original:
         patch = pathlib.Path(HERE, "otp-2.8.1-times.patch").read_bytes()
         digest.update(patch)
         digest.update(_TIMES_PATCHED_SHA.encode())
     key = digest.hexdigest()[:16]
     classes = pathlib.Path(ROOT, "bin", f"guard-{OTP_VERSION}-{key}")
+    spi = "META-INF/services/org.glassfish.jersey.internal.spi.ForcedAutoDiscoverable"
     if not classes.is_dir():
         classes.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=classes.parent) as stage:
@@ -1206,12 +1226,21 @@ def guarded_server(region, graph, port):
                             OTP_JAR, "-d", stage, *sources], check=True)
             services = pathlib.Path(stage, "META-INF", "services")
             services.mkdir(parents=True)
-            (services / "org.glassfish.jersey.internal.spi.ForcedAutoDiscoverable").write_text("OtpGuard\n")
+            (pathlib.Path(stage) / spi).write_text("OtpGuard\n")
+            (pathlib.Path(stage) / "classes.json").write_text(json.dumps(guard_files(pathlib.Path(stage))))
             try:
                 os.rename(stage, classes)
             except OSError:
                 if not classes.is_dir():
                     raise
+    # 캐시 폴더만 남았거나 일부 클래스가 사라졌다면 보호 없이 기동하지 않는다.
+    contents = guard_files(classes)
+    if ("OtpGuard.class" not in contents or (classes / spi).read_text() != "OtpGuard\n"
+            or contents != json.loads((classes / "classes.json").read_text())
+            or bool(original) != any(path.endswith("/TripPatternForDates.class") for path in contents)):
+        raise ValueError("OTP guard classpath checksum mismatch")
+    state = "active" if original is not None else "stock"
+    print(f"OTP {OTP_VERSION}: routingSlots={slots} compactTimetable={state}", file=sys.stderr)
     return ["java", f"-Xmx{region['heap']}", "-XX:+ExitOnOutOfMemoryError", f"-Dshg.otp.slots={slots}",
             "-cp", os.pathsep.join((str(classes), OTP_JAR)), "org.opentripplanner.standalone.OTPMain",
             "--load", "--maxThreads", "5", "--bindAddress", "127.0.0.1", "--port", str(port), graph]
@@ -1249,8 +1278,7 @@ def wait_started(log_path, server, seconds=SMOKE_START_SECONDS):
     return True
 
 
-def smoke_cases(region, port):
-    """지역 대표 구간을 port의 OTP 서버에 묻고 실패한 구간을 돌려준다."""
+def guard_failures(port):
     # 서비스 로더가 빠진 jar도 기동 로그는 같아 만료 요청을 실제로 거부하는지 먼저 검사한다.
     url = f"http://127.0.0.1:{port}/otp/gtfs/v1"
     probe = urllib.request.Request(url, b"{}", {"Content-Type": "application/json", "X-SHG-Deadline-Ms": "0"})
@@ -1263,7 +1291,15 @@ def smoke_cases(region, port):
                 return ["OTP request guard missing"]
     except OSError:
         return ["OTP request guard unavailable"]
-    failed = []
+    return []
+
+
+def smoke_cases(region, port):
+    """지역 대표 구간을 port의 OTP 서버에 묻고 실패한 구간을 돌려준다."""
+    failed = guard_failures(port)
+    if failed:
+        return failed
+    url = f"http://127.0.0.1:{port}/otp/gtfs/v1"
     day = datetime.date.fromisoformat(next_weekday())
     zone = zoneinfo.ZoneInfo(region["timezone"])
     for c in region.get("smoke", []):
@@ -1486,7 +1522,7 @@ def route_mode(route_type):
     return ROUTE_TYPE_MODES.get(t) or (ROUTE_TYPE_GROUPS.get(t // 100) if t >= 100 else None) or "OTHER"
 
 
-def write_coverage(graph, manifest, cfg, versions, target=None, graph_identity=None):
+def write_coverage(graph, manifest, cfg, versions, target=None, graph_identity=None, *, static_timetable=False):
     """경로 엔진이 날짜·위치마다 시간표가 있는지 가리는 피드별 범위. 피드가 끝난 날에는 그 지역·수단 신뢰도를 낮춘다.
     대표 시각표·형식상 달력은 운행일을 확정하지 않아 넣지 않는다(미검증으로 따로 표시된다)."""
     groups = {}
@@ -1518,6 +1554,8 @@ def write_coverage(graph, manifest, cfg, versions, target=None, graph_identity=N
     identity = graph_identity or {}
     result = {"builtAt": identity.get("builtAt") or datetime.datetime.now().isoformat(timespec="seconds"),
               "feeds": feeds}
+    if static_timetable:
+        result["staticTimetable"] = True
     if identity.get("graphSha256"):
         result["graphSha256"] = identity["graphSha256"]
     feed_versions.write_json(target or os.path.join(graph, "feeds-coverage.json"), result)
@@ -1532,7 +1570,8 @@ GRAPH_MAX_AGE_DAYS = 30
 
 def build_inputs(name, cfg, osm, versions, windows):
     """그래프를 다시 지을지 정하는 입력 목록. 피드 판 해시·싣는 기간·OSM·지역 설정·피드 설정·OTP 판이다."""
-    region = cfg["regions"][name]
+    region = {k: v for k, v in cfg["regions"][name].items()
+              if k not in ("compactTimetable", "compactTimetableGraphSha256")}
     feeds = {fid: v["sha256"] for fid, v in sorted(versions.items())}
     settings = {v["feed"]: cfg["feeds"][v["feed"]] for v in versions.values() if v["feed"] in cfg["feeds"]}
     stat = os.stat(osm) if osm else None
@@ -1837,20 +1876,25 @@ def quarantine_target(log_text):
 SERVING = "serving"
 
 
-def serve(name):
-    """서버가 읽는 그래프와 같은 피드 범위 파일을 serving/에 둔다. 교체로 graph/가 바뀌어도 서버를 다시 띄우기 전까지
-    경로 엔진은 지금 서버 그래프의 범위로 판정한다."""
-    cfg = config()
+def publish_serving(name, graph, cfg, metrics):
     region = cfg["regions"][name]
-    graph = os.path.join(ROOT, name, "graph")
-    metrics = verify_graph(graph)
-    command = guarded_server(region, graph, region["port"])
     serving = os.path.join(ROOT, name, SERVING)
     os.makedirs(serving, exist_ok=True)
     coverage = os.path.join(graph, "feeds-coverage.json")
     target = os.path.join(serving, "feeds-coverage.json")
     if os.path.exists(coverage):
-        copy_replace(coverage, target)
+        with open(coverage, encoding="utf-8") as source:
+            snapshot = json.load(source)
+        if snapshot.get("graphSha256") and metrics.get("graphSha256") and snapshot["graphSha256"] != metrics["graphSha256"]:
+            raise ValueError("feed coverage does not match loaded graph")
+        snapshot.pop("graphSha256", None)
+        if metrics.get("graphSha256"):
+            snapshot["graphSha256"] = metrics["graphSha256"]
+        if snapshot.get("graphSha256") and static_timetable(graph):
+            snapshot["staticTimetable"] = True
+        else:
+            snapshot.pop("staticTimetable", None)
+        feed_versions.write_json(target, snapshot)
     elif os.path.isfile(os.path.join(graph, "feeds-manifest.json")):
         # 예전 그래프에는 범위 파일이 없다. 실제 적재한 GTFS와 매니페스트로만 복원한다.
         with open(os.path.join(graph, "feeds-manifest.json")) as f:
@@ -1860,13 +1904,13 @@ def serve(name):
         if os.path.isfile(lifecycle_path):
             with open(lifecycle_path) as f:
                 lifecycle = json.load(f)
-        write_coverage(graph, manifest, cfg, lifecycle.get("versions", {}), target, metrics)
+        write_coverage(graph, manifest, cfg, lifecycle.get("versions", {}), target, metrics,
+                       static_timetable=static_timetable(graph))
     elif os.path.exists(target):
         os.remove(target)
     feed_versions.write_json(os.path.join(serving, "graph.json"), {
         "builtAt": metrics.get("builtAt"), "graphSha256": metrics.get("graphSha256"),
         "startedAt": datetime.datetime.now().isoformat(timespec="seconds"), "port": region["port"]})
-    os.execvp("java", command)
 
 
 def listening_pids(port):
@@ -1877,15 +1921,47 @@ def listening_pids(port):
 RESTART_STOP_SECONDS = 60
 
 
-def restart(name):
-    """지역 OTP 서버를 지금 graph/로 다시 띄우고 대표 구간을 묻는다. 그 포트를 이 지역 OTP가 아닌 프로세스가 쓰면 멈춘다."""
-    region = regions()[name]
+def graph_identity(graph):
+    """빌드 잠금을 따르지 않는 외부 교체도 검증과 게시 사이에 감지한다."""
+    identity = []
+    for file in ("", "graph.obj", "build-metrics.json", "router-config.json", "feeds-coverage.json",
+                 "feeds-manifest.json", "feeds-lifecycle.json"):
+        try:
+            stat = pathlib.Path(graph, file).stat()
+            identity.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        except FileNotFoundError:
+            identity.append(None)
+    return identity
+
+
+def stop_server(server):
+    if server.poll() is None:
+        server.terminate()
+        try:
+            server.wait(timeout=RESTART_STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+
+
+def start_server(name, cfg, *, replace=False):
+    """직접 실행과 재기동 모두 호출자가 준비가 끝날 때까지 빌드 잠금을 유지한다."""
+    region = cfg["regions"][name]
     port = region["port"]
     graph = os.path.join(ROOT, name, "graph")
-    # 컴파일에 필요한 JDK와 보호 모듈이 준비되기 전에는 이전 정상판을 내리지 않는다.
-    guarded_server(region, graph, port)
-    lock = build_lock()
+    identity = graph_identity(graph)
+    metrics = verify_graph(graph)
+
+    def check_identity():
+        if graph_identity(graph) != identity:
+            raise ValueError("graph changed during startup")
+
+    check_identity()
+    command = guarded_server(region, graph, port, verified_digest=metrics.get("graphSha256"))
+    check_identity()
     for pid in listening_pids(port):
+        if not replace:
+            raise SystemExit(f"{name}: port {port} already in use; serving metadata unchanged")
         cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
         if OTP_JAR not in cmd or f"/{name}/graph" not in cmd:
             raise SystemExit(f"{name}: port {port} is used by another process (pid {pid}), not restarted")
@@ -1895,22 +1971,65 @@ def restart(name):
             time.sleep(1)
         if pid in listening_pids(port):
             os.kill(pid, signal.SIGKILL)
-    log_path = os.path.join(ROOT, name, "serve.log")
-    started = time.monotonic()
-    with open(log_path, "w") as log:
-        server = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "serve", name], stdout=log,
-                                  stderr=subprocess.STDOUT, start_new_session=True)
-    if not wait_started(log_path, server):
-        lock.close()
-        raise SystemExit(f"{name}: OTP did not start on port {port}, see {log_path}")
-    result = {"region": name, "pid": server.pid, "port": port, "startSeconds": round(time.monotonic() - started, 1),
-              "graphBuiltAt": json.load(open(os.path.join(graph, "build-metrics.json"))).get("builtAt"),
-              "smokeFailed": smoke_cases(region, port)}
-    lock.close()
-    print(json.dumps(result, ensure_ascii=False))
-    if result["smokeFailed"]:
-        raise SystemExit(f"{name}: restarted but smoke failed {result['smokeFailed']}")
-    return result
+    # 새 포트가 열리고 원자적으로 범위 파일이 바뀌기 전까지 일반 조회를 받지 않는다.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(graph), prefix=".starting-") as pending:
+        command.insert(1, "-Dshg.otp.starting=" + pending.name)
+        log = open(os.path.join(ROOT, name, "serve.log"), "w") if replace else None
+        try:
+            server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT if log else None,
+                                      start_new_session=replace)
+        finally:
+            if log:
+                log.close()
+        try:
+            until = time.monotonic() + SMOKE_START_SECONDS
+            while server.poll() is None and time.monotonic() < until:
+                if server.pid in listening_pids(port) and not guard_failures(port):
+                    check_identity()
+                    publish_serving(name, graph, cfg, metrics)
+                    return server, metrics
+                time.sleep(1)
+            raise SystemExit(f"{name}: guarded OTP did not start on port {port}")
+        except BaseException:
+            stop_server(server)
+            raise
+
+
+def serve(name):
+    def shutdown(signo, frame):
+        raise SystemExit(128 + signo)
+
+    previous = signal.signal(signal.SIGTERM, shutdown)
+    server = None
+    try:
+        with build_lock():
+            server, _ = start_server(name, config())
+        status = server.wait()
+        if status:
+            raise SystemExit(status)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if server is not None:
+            stop_server(server)
+
+
+def restart(name):
+    with build_lock():
+        cfg = config()
+        region = cfg["regions"][name]
+        started = time.monotonic()
+        server, metrics = start_server(name, cfg, replace=True)
+        try:
+            result = {"region": name, "pid": server.pid, "port": region["port"],
+                      "startSeconds": round(time.monotonic() - started, 1), "graphBuiltAt": metrics.get("builtAt"),
+                      "smokeFailed": smoke_cases(region, region["port"])}
+            print(json.dumps(result, ensure_ascii=False))
+            if result["smokeFailed"]:
+                raise SystemExit(f"{name}: restarted but smoke failed {result['smokeFailed']}")
+            return result
+        except BaseException:
+            stop_server(server)
+            raise
 
 
 def stop(name):

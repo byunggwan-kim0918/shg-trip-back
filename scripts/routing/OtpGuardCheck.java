@@ -43,6 +43,8 @@ public class OtpGuardCheck {
     }
 
     public static void main(String[] args) throws Exception {
+        var marker = java.nio.file.Files.createTempFile("otp-starting-", ".tmp");
+        System.setProperty("shg.otp.starting", marker.toString());
         var config = new ResourceConfig(Probe.class).property("jersey.config.disableAutoDiscovery", true);
         var server = GrizzlyHttpServerFactory.createHttpServer(URI.create("http://127.0.0.1:0/otp/"), config);
         try {
@@ -51,12 +53,19 @@ public class OtpGuardCheck {
             var expired = send(post("skip").header("X-SHG-Deadline-Ms", "0"));
             assert expired.statusCode() == 503;
             assert expired.headers().firstValue("X-SHG-Guard").orElseThrow().equals("expired");
+            var pending = send(post("skip"));
+            assert pending.statusCode() == 503;
+            assert pending.headers().firstValue("X-SHG-Guard").orElseThrow().equals("starting");
+            assert starts.get() == 0;
+            java.nio.file.Files.delete(marker);
             var active = http.sendAsync(post("hold").header("X-SHG-Call", "one").build(),
                     HttpResponse.BodyHandlers.ofString());
             assert running.await(2, TimeUnit.SECONDS);
             assert send(post("dup").header("X-SHG-Call", "one")).statusCode() == 409;
-            assert send(post("wait").header("X-SHG-Deadline-Ms",
-                    Long.toString(System.currentTimeMillis() + 150))).statusCode() == 503;
+            var waiting = send(post("wait").header("X-SHG-Deadline-Ms",
+                    Long.toString(System.currentTimeMillis() + 200)));
+            assert waiting.statusCode() == 503;
+            assert waiting.headers().firstValue("X-SHG-Guard").orElseThrow().equals("queue-deadline");
             assert starts.get() == 1;
             assert send(post("").header("X-SHG-Cancel", "one")).statusCode() == 204;
             assert active.get(2, TimeUnit.SECONDS).body().equals("stopped");
@@ -66,6 +75,8 @@ public class OtpGuardCheck {
             for (int i = 0; i < 6; i++) assert send(post("next")).body().equals("ok");
             assert starts.get() == 8;
         } finally {
+            System.clearProperty("shg.otp.starting");
+            java.nio.file.Files.deleteIfExists(marker);
             server.shutdownNow();
         }
     }

@@ -25,6 +25,7 @@ public final class OtpGuard implements ForcedAutoDiscoverable {
 
     @PreMatching
     public static final class Gate implements ContainerRequestFilter, ApplicationEventListener {
+        private volatile String starting = System.getProperty("shg.otp.starting");
         private final int limit = Integer.getInteger("shg.otp.slots", 1);
         private final Semaphore active = new Semaphore(limit, true);
         // 작업자 하나는 대기열이 찼을 때도 취소를 받을 수 있어야 한다.
@@ -44,7 +45,7 @@ public final class OtpGuard implements ForcedAutoDiscoverable {
             String cancel = req.getHeaderString("X-SHG-Cancel");
             if (cancel != null) {
                 Work work = calls.get(cancel);
-                if (work != null) work.cancel();
+                if (work != null) work.cancel("cancelled");
                 req.abortWith(Response.noContent().build());
                 return;
             }
@@ -57,11 +58,19 @@ public final class OtpGuard implements ForcedAutoDiscoverable {
                 return;
             }
             if (deadline <= System.currentTimeMillis()) {
-                req.abortWith(Response.status(503).header("X-SHG-Guard", "expired").build());
+                reject(req, "expired");
                 return;
             }
+            String marker = starting;
+            if (marker != null) {
+                if (!java.nio.file.Files.notExists(java.nio.file.Path.of(marker))) {
+                    reject(req, "starting");
+                    return;
+                }
+                starting = null;
+            }
             if (!admitted.tryAcquire()) {
-                req.abortWith(Response.status(503).build());
+                reject(req, "queue-full");
                 return;
             }
             String id = req.getHeaderString("X-SHG-Call");
@@ -73,13 +82,18 @@ public final class OtpGuard implements ForcedAutoDiscoverable {
             }
             try {
                 long remaining = Math.min(10000, deadline - System.currentTimeMillis());
-                if (raw != null) work.timeout = timer.schedule(work::cancel, remaining, TimeUnit.MILLISECONDS);
+                if (raw != null) work.timeout = timer.schedule(() -> work.cancel("queue-deadline"),
+                        remaining, TimeUnit.MILLISECONDS);
                 work.acquired = active.tryAcquire(remaining, TimeUnit.MILLISECONDS);
-                if (!work.acquired || System.currentTimeMillis() >= deadline || Thread.currentThread().isInterrupted())
-                    req.abortWith(Response.status(503).build());
-            } catch (InterruptedException expired) {
-                req.abortWith(Response.status(503).build());
+                if (Thread.currentThread().isInterrupted()) reject(req, work.interruptionReason());
+                else if (!work.acquired || System.currentTimeMillis() >= deadline) reject(req, "queue-deadline");
+            } catch (InterruptedException interrupted) {
+                reject(req, work.interruptionReason());
             }
+        }
+
+        private static void reject(ContainerRequestContext req, String reason) {
+            req.abortWith(Response.status(503).header("X-SHG-Guard", reason).build());
         }
 
         @Override public void onEvent(ApplicationEvent event) {}
@@ -98,20 +112,25 @@ public final class OtpGuard implements ForcedAutoDiscoverable {
         private final class Work {
             final String id;
             final Thread owner = Thread.currentThread();
-            boolean finished, cancelled, acquired;
+            boolean finished, acquired;
+            private volatile String interruption;
             ScheduledFuture<?> timeout;
             Work(String id) { this.id = id; }
-            synchronized void cancel() {
-                if (finished || cancelled) return;
-                cancelled = true;
+            synchronized void cancel(String reason) {
+                if (finished || interruption != null) return;
+                interruption = reason;
                 owner.interrupt();
+            }
+            String interruptionReason() {
+                String reason = interruption;
+                return reason == null ? "interrupted" : reason;
             }
             synchronized void finish() {
                 if (finished) return;
                 finished = true;
                 if (timeout != null) timeout.cancel(false);
                 if (id != null) calls.remove(id, this);
-                if (cancelled && Thread.currentThread() == owner) Thread.interrupted();
+                if (interruption != null && Thread.currentThread() == owner) Thread.interrupted();
                 if (acquired) active.release();
                 admitted.release();
             }
