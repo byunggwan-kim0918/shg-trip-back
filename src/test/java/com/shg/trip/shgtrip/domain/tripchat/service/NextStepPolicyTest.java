@@ -9,6 +9,8 @@ import com.shg.trip.shgtrip.domain.tripchat.model.QuestionKind;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.LocalDate;
 import java.util.HashSet;
@@ -363,5 +365,41 @@ class NextStepPolicyTest {
                 edit, answered(), false);
 
         assertThat(decision.question().slot()).isEqualTo(Slot.TRANSPORT);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "START_DATE, 2027-10-21, 2027년 10월 21일, 귀가",
+            "START_DATE, 2028-10-21, 2028년 10월 21일, 귀가",
+            "END_DATE, 2027-10-22, 2027년 10월 22일, 출발"
+    })
+    void partialDatesRemainVisibleButNotReady(DraftField field, String date, String shown, String missing) {
+        var draft = Events.of().user(DraftField.DESTINATION, "부산").user(field, date).draft();
+        var mapping = TripRequestMapper.map(draft, java.util.Map.of(), TODAY, Set.of());
+        var summary = SummaryBuilder.build(draft, mapping, TODAY);
+        assertThat(summary.ready()).isFalse();
+        assertThat(summary.rows()).filteredOn(r -> "DATES".equals(r.slot())).singleElement().satisfies(row -> {
+            assertThat(row.filled()).isTrue();
+            assertThat(row.value()).contains(shown);
+        });
+        assertThat(summary.fixes()).filteredOn(f -> "DATES".equals(f.slot())).singleElement().satisfies(fix -> {
+            assertThat(fix.title()).contains(missing);
+            assertThat(fix.examples()).isEmpty();
+        });
+        var question = decide(draft, Set.of(), base(Slot.DATES), answered(), true).question();
+        assertThat(question.title()).contains(missing);
+        assertThat(question.examples()).isEmpty();
+    }
+
+    @Test
+    void aKnownNightCountResolvesEitherEndAcrossYears() {
+        for (var trip : List.of(Events.of().user(DraftField.START_DATE, "2027-12-31"),
+                Events.of().user(DraftField.END_DATE, "2028-01-01"))) {
+            var draft = trip.user(DraftField.NIGHTS, "1").draft();
+            var dates = TripRequestMapper.dates(draft);
+            assertThat(TripRequestMapper.dateBlocker(draft, dates.start(), dates.end(), TODAY)).isNull();
+            assertThat(SummaryBuilder.value(Slot.DATES, draft, TODAY))
+                    .contains("2027년 12월 31일", "2028년 1월 1일", "1박 2일");
+        }
     }
 }

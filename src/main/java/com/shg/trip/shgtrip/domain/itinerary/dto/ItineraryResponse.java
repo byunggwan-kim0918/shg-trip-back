@@ -34,7 +34,9 @@ public record ItineraryResponse(
         String storyStatus,
         /** 장소·이동 비용 합계. 요금을 모르는 이동을 따로 세어 아는 금액 합과 구분한다. */
         CostSummary costSummary,
-        BudgetComparison budgetComparison
+        BudgetComparison budgetComparison,
+        /** 소유자가 조회한 일정의 편집 버전. 공유 응답에는 노출하지 않는다. */
+        Integer revision
 ) {
     /**
      * @param cover coverPlaceId로 읽은 장소. 없으면 null. 저장된 coverImage 컬럼은 만료된 주소라 쓰지 않는다.
@@ -95,7 +97,7 @@ public record ItineraryResponse(
                 enrichingPlaceIds,
                 itinerary.getStoryStatus() != null ? itinerary.getStoryStatus().name() : null,
                 CostSummary.of(steps, itinerary.getTotalBudget(), access),
-                budgetComparison
+                budgetComparison, itinerary.getVersion()
         );
     }
 
@@ -204,7 +206,7 @@ public record ItineraryResponse(
     /** 공유 링크는 누구나 열 수 있어 소유자용 품질 안내(사용자가 적은 장소 이름 포함)와 예산을 뺀다. */
     public ItineraryResponse forSharing() {
         return new ItineraryResponse(id, title, destination, startDate, endDate, null, estimatedCost, coverImage,
-                coverImageCredit, coverImageLicense, coverImageSourceUrl, tags, status, List.of(), steps, List.of(),
-                storyStatus, costSummary == null ? null : costSummary.withoutBudget(), null);
+                coverImageCredit, coverImageLicense, coverImageSourceUrl, tags, status, List.of(), steps.stream().map(ItineraryStepResponse::forSharing).toList(), List.of(),
+                storyStatus, costSummary == null ? null : costSummary.withoutBudget(), null, null);
     }
 }

@@ -78,6 +78,24 @@ public class TripChatController {
         return ApiResponse.success(tripChatService.cancelEdit(userId(principal), id, request.expectedVersion()));
     }
 
+    @GetMapping("/{id}/failure")
+    public ApiResponse<TripChatService.Failure> failure(@PathVariable UUID id, @RequestParam String jobId,
+                                                       @RequestParam long expectedVersion,
+                                                       @AuthenticationPrincipal UserPrincipal principal) {
+        return ApiResponse.success(tripChatService.failure(userId(principal), id, jobId, expectedVersion));
+    }
+
+    public record Removal(@jakarta.validation.constraints.NotNull Long expectedVersion,
+                          @jakarta.validation.constraints.NotBlank String jobId,
+                          @jakarta.validation.constraints.NotBlank String conditionId) {}
+
+    @PostMapping("/{id}/remove-condition")
+    public ApiResponse<TripChatResponse> removeCondition(@PathVariable UUID id, @Valid @RequestBody Removal request,
+                                                        @AuthenticationPrincipal UserPrincipal principal) {
+        return ApiResponse.success(tripChatService.removeCondition(userId(principal), id, request.jobId(),
+                request.expectedVersion(), request.conditionId()));
+    }
+
     @PostMapping("/{id}/confirm")
     public ApiResponse<TripChatResponse> confirm(@PathVariable UUID id,
                                                  @Valid @RequestBody TripChatVersionRequest request,

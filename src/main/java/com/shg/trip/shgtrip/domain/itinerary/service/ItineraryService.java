@@ -145,6 +145,7 @@ public class ItineraryService {
         Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
         itinerary.updateInfo(request.title(), request.tags(), request.totalBudget());
         if (request.totalBudget() != null) qualityGate.enforceBudgetAfterEdit(itinerary);
+        entityManager.flush();
         return toResponse(itinerary);
     }
 
@@ -160,6 +161,7 @@ public class ItineraryService {
         itinerary.complete();
         recordEdit(itinerary, userId, ItineraryEditEvent.Type.FINALIZE, null, null,
                 payload("stepCount", itinerary.getSteps().size()));
+        entityManager.flush();
         return toResponse(itinerary);
     }
 
@@ -170,6 +172,7 @@ public class ItineraryService {
                 payload("stepCount", itinerary.getSteps().size(),
                         "finalized", itinerary.getStatus() == Itinerary.ItineraryStatus.FINALIZED));
         itinerary.softDelete();
+        itineraryRepository.clearUndo(itineraryId);
         // 요청 문장이 들어 있어 개인정보처리방침상 같이 지운다
         generationTraceRepository.deleteByItineraryId(itineraryId);
     }
@@ -204,7 +207,12 @@ public class ItineraryService {
      * 선택 후 해당 step과 다음 step의 교통 거리를 좌표 기반으로 재계산한다.
      */
     public ItineraryResponse selectAlternative(Long itineraryId, Long stepId, Long alternativeId, Long userId) {
-        return edit(itineraryId, userId, routes -> {
+        return selectAlternative(itineraryId, stepId, alternativeId, userId, null);
+    }
+
+    public ItineraryResponse selectAlternative(Long itineraryId, Long stepId, Long alternativeId, Long userId,
+                                               Integer expectedVersion) {
+        return edit(itineraryId, userId, expectedVersion, routes -> {
             Itinerary itinerary = routes.lock();
             selectAlternative(itinerary, stepId, alternativeId, userId, routes);
         });
@@ -345,7 +353,12 @@ public class ItineraryService {
      * orderedStepIds가 해당 day의 전체 스텝 집합과 정확히 일치하지 않으면 거부한다.
      */
     public ItineraryResponse reorderSteps(Long itineraryId, Long userId, Integer dayNumber, List<Long> orderedStepIds) {
-        return edit(itineraryId, userId, routes -> reorderSteps(routes.lock(), userId, dayNumber, orderedStepIds, routes));
+        return reorderSteps(itineraryId, userId, dayNumber, orderedStepIds, null);
+    }
+
+    public ItineraryResponse reorderSteps(Long itineraryId, Long userId, Integer dayNumber, List<Long> orderedStepIds,
+                                          Integer expectedVersion) {
+        return edit(itineraryId, userId, expectedVersion, routes -> reorderSteps(routes.lock(), userId, dayNumber, orderedStepIds, routes));
     }
 
     private void reorderSteps(Itinerary itinerary, Long userId, Integer dayNumber, List<Long> orderedStepIds,
@@ -398,7 +411,12 @@ public class ItineraryService {
      * day의 마지막 1스텝은 삭제할 수 없다. 남은 스텝 순서와 해당 day의 이동 정보는 재계산한다.
      */
     public ItineraryResponse deleteStep(Long itineraryId, Long userId, Long stepId) {
-        return edit(itineraryId, userId, routes -> deleteStep(routes.lock(), userId, stepId, routes));
+        return deleteStep(itineraryId, userId, stepId, null);
+    }
+
+    public ItineraryResponse deleteStep(Long itineraryId, Long userId, Long stepId,
+                                        Integer expectedVersion) {
+        return edit(itineraryId, userId, expectedVersion, routes -> deleteStep(routes.lock(), userId, stepId, routes));
     }
 
     private void deleteStep(Itinerary itinerary, Long userId, Long stepId, EditRoutes routes) {
@@ -441,7 +459,12 @@ public class ItineraryService {
      * 그날 동선에서 덜 돌아가는 자리에 장소를 넣고 그날 이동·시각을 다시 맞춘다. 숙소·공항·역은 넣지 않는다.
      */
     public ItineraryResponse addStep(Long itineraryId, Long userId, Integer dayNumber, Long placeId) {
-        return edit(itineraryId, userId, routes -> addStep(routes.lock(), userId, dayNumber, placeId, routes));
+        return addStep(itineraryId, userId, dayNumber, placeId, null);
+    }
+
+    public ItineraryResponse addStep(Long itineraryId, Long userId, Integer dayNumber, Long placeId,
+                                     Integer expectedVersion) {
+        return edit(itineraryId, userId, expectedVersion, routes -> addStep(routes.lock(), userId, dayNumber, placeId, routes));
     }
 
     private void addStep(Itinerary itinerary, Long userId, Integer dayNumber, Long placeId, EditRoutes routes) {
@@ -495,7 +518,12 @@ public class ItineraryService {
      * 장소를 다른 날로 옮긴다. 옮긴 날에서 덜 돌아가는 자리에 넣고, 두 날의 이동·시각을 다시 맞춘다.
      */
     public ItineraryResponse moveStep(Long itineraryId, Long userId, Long stepId, Integer toDay) {
-        return edit(itineraryId, userId, routes -> moveStep(routes.lock(), userId, stepId, toDay, routes));
+        return moveStep(itineraryId, userId, stepId, toDay, null);
+    }
+
+    public ItineraryResponse moveStep(Long itineraryId, Long userId, Long stepId, Integer toDay,
+                                      Integer expectedVersion) {
+        return edit(itineraryId, userId, expectedVersion, routes -> moveStep(routes.lock(), userId, stepId, toDay, routes));
     }
 
     private void moveStep(Itinerary itinerary, Long userId, Long stepId, Integer toDay, EditRoutes routes) {
@@ -702,9 +730,11 @@ public class ItineraryService {
 
 
     /** 조회가 필요하면 편집안을 롤백하고 잠금 밖에서 묻는다. 같은 버전의 일정에 검증된 편집안만 커밋한다. */
-    private ItineraryResponse edit(Long itineraryId, Long userId,
+    private ItineraryResponse edit(Long itineraryId, Long userId, Integer expectedVersion,
                                    java.util.function.Consumer<EditRoutes> change) {
-        EditRoutes draft = new EditRoutes(itineraryId, userId, null);
+        // 화면이 읽은 버전은 최초 잠금에서, 이후 외부 조회 재시도는 최초 잠금에서 읽은 버전으로 비교한다.
+        EditRoutes draft = new EditRoutes(itineraryId, userId, expectedVersion);
+        draft.captureUndo = expectedVersion != null;
         ItineraryResponse saved = editAttempt(draft, change, Map.of(), tripRoutes.editRoutingEnabled());
         if (saved != null) return saved;
 
@@ -713,6 +743,7 @@ public class ItineraryService {
             evidence.putAll(draft.queryEvidence(draft.pending.size() > 1));
             if (!evidence.isEmpty()) {
                 EditRoutes retimed = new EditRoutes(itineraryId, userId, draft.originalVersion);
+                retimed.captureUndo = expectedVersion != null;
                 retimed.timingFacts.putAll(draft.timingFacts);
                 saved = editAttempt(retimed, change, evidence, true);
                 if (saved != null) return saved;
@@ -721,6 +752,7 @@ public class ItineraryService {
             }
         }
         EditRoutes finalAttempt = new EditRoutes(itineraryId, userId, draft.originalVersion);
+        finalAttempt.captureUndo = expectedVersion != null;
         finalAttempt.timingFacts.putAll(draft.timingFacts);
         return editAttempt(finalAttempt, change, evidence, false);
     }
@@ -743,6 +775,7 @@ public class ItineraryService {
             qualityGate.enforceBudgetAfterEdit(routes.itinerary);
             qualityGate.reflectEdit(routes.itinerary);
             advanceEditVersion(routes.itinerary);
+            if (routes.snapshot != null) StepUndo.remember(entityManager, routes.itinerary, routes.snapshot);
             return toResponse(routes.itinerary);
         });
     }
@@ -763,6 +796,25 @@ public class ItineraryService {
         }
         routes.morningStarts.clear();
         return true;
+    }
+
+    @Transactional
+    public ItineraryResponse undo(Long itineraryId, Long userId, Integer expectedVersion) {
+        if (expectedVersion == null) throw StepUndo.conflict();
+        EditRoutes routes = new EditRoutes(itineraryId, userId, expectedVersion);
+        StepUndo.restore(entityManager, routes.lock());
+        Itinerary restored = findEditableForUpdate(itineraryId, userId);
+        routes.itinerary = restored;
+        routes.checkVersion();
+        if (restored.getSteps().stream().anyMatch(step -> !SavedItineraryFacts.available(step.getPlace()))) {
+            throw StepUndo.conflict();
+        }
+        rejectNewBlocking(routes);
+        qualityGate.enforceBudgetAfterEdit(restored);
+        recordEdit(restored, userId, ItineraryEditEvent.Type.UNDO_STEP, null, null,
+                payload("revision", expectedVersion));
+        advanceEditVersion(restored);
+        return toResponse(restored);
     }
 
     private void advanceEditVersion(Itinerary itinerary) {
@@ -907,6 +959,9 @@ public class ItineraryService {
         private Set<String> blockingBefore = Set.of();
         private List<CriticalConnectionReview> connectionsBefore = List.of();
 
+        private boolean captureUndo;
+        private String snapshot;
+
         void checkVersion() {
             originalVersion = itinerary.getVersion();
             if (expectedVersion != null && !expectedVersion.equals(originalVersion)) {
@@ -917,6 +972,7 @@ public class ItineraryService {
         Itinerary lock() {
             itinerary = findEditableForUpdate(itineraryId, userId);
             checkVersion();
+            if (captureUndo) snapshot = StepUndo.capture(entityManager, itineraryId);
             preference = qualityGate.transportPreference(itinerary);
             ItineraryStep previous = null;
             for (ItineraryStep step : byStepOrder(itinerary.getSteps())) {

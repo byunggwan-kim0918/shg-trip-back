@@ -52,6 +52,12 @@ public record PlaceAttributes(
         this(venue, subType, visitStyle, hikeLevel, lodgingType, breakfast, official, null);
     }
 
+    /** 메뉴 자체가 아니라 상차림 단위를 붙인 공식 표기. 재료·조리법의 부분 일치는 제외한다. */
+    public static boolean menuLabel(String key, String item) {
+        return key.equals(item) || key.length() >= 2 && item.startsWith(key)
+                && Set.of("정식", "백반", "한상", "세트").contains(item.substring(key.length()));
+    }
+
     public enum Provision { AVAILABLE, UNAVAILABLE, CONDITIONAL, UNKNOWN, CONFLICT }
 
     private static final Pattern STOPPED = Pattern.compile(
@@ -64,6 +70,10 @@ public record PlaceAttributes(
     private static final Pattern ACTIVE = Pattern.compile(
             "(?:매일|상시|평일과\\s*주말\\s*모두)\\s*(?:현장\\s*)?(?:참여\\s*가능|운영|진행|제공)(?:합니다)?[.]?");
     private static final Pattern GENERAL_NOTICE = Pattern.compile("^(?:전체|모든|전 프로그램|전 시설)");
+    private static final Pattern ALL_ACTIVITIES = Pattern.compile("(?:^|\\s)(?:전체|모든|전)\\s*(?:프로그램|시설|체험|활동)");
+    private static final Pattern SUBJECT_BOUNDARY = Pattern.compile("\\s+");
+    private static final Pattern SUBGROUP_ONLY = Pattern.compile("^[가-힣a-z0-9]+(?:반|과정|코스)만");
+    private static final Pattern SUBJECT_END = Pattern.compile("^(?:[은는이가을를만])?(?:운영|진행|제공|중단|중지|종료|미운영|불가|폐지|휴무)");
     private static final Pattern CONTINUATION = Pattern.compile("^(?:현재|당분간|운영|일시|성인만|우천|문의|사전)");
     private static final Pattern ACTIVITIES = Pattern.compile("[\\n;；|]+|[,，]\\s*(?![^()]*\\))");
     private static final Pattern MENUS = Pattern.compile("[\\n,;/；|·、，]+");
@@ -84,8 +94,24 @@ public record PlaceAttributes(
             boolean named = normalized.startsWith(key);
             var stopped = STOPPED.matcher(entry);
             var restricted = RESTRICTED.matcher(entry);
-            boolean general = GENERAL_NOTICE.matcher(entry).find();
-            boolean continuation = CONTINUATION.matcher(entry).find() || stopped.lookingAt() || restricted.lookingAt();
+            boolean general = GENERAL_NOTICE.matcher(entry).find() || activity && ALL_ACTIVITIES.matcher(entry).find();
+            // 중단 사유가 먼저 나올 수 있다. 다른 활동이나 별도 과정 이름을 본 프로그램과 혼동하지 않는다.
+            if (activity && stopped.find()) {
+                String subject = normalized;
+                var boundaries = SUBJECT_BOUNDARY.matcher(entry);
+                while (!subject.startsWith(key) && subject.contains(key) && boundaries.find()) {
+                    subject = PlaceNames.exactKey(entry.substring(boundaries.end()));
+                }
+                if (subject.startsWith(key)) {
+                    String suffix = subject.substring(key.length());
+                    if (!general && SUBGROUP_ONLY.matcher(suffix).find()) {
+                        selected = false;
+                        continue;
+                    }
+                    if (SUBJECT_END.matcher(suffix).find()) named = true;
+                }
+            }
+            boolean continuation = CONTINUATION.matcher(entry).find() || stopped.reset().lookingAt() || restricted.lookingAt();
             if (named || !continuation) selected = named;
             if (!selected && !general) continue;
             if (stopped.reset().find()) {
@@ -97,7 +123,7 @@ public record PlaceAttributes(
                 continue;
             }
             if (!named) continue;
-            if (key.equals(normalized)) found = true;
+            if (key.equals(normalized) || !activity && menuLabel(key, normalized)) found = true;
             if (!activity) continue;
             var label = PROGRAM.matcher(entry);
             if (label.find() && label.end() == entry.length()

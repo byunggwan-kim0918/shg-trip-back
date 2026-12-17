@@ -1276,6 +1276,19 @@ class DayBuilderTest {
     }
 
     @Test
+    void returnOnSpecifiedDayDoesNotAllowDuplicatesWithinThatDayOrUnrequestedReturns() {
+        var venue = sight("공예 자료관", 35.1, 129.03);
+        var day = new DayBuilder.Frame(2, WEDNESDAY.plusDays(1), 9 * 60, 18 * 60, 18 * 60, null,
+                5 * 60, null, null, null, false, false, null, false, "any", List.of(), List.of(),
+                Integer.MAX_VALUE, 1.0, null, "KR", 0).withSpares(List.of(), List.of(venue));
+        var repeat = new DayBuilder.Stop(venue, "sight", "morning", List.of(), true, null, null, null, 60,
+                WantMatcher.visitScope("둘째 날 관람", WEDNESDAY, 2, true));
+        assertThat(DayBuilder.build(day, List.of(repeat, repeat)).steps()).hasSize(1);
+        var flexible = new DayBuilder.Stop(venue, "sight", "morning", List.of(), true);
+        assertThat(DayBuilder.build(day, List.of(flexible)).steps()).isEmpty();
+    }
+
+    @Test
     void requiredWindowConstrainsActualStartAndCompletionWhenTryingAlternatives() {
         var closed = place("기록관 A", "Arts and Entertainment > Museum", "SIGHT", 35.1, 129.03, "수요일 휴무");
         var open = sight("기록관 B", 35.1, 129.03);

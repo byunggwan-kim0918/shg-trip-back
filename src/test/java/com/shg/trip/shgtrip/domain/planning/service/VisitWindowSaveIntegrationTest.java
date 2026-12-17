@@ -9,7 +9,8 @@ import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.user.entity.User;
 import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -37,7 +38,13 @@ class VisitWindowSaveIntegrationTest {
     @Autowired ItinerarySaveHelper save;
     @Autowired ItineraryService details;
 
-    @Test void refusesOutOfWindowVisitAndReloadsTheAcceptedSchedule() {
+    @ParameterizedTest
+    @CsvSource({
+            "14:00 이후 16:00까지 %s을 꼭 방문해 주세요, 17:00",
+            "%s 퇴장은 15:45까지, 15:01",
+            "'%s 입장 15:00, 퇴장 15:45', 14:59"
+    })
+    void refusesOutOfWindowVisitAndReloadsTheAcceptedSchedule(String description, String outside) {
         var date = LocalDate.of(2027, 9, 13);
         var user = users.saveAndFlush(User.builder().email("clock-bound-review@invalid").build());
         String name = "메루시 조형관";
@@ -46,7 +53,7 @@ class VisitWindowSaveIntegrationTest {
                 INSERT INTO places (name,address,latitude,longitude,category,region,country,active,place_role)
                 VALUES (?, ?, 35.1589, 129.0796, ?, 'Busan', 'KR', true, 'SIGHT') RETURNING id
                 """, Long.class, name, name + " 시험 주소", category);
-        String text = "14:00 이후 16:00까지 " + name + "을 꼭 방문해 주세요";
+        String text = description.formatted(name);
         var input = new EnrichedInput("부산", List.of(), List.of(), "normal", "walk", null, date, date,
                 text, null, List.of(place));
         var scope = WantMatcher.visitScope(text, date, 1, true);
@@ -66,7 +73,7 @@ class VisitWindowSaveIntegrationTest {
 
         var countBefore = jdbc.queryForObject("select count(*) from itineraries where user_id = ?", Long.class, user.getId());
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                () -> save.save(itinerary(placeData, "17:00"), input, user.getId(), null, context))
+                () -> save.save(itinerary(placeData, outside), input, user.getId(), null, context))
                 .isInstanceOf(QualityGate.Rejected.class);
 
         entities.clear();

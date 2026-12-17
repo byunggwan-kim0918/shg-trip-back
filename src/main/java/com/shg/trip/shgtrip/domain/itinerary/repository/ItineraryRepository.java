@@ -18,6 +18,10 @@ import java.util.UUID;
 
 public interface ItineraryRepository extends JpaRepository<Itinerary, Long> {
 
+    @Modifying
+    @Query(value = "UPDATE itineraries SET last_step_edit=NULL WHERE id=:id AND last_step_edit IS NOT NULL", nativeQuery=true)
+    void clearUndo(@Param("id") Long id);
+
     /** alternatives까지 fetch join하면 MultipleBagFetchException이 나서 @BatchSize IN 쿼리로 로딩한다. */
     @Query("""
             SELECT DISTINCT i FROM Itinerary i

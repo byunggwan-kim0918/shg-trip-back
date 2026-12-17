@@ -189,6 +189,10 @@ public class TravelPlannerService {
         }
     }
 
+    public GenerationEventLog.Failure failure(String jobId, Long userId) {
+        return eventLog.failure(jobId, userId);
+    }
+
     /**
      * 작업이 없고 결과도 없거나 남의 작업이면 error 이벤트 하나를 보내고 닫는다.
      * 예외를 던지면 text/event-stream 응답에 JSON을 쓰지 못해 클라이언트가 응답 없이 매달린다.

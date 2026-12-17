@@ -140,6 +140,87 @@ class ItineraryEditIntegrationTest {
     }
 
     @Test
+    void undoRestoresDinnerAndOvernightTimesAfterInsertingAnAfternoonStop() {
+        long first = stepIdOf("edit-it-a");
+        long dinner = stepIdOf("edit-it-b");
+        long hotel = stepIdOf("edit-it-c");
+        jdbc.update("UPDATE places SET category=?, place_role=? WHERE name='edit-it-b'",
+                "Dining and Drinking > Restaurant", "MEAL");
+        jdbc.update("UPDATE places SET category=?, place_role=? WHERE name='edit-it-c'",
+                "Travel and Transportation > Lodging > Hotel", "LODGING");
+        jdbc.update("UPDATE itinerary_steps SET start_time='15:30', end_time='17:20' WHERE id=?", first);
+        jdbc.update("UPDATE itinerary_steps SET start_time='17:30', end_time='18:40' WHERE id=?", dinner);
+        jdbc.update("UPDATE itinerary_steps SET start_time='18:59', end_time='19:59' WHERE id=?", hotel);
+        Long added = place("edit-it-afternoon", 35.1028, 129.0341, "Arts and Entertainment > Art Museum");
+        var original = itineraryService.getItinerary(itineraryId, userId);
+        var inserted = itineraryService.addStep(itineraryId, userId, 1, added, original.revision());
+        assertThat(inserted.steps()).hasSize(original.steps().size() + 1);
+        assertThat(inserted.steps()).filteredOn(s -> s.id().equals(dinner))
+                .allMatch(s -> s.startTime().compareTo("17:30") > 0).hasSize(1);
+        var restored = itineraryService.undo(itineraryId, userId, inserted.revision());
+        assertThat(restored.steps()).isEqualTo(original.steps());
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps()).isEqualTo(original.steps());
+        assertThat(jdbc.queryForList("SELECT start_time FROM itinerary_steps WHERE id IN (?, ?) ORDER BY step_order",
+                String.class, dinner, hotel)).containsExactly("17:30", "18:59");
+    }
+
+    @Test
+    void undoDeletedStepRestoresIdentityAndPrivateStateOnlyAtTheCommittedRevision() {
+        Long step = stepIdOf("edit-it-a");
+        jdbc.update("UPDATE itinerary_steps SET user_notes = '개인 메모' WHERE id=?", step);
+        var alt = place("edit-it-view", 35.1030, 129.0340, "Landmarks and Outdoors > Scenic Lookout");
+        var optionId = jdbc.queryForObject("""
+                INSERT INTO alternative_options (step_id, place_id, option_order)
+                VALUES (?, ?, 0) RETURNING id
+                """, Long.class, step, alt);
+        var original = itineraryService.getItinerary(itineraryId, userId);
+        var rows = stored();
+        var changed = itineraryService.deleteStep(itineraryId, userId, step, original.revision());
+        var changedRows = stored();
+        assertThatThrownBy(() -> itineraryService.undo(itineraryId, userId, original.revision()))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.ITINERARY_VERSION_CONFLICT));
+        assertThat(stored()).isEqualTo(changedRows);
+        var restored = itineraryService.undo(itineraryId, userId, changed.revision());
+        assertThat(restored.revision()).isGreaterThan(changed.revision());
+        assertThat(stored()).isEqualTo(rows);
+        assertThat(jdbc.queryForObject("SELECT id FROM alternative_options WHERE step_id=? AND place_id=?",
+                Long.class, step, alt)).isEqualTo(optionId);
+        assertThat(itineraryService.getItinerary(itineraryId, userId).steps()).isEqualTo(original.steps());
+        assertThat(restored.forSharing().steps()).allMatch(s -> s.userNotes() == null && s.reservation() == null);
+        assertThatThrownBy(() -> itineraryService.undo(itineraryId, userId, restored.revision()))
+                .isInstanceOf(BusinessException.class);
+        assertThat(events()).containsExactly("DELETE_STEP", "UNDO_STEP");
+    }
+
+    @Test
+    void staleTabCannotChangeStepsEvenBeforeTheFirstRouteLookup() {
+        var seen = itineraryService.getItinerary(itineraryId, userId).revision();
+        Long a = stepIdOf("edit-it-a"), b = stepIdOf("edit-it-b"), c = stepIdOf("edit-it-c");
+        var current = itineraryService.reorderSteps(itineraryId, userId, 1, List.of(c, a, b), seen);
+        assertThat(current.revision()).isGreaterThan(seen);
+        assertThat(itineraryService.getItinerary(itineraryId, userId).revision()).isEqualTo(current.revision());
+        var rows = stored();
+        var history = events();
+        List<Runnable> stale = List.of(
+                () -> itineraryService.deleteStep(itineraryId, userId, a, seen),
+                () -> itineraryService.moveStep(itineraryId, userId, b, 2, seen),
+                () -> itineraryService.reorderSteps(itineraryId, userId, 1, List.of(a, b, c), seen),
+                () -> itineraryService.selectAlternative(itineraryId, a, 1L, userId, seen),
+                () -> itineraryService.addStep(itineraryId, userId, 1, 1L, seen));
+        for (var attempt : stale) {
+            assertThatThrownBy(attempt::run).isInstanceOfSatisfying(BusinessException.class,
+                    e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.ITINERARY_VERSION_CONFLICT));
+            assertThat(stored()).isEqualTo(rows);
+            assertThat(events()).isEqualTo(history);
+            assertThat(itineraryRepository.findById(itineraryId).orElseThrow().getVersion()).isEqualTo(current.revision());
+        }
+        var deleted = itineraryService.deleteStep(itineraryId, userId, a, current.revision());
+        assertThat(deleted.revision()).isGreaterThan(current.revision());
+        assertThat(itineraryService.getItinerary(itineraryId, userId).revision()).isEqualTo(deleted.revision());
+    }
+
+    @Test
     @DisplayName("순서를 바꾸면 하루 시작은 그대로 두고 스텝마다 제 머무는 시간으로 다시 잰다")
     void reorderRetimesKeepingStays() {
         Long a = stepIdOf("edit-it-a");

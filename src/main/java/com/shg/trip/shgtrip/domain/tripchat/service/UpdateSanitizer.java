@@ -133,6 +133,7 @@ public final class UpdateSanitizer {
             if (field.isList() && perField.merge(field, 1, Integer::sum) > MAX_ITEMS_PER_ANSWER) continue;
 
             FieldSource source = source(u.source(), raw, field);
+            if (op == EventOp.SET && contradictsAnswer(field, value, answer)) continue;
             if (op == EventOp.SET && previous != null && (previous.fact(field)
                     .filter(f -> f.source().fromUser() && !f.value().equals(value)).isPresent()
                     || field == DraftField.LODGING_STATE && "none".equals(value) && previous.value(DraftField.LODGING) != null)) {
@@ -198,6 +199,38 @@ public final class UpdateSanitizer {
     private static final Pattern VISIT_OBJECT = Pattern.compile(
             "(?:에|은|는|을|를|만)?(?:이번(?:에는|(?:여행|일정)에서)?|가는)?(?:방문|관람|일정)?(?:은|는|을|를|만)?");
 
+    private static final Pattern REPLACEMENT = Pattern.compile("말고|대신");
+    private static final Pattern CALENDAR_DAY = Pattern.compile(
+            "(?<![0-9])(?:([0-9]{4})\\s*년\\s*)?([0-9]{1,2})\\s*월\\s*([0-9]{1,2})\\s*일");
+    private static final Pattern KEEP = Pattern.compile("^(?:아니(?:요)?|그냥)?(?:그대로|예정대로|유지|다시가|방금한말.*취소)");
+
+    /** 첫 답변도 원문에서 배제한 목적지나 명시 연도와 충돌하는 날짜를 확정하지 않는다. */
+    private static boolean contradictsAnswer(DraftField field, String value, String answer) {
+        if (field == DraftField.DESTINATION) {
+            for (String clause : CLAUSES.split(answer)) {
+                var replacement = REPLACEMENT.matcher(clause);
+                while (replacement.find()) {
+                    String before = TextNormalizer.key(clause.substring(0, replacement.start()));
+                    String key = TextNormalizer.key(value);
+                    if ((before.endsWith(key) || before.replaceFirst("[은는을를]$", "").endsWith(key))
+                            && !TextNormalizer.containsKey(clause.substring(replacement.end()), value)) return true;
+                }
+            }
+            return false;
+        }
+        if (field != DraftField.START_DATE && field != DraftField.END_DATE) return false;
+        var date = LocalDate.parse(value);
+        var day = CALENDAR_DAY.matcher(answer);
+        boolean mismatch = false;
+        while (day.find()) {
+            if (day.group(1) == null || Integer.parseInt(day.group(2)) != date.getMonthValue()
+                    || Integer.parseInt(day.group(3)) != date.getDayOfMonth()) continue;
+            if (Integer.parseInt(day.group(1)) == date.getYear()) return false;
+            mismatch = true;
+        }
+        return mismatch;
+    }
+
     private static boolean supportsValue(DraftField field, String value, String answer, String quote, boolean answering) {
         for (String clause : CLAUSES.split(answer)) {
             if (!TextNormalizer.containsKey(clause, quote) && !TextNormalizer.containsKey(quote, clause)) continue;
@@ -246,8 +279,14 @@ public final class UpdateSanitizer {
 
     private static boolean dateMentioned(String value, String clause) {
         var date = LocalDate.parse(value);
-        return mentionsNumber(clause, value)
-                || mentionsNumber(TextNormalizer.key(clause), date.getMonthValue() + "월" + date.getDayOfMonth() + "일");
+        if (mentionsNumber(clause, value)) return true;
+        var day = CALENDAR_DAY.matcher(clause);
+        while (day.find()) {
+            if ((day.group(1) == null || Integer.parseInt(day.group(1)) == date.getYear())
+                    && Integer.parseInt(day.group(2)) == date.getMonthValue()
+                    && Integer.parseInt(day.group(3)) == date.getDayOfMonth()) return true;
+        }
+        return false;
     }
 
     private static boolean bookingChange(String answer, int count, Draft.Item item, String date,
@@ -271,11 +310,13 @@ public final class UpdateSanitizer {
 
     /** 한 절의 목적어와 종결된 철회 동작을 묶는다. 모델의 일부 인용이 부정이나 질문을 가릴 수 없다. */
     private static String withdrawal(String answer, String quote, String target, DraftField field, Draft previous) {
-        for (String part : CLAUSES.split(answer)) {
+        String[] parts = CLAUSES.split(answer);
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
             if (QUESTION.matcher(part).find() || !TextNormalizer.containsKey(part, quote)
                     && !TextNormalizer.containsKey(quote, part)) continue;
             var command = WITHDRAWAL.matcher(TextNormalizer.key(part));
-            if (!command.matches()) continue;
+            if (!command.matches() || keptAfterWithdrawal(parts, i, target)) continue;
             String object = command.group(1);
             if (target == null) {
                 if (field == DraftField.MUST_VISIT && object.matches("필수방문(?:지|목록)?[을를은는]?(?:모두|전부|전체)")) return part;
@@ -300,10 +341,23 @@ public final class UpdateSanitizer {
                 var group = object.substring(0, object.length() - 2).replaceFirst("[을를]$", "");
                 var names = List.of(group.split("와|과"));
                 if (names.size() > 1 && names.contains(name) && previous.items(field).stream()
-                        .anyMatch(i -> name.equals(TextNormalizer.key(i.text())))) return part;
+                        .anyMatch(item -> name.equals(TextNormalizer.key(item.text())))) return part;
             }
         }
         return null;
+    }
+
+    // 모델이 첫 절만 인용해도 바로 뒤의 번복을 확인한다. 다른 목적어의 유지는 철회에 영향을 주지 않는다.
+    private static boolean keptAfterWithdrawal(String[] parts, int index, String target) {
+        for (int i = index + 1; i < parts.length; i++) {
+            String next = TextNormalizer.key(parts[i]);
+            if (next.isEmpty() || next.equals("아니") || next.equals("아니요")) continue;
+            if (target != null && next.startsWith(TextNormalizer.key(target))) {
+                next = next.substring(TextNormalizer.key(target).length()).replaceFirst("^(?:방문)?[은는을를에]?", "");
+            }
+            return KEEP.matcher(next).find();
+        }
+        return false;
     }
 
     private static boolean endpoint(DraftField field) {

@@ -70,9 +70,10 @@ public class ItineraryController {
             @PathVariable Long id,
             @PathVariable Long stepId,
             @RequestBody AlternativeSelectionRequest request,
+            @RequestParam(required = false) Integer expectedVersion,
             @AuthenticationPrincipal UserPrincipal principal) {
         verifyPrincipal(principal);
-        return ApiResponse.success(itineraryService.selectAlternative(id, stepId, request.alternativeId(), principal.id()));
+        return ApiResponse.success(itineraryService.selectAlternative(id, stepId, request.alternativeId(), principal.id(), expectedVersion));
     }
 
     @GetMapping("/{id}/steps/{stepId}/alternatives/{alternativeId}/preview")
@@ -89,19 +90,21 @@ public class ItineraryController {
     public ApiResponse<ItineraryResponse> reorderSteps(
             @PathVariable Long id,
             @Valid @RequestBody StepReorderRequest request,
+            @RequestParam(required = false) Integer expectedVersion,
             @AuthenticationPrincipal UserPrincipal principal) {
         verifyPrincipal(principal);
         return ApiResponse.success(
-                itineraryService.reorderSteps(id, principal.id(), request.dayNumber(), request.orderedStepIds()));
+                itineraryService.reorderSteps(id, principal.id(), request.dayNumber(), request.orderedStepIds(), expectedVersion));
     }
 
     @PostMapping("/{id}/steps")
     public ApiResponse<ItineraryResponse> addStep(
             @PathVariable Long id,
             @Valid @RequestBody StepAddRequest request,
+            @RequestParam(required = false) Integer expectedVersion,
             @AuthenticationPrincipal UserPrincipal principal) {
         verifyPrincipal(principal);
-        return ApiResponse.success(itineraryService.addStep(id, principal.id(), request.dayNumber(), request.placeId()));
+        return ApiResponse.success(itineraryService.addStep(id, principal.id(), request.dayNumber(), request.placeId(), expectedVersion));
     }
 
     @PatchMapping("/{id}/steps/{stepId}/move")
@@ -109,18 +112,27 @@ public class ItineraryController {
             @PathVariable Long id,
             @PathVariable Long stepId,
             @Valid @RequestBody StepMoveRequest request,
+            @RequestParam(required = false) Integer expectedVersion,
             @AuthenticationPrincipal UserPrincipal principal) {
         verifyPrincipal(principal);
-        return ApiResponse.success(itineraryService.moveStep(id, principal.id(), stepId, request.toDay()));
+        return ApiResponse.success(itineraryService.moveStep(id, principal.id(), stepId, request.toDay(), expectedVersion));
     }
 
     @DeleteMapping("/{id}/steps/{stepId}")
     public ApiResponse<ItineraryResponse> deleteStep(
             @PathVariable Long id,
             @PathVariable Long stepId,
+            @RequestParam(required = false) Integer expectedVersion,
             @AuthenticationPrincipal UserPrincipal principal) {
         verifyPrincipal(principal);
-        return ApiResponse.success(itineraryService.deleteStep(id, principal.id(), stepId));
+        return ApiResponse.success(itineraryService.deleteStep(id, principal.id(), stepId, expectedVersion));
+    }
+
+    @PostMapping("/{id}/undo")
+    public ApiResponse<ItineraryResponse> undo(@PathVariable Long id, @RequestParam Integer expectedVersion,
+                                              @AuthenticationPrincipal UserPrincipal principal) {
+        verifyPrincipal(principal);
+        return ApiResponse.success(itineraryService.undo(id, principal.id(), expectedVersion));
     }
 
     @PostMapping("/{id}/share")

@@ -190,10 +190,16 @@ def score_one(run, wants, names):
         c["draft_places"] += 1
         c["draft_name_hits"] += draft_name_hit(w, step_names)
     expect = run.get("expect") or {}
+    required = expect.get("required")
+    if required is not None:
+        items = required if isinstance(required, list) else [required]
+        if any(not isinstance(w, dict) or not isinstance(w.get("text"), str) or not w["text"].strip()
+               for w in items):
+            raise ValueError("기대 조건의 원문 누락")
     c.update(expected_identity_hits(expect, steps))
-    if "required" not in expect or expect["required"] is None:
+    if required is None:
         c["requirements_unverified"] += 1
-    elif expect["required"] == []:
+    elif required == []:
         c["explicit_no_requirements"] += 1
     for step in steps[1:]:
         status = (step.get("route") or {}).get("status")
@@ -207,7 +213,8 @@ def score_one(run, wants, names):
         c["gen_soft"] += sum(v.get("severity") == "SOFT" for v in actual)
     else:
         c["gen_verdict_missing"] += 1
-    if run.get("expect") and "violations" in run:
+    # 명시한 다른 축의 평가는 유지하되 null만 있는 기대를 검증 건수로 세지 않는다.
+    if any(value is not None for value in expect.values()) and "violations" in run:
         c["fixed_expectations"] += 1
         c["eval_hard_itineraries"] += any(v.get("severity") == "HARD" for v in run["violations"])
     c["ms"] += run.get("ms") or 0

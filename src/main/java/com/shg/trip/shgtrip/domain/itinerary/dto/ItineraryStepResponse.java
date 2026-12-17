@@ -44,6 +44,13 @@ public record ItineraryStepResponse(
         ReservationWindow reservation,
         List<EmbeddedMeals.Break> mealBreaks
 ) {
+    ItineraryStepResponse forSharing() {
+        return new ItineraryStepResponse(id, stepOrder, dayNumber, startTime, endTime, place,
+                transportationMode, transportationDuration, transportationDistance, transportationCost,
+                notes, placeNote, null, estimatedCost, alternatives, travelEstimated, transportationRoute,
+                costBasis, fixed, null, mealBreaks);
+    }
+
     public record ReservationWindow(java.time.LocalDate date, java.time.LocalTime earliestStart,
                                     java.time.LocalTime latestStart, Integer durationMinutes) {}
 

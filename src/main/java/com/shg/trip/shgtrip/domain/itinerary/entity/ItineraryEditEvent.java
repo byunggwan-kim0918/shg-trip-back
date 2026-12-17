@@ -17,7 +17,7 @@ import java.util.Map;
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class ItineraryEditEvent {
 
-    public enum Type { DELETE_ITINERARY, FINALIZE, SELECT_ALTERNATIVE, REORDER, DELETE_STEP, ADD_STEP, MOVE_STEP }
+    public enum Type { DELETE_ITINERARY, FINALIZE, SELECT_ALTERNATIVE, REORDER, DELETE_STEP, ADD_STEP, MOVE_STEP, UNDO_STEP }
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

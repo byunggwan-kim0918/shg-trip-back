@@ -66,6 +66,29 @@ public class GenerationEventLog {
         return frames != null ? frames : List.of();
     }
 
+    public record Problem(String code, String text, boolean blocking, boolean condition) {}
+    public record Failure(String errorCode, String message, List<Problem> issues) {}
+
+    /** 기존의 소유자 한정 SSE 기록을 사용한다. 종료·타임아웃만으로 실패라고 추측하지 않는다. */
+    Failure failure(String jobId, Long userId) {
+        if (userId == null || !userId.equals(ownerOf(jobId))) return null;
+        for (String frame : readFrom(jobId, -3)) {
+            if (!frame.startsWith("event:error\n")) continue;
+            String payload = frame.lines().filter(l -> l.startsWith("data:")).findFirst().orElse(null);
+            if (payload == null) continue;
+            try {
+                var data = objectMapper.readTree(payload.substring(5));
+                if (!data.hasNonNull("errorCode")) continue;
+                List<Problem> issues = new java.util.ArrayList<>();
+                for (var problem : data.path("issues")) issues.add(objectMapper.treeToValue(problem, Problem.class));
+                return new Failure(data.path("errorCode").asText(), data.path("message").asText(), List.copyOf(issues));
+            } catch (JsonProcessingException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     boolean hasEnded(String jobId) {
         return END.equals(redisTemplate.opsForList().index(eventsKey(jobId), -1));
     }

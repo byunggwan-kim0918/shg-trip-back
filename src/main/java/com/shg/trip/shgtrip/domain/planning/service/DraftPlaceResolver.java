@@ -433,8 +433,9 @@ public class DraftPlaceResolver {
         String key = PlaceNames.exactKey(name);
         String prefix = PlaceNames.exactKey(cityNames.iterator().next());
         if (city == null || prefix.isEmpty() || !prefix.equals(PlaceNames.exactKey(city.nameKo()))
-                || key.length() < MIN_CONTAINED_NAME || key.startsWith(prefix) || LocalNameCheck.isGenericWord(key)) return null;
-        String full = prefix + key;
+                || key.length() < MIN_CONTAINED_NAME || LocalNameCheck.isGenericWord(key)) return null;
+        String full = PlaceIdentity.qualifiedKey(name, city);
+        if (full.isEmpty()) return null;
         var rows = qualifiedNames(dbLookup(), full, city);
         if (!rows.isEmpty()) return rows.size() == 1 ? rows.getFirst() : null;
         if (lookup == null) return null;
@@ -447,7 +448,9 @@ public class DraftPlaceResolver {
 
     private List<Place> qualifiedNames(Lookup lookup, String full, Destination city) {
         return hits(lookup.byExactKey(full, List.of(city.name()), ANY_VISIT), ANY_VISIT).stream()
-                .filter(h -> h.forms().stream().anyMatch(f -> full.equals(f.full())))
+                .filter(h -> h.forms().stream().anyMatch(f -> full.equals(f.full()))
+                        || "SIGHT".equals(h.place().getPlaceRole())
+                        && PlaceIdentity.qualifiedSight(full, city, h.place().getName(), h.place().getAddress()))
                 .map(Hit::place)
                 .filter(p -> city.name().equals(p.getRegion()) && city.country().equals(p.getCountry()))
                 .filter(p -> CandidatePolicy.roleOf(SavedItineraryFacts.candidateOf(p)).isVisit())

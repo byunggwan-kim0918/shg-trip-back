@@ -181,7 +181,7 @@ public record VisitFacts(
         }
 
         boolean matches(String dish, List<String> aliases) {
-            return names.contains(PlaceNames.exactKey(dish))
+            return names.stream().anyMatch(name -> com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes.menuLabel(PlaceNames.exactKey(dish), name))
                     || aliases.stream().map(PlaceNames::exactKey).anyMatch(names::contains);
         }
     }

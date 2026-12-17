@@ -22,6 +22,29 @@ public final class PlaceIdentity {
 
     private PlaceIdentity() {}
 
+    /** 정식 명칭과 도시 접두어만 생략한 명칭의 공통 비교 키. */
+    public static String qualifiedKey(String requested, Destination city) {
+        String key = PlaceNames.exactKey(requested);
+        String prefix = PlaceNames.exactKey(city.nameKo());
+        if (prefix.isEmpty()) return "";
+        String local = key.startsWith(prefix) ? key.substring(prefix.length()) : key;
+        if (local.length() < 3 || com.shg.trip.shgtrip.domain.place.name.LocalNameCheck.isGenericWord(local)) return "";
+        return prefix + local;
+    }
+
+    public static boolean qualifiedSight(String full, Destination city, String name, String address) {
+        if (full.isEmpty() || name == null || address == null) return false;
+        String province = KoreanAddressRegion.provinceOf(address);
+        if (province == null || KoreanAddressRegion.contradicts(address, city.name())) return false;
+        String[] parts = name.strip().split("\\s+", 2);
+        if (parts.length != 2 || !province.equals(KoreanAddressRegion.provinceOf(parts[0]))) return false;
+        String[] tokens = address.strip().split("\\s+");
+        if (tokens.length < 2 || !(tokens[1].equals(city.nameKo()) || tokens[1].equals(city.nameKo() + "시")
+                || tokens[1].equals(city.nameKo() + "군"))) return false;
+        String core = parts[1].replaceFirst("\\s+\\[[^\\[\\]]+\\]$", "");
+        return full.equals(PlaceNames.exactKey(core));
+    }
+
     enum Basis { PLACE_ID, SAME_CELL, SAME_NAME, BARE_NAME, WIKIDATA_ITEM }
 
     private static final double WIKIDATA_TWIN_KM = 1.0;

@@ -32,6 +32,19 @@ class DraftEvalRunnerTest {
     }
 
     @Test
+    void singletonAndArrayRequireTheSameEvidence() throws Exception {
+        var request = mapper.createObjectNode();
+        for (String required : java.util.List.of("{}", "{\"placeIds\":42}", "[{\"placeIds\":42}]", "false")) {
+            var expect = mapper.readTree("{\"required\":" + required + "}");
+            assertThatThrownBy(() -> DraftEvalRunner.conditionsOf(expect, request))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage("missing expected requirement");
+        }
+        for (String expect : java.util.List.of("{}", "{\"required\":null}", "{\"required\":[]}")) {
+            assertThat(DraftEvalRunner.conditionsOf(mapper.readTree(expect), request).wants()).isEmpty();
+        }
+    }
+
+    @Test
     void scalarIdIsNotSilentlyDropped() throws Exception {
         for (String ids : java.util.List.of("51", "[51]")) {
             var node = mapper.readTree("{\"text\":\"museum\",\"placeIds\":" + ids + "}");

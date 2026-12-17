@@ -132,6 +132,11 @@ final class DayBuilder {
             this(place, kind, slot, alternatives, protect, plain, durationLimit, reservation, requestedMinutes, null);
         }
 
+        boolean requiredOn(int day) {
+            return protect && !meal() && window != null && !window.anyDay()
+                    && (window.daily() || window.days().size() == 1) && window.permitsDay(day);
+        }
+
         Stop withSlot(String newSlot) {
             return new Stop(place, kind, newSlot, alternatives, protect, plain, durationLimit, reservation,
                     requestedMinutes, window);
@@ -1091,7 +1096,10 @@ final class DayBuilder {
         for (int i = 0; i < queue.size(); i++) {
             Stop stop = queue.get(i);
             TransportLeg override = crossed ? null : f.firstLeg();
-            if (!stop.hotelBreak() && stop.place().placeId() != null && used.contains(stop.place().placeId())) {
+            Long id = stop.place().placeId();
+            // 날짜별 방문을 지정한 경우에도 같은 날의 중복이나 식당 중복은 허용하지 않는다.
+            if (!stop.hotelBreak() && id != null && used.contains(id)
+                    && (!stop.requiredOn(f.dayNumber()) || placed.stream().anyMatch(prior -> id.equals(prior.place().placeId())))) {
                 // 앞 끼니의 대안이나 앞날에 쓴 식당이 다시 끼니로 오면 대안으로 바꾼다. 그냥 넘기면 끼니가 기록 없이 빠진다.
                 Stop alt = stop.meal() || !stop.alternatives().isEmpty() ? eligibleAlternative(f, dow, prev, stop, t, used, excluded, override) : null;
                 if (alt == null) {
