@@ -439,13 +439,16 @@ public class TripRoutes {
             return budget.minusMillis(spentMillis.get());
         }
 
-        /**
-         * 아직 짓지 않은 날이 n일이면 남은 시간의 2/(n+1)까지 쓴다. 앞날이 남긴 시간은 뒷날로 넘어가고, 한 날이 몰아 써도
-         * 뒷날 몫을 다 쓰지 않는다.
-         */
         private Duration dayShare() {
-            int left = dayCount - daysRouted.get();
-            return left <= 1 ? remaining() : remaining().multipliedBy(2).dividedBy(left + 1);
+            return dayShare(1);
+        }
+
+        /** 오늘 조회 단계마다 가중치 2, 남은 날마다 1을 둔다. 출발 시각이 앞 조회에 달린
+         * 도시 간 이동만 두 단계로 계산한다. 총 시간과 개별 공급자 기한은 그대로다. */
+        private Duration dayShare(int stages) {
+            int later = dayCount - daysRouted.get() - 1;
+            int weight = 2 * stages;
+            return later <= 0 ? remaining() : remaining().multipliedBy(weight).dividedBy(later + weight);
         }
 
         private void end(Instant began) {
@@ -618,7 +621,7 @@ public class TripRoutes {
 
         Day route(DayBuilder.Frame f, DayBuilder.Built built, List<DayBuilder.Stop> intended) {
             if (!enabled() || built.hops().isEmpty()) return new Day(f, built);
-            Instant began = begin(dayShare());
+            Instant began = begin(dayShare(dependsOnLocalArrival(f, built.hops()) ? 2 : 1));
             try {
                 Day settled = align(f, built, MAX_ROUNDS, true);
                 if (intended.isEmpty() || settled.frame() == f || !owner.clock.instant().isBefore(deadline)
@@ -656,17 +659,7 @@ public class TripRoutes {
             var answers = resolve(frame, built, List.of(approach));
             var answer = answers.get(approach);
             if (answer == null || unanswered(answer) || answer.unreachable() || agrees(approach, answer)) return null;
-            var next = withAnswers(frame, built, answers);
-            var adjusted = next.built().hops();
-            if (!built.stops().equals(next.built().stops()) || hops.size() != adjusted.size()
-                    || hops.getLast().departMin() == adjusted.getLast().departMin()) return null;
-            for (int i = 0; i < hops.size(); i++) {
-                var old = hops.get(i);
-                var updated = adjusted.get(i);
-                if (old.from() != updated.from() || old.to() != updated.to()
-                        || i < hops.size() - 1 && old.departMin() != updated.departMin()) return null;
-            }
-            return next;
+            return retimedConnection(built, withAnswers(frame, built, answers), hops.size() - 1, false);
         }
 
         private static Day withAnswers(DayBuilder.Frame frame, DayBuilder.Built current,
@@ -679,12 +672,58 @@ public class TripRoutes {
             return new Day(next, DayBuilder.retimed(next, current));
         }
 
+        /** 앞 구간 도착으로 출발이 바뀔 첫 시내 구간만 미룬다. 독립 구간은 같이 묻는다. */
+        private Day prepareLocalTransfer(DayBuilder.Frame frame, DayBuilder.Built built) {
+            if (!"transit".equals(frame.transportPref()) || frame.endIsHub() || frame.hardEnd()
+                    || frame.checkIn() != null || frame.arrivalHub() != null || !frame.deadlineRoutes().isEmpty()
+                    || built.stops().stream().anyMatch(s -> s.reservation() != null)) return null;
+            var hops = built.hops();
+            if (hops.stream().anyMatch(h -> ScheduleTuning.INTERCITY_LEG_MODES.contains(h.leg().mode()))) return null;
+            int first = -1;
+            int pending = -1;
+            for (int i = 0; i < hops.size(); i++) {
+                var hop = hops.get(i);
+                if (!"BUS".equals(hop.leg().mode()) || hop.leg().route() != null || hop.to() == frame.endAt()) continue;
+                if (first >= 0) {
+                    pending = i;
+                    break;
+                }
+                first = i;
+            }
+            if (pending < 0) return null;
+            var independent = new ArrayList<>(hops);
+            independent.remove(pending);
+            // 다음 구간의 시각을 정하는 선행 구간만 기다린다. 독립 조회는 같은 묶음에서 회수한다.
+            var dispatched = dispatch(frame, built, independent);
+            var prior = hops.get(first);
+            Duration left = Duration.between(owner.clock.instant(), deadline);
+            if (!left.isPositive()) return null;
+            var arrival = await(dispatched.get(prior), deadline.minus(left.dividedBy(4)));
+            if (arrival == null || unanswered(arrival) || arrival.unreachable() || agrees(hops.get(first), arrival)) return null;
+            return retimedConnection(built, withAnswers(frame, built, Map.of(prior, arrival)), pending, true);
+        }
+
+        private static Day retimedConnection(DayBuilder.Built built, Day next, int pending, boolean allowWalkShift) {
+            var hops = built.hops();
+            var adjusted = next.built().hops();
+            if (!built.stops().equals(next.built().stops()) || adjusted.size() != hops.size()
+                    || adjusted.get(pending).departMin() == hops.get(pending).departMin()) return null;
+            for (int i = 0; i < hops.size(); i++) {
+                var before = hops.get(i);
+                var after = adjusted.get(i);
+                if (before.from() != after.from() || before.to() != after.to()) return null;
+                boolean moved = i < pending && before.departMin() != after.departMin();
+                if (moved && !(allowWalkShift && "WALK".equals(before.leg().mode()))) return null;
+            }
+            return next;
+        }
+
         private Day align(DayBuilder.Frame initialFrame, DayBuilder.Built initial, int rounds, boolean compareEstimate) {
             DayBuilder.Frame frame = initialFrame;
             DayBuilder.Built current = initial;
             boolean prioritize = rounds > 0 && dependsOnLocalArrival(frame, current.hops());
-            if (prioritize) {
-                var adjusted = prepareConnection(frame, current);
+            if (rounds > 0) {
+                var adjusted = prioritize ? prepareConnection(frame, current) : prepareLocalTransfer(frame, current);
                 if (adjusted != null) {
                     frame = adjusted.frame();
                     current = adjusted.built();
@@ -771,17 +810,7 @@ public class TripRoutes {
 
         private Map<DayBuilder.Hop, TransportLeg> resolve(DayBuilder.Frame f, DayBuilder.Built built,
                                                           List<DayBuilder.Hop> hops) {
-            Map<DayBuilder.Hop, CompletableFuture<TransportLeg>> pending = new LinkedHashMap<>();
-            List<DayBuilder.Hop> ordered = hops.stream()
-                    .sorted(java.util.Comparator.comparingInt((DayBuilder.Hop h) -> rank(f, built, h))
-                            .thenComparingInt(DayBuilder.Hop::step))
-                    .toList();
-            for (DayBuilder.Hop h : ordered) {
-                TransportLeg known = exactDeadlineRoute(f, h);
-                var lookup = known == null ? leg(f.dayNumber(), f.date(), h.from(), h.to(), h.departMin(),
-                        estimateOf(h), null, Need.of(f, h)) : CompletableFuture.completedFuture(known);
-                pending.put(h, lookup);
-            }
+            var pending = dispatch(f, built, hops);
             Map<DayBuilder.Hop, TransportLeg> out = new LinkedHashMap<>();
             pending.forEach((h, future) -> {
                 TransportLeg answer = await(future);
@@ -793,6 +822,22 @@ public class TripRoutes {
                 out.put(h, answer);
             });
             return out;
+        }
+
+        private Map<DayBuilder.Hop, CompletableFuture<TransportLeg>> dispatch(
+                DayBuilder.Frame f, DayBuilder.Built built, List<DayBuilder.Hop> hops) {
+            Map<DayBuilder.Hop, CompletableFuture<TransportLeg>> pending = new LinkedHashMap<>();
+            List<DayBuilder.Hop> ordered = hops.stream()
+                    .sorted(java.util.Comparator.comparingInt((DayBuilder.Hop h) -> rank(f, built, h))
+                            .thenComparingInt(DayBuilder.Hop::step))
+                    .toList();
+            for (DayBuilder.Hop h : ordered) {
+                TransportLeg known = exactDeadlineRoute(f, h);
+                var lookup = known == null ? leg(f.dayNumber(), f.date(), h.from(), h.to(), h.departMin(),
+                        estimateOf(h), null, Need.of(f, h)) : CompletableFuture.completedFuture(known);
+                pending.put(h, lookup);
+            }
+            return pending;
         }
 
         /** 역방향 조회에서 잡은 편에 정확히 맞춰 떠나는 경우 이미 쓰고 있는 운행 근거를 재사용한다. */

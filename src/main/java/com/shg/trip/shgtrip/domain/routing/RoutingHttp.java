@@ -35,7 +35,10 @@ public class RoutingHttp {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
-    public record Response(int status, String body) {
+    public record Response(int status, String body, String otpRejection) {
+        public Response(int status, String body) {
+            this(status, body, null);
+        }
         public boolean ok() {
             return status >= 200 && status < 300;
         }
@@ -90,7 +93,9 @@ public class RoutingHttp {
         try {
             // 응답 헤더만 온 뒤 본문이 멎어도 같은 기한 안에서 소켓을 반납한다.
             HttpResponse<String> r = exchange.get(Math.max(0, until - System.nanoTime()), TimeUnit.NANOSECONDS);
-            return new Response(r.statusCode(), r.body());
+            String rejection = r.statusCode() == 503 && request.headers().firstValue("X-SHG-Call").isPresent()
+                    ? r.headers().firstValue("X-SHG-Guard").orElse(null) : null;
+            return new Response(r.statusCode(), r.body(), rejection);
         } catch (TimeoutException e) {
             exchange.cancel(true);
             cancelOtp(request);

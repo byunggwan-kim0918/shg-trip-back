@@ -82,6 +82,38 @@ class TripRoutesTest {
     }
 
     @Test
+    void 숙소_복귀가_느려도_두번째_시내_이동은_조회한다() {
+        var f = new DayBuilder.Frame(2, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15,
+                hotel, null, hotel, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE,
+                1.0, null, "KR", 0);
+        var draft = DayBuilder.build(f, List.of(sight(museum), sight(market)));
+        var wanted = draft.hops().get(1);
+        assertThat(draft.hops()).hasSize(3);
+        assertThat(wanted.leg().mode()).isEqualTo("BUS");
+        double[] pairEnd = CandidateGeo.coordsOf(wanted.to());
+        var expected = new GeoPoint(pairEnd[0], pairEnd[1]);
+        answer = q -> {
+            if (q.destination().lat() == hotel.latitude().doubleValue()) {
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return RouteResult.of(RouteStatus.UNAVAILABLE, "otp-kr", "timeout");
+            }
+            return bus(q, 3, 31, 4, null);
+        };
+        var routes = new TripRoutes(engine, Clock.systemUTC());
+        try {
+            routes.resumeSession("KR", null, 1, null, 1200).route(f, draft);
+            assertThat(asked)
+                    .anyMatch(q -> q.destination().equals(expected));
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
     void 시간표가_없으면_가까운_검증된_도보를_선택하고_같은_이동을_다시_묻지_않는다() {
         var nearby = place("인접한 방문지", "Arts and Entertainment > Museum", "SIGHT", 35.1677, 129.1604, null);
         var estimate = new TransportLeg("BUS", 17, BigDecimal.valueOf(1.4), BigDecimal.valueOf(1500));
@@ -594,6 +626,32 @@ class TripRoutesTest {
     }
 
     @Test
+    void 앞_구간과_연결편을_순차_조회해도_다음_날의_몫을_남긴다() {
+        var destination = place("숙소", "Travel and Transportation > Lodging > Hotel", null, 35.87, 128.60, null);
+        var rail = new TransportLeg("TRAIN", 80, BigDecimal.valueOf(100), null);
+        var frame = new DayBuilder.Frame(1, WEDNESDAY, 9 * 60, 21 * 60, 22 * 60, 19 * 60 + 30, 5 * 60 + 15,
+                hotel, null, destination, false, false, null, false, "transit", List.of(), List.of(), Integer.MAX_VALUE,
+                1.0, rail, "KR", 0);
+        var day = DayBuilder.build(frame, List.of(sight(museum), sight(market)), true);
+        var start = now.get();
+        var routes = new TripRoutes(engine, clock);
+        try {
+            var session = routes.session("KR", null, 2, 1);
+            answer = q -> {
+                if (q.destination().lat() == destination.latitude().doubleValue()) now.set(start.plusSeconds(16));
+                return bus(q, 5, 40, 5, null);
+            };
+            session.route(frame, day);
+            var calls = org.mockito.ArgumentCaptor.forClass(CallAllowance.class);
+            verify(engine, org.mockito.Mockito.atLeast(2)).route(any(RouteQuery.class), calls.capture());
+            assertThat(calls.getAllValues()).extracting(CallAllowance::deadline).containsOnly(start.plusSeconds(16));
+            assertThat(session.remainingMillis()).isEqualTo(4_000L);
+        } finally {
+            routes.close();
+        }
+    }
+
+    @Test
     void 도시를_옮기는_숙소행_열차는_앞_구간을_맞춘_출발시각에_한번만_묻는다() {
         var nextHotel = place("다음 숙소", "Travel and Transportation > Lodging > Hotel", null, 35.87, 128.60, null);
         var train = new TransportLeg("TRAIN", 80, BigDecimal.valueOf(100), null);
@@ -818,6 +876,21 @@ class TripRoutesTest {
         assertThat(kept.transportationMode()).isEqualTo("BUS");
         assertThat(kept.transportationRoute().unreachable()).isFalse();
         assertThat(kept.transportationRoute().status()).isEqualTo("NOT_COVERED");
+    }
+
+    @Test
+    void 시내_대중교통의_다음_구간은_앞_구간을_반영한_출발로_한_번만_묻는다() {
+        var f = frame();
+        var draft = DayBuilder.build(f, List.of(sight(museum), sight(market)));
+        var target = draft.hops().get(1);
+        answer = q -> bus(q, 3, 31, 4, null);
+        var result = new TripRoutes(engine, clock).session("KR").route(f, draft).built();
+        var settled = result.hops().get(1);
+        assertThat(settled.departMin()).isNotEqualTo(target.departMin());
+        double[] end = CandidateGeo.coordsOf(target.to());
+        assertThat(asked.stream().filter(q -> q.destination().equals(new GeoPoint(end[0], end[1])))
+                .map(q -> q.departAt().toLocalTime().toSecondOfDay() / 60)).containsExactly(settled.departMin());
+        assertThat(stepOf(result, target.to()).transportationRoute().basis()).isEqualTo("GTFS_SCHEDULE");
     }
 
     @Test

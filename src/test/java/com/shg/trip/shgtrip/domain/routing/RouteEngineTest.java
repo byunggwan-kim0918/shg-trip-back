@@ -45,6 +45,42 @@ class RouteEngineTest {
     }
 
     @Test
+    void 먼저_시작한_편집의_기한이_지나면_남은_생성끼리_다시_공유한다() throws Exception {
+        var entered = new CountDownLatch(1);
+        var q = query(TravelMode.TRANSIT);
+        Fake provider = new Fake("p", 1, found("p")) {
+            @Override
+            public RouteResult route(RouteQuery query) {
+                calls.incrementAndGet();
+                entered.countDown();
+                Duration left = RoutingHttp.clamp(Duration.ofSeconds(5));
+                try {
+                    Thread.sleep(left.compareTo(Duration.ofMillis(700)) < 0 ? left.plusMillis(5) : Duration.ofMillis(700));
+                    RoutingHttp.clamp(Duration.ofSeconds(5));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return RouteResult.of(RouteStatus.UNAVAILABLE, id, "interrupted");
+                } catch (RoutingHttp.CallFailed e) {
+                    return RouteResult.of(RouteStatus.UNAVAILABLE, id, e.getMessage());
+                }
+                return found(id, query);
+            }
+        };
+        RouteEngine e = engine(true, provider);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(() -> e.route(q,
+                    CallAllowance.unlimited().until(Instant.now().plusMillis(450))));
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            var other = pool.submit(() -> e.route(q));
+            var third = pool.submit(() -> e.route(q));
+            assertThat(first.get(2, TimeUnit.SECONDS).status()).isEqualTo(RouteStatus.UNAVAILABLE);
+            assertThat(other.get(2, TimeUnit.SECONDS).status()).isEqualTo(RouteStatus.FOUND);
+            assertThat(third.get(2, TimeUnit.SECONDS).status()).isEqualTo(RouteStatus.FOUND);
+            assertThat(provider.calls.get()).isEqualTo(2);
+        }
+    }
+
+    @Test
     void 일정의_정확한_승강장_쌍은_직통편을_사용하고_운행일이_다르면_다음_공급자를_확인한다(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
         var q = query(TravelMode.TRANSIT);
@@ -556,6 +592,27 @@ class RouteEngineTest {
 
         assertThat(p.calls.get()).isEqualTo(5);
         assertThat(r.reason()).isEqualTo("circuit open");
+    }
+
+    @Test
+    void OTP_수용_제한이_반복돼도_다음_정상_응답을_차단하지_않는다() {
+        var query = query(TravelMode.TRANSIT);
+        var p = mock(com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider.class);
+        when(p.id()).thenReturn("otp");
+        when(p.settings()).thenReturn(RoutingTestSettings.settings(
+                "otp", Set.of(TravelMode.TRANSIT), 1, null, 0, "Asia/Tokyo"));
+        var calls = new AtomicInteger();
+        when(p.route(any())).thenAnswer(c -> {
+            int count = calls.incrementAndGet();
+            return count <= 5 ? RouteResult.of(RouteStatus.UNAVAILABLE, "otp",
+                    count % 2 == 0 ? "otp deadline in queue" : "otp queue full") : found("otp", query);
+        });
+        RouteEngine e = engine(true, p);
+
+        for (int i = 0; i < 5; i++) assertThat(e.route(query).status()).isEqualTo(RouteStatus.UNAVAILABLE);
+
+        assertThat(e.route(query).status()).isEqualTo(RouteStatus.FOUND);
+        assertThat(calls.get()).isEqualTo(6);
     }
 
     @Test

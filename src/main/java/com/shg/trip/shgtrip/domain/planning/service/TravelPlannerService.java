@@ -291,7 +291,9 @@ public class TravelPlannerService {
 
     @Scheduled(fixedDelay = 60_000)
     public void evictStaleEmitters() {
-        Instant threshold = Instant.now().minusMillis(EVICTION_THRESHOLD_MS);
+        Instant now = Instant.now();
+        cancellationRegistry.evictExpired(now);
+        Instant threshold = now.minusMillis(EVICTION_THRESHOLD_MS);
         Iterator<Map.Entry<String, JobEntry>> it = jobs.entrySet().iterator();
         int evicted = 0;
 

@@ -54,32 +54,52 @@ public class RouteCache {
 
     /** @param version 지금 공급자가 답하는 데이터의 판. 다른 판에서 낸 결과는 꺼내지 않는다 */
     public Optional<RouteResult> get(RouteProvider provider, RouteQuery q, String version) {
+        if (provider.bypassRouteCache()) return Optional.empty();
         try {
             List<String> keys = new java.util.ArrayList<>();
             int lookback = q.arriveBy() || q.stops() != null || q.mode() != TravelMode.TRANSIT ? 0 : LOOKBACK_BUCKETS;
             for (int back = 0; back <= lookback; back++) keys.add(key(provider, q, version, back));
-            // 재배치 전후 출발이 같은 칸에서 서로의 결과를 밀어내지 않도록 보조 칸 하나만 함께 읽는다.
-            boolean extra = hasAlternate(provider, q, version);
-            // 정확한 출발 시각의 답을 먼저 확인한다. 다른 시각의 본 칸에 탈 수 있는 편이 있어도
-            // 그 후보가 실제 요청 시각에 찾은 편보다 빠르다는 보장은 없다.
-            if (extra) keys.addFirst(keys.getFirst() + ":alternate");
-            List<String> found = redis.opsForValue().multiGet(keys);
-            if (found == null) return Optional.empty();
-            Instant now = Instant.now();
-            for (int index = 0; index < found.size(); index++) {
-                String json = found.get(index);
-                if (json == null) continue;
-                Entry e = mapper.readValue(json, Entry.class);
-                if (extra && index == 0 && !e.queriedAt().isEqual(q.departAt().toOffsetDateTime())) continue;
-                if (!cacheable(e.result(), now)) continue;
-                Optional<RouteResult> fitted = fitTo(e.result(), e.queriedAt(), q);
-                if (fitted.isPresent()) return fitted;
-            }
-            return Optional.empty();
+            if (indexedByDeparture(provider, q, version)) return byDeparture(q, keys);
+            return matching(redis.opsForValue().multiGet(keys), q);
         } catch (RuntimeException | JsonProcessingException e) {
             log.warn("route cache read failed provider={} cause={}", provider.id(), e.getClass().getSimpleName());
             return Optional.empty();
         }
+    }
+
+    /** 칸에는 시각만 둔다. 같은 시각의 정상·미운행 응답은 한 키를 교체하므로 옛 결과가 되살아나지 않는다. */
+    private Optional<RouteResult> byDeparture(RouteQuery q, List<String> buckets) throws JsonProcessingException {
+        var keys = new java.util.ArrayList<>(buckets);
+        keys.addFirst(at(buckets.getFirst(), q.departAt().toInstant()));
+        var values = redis.opsForValue();
+        List<String> index = values.multiGet(keys);
+        if (index == null || index.isEmpty()) return Optional.empty();
+        if (index.getFirst() != null) return matching(List.of(index.getFirst()), q);
+        var candidates = new java.util.ArrayList<String>();
+        for (int i = 1; i < index.size(); i++) {
+            String timestamp = index.get(i);
+            if (timestamp == null) continue;
+            Instant previous = Instant.parse(timestamp);
+            if (previous.isBefore(q.departAt().toInstant())) candidates.add(at(keys.get(i), previous));
+        }
+        return candidates.isEmpty() ? Optional.empty() : matching(values.multiGet(candidates), q);
+    }
+
+    private static String at(String key, Instant time) {
+        return key + ":at:" + time;
+    }
+
+    private Optional<RouteResult> matching(List<String> entries, RouteQuery q) throws JsonProcessingException {
+        if (entries == null) return Optional.empty();
+        Instant now = Instant.now();
+        for (String json : entries) {
+            if (json == null) continue;
+            Entry e = mapper.readValue(json, Entry.class);
+            if (!cacheable(e.result(), now)) continue;
+            Optional<RouteResult> fitted = fitTo(e.result(), e.queriedAt(), q);
+            if (fitted.isPresent()) return fitted;
+        }
+        return Optional.empty();
     }
 
     public void put(RouteProvider provider, RouteQuery q, RouteResult result) {
@@ -88,6 +108,7 @@ public class RouteCache {
 
     /** @param version 조회를 시작할 때의 데이터 판. 조회 중 그래프가 바뀌어도 옛 결과를 새 판 키로 두지 않는다 */
     public void put(RouteProvider provider, RouteQuery q, RouteResult result, String version) {
+        if (provider.bypassRouteCache()) return;
         Duration ttl = switch (result.status()) {
             case FOUND -> provider.settings().cacheTtl();
             case NO_CONNECTION, NOT_COVERED -> provider.settings().noConnectionTtl();
@@ -100,13 +121,10 @@ public class RouteCache {
             String key = key(provider, q, version);
             String json = mapper.writeValueAsString(e);
             var values = redis.opsForValue();
-            // 재배치 전후 몇 분 차이로 계산한 정적 결과를 서로 덮어쓰지 않는다. 도보만 찾은 응답과
-            // 미확인 시간표도 동일 시각에 한해 원래 신뢰도로 돌려준다. 다른 시각은 fitTo에서 검증한다.
-            if (hasAlternate(provider, q, version) && result.status() == RouteStatus.FOUND) {
-                if (Boolean.TRUE.equals(values.setIfAbsent(key, json, ttl))) return;
-                // 보조 칸은 같은 출발 시각의 단기 재계산에만 사용하고 기존 TTL을 연장하지 않는다.
-                Duration bucket = provider.settings().cacheBucket();
-                values.set(key + ":alternate", json, ttl.compareTo(bucket) < 0 ? ttl : bucket);
+            if (indexedByDeparture(provider, q, version)) {
+                Instant departure = q.departAt().toInstant();
+                values.set(at(key, departure), json, ttl);
+                if (result.status() == RouteStatus.FOUND) values.setIfAbsent(key, departure.toString(), ttl);
             } else {
                 values.set(key, json, ttl);
             }
@@ -115,7 +133,7 @@ public class RouteCache {
         }
     }
 
-    private static boolean hasAlternate(RouteProvider provider, RouteQuery q, String version) {
+    private static boolean indexedByDeparture(RouteProvider provider, RouteQuery q, String version) {
         return version != null && !version.isBlank() && "otp".equals(provider.settings().type())
                 && q.mode() == TravelMode.TRANSIT && !q.arriveBy() && q.stops() == null
                 && q.constraints().equals(JourneyConstraints.DEFAULT) && provider.settings().cacheBucket().isPositive();
@@ -159,6 +177,7 @@ public class RouteCache {
         }
         String type = provider.settings().type();
         if ("valhalla-cli".equals(type) || "otp".equals(type)) parts.add("polyline6");
+        if ("otp".equals(type)) parts.add("static-timetable-v2");
         var pair = q.stops();
         if (pair != null) parts.addAll(List.of(pair.feed(), pair.from(), pair.to(), pair.serviceDate().toString()));
         try {
