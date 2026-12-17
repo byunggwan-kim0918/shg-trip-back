@@ -98,7 +98,7 @@ final class UndecidedSlots {
 
     private static boolean datesUndecided(Draft draft) {
         TripRequestMapper.DateRange r = TripRequestMapper.dates(draft);
-        return (r.start() == null || r.end() == null) && draft.slotStatus(Slot.DATES) != null
+        return r.start() == null && r.end() == null && draft.slotStatus(Slot.DATES) != null
                 && draft.slotStatus(Slot.DATES) != FieldStatus.KNOWN;
     }
 

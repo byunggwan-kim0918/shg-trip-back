@@ -20,7 +20,8 @@ public record TripChatResponse(
         String back,
         String pending,
         String jobId,
-        Integer days
+        Integer days,
+        boolean confirming
 ) {
     public record Question(String id, String slot, String kind, String lead, String title, String description,
                            String placeholder, List<String> examples, boolean examplesOpen, String tool,

@@ -117,6 +117,9 @@ public final class NextStepPolicy {
         if (b.key().equals("dates_missing")) {
             String key = "FOLLOW_UP:" + Slot.DATES;
             if (askedKeys.contains(key)) return null;
+            if (range.start() != null || range.end() != null) {
+                return QuestionBank.followUp(Slot.DATES, key, null, b.title(), b.description(), b.placeholder(), b.examples());
+            }
             DateCandidates.Approx approx = DateCandidates.parseApprox(draft.value(DraftField.DATE_APPROX));
             String lead = approx != null
                     ? DateCandidates.approxLabel(approx, today) + "쯤으로 생각하고 있군요."

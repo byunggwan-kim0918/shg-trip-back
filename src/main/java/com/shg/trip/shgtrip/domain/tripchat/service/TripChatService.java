@@ -347,6 +347,74 @@ public class TripChatService {
         });
     }
 
+    public record Issue(String id, String code, String slot, String text, String action, boolean blocking) {}
+    public record Failure(String jobId, long chatVersion, String errorCode, String message, List<Issue> issues) {}
+
+    public Failure failure(Long userId, UUID id, String jobId, long expectedVersion) {
+        return inTx(() -> failure(loadActive(userId, id), userId, jobId, expectedVersion));
+    }
+
+    private Failure failure(TripChatSession session, Long userId, String jobId, long expectedVersion) {
+        checkVersion(session, expectedVersion);
+        if (jobId == null || !jobId.equals(session.getJobId()) || session.getStatus() != TripChatStatus.CONFIRMED) {
+            throw conflict();
+        }
+        var state = readOrConflict(session);
+        ensureNotPending(state);
+        var error = travelPlannerService.failure(jobId, userId);
+        if (error == null) return null;
+        Draft draft = DraftFolder.fold(state.getEvents());
+        List<Issue> issues = new java.util.ArrayList<>();
+        for (var problem : error.issues()) {
+            // 교통편의 목적지와 사용자의 방문 요구가 같은 이름이어도 별개의 사유다.
+            if (!problem.condition() || problem.text() == null || problem.text().isBlank()) {
+                issues.add(new Issue("review-" + issues.size(), problem.code(), null,
+                        problem.text() == null ? "" : problem.text(), "REVIEW", problem.blocking()));
+                continue;
+            }
+            List<Issue> exact = new java.util.ArrayList<>();
+            for (DraftField field : Draft.WISH_FIELDS) {
+                for (var item : draft.items(field)) {
+                    if (item.source() != FieldSource.USER
+                            || !problem.text().equals(item.text()) && !problem.text().equals(item.requiredText())) continue;
+                    String condition = field.name() + "-" + item.seq();
+                    boolean single = item.requiredText() == null || !item.requiredText().contains(" / ");
+                    exact.add(new Issue(condition, problem.code(), field.slot().name(), item.text(),
+                            single ? "REMOVE" : "REVIEW", problem.blocking()));
+                }
+            }
+            issues.add(exact.size() == 1 ? exact.getFirst() : new Issue("review-" + issues.size(),
+                    problem.code(), null, problem.text(), "REVIEW", problem.blocking()));
+        }
+        return new Failure(jobId, expectedVersion, error.errorCode(), error.message(), List.copyOf(issues));
+    }
+
+    public TripChatResponse removeCondition(Long userId, UUID id, String jobId, long version, String conditionId) {
+        return inTx(() -> {
+            TripChatSession session = loadActive(userId, id);
+            Failure failure = failure(session, userId, jobId, version);
+            if (failure == null) throw conflict();
+            var issue = failure.issues().stream().filter(i -> i.id().equals(conditionId) && i.action().equals("REMOVE"))
+                    .findFirst().orElseThrow(TripChatService::conflict);
+            ChatState st = readOrConflict(session);
+            Draft draft = DraftFolder.fold(st.getEvents());
+            DraftField field = DraftField.valueOf(issue.id().split("-", 2)[0]);
+            st.getEvents().add(new DraftEvent(st.nextSeq(), field.slot(), field, EventOp.REMOVE,
+                    issue.text(), FieldStatus.KNOWN, FieldSource.USER, issue.text(), null, null));
+            Draft changed = DraftFolder.fold(st.getEvents());
+            // 자연어 철회는 다른 항목의 사본도 걷어낼 수 있다. 단건 API에서는 다른 변경이 있으면 저장하지 않는다.
+            for (DraftField f : Draft.WISH_FIELDS) {
+                var expected = draft.items(f).stream()
+                        .filter(it -> !(f.name() + "-" + it.seq()).equals(conditionId)).toList();
+                if (!changed.items(f).equals(expected)) throw conflict();
+            }
+            st.getMatches().remove(PlaceMatcher.key(field, issue.text()));
+            st.setConfirmedVersion(null);
+            save(session, TripChatStatus.REVIEW, st);
+            return view(session, st);
+        });
+    }
+
     /**
      * 확인한 조건으로 기존 생성 작업을 시작한다. 같은 버전으로 다시 오면(중복 클릭·다른 탭) 같은 작업을 돌려준다.
      */
@@ -356,7 +424,9 @@ public class TripChatService {
             TripChatSession session = loadActive(userId, id);
             ChatState st = readOrConflict(session);
             if (session.getStatus() == TripChatStatus.CONFIRMED && session.getJobId() != null
-                    && Long.valueOf(expectedVersion).equals(st.getConfirmedVersion())) {
+                    && (Long.valueOf(expectedVersion).equals(st.getConfirmedVersion())
+                        || Long.valueOf(expectedVersion).equals(session.getVersion())
+                        && travelPlannerService.failure(session.getJobId(), userId) == null)) {
                 return Confirming.done(view(session, st));
             }
             checkVersion(session, expectedVersion);
@@ -400,6 +470,7 @@ public class TripChatService {
             TripChatSession session = loadActive(userId, id);
             ChatState st = readOrConflict(session);
             st.setPending(null);
+            if (session.getVersion() != expectedVersion + 1) throw conflict();
             st.setConfirmedVersion(expectedVersion);
             session.confirm(jobId, write(st), now());
             repository.saveAndFlush(session);
@@ -685,7 +756,7 @@ public class TripChatService {
                 back(st, q),
                 pending == null ? null : pending.text(),
                 status == TripChatStatus.CONFIRMED ? session.getJobId() : null,
-                mapping.days());
+                mapping.days(), pending != null && CONFIRM_TURN.equals(pending.clientTurnId()));
     }
 
     /** 기본 질문에서는 직전에 답한 항목을, 되묻기에서는 그 항목의 원래 질문을 다시 연다. */

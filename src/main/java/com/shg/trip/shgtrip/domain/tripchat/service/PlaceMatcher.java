@@ -95,8 +95,11 @@ public class PlaceMatcher {
         for (DraftField field : List.of(DraftField.MUST_VISIT, DraftField.BOOKED, DraftField.AVOID_PLACES)) {
             MatchUse use = field == DraftField.AVOID_PLACES ? MatchUse.AVOID : MatchUse.ANCHOR;
             for (Item item : TripRequestMapper.userItems(draft, field)) {
-                find(item.text(), destination, use)
-                        .ifPresent(m -> out.put(key(field, item.text()), m));
+                var found = find(item.text(), destination, use);
+                if (found.isEmpty() && field == DraftField.MUST_VISIT && destinationRegions(destination).size() == 1) {
+                    found = cityOf(destination).flatMap(city -> municipalSight(item.text(), city));
+                }
+                found.ifPresent(m -> out.put(key(field, item.text()), m));
             }
         }
         Map<Long, PlaceFactsReader.PlaceFact> facts = factsReader.find(out.values().stream()
@@ -245,6 +248,17 @@ public class PlaceMatcher {
             matches.putIfAbsent(match.placeId(), match);
         }
         return List.copyOf(matches.values());
+    }
+
+    private Optional<PlaceMatch> municipalSight(String name, Destination city) {
+        String full = PlaceIdentity.qualifiedKey(name, city);
+        if (full.isEmpty()) return Optional.empty();
+        var matches = placeService.localSights(full, city.country(), city.name()).stream()
+                .filter(p -> PlaceIdentity.qualifiedSight(full, city, p.getName(), p.getAddress())
+                        || full.equals(PlaceNames.exactKey(p.getName()))).limit(2).toList();
+        if (matches.size() != 1) return Optional.empty();
+        var place = matches.getFirst();
+        return Optional.of(new PlaceMatch(place.getId(), place.getName(), "ATTRACTION", place.getOpeningHours(), null));
     }
 
     private static Optional<PlaceMatch> unique(List<PlaceMatch> matches, MatchUse use) {

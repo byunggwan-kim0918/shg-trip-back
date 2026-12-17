@@ -723,6 +723,10 @@ public class DraftItineraryPlanner {
                         var unavailable = DayTiming.unavailable(place, usedEateries.date, false);
                         if (unavailable != null) why = unavailable.reason();
                     }
+                    if (asked && Registry.ALREADY_VISITED.equals(why)
+                            && requestedReturn(req, place, want, d, stops, stopsByDay)) {
+                        why = null;
+                    }
                     if (asked && Registry.ALREADY_VISITED.equals(why)) {
                         DayBuilder.Stop holder = sightHolders.get(registry.canonical(place));
                         TripConditions.Want asking = new TripConditions.Want(want != null ? want.text() : item.name(),
@@ -1421,6 +1425,29 @@ public class DraftItineraryPlanner {
         return true;
     }
 
+    /** 같은 장소 ID를 서로 다른 날로 명시한 경우에만 여행 전체 중복 제한을 해제한다. */
+    private static boolean requestedReturn(Request request, PlaceCandidate place, DraftPlan.Want want, int day,
+                                           List<DayBuilder.Stop> today, List<List<DayBuilder.Stop>> previous) {
+        Long id = place.placeId();
+        if (id == null || want == null || request.conditions() == null
+                || today.stream().anyMatch(stop -> id.equals(stop.place().placeId()))) return false;
+        boolean current = false;
+        for (var condition : request.conditions().wants()) {
+            if (!condition.required() || condition.accepted() || !condition.exactPlace()
+                    || !condition.placeIds().contains(id) || condition.intent() == null) continue;
+            var scope = condition.intent().scope();
+            if (scope == null || scope.anyDay() || !scope.daily() && scope.days().size() != 1) continue;
+            if (scope.permitsDay(day) && condition.text().equals(want.text())) current = true;
+        }
+        if (!current) return false;
+        for (int i = 0; i < previous.size(); i++) {
+            for (var prior : previous.get(i)) {
+                if (id.equals(prior.place().placeId()) && prior.requiredOn(i + 1)) return true;
+            }
+        }
+        return false;
+    }
+
     /** @return 관광지로 넣지 않을 이유. 넣어도 되면 null */
     private static String whyNotSight(PlaceCandidate place, boolean asked, TripExclusions exclusions,
                                       Registry registry, Set<String> tripSights) {
@@ -2059,6 +2086,7 @@ public class DraftItineraryPlanner {
         for (int d = 0; d < dayCount; d++) {
             for (DayBuilder.Stop stop : List.copyOf(stopsByDay.get(d))) {
                 if (!stop.protect() || stop.reservation() != null) continue;
+                if (stop.requiredOn(d + 1)) continue;
                 Integer requested = fixedVisitDay(req, stop.place(), startDate, dayCount);
                 if (requested != null) {
                     // 날짜를 바꾸는 복구는 지정일의 영업 근거가 있을 때만 시도한다. 불일치는 기존 검사가 거절한다.

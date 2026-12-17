@@ -12,6 +12,7 @@ import com.shg.trip.shgtrip.domain.place.destination.Destinations;
 import com.shg.trip.shgtrip.domain.place.destination.TownResolver;
 import com.shg.trip.shgtrip.domain.place.entity.Place;
 import com.shg.trip.shgtrip.domain.place.repository.PlaceRepository;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions;
 import com.shg.trip.shgtrip.domain.planning.dto.VectorEnrichedInput;
 import com.shg.trip.shgtrip.domain.planning.service.validation.PlaceRegionValidator;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
@@ -19,6 +20,8 @@ import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -556,5 +559,65 @@ class DraftRequestFactoryTest {
             assertThat(w.dish()).isNull();
             assertThat(w.text()).contains("둘째 날");
         });
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "true, 16:00까지 퇴장해 주세요, 960,",
+            "true, 16:30까지 퇴장해 주세요, 990,",
+            "false, 16:00까지 퇴장해 주세요, 960,",
+            "false, 16:30까지 퇴장해 주세요, 990,",
+            "true, 1시간 동안 관람해 주세요,, 60",
+            "true, 45분 동안 관람해 주세요,, 45"
+    })
+    void namedVisitRetainsItsOwnBounds(boolean confirmed, String tail, Integer latestEnd, Integer minimum) {
+        String name = "리노 공방";
+        var exact = new ItineraryGenerateRequest.RequiredExperience(name, name, null, true);
+        var base = request("walk", List.of());
+        String text = "첫날 15:45에 " + name + "을 꼭 방문하고 " + tail;
+        var request = new ItineraryGenerateRequest(base.mode(), base.destination(), base.themes(), base.categories(),
+                base.pace(), base.transportPref(), base.budget(), base.startDate(), base.endDate(), text,
+                null, null, base.companion(), base.partySize(), null, null, confirmed ? List.of(exact) : List.of(),
+                null, base.restrictions());
+        var prepared = factory.prepare(request, enriched("KR", "walk", "Busan")).request();
+        assertThat(prepared.userWants()).singleElement().satisfies(want -> {
+            assertThat(want.place()).isEqualTo(name);
+            var scope = WantMatcher.visitScope(want.text(), base.startDate(), 3, true);
+            assertThat(scope.days()).containsExactly(1);
+            assertThat(scope.earliest()).isEqualTo(945);
+            assertThat(scope.latestEnd()).isEqualTo(latestEnd);
+            var intent = ExplicitWishScope.intent(want.text(), TripConditions.Intent.Origin.USER_TEXT,
+                    TripConditions.Intent.Action.VISIT, name, name, List.of());
+            assertThat(intent.minimumMinutes()).isEqualTo(minimum);
+        });
+    }
+
+    @Test
+    void onlyAdjacentVisitBoundsFollowThePlace() {
+        String visit = "첫날 리노 공방에 꼭 방문해 주세요.";
+        var start = LocalDate.of(2027, 5, 1);
+        String text = visit + " 퇴장은 16:00까지입니다.";
+        var label = ExplicitWishScope.requiredText(text, "리노 공방");
+        assertThat(WantMatcher.visitScope(label, start, 2, true).latestEnd()).isEqualTo(960);
+        for (String tail : List.of("다음 날 16:00까지 퇴장해 주세요.", "숙소 입장은 18:00입니다.",
+                "16:00까지 퇴장하지 않아도 됩니다.",
+                "둘째 날 돌담 전시장을 꼭 방문하고 1시간 동안 관람해 주세요.")) {
+            var first = ExplicitWishScope.namedPlaces(visit + " " + tail).getFirst();
+            assertThat(first.visitText()).doesNotContain("16:00", "18:00", "1시간", "둘째");
+        }
+    }
+
+    @Test
+    void clockLabelsCanPrecedeTheClock() {
+        var date = LocalDate.of(2027, 5, 1);
+        var exit = WantMatcher.visitScope("리노 공방 퇴장은 16:00까지", date, 1, true);
+        assertThat(exit.includesTime(945, 990)).isFalse();
+        assertThat(exit.includesTime(945, 960)).isTrue();
+        assertThat(WantMatcher.visitScope("리노 공방 입장은 16:00까지", date, 1, true)
+                .includesTime(945, 990)).isTrue();
+        var both = WantMatcher.visitScope("리노 공방 입장 15:45, 퇴장 16:30", date, 1, true);
+        assertThat(both.includesTime(945, 990)).isTrue();
+        assertThat(both.includesTime(946, 990)).isFalse();
+        assertThat(both.includesTime(945, 989)).isFalse();
     }
 }

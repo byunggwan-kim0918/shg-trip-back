@@ -70,7 +70,7 @@ public final class ExplicitWishScope {
     private static final Pattern LODGING_BREAKFAST = Pattern.compile(
             "^" + AT_LODGING + "(?:으로|을|은)?(?:\\s*(?:해결|먹|이용|할|포함).*)?$");
     private static final Pattern BREAKFAST_CLAUSE = Pattern.compile(
-            "(?:^|[\\s:])" + AT_LODGING + "(?:으로|을|은)?(?:\\s*(?:해결|먹|이용|할|포함)[가-힣]*)?(?=$|[.,!?;/\\n])");
+            "(?:^|[\\s:])" + AT_LODGING + "(?:으로|을|은)?(?:\\s*(?:해결|먹|이용|할|포함)[가-힣]*)?(?=\\s*(?:$|[.,!?;/\\n]))");
 
     static boolean lodgingBreakfast(String text) {
         return text != null && BREAKFAST_CLAUSE.matcher(text.strip()).find();
@@ -187,7 +187,11 @@ public final class ExplicitWishScope {
                 String name = target == null ? WantMatcher.scopedPlaceName(requested) : target.target();
                 if (!name.isBlank() && !NEXT.matcher(name).find() && !WantMatcher.roleBasedCafe(name)
                         && WantMatcher.genericMeal(name, null) == null
-                        && !GENERIC_VISITS.contains(name)) places.add(new NamedPlace(name, null, null, requested));
+                        && !GENERIC_VISITS.contains(name)) {
+                    String tail = visitText.substring(visit.end()).replaceFirst("^[가-힣]*[\\s,，]*", "");
+                    String detail = visitDetail(tail);
+                    places.add(new NamedPlace(name, null, null, detail == null ? requested : requested + " 방문 " + detail));
+                }
             }
             if (hasMeal) {
                 do {
@@ -207,6 +211,18 @@ public final class ExplicitWishScope {
             if (list.matches() && !CONDITIONAL_INCLUDE.matcher(clause).find()) lists.add(list.group(1));
         }
         return new Visits(places.stream().distinct().toList(), List.copyOf(lists));
+    }
+
+    /** 같은 방문에 바로 이어지는 체류·퇴장 근거만 보존한다. 이후 이동이나 다른 방문의 시간은 넘기지 않는다. */
+    private static String visitDetail(String tail) {
+        if (tail.isEmpty() || OPTIONAL.matcher(tail).find()) return null;
+        var duration = DURATION.matcher(tail);
+        if (!duration.lookingAt() || durationMinutes(tail, true) == null) return WantMatcher.exitCondition(tail);
+        var stay = STAY_ACTION.matcher(tail.substring(duration.end()));
+        if (!stay.find()) return null;
+        int end = duration.end() + stay.end();
+        String exit = WantMatcher.exitCondition(tail.substring(end).stripLeading());
+        return tail.substring(0, end) + (exit == null ? "" : " " + exit);
     }
 
     private static NamedPlace namedMeal(Matcher match, String period) {
@@ -384,14 +400,18 @@ public final class ExplicitWishScope {
     private static final Pattern ALL_DAY = Pattern.compile("하루\\s*(?:종일|전체|내내)|온종일|종일");
     private static final Pattern DEEP = Pattern.compile("깊(?:게|이)|오래|찬찬히|꼼꼼히|충분히|차근차근");
     private static final Pattern DURATION = Pattern.compile(
-            "(?<![0-9:])(?:최소\\s*)?([1-9][0-9]{0,2}|한|두|세|네)\\s*(시간|분)(?:\\s*([0-5]?[0-9])\\s*분)?"
+            "(?<![0-9:])(?:(?:최소|적어도)\\s*)?([1-9][0-9]{0,2}|한|두|세|네)\\s*(시간|분)(?:\\s*([0-5]?[0-9])\\s*분)?"
                     + "(?!\\s*(?:이내|이하|미만|전|후|거리|대기|이동|걸리|소요|[0-9]))");
+
+    private static final Pattern STAY_ACTION = Pattern.compile(
+            "^\\s*(?:이상|간|동안|은|는)?\\s*(?:체류|관람|머물|머무|둘러보)[가-힣]*[,，]?");
 
     private static Integer durationMinutes(String text, boolean explicit) {
         var m = DURATION.matcher(text);
         while (m.find()) {
             if (TRAVEL_OR_CLOCK.matcher(text.substring(0, m.start())).find()) continue;
-            if (explicit && !m.group().startsWith("최소") && !text.substring(m.end()).stripLeading()
+            if (explicit && !m.group().startsWith("최소") && !m.group().startsWith("적어도")
+                    && !text.substring(m.end()).stripLeading()
                     .matches("(?s)^(?:이상|간|동안|체류|관람|머물).*")) continue;
             int number = switch (m.group(1)) {
                 case "한" -> 1;
@@ -552,13 +572,24 @@ public final class ExplicitWishScope {
     private static List<String> clauses(String description) {
         if (description == null) return List.of();
         List<String> clauses = new ArrayList<>();
-        for (String part : REQUEST_END.split(description)) {
+        String[] parts = REQUEST_END.split(description);
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
             String clause = part.strip().replaceFirst("^원하는 여행:\\s*", "");
             if (FIELD_LABEL.matcher(clause).find() || EXAMPLE.matcher(clause).find()) continue;
             if (RETRACTED.matcher(clause).find()) continue;
             clause = CONCESSION.matcher(afterConditional(clause)).replaceFirst("");
-            if (!clause.isEmpty() && !CONDITIONAL_CLAUSE.matcher(clause).find()
-                    && !NEGATIVE_ACTION.matcher(clause).find()) clauses.add(clause);
+            if (clause.isEmpty() || CONDITIONAL_CLAUSE.matcher(clause).find()
+                    || NEGATIVE_ACTION.matcher(clause).find()) continue;
+            if (i + 1 < parts.length) {
+                var visit = NAMED_VISIT.matcher(clause);
+                if (visit.find() && clause.substring(visit.end()).matches("[가-힣]*\\s*(?:주세요|줘요|줘)?")
+                        && !JOINED.matcher(visit.group("name")).find()) {
+                    String exit = WantMatcher.exitCondition(parts[i + 1].strip());
+                    if (exit != null) clause = clause.substring(0, visit.end()) + " " + exit;
+                }
+            }
+            clauses.add(clause);
         }
         return clauses;
     }

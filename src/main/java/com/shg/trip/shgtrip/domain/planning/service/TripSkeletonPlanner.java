@@ -251,6 +251,7 @@ public class TripSkeletonPlanner {
         wants.removeIf(w -> w.id() == null || w.id().isBlank() || !ids.add(w.id()));
         int next = 0;
         for (DraftItineraryPlanner.UserWant u : userWants) {
+            if (coveredByTimedVisit(u, userWants)) continue;
             int at = sameWant(wants, u, pinned, userById);
             if (at >= 0) {
                 DraftPlan.Want w = wants.get(at);
@@ -295,7 +296,28 @@ public class TripSkeletonPlanner {
                 want.dish() != null && want.intent() != null ? want.intent().alternatives() : List.of());
     }
 
-    /** 초안 요구 가운데 같은 것을 말하는 요구. 음식 종류만 같은 요구를 장소로 바꾸지 않는다. */
+    // 같은 대표 장소를 이름만으로 한 번 더 지정해도 날짜가 붙은 방문보다 앞서 채우지 않는다.
+    // 다른 날짜, 끼니, 체류, 순서, 체험이 있는 두 요청은 이 경로에서 합쳐지지 않는다.
+    private static boolean coveredByTimedVisit(DraftItineraryPlanner.UserWant plain,
+                                               List<DraftItineraryPlanner.UserWant> all) {
+        if (plain.pinned() == null || plain.pinned().placeId() == null || plain.time() != null
+                || plain.dish() != null || plain.meal() != null || !plain.text().equals(plain.place())) return false;
+        var intent = plain.intent();
+        if (intent != null && (intent.action() != Action.VISIT || intent.scope() != null
+                || intent.minimumMinutes() != null || intent.after() != null || !intent.alternatives().isEmpty())) return false;
+        return all.stream().anyMatch(other -> other.pinned() != null && other.accepted() == plain.accepted()
+                && plain.pinned().placeId().equals(other.pinned().placeId()) && other.time() != null
+                && other.meal() == null && other.dish() == null && other.intent() == null);
+    }
+
+    /** 조건이 없는 단일 방문에 한해 대표 ID가 같으면 약칭과 정식명을 합친다. */
+    private static boolean sameSimpleVisit(DraftItineraryPlanner.UserWant a, DraftItineraryPlanner.UserWant b) {
+        if (a.pinned() == null || b.pinned() == null || a.pinned().placeId() == null
+                || !a.pinned().placeId().equals(b.pinned().placeId()) || a.accepted() != b.accepted()) return false;
+        return List.of(a, b).stream().allMatch(w -> w.dish() == null && w.meal() == null && w.time() == null
+                && w.intent() == null && w.place() != null && w.place().equals(w.text()));
+    }
+
     private static int sameWant(List<DraftPlan.Want> wants, DraftItineraryPlanner.UserWant u,
                                 Map<String, PlaceCandidate> pinned, Map<String, DraftItineraryPlanner.UserWant> userById) {
         List<String> asked = new ArrayList<>();
@@ -314,7 +336,7 @@ public class TripSkeletonPlanner {
             var claimed = userById.get(w.id());
             // 한 문장에 함께 지정한 서로 다른 대상도 별도 조건이다.
             if (claimed != null) {
-                if (claimed.equals(u)) return i;
+                if (claimed.equals(u) || sameSimpleVisit(claimed, u)) return i;
                 continue;
             }
             if (u.intent() != null || u.dish() != null && !u.requiresIdentity()) {
@@ -325,6 +347,14 @@ public class TripSkeletonPlanner {
             if (u.requiresIdentity()) {
                 boolean matchesName = asked.contains(PlaceNames.exactKey(w.place()))
                         || asked.contains(PlaceNames.exactKey(w.text()));
+                if (!matchesName && u.pinned() != null && "place".equals(w.kind()) && w.place() != null
+                        && CandidatePolicy.roleOf(u.pinned()) == CandidatePolicy.Role.SIGHT) {
+                    var pin = u.pinned();
+                    matchesName = com.shg.trip.shgtrip.domain.place.destination.DomesticCities.find(pin.region())
+                            .filter(city -> city.country().equals(pin.country()))
+                            .map(city -> PlaceIdentity.qualifiedSight(PlaceIdentity.qualifiedKey(w.place(), city),
+                                    city, pin.name(), pin.address())).orElse(false);
+                }
                 if (matchesName && (u.dish() != null || !"food".equals(w.kind()))) return i;
                 continue;
             }
@@ -645,7 +675,7 @@ public class TripSkeletonPlanner {
             var regional = user == null ? WantMatcher.areaMeal(w, layout) : null;
             boolean meal = regional != null || (user == null || !user.requiresIdentity() && user.dish() == null)
                     && WantMatcher.genericMeal(w.text(), w.food()) != null;
-            var scope = meal || ExplicitWishScope.periodTarget(w.text()) != null
+            var scope = meal || user != null && user.requiresIdentity() || ExplicitWishScope.periodTarget(w.text()) != null
                     ? WantMatcher.visitScope(w.text(), startDate, dayCount) : null;
             boolean scoped = scope != null && (scope.daily() || !scope.days().isEmpty());
             for (int i = 0; i < days.size(); i++) {
@@ -1165,7 +1195,7 @@ public class TripSkeletonPlanner {
             boolean exactPlace = user != null && user.requiresIdentity();
             boolean genericMeal = !exactPlace && WantMatcher.genericMeal(text, w.food()) != null;
             if (genericMeal) food = null;
-            boolean genericCafe = food == null && WantMatcher.genericCafe(text);
+            boolean genericCafe = !exactPlace && food == null && WantMatcher.roleBasedCafe(text);
             var options = choices.get(w.id());
             if (options != null) {
                 exactPlace = true;
@@ -1210,7 +1240,8 @@ public class TripSkeletonPlanner {
             out.add(new TripConditions.Want(text, visitTime, satisfy, food, reach, user != null || explicitlyRequired.contains(w.id()),
                     user != null && user.accepted(), intent == null && overseas ? w.localNames() : List.of(),
                     food == null || intent != null ? List.of() : w.foodAliases(), placeIds, exactPlace, meal,
-                    user == null && (ExplicitWishScope.preference(base.input().description(), text)
+                    user == null && !explicitlyRequired.contains(w.id()) && (genericCafe
+                            || ExplicitWishScope.preference(base.input().description(), text)
                             || ExplicitWishScope.preference(base.input().description(), w.place())
                             || !ExplicitWishScope.grounded(base.input().description(), w)), intent));
         }

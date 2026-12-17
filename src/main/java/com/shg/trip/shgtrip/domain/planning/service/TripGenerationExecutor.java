@@ -253,7 +253,23 @@ public class TripGenerationExecutor {
         traceRecorder.recordTrip(null, userId, jobId, request, prepared.input(), trace, rejected.verdict(), null);
         sendError(emitter, rejected.getErrorCode().getCode(),
                 rejectionMessage(rejected, planned.built().context(), planned.built().result(), incomplete),
-                rejected.review());
+                rejected.review(), problems(rejected));
+    }
+
+    private static List<GenerationEventLog.Problem> problems(QualityGate.Rejected rejected) {
+        var issues = new ArrayList<GenerationEventLog.Problem>();
+        for (var v : rejected.verdict().violations()) {
+            boolean blocking = v.severity() == ItineraryRules.Severity.HARD;
+            boolean condition = isCondition(v.rule());
+            if (blocking || condition) {
+                issues.add(new GenerationEventLog.Problem(v.rule().name(),
+                        condition && !v.evidence().isEmpty() ? v.evidence().getFirst() : "", blocking, condition));
+            }
+        }
+        for (var leg : rejected.review()) {
+            issues.add(new GenerationEventLog.Problem(leg.evidence().name(), leg.to(), true, false));
+        }
+        return issues.stream().distinct().toList();
     }
 
     private void confirm(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
@@ -474,14 +490,23 @@ public class TripGenerationExecutor {
         }
     }
 
+    private static boolean isCondition(ItineraryRules.Rule rule) {
+        return switch (rule) {
+            case REQUIRED_NOT_FOUND, REQUIRED_FOOD_MISSING, REQUIRED_NO_SLOT, WANT_MISSING,
+                    WANT_NOT_FOUND, WANT_FOOD_MISSING, WANT_NO_SLOT, WANT_TIME -> true;
+            default -> false;
+        };
+    }
+
     private void sendError(GenerationStream emitter, String errorCode, String message) {
-        sendError(emitter, errorCode, message, List.of());
+        sendError(emitter, errorCode, message, List.of(), List.of());
     }
 
     private void sendError(GenerationStream emitter, String errorCode, String message,
-                           List<CriticalConnectionReview> review) {
+                           List<CriticalConnectionReview> review, List<GenerationEventLog.Problem> issues) {
         try {
             Map<String, Object> payload = new HashMap<>(Map.of("status", "error", "errorCode", errorCode, "message", message));
+            if (!issues.isEmpty()) payload.put("issues", issues);
             if (!review.isEmpty()) payload.put("conditionalConnections", review);
             emitter.send(SseEmitter.event().name("error")
                     .data(payload));

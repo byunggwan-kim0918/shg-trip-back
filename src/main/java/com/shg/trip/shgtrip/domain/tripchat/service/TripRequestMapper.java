@@ -276,7 +276,12 @@ public final class TripRequestMapper {
 
     public static Blocker dateBlocker(Draft draft, LocalDate start, LocalDate end, LocalDate today) {
         Integer nights = parseInt(draft.value(DraftField.NIGHTS), 1, 30);
-        if (start == null || end == null) {
+        if ((start == null) != (end == null)) {
+            String missing = start == null ? "출발" : "귀가";
+            return new Blocker("dates_missing", Slot.DATES, missing + "일은 언제인가요?",
+                    "남은 날짜를 알려 주시면 여행 기간을 확인할게요.", missing + "일 입력", List.of());
+        }
+        if (start == null) {
             DateCandidates.Approx approx = DateCandidates.parseApprox(draft.value(DraftField.DATE_APPROX));
             List<DateCandidates.Range> ranges = approx != null
                     ? DateCandidates.forApprox(approx, nights, today) : DateCandidates.upcoming(nights, today);

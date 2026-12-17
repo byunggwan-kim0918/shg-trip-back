@@ -2,6 +2,8 @@ package com.shg.trip.shgtrip.domain.place.entity;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.Map;
@@ -41,5 +43,34 @@ class PlaceAttributesTest {
 
         assertThat(withIngredients.withOfficial(null).ingredients()).containsExactly("BEEF");
         assertThat(withIngredients.classificationJson()).isEqualTo("{\"venue\":\"MEAL\"}");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "시설 보수로 모든 체험 운영 중단, CONFLICT",
+            "공사로 은박 인쇄 운영 중지, CONFLICT",
+            "모든 체험 운영 중단, CONFLICT",
+            "현재 운영 안 함, CONFLICT",
+            "유리 공예 중단, AVAILABLE",
+            "공사로 금은박 인쇄 중단, AVAILABLE",
+            "다른 프로그램만 중단;은박 인쇄: 상시 운영, AVAILABLE",
+            "전 프로그램 중단;은박 인쇄: 상시 운영, CONFLICT",
+            "은박 인쇄 심화반만 운영 중단, AVAILABLE",
+            "은박 인쇄, AVAILABLE"
+    })
+    void suspensionOnlyAppliesToItsSubject(String notice, PlaceAttributes.Provision expected) {
+        var attributes = new PlaceAttributes(null, null, null, null, null, null,
+                Map.of("expguide", "은박 인쇄;" + notice));
+        assertThat(attributes.provision("expguide", "은박 인쇄")).isEqualTo(expected);
+    }
+
+    @Test
+    void mealSetDoesNotAuthorizeDifferentRecipesOrSuspendedItems() {
+        var menu = new PlaceAttributes("MEAL", null, null, null, null, null,
+                Map.of("firstmenu", "버섯구이 정식 / 들깨면 백반 / 새우튀김 세트 판매 중단"));
+        assertThat(menu.provision("firstmenu", "버섯구이")).isEqualTo(PlaceAttributes.Provision.AVAILABLE);
+        assertThat(menu.provision("firstmenu", "들깨면")).isEqualTo(PlaceAttributes.Provision.AVAILABLE);
+        assertThat(menu.provision("firstmenu", "버섯")).isEqualTo(PlaceAttributes.Provision.UNKNOWN);
+        assertThat(menu.provision("firstmenu", "새우튀김")).isNotEqualTo(PlaceAttributes.Provision.AVAILABLE);
     }
 }

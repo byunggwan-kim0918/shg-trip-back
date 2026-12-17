@@ -63,6 +63,28 @@ class TripConditionChecksTest {
     }
 
     @Test
+    void requestedViewNeedsPositiveEvidenceAndOptionalityNeverOverridesARequiredVisit() {
+        var seen = viewCafe("창문으로 호수가 보이는 좌석이 있습니다.");
+        var hidden = viewCafe("호수 근처지만 호수가 보이지 않습니다.");
+        var wish = new TripConditions.Want("호수 카페", null, List.of(), null, TripConditions.Reach.PLACEABLE,
+                false, false, List.of(), List.of(), java.util.Set.of(), false, null, true);
+        var required = new TripConditions.Want("호수 카페", null, List.of(), null, TripConditions.Reach.PLACEABLE,
+                true, false, List.of(), List.of(), java.util.Set.of(), false, null, false);
+        assertThat(WantMatcher.matches(wish, seen)).isTrue();
+        assertThat(WantMatcher.matches(wish, hidden)).isFalse();
+        assertThat(WantMatcher.matches(wish, viewCafe(null))).isFalse();
+        var result = evaluate(List.of(step(1, 1, "14:00", "15:00", hidden)), 1,
+                conditions(List.of(wish, required), null, null, List.of()), List.of(hidden));
+        assertThat(result).extracting(Violation::rule).contains(Rule.WANT_NO_SLOT, Rule.WANT_MISSING);
+    }
+
+    private static PlaceCandidate viewCafe(String description) {
+        return new PlaceCandidate(71, 71L, "호수 카페", null, "Dining and Drinking > Cafe", List.of(), "Busan", "KR",
+                BigDecimal.valueOf(35.16), BigDecimal.valueOf(129.16), description, null, 0.0, null, null, null, null,
+                false, null, null, null, null, "CAFE", null, false, null, null, null, null);
+    }
+
+    @Test
     void genericCafeUsesRoleButSpecificCafeKeepsTheRequestedIdentityOrTrait() {
         var cafe = candidate(71, "모퉁이 쉼터", "Dining and Drinking > Cafe", "CAFE", null);
         var sight = candidate(72, "카페 거리", "Landmarks and Outdoors > Plaza", "SIGHT", null);
@@ -753,7 +775,8 @@ class TripConditionChecksTest {
     void regionalDinnerAcceptsEitherWordOrderButKeepsAreaDayAndTime() {
         var area = new TripConditions.Area("예술 골목", 35.16, 129.16, 1, 2, LUNCH.region(), null);
         var layout = new TripConditions.Layout(List.of(area), Map.of(), List.of());
-        for (String text : List.of("첫날 저녁 예술 골목에서 식사", "첫날 예술 골목에서 저녁 식사")) {
+        for (String text : List.of("첫날 저녁 예술 골목에서 식사", "첫날 예술 골목에서 저녁 식사",
+                "첫날 예술 골목에 가서 저녁 먹기", "첫날 저녁에 예술 골목을 방문해 그곳에서 식사하기")) {
             var want = new TripConditions.Want(text, "evening", List.of(), null,
                     TripConditions.Reach.PLACEABLE, true, false);
             var c = new TripConditions(List.of(want), Map.of(), List.of(), false, "walk", null, null,
@@ -766,7 +789,12 @@ class TripConditionChecksTest {
                         && v.evidence().contains(text));
             }
         }
+        assertThat(WantMatcher.areaMeal("첫날(7월 2일) 저녁에 예술 골목에서 식사하기", layout)).isNotNull();
         assertThat(WantMatcher.areaMeal("첫날 저녁 식당에서 식사", layout)).isNull();
+        assertThat(WantMatcher.areaMeal("첫날 예술 골목에 가서 저녁으로 국수 먹기", layout)).isNull();
+        assertThat(WantMatcher.areaMeal("첫날 저녁에 예술 골목을 방문해 다른 식당에서 식사하기", layout)).isNull();
+        assertThat(WantMatcher.areaMeal("첫날 예술 골목에 가서 저녁 먹기",
+                new TripConditions.Layout(List.of(area, area), Map.of(), List.of()))).isNull();
     }
 
     @Test

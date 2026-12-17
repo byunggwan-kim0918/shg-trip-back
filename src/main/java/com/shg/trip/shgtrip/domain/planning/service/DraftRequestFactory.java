@@ -134,6 +134,20 @@ public class DraftRequestFactory {
         for (ItineraryGenerateRequest.RequiredExperience x : nz(request.requiredExperiences())) {
             String time = timeOf(x.timing(), x.text());
             mustDo.add(x.text() + ("morning".equals(x.timing()) ? " (아침)" : "evening".equals(x.timing()) ? " (저녁)" : ""));
+            // 상담에서 이미 선택한 대표 장소와 그 방문의 시각을 따로 배치하지 않는다.
+            String area = PlaceNames.exactKey(x.areaKeyword());
+            var selectedVisits = wants.stream().filter(w -> w.pinned() != null && w.pinned().userSelected()
+                    && w.dish() == null && w.meal() == null && !area.isEmpty()
+                    && (area.equals(PlaceNames.exactKey(w.pinned().displayName()))
+                    || area.equals(PlaceNames.exactKey(w.pinned().name())))).toList();
+            if (time != null && selectedVisits.size() == 1) {
+                var previous = selectedVisits.getFirst();
+                var timed = new DraftItineraryPlanner.UserWant(x.text(), previous.place(), time, previous.pinned(),
+                        previous.accepted(), true, null, null);
+                if (previous.time() == null && previous.intent() == null) wants.set(wants.indexOf(previous), timed);
+                else if (!previous.equals(timed)) wants.add(timed);
+                continue;
+            }
             wants.add(new DraftItineraryPlanner.UserWant(x.text(), x.areaKeyword(), time, null,
                     accepted.containsKey(PlaceNames.exactKey(x.text())), x.exactPlace(), null, null));
         }

@@ -1074,6 +1074,7 @@ class ItineraryServiceTest {
         ItineraryResponse shared = itineraryService.getSharedItinerary("token");
 
         assertThat(shared.qualityNotices()).isEmpty();
+        assertThat(shared.revision()).isNull();
         assertThat(shared.steps()).hasSize(6);
         assertThat(shared.totalBudget()).isNull();
         assertThat(shared.budgetComparison()).isNull();

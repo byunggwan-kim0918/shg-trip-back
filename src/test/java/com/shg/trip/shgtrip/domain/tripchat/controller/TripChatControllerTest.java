@@ -53,7 +53,7 @@ class TripChatControllerTest {
 
     private TripChatResponse sample() {
         return new TripChatResponse(id.toString(), 3, "ASKING", null, null, List.of(),
-                new TripChatResponse.Summary(List.of(), List.of(), false), null, null, null, null);
+                new TripChatResponse.Summary(List.of(), List.of(), false), null, null, null, null, false);
     }
 
     @Test

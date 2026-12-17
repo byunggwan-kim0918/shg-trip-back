@@ -26,16 +26,19 @@ public final class WantMatcher {
 
     private static final Pattern GENERIC_MEAL = Pattern.compile(
             "^(?:에(?:는)?\\s*)?(아침|점심|저녁)(?:을|를)?\\s*(?:먹기|식사(?:하기)?)$");
+    // 두 어순 모두 같은 장소격을 쓰고 식당명·메뉴가 따로 주어진 경우에는 권역 식사로 추정하지 않는다.
+    private static final String MEAL_LOCATION =
+            "(.+?)(?:에서|에\\s*가서|[을를]\\s*방문해(?:서)?\\s*그곳에서)\\s*";
     private static final Pattern MEAL_IN_AREA = Pattern.compile(
-            "^(.+?)에서\\s*(점심|저녁)(?:을|를)?(?:\\s*따로)?(?:\\s*(?:먹기|식사하기|식사))?$");
+            "^" + MEAL_LOCATION + "(점심|저녁)(?:을|를)?(?:\\s*따로)?(?:\\s*(?:먹기|식사하기|식사))?$");
 
     private static final Pattern PERIOD_THEN_AREA = Pattern.compile(
-            "^(점심|저녁)(?:에는|에|은|는)?\\s+(.+?)에서\\s*(?:먹기|식사하기|식사)$");
+            "^(점심|저녁)(?:에는|에|은|는)?\\s+" + MEAL_LOCATION + "(?:먹기|식사하기|식사)$");
 
     private record RegionalRequest(String area, String period) {}
 
     private static RegionalRequest regionalRequest(String text) {
-        String scoped = withoutVisitScope(text).replaceFirst("^에(?:는)?\\s+", "");
+        String scoped = withoutVisitScope(text).replaceFirst("^(?:\\(\\s*\\)\\s*)?(?:에(?:는)?\\s+)?", "");
         var area = MEAL_IN_AREA.matcher(scoped);
         if (area.matches()) return new RegionalRequest(area.group(1), area.group(2));
         var period = PERIOD_THEN_AREA.matcher(scoped);
@@ -72,7 +75,7 @@ public final class WantMatcher {
     }
 
     static AreaMeal areaMeal(String text, TripConditions.Layout layout) {
-        if (text == null || !text.contains("에서") || layout == null || layout.visitAreas().isEmpty()) return null;
+        if (text == null || layout == null || layout.visitAreas().isEmpty()) return null;
         var request = regionalRequest(text);
         if (request == null) return null;
         String regionName = PlaceNames.exactKey(request.area());
@@ -125,7 +128,7 @@ public final class WantMatcher {
     private static final Pattern ORDINAL_DAY = Pattern.compile("첫\\s*날|둘째\\s*날|셋째\\s*날|넷째\\s*날|다섯째\\s*날|여섯째\\s*날|일곱째\\s*날|마지막\\s*날|最終日");
     private static final Pattern PERIOD = Pattern.compile("(?:^|\\s)(오전|오후|아침)(?:에)?(?:\\s|$)");
     private static final Pattern SCOPE_PARTICLE = Pattern.compile(
-            "(?:^|\\s)(?:에|에는|와|과|및|또는|오전에?|오후에?|(?:아침|점심|저녁)(?:에는|에|은|는)?|밤에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
+            "(?:^|\\s)(?:에|에도|에는|와|과|및|또는|오전에?|오후에?|(?:아침|점심|저녁)(?:에는|에|은|는)?|밤에?|최소|이상|씩|이후|이전|부터|까지)(?=\\s|$)");
 
 
     private static final Pattern HOUR_MENTION = Pattern.compile("(?:[0-9]|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\\s*시(?!간)");
@@ -201,7 +204,9 @@ public final class WantMatcher {
                 choices = Set.copyOf(List.of(minute, second));
                 earliest = Math.min(minute, second);
                 latest = Math.max(minute, second);
-            } else if (START_EVENT.matcher(between).find() && END_EVENT.matcher(suffix).find()) {
+            } else if (END_LABEL.matcher(between).find()
+                    || (START_EVENT.matcher(between).find() || START_LABEL.matcher(value.substring(0, clocks.getFirst().start())).find())
+                    && END_EVENT.matcher(suffix).find()) {
                 String endBound = clockBound(suffix);
                 if (lowerBound(bound)) latest = null;
                 if (upperBound(bound)) earliest = null;
@@ -224,7 +229,8 @@ public final class WantMatcher {
         } else if (minute != null) {
             if (lowerBound(bound)) latest = null;
             if (upperBound(bound)) earliest = null;
-            if (END_EVENT.matcher(value.substring(clocks.getFirst().end())).find()) {
+            if (END_LABEL.matcher(value.substring(0, clocks.getFirst().start())).find()
+                    || END_EVENT.matcher(value.substring(clocks.getFirst().end())).find()) {
                 earliestEnd = earliest;
                 latestEnd = latest;
                 earliest = latest = minute = null;
@@ -324,8 +330,28 @@ public final class WantMatcher {
     private static final Pattern RANGE_CONNECTOR = Pattern.compile("(?:에\\s*)?(?:이후|에서|부터|[~～–—-])");
     private static final Pattern CHOICE = Pattern.compile("또는|아니면|혹은");
     private static final Pattern DAY_CHOICE = Pattern.compile("(?:날|일차)\\s*(?:또는|아니면|혹은)");
-    private static final Pattern END_EVENT = Pattern.compile("종료|마치|마쳐|끝내|퇴장|관람\\s*완료");
-    private static final Pattern START_EVENT = Pattern.compile("입장|도착|시작");
+    private static final Pattern END_EVENT = Pattern.compile("종료|마치|마쳐|끝내|퇴장|나와(?:야|\\s*주[가-힣]*)|관람\\s*완료");
+    private static final Pattern START_EVENT = Pattern.compile("입장|도착|시작|방문");
+    private static final Pattern START_LABEL = eventLabel(START_EVENT);
+    private static final Pattern END_LABEL = eventLabel(END_EVENT);
+
+    private static Pattern eventLabel(Pattern event) {
+        return Pattern.compile("(?:^|[\\s,，])(?:" + event + ")(?:\\s*시각|\\s*시간)?[은는이을]?\\s*[:：]?\\s*$");
+    }
+
+    // 종료 표지가 시각 앞에 오거나 뒤에 올 수 있다. 다른 장소를 목적어로 둔 문장은 연결하지 않는다.
+    private static final Pattern EXIT_MODIFIER = Pattern.compile(
+            "^(?:(?:단|그리고)[,，]?\\s*)?(?:(?:이곳|그곳|여기|거기)에서\\s*)?(?:늦어도\\s*)?"
+                    + "(?:(?:" + END_EVENT + ")(?:은|는)?\\s*" + CLOCK + "(?:까지|이전|이후|부터)?"
+                    + "|" + CLOCK + "\\s*(?:에는|에|까지는?|이전|이후|부터)?\\s*(?:관람을?\\s*)?(?:" + END_EVENT + "))");
+
+    static String exitCondition(String text) {
+        var match = EXIT_MODIFIER.matcher(text);
+        if (!match.find()) return null;
+        String rest = text.substring(match.end());
+        if (rest.matches("(?s)^\\s*(?:하지|할\\s*필요|지\\s*않|안\\s*해도|도\\s*돼).*")) return null;
+        return match.group() + rest.replaceFirst("(?s)^([가-힣]*).*", "$1");
+    }
 
     private static boolean lowerBound(String bound) {
         return "이후".equals(bound) || "부터".equals(bound);
@@ -401,7 +427,21 @@ public final class WantMatcher {
                 || Set.of("cafe", "café", "tea room", "cafe_drink").contains(subtype);
     }
 
+    private static boolean menuLabel(String key, String label) {
+        return com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes.menuLabel(key, label);
+    }
+
     private static boolean cafeFits(String requested, PlaceCandidate place) {
+        String target = requested.replaceFirst("\\s*(?:전망|뷰|조망)$", "").strip();
+        if (!target.equals(requested) || target.matches("바다|해변|호수|강|산|숲|야경|오션")) {
+            if (target.isBlank()) return false;
+            String view = target.matches("바다|오션") ? "(?:바다|오션)" : Pattern.quote(target);
+            Pattern sight = Pattern.compile(view + "(?:가|를|이|을)?(?:한눈에|멀리|바로|한눈으로)?(?:전망|뷰|조망|보이|보는|볼수있|내려다보|보여)");
+            return Arrays.stream(Objects.toString(place.description(), "").split("[.!?。\\n]"))
+                    .map(PlaceNames::exactKey)
+                    .anyMatch(sentence -> sight.matcher(sentence).find()
+                            && !sentence.matches(".*(?:없|않|아니|막혀|불가|안보|가려).*"));
+        }
         String facts = PlaceNames.exactKey(String.join(" ",
                 Objects.toString(place.displayName(), ""), Objects.toString(place.category(), ""),
                 Objects.toString(place.description(), ""), place.tags() == null ? "" : String.join(" ", place.tags())));
@@ -439,8 +479,8 @@ public final class WantMatcher {
         var visit = place.visit();
         String key = key(dish);
         if (key.isBlank()) return Evidence.UNKNOWN;
-        if (visit != null && (visit.dishes().stream().map(WantMatcher::key).anyMatch(key::equals)
-                || visit.serviceDishes().stream().anyMatch(d -> d.names().contains(key)))) return Evidence.CONFIRMED;
+        if (visit != null && (visit.dishes().stream().map(WantMatcher::key).anyMatch(label -> menuLabel(key, label))
+                || visit.serviceDishes().stream().anyMatch(d -> d.names().stream().anyMatch(n -> menuLabel(key, n))))) return Evidence.CONFIRMED;
         return Evidence.UNKNOWN;
     }
 

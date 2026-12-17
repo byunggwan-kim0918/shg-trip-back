@@ -692,6 +692,8 @@ class TripRequestMapperTest {
         assertThat(GeneratorSupport.experienceTiming("해운대 일출")).isEqualTo("morning");
         assertThat(GeneratorSupport.experienceTiming("일출 야경")).isNull();
         assertThat(GeneratorSupport.experienceTiming("아침고요수목원")).isNull();
+        assertThat(GeneratorSupport.experienceTiming("둘째 날 아침은 언덕 공원 산책")).isEqualTo("morning");
+        assertThat(GeneratorSupport.experienceTiming("둘째 날 아침고요수목원은 산책")).isNull();
         assertThat(TripRequestMapper.areaKeyword("아침고요수목원", "가평")).isEqualTo("아침고요수목원");
     }
 
