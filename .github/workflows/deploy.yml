@@ -1,24 +1,13 @@
 name: Deploy Backend
+run-name: Deploy Backend ${{ github.sha }} (${{ inputs.app_task_definition || 'current' }})
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - 'terraform/**'
-      - 'docs/**'
-      - '*.md'
-      - '.github/workflows/deploy.yml'
-      - '.github/workflows/routing-direct-refresh.yml'
-      - '.github/workflows/terraform.yml'
-      - 'scripts/routing/direct_index.py'
-      - 'scripts/routing/publish_direct.py'
-      - 'scripts/routing/tago_direct_index.py'
-      - 'scripts/routing/test_direct_index.py'
-      - 'scripts/routing/test_publish_direct.py'
-      - 'place-pipeline/pipeline/dedup.py'
-      - 'place-pipeline/tests/test_dedup.py'
   workflow_dispatch:
     inputs:
+      approved_sha:
+        description: '운영 반영을 요청하는 main 전체 커밋 SHA'
+        type: string
+        required: true
       app_task_definition:
         description: '적용할 앱 태스크 리비전 (예시 shgtrip-app:29)'
         type: string
@@ -28,18 +17,61 @@ env:
   AWS_REGION: ap-northeast-2
   ECS_CLUSTER: shgtrip-cluster
 
+concurrency:
+  group: production-backend
+  cancel-in-progress: false
+
 permissions:
-  id-token: write
+  actions: read
   contents: read
+  id-token: write
 
 jobs:
   build-and-deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'byunggwan-kim0918/shg-trip-back' &&
+      github.run_attempt == 1 && inputs.approved_sha == github.sha
+    timeout-minutes: 45
     # ECS 태스크 정의(app·batch)가 ARM64라 같은 아키텍처 러너에서 빌드한다. 다른 러너에서 빌드한 이미지는 태스크가 뜨지 못한다.
     runs-on: ubuntu-24.04-arm
     environment: production
 
     steps:
+      - name: Verify production approval and main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+          REQUESTED_APP_TASK: ${{ inputs.app_task_definition }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTOR_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]] || exit 1
+          [[ "$GITHUB_REPOSITORY" == byunggwan-kim0918/shg-trip-back && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]] || exit 1
+          [[ -z "$REQUESTED_APP_TASK" || "$REQUESTED_APP_TASK" =~ ^shgtrip-app:[1-9][0-9]*$ ]] || exit 1
+          # 보호 설정이 없거나 우회된 경우에도 이번 실행의 별도 승인이 있어야 한다.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --arg actor "$GITHUB_ACTOR_ID" '
+              [.[] | select(any(.environments[]; .name == "production"))]
+              | length == 1 and .[0].state == "approved" and .[0].user.type == "User"
+                and (.[0].user.id | type == "number" and (tostring != $actor))' >/dev/null || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .workflow_runs | max_by(.run_number)
+              | .event == "push" and .head_branch == "main" and .head_sha == $sha
+                and .status == "completed" and .conclusion == "success"' >/dev/null || exit 1
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || exit 1
+          [[ "$main_sha" == "$GITHUB_SHA" ]] || exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check source revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
@@ -119,26 +151,32 @@ jobs:
         id: build
         env:
           ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
-          APP_REPO: shgtrip/app
-          BATCH_REPO: shgtrip-batch
+        shell: bash
         run: |
-          docker build -t app-image:$IMAGE_TAG .
+          set -euo pipefail
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID"
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "app-image:$tag" .
+          # 푸시한 매니페스트와 ECR의 응답을 대조하고 ECS에서는 태그를 다시 해석하지 않는다.
+          publish() {
+            local repo="$1" output="$2" image="$ECR_REGISTRY/$1" digest remote
+            docker tag "app-image:$tag" "$image:$tag"
+            digest=$(docker push "$image:$tag" | awk '/digest: sha256:/ {print $3}')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+            remote=$(aws ecr batch-get-image --repository-name "$repo" --image-ids "imageTag=$tag" \
+              --query 'images[0].imageId.imageDigest' --output text)
+            [[ "$remote" == "$digest" ]] || exit 1
+            printf '%s=%s@%s\n' "$output" "$image" "$digest" >> "$GITHUB_OUTPUT"
+          }
+          publish shgtrip/app image
+          publish shgtrip-batch batch_image
 
-          # 앱 ECR — SHA + latest 듀얼 태깅
-          docker tag app-image:$IMAGE_TAG $ECR_REGISTRY/$APP_REPO:$IMAGE_TAG
-          docker tag app-image:$IMAGE_TAG $ECR_REGISTRY/$APP_REPO:latest
-          docker push $ECR_REGISTRY/$APP_REPO:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$APP_REPO:latest
-
-          # 배치 ECR — SHA + latest
-          docker tag app-image:$IMAGE_TAG $ECR_REGISTRY/$BATCH_REPO:$IMAGE_TAG
-          docker tag app-image:$IMAGE_TAG $ECR_REGISTRY/$BATCH_REPO:latest
-          docker push $ECR_REGISTRY/$BATCH_REPO:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$BATCH_REPO:latest
-
-          echo "image=$ECR_REGISTRY/$APP_REPO:$IMAGE_TAG" >> $GITHUB_OUTPUT
-          echo "batch_image=$ECR_REGISTRY/$BATCH_REPO:$IMAGE_TAG" >> $GITHUB_OUTPUT
+      - name: Recheck main before ECS changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || exit 1
+          [[ "$main_sha" == "$GITHUB_SHA" ]] || exit 1
 
       - name: Render new task definition with updated image
         id: task-def
@@ -149,12 +187,26 @@ jobs:
           image: ${{ steps.build.outputs.image }}
 
       - name: Deploy to ECS Service
+        id: deploy
         uses: aws-actions/amazon-ecs-deploy-task-definition@a00d4d57ac0de1a99b39fe469f3d898d38717c2b # v2.6.4
         with:
           task-definition: ${{ steps.task-def.outputs.task-definition }}
           service: shgtrip-app
           cluster: ${{ env.ECS_CLUSTER }}
-          wait-for-service-stability: false
+          wait-for-service-stability: true
+
+      - name: Check active app revision before registering batch
+        env:
+          TARGET_TASK: ${{ steps.deploy.outputs.task-definition-arn }}
+        run: |
+          set -euo pipefail
+          [[ -n "$TARGET_TASK" ]] || exit 1
+          aws ecs describe-services --cluster "$ECS_CLUSTER" --services shgtrip-app |
+            jq -e --arg task "$TARGET_TASK" '
+              .services[0] | .taskDefinition == $task and .desiredCount > 0
+              and .runningCount == .desiredCount and .pendingCount == 0
+              and (.deployments | length == 1) and .deployments[0].taskDefinition == $task
+              and .deployments[0].rolloutState == "COMPLETED"' >/dev/null || exit 1
 
       # 배치는 service 없이 등록만 한다 — Step Functions가 패밀리의 최신 리비전으로 실행
       - name: Download current batch task definition
