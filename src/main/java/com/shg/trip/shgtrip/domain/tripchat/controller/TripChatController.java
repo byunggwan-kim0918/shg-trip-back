@@ -91,8 +91,11 @@ public class TripChatController {
 
     @PostMapping("/{id}/remove-condition")
     public ApiResponse<TripChatResponse> removeCondition(@PathVariable UUID id, @Valid @RequestBody Removal request,
-                                                        @AuthenticationPrincipal UserPrincipal principal) {
-        return ApiResponse.success(tripChatService.removeCondition(userId(principal), id, request.jobId(),
+                                                        @AuthenticationPrincipal UserPrincipal principal,
+                                                        HttpServletRequest httpRequest) {
+        Long owner = userId(principal);
+        requireCurrentClient(httpRequest);
+        return ApiResponse.success(tripChatService.removeCondition(owner, id, request.jobId(),
                 request.expectedVersion(), request.conditionId()));
     }
 
@@ -102,8 +105,16 @@ public class TripChatController {
                                                  @AuthenticationPrincipal UserPrincipal principal,
                                                  HttpServletRequest httpRequest) {
         userId(principal);
+        requireCurrentClient(httpRequest);
         return ApiResponse.success(tripChatService.confirm(
                 GenerationRequester.of(principal, ClientIp.resolve(httpRequest)), id, request.expectedVersion()));
+    }
+
+    private static void requireCurrentClient(HttpServletRequest request) {
+        if (!"2".equals(request.getHeader("X-Trip-Chat-Version"))) {
+            throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
+                    "이 화면은 이전 버전입니다. 작성한 조건을 확인하고 새 탭에서 여행 메모를 다시 열어 주세요.");
+        }
     }
 
     private static Long userId(UserPrincipal principal) {

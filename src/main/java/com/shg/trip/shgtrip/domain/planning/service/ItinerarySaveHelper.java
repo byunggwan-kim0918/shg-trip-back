@@ -41,6 +41,7 @@ public class ItinerarySaveHelper {
     private final ActiveUserGuard activeUserGuard;
     private final PlaceRepository placeRepository;
     private final QualityGate qualityGate;
+    private final GenerationJobs jobs;
 
     /** @param verdict 저장한 엔티티의 관문 판정. 판정이 실패했으면 null */
     public record Saved(Itinerary itinerary, ItineraryRules.Verdict verdict) {}
@@ -100,17 +101,29 @@ public class ItinerarySaveHelper {
     }
 
     @Transactional
+    public Saved saveGenerated(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
+                               QualityGate.PlanContext context, SavedTripRevision revision, String jobId) {
+        jobs.prepareSave(jobId, userId);
+        Saved saved = save(data, input, userId, referenceCenters, context, revision);
+        jobs.saved(jobId, userId, saved.itinerary().getId());
+        return saved;
+    }
+
+    @Transactional
     public Saved saveResumed(ItineraryData data, EnrichedInput input, Long userId, List<double[]> referenceCenters,
                              QualityGate.PlanContext planContext, SavedTripRevision revision, String jobId,
                              BooleanSupplier active) {
         requireActiveJob(active);
+        jobs.prepareSave(jobId, userId);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void beforeCommit(boolean readOnly) {
                 requireActiveJob(active);
             }
         });
-        return save(data, input, userId, referenceCenters, planContext, revision, UUID.fromString(jobId));
+        Saved saved = save(data, input, userId, referenceCenters, planContext, revision, UUID.fromString(jobId));
+        jobs.saved(jobId, userId, saved.itinerary().getId());
+        return saved;
     }
 
     @Transactional(readOnly = true)

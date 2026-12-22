@@ -1,6 +1,7 @@
 package com.shg.trip.shgtrip.domain.planning.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.ItineraryGenerateRequest;
+import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.itinerary.dto.TripLayout;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalog;
 import com.shg.trip.shgtrip.domain.place.catalog.PlaceCatalogPromoter;
@@ -173,17 +174,20 @@ public class DraftRequestFactory {
             if (same.size() > 1) {
                 throw new BusinessException(ErrorCode.INVALID_INPUT, "같은 이름의 장소가 여러 곳이에요. 지점을 확인해 주세요.");
             }
+            var intent = ExplicitWishScope.intent(named.visitText(), TripConditions.Intent.Origin.USER_TEXT,
+                    named.dish() == null ? TripConditions.Intent.Action.VISIT : TripConditions.Intent.Action.EAT,
+                    named.dish() == null ? named.name() : named.dish(), named.name(), List.of());
             if (same.size() == 1) {
                 var existing = same.getFirst();
                 wants.set(wants.indexOf(existing), new DraftItineraryPlanner.UserWant(label, existing.place(), null,
-                        existing.pinned(), existing.accepted(), true, named.dish(), named.meal()));
+                        existing.pinned(), existing.accepted(), true, named.dish(), named.meal(), intent));
                 mustDo.remove(existing.text());
                 mustDo.add(label);
                 continue;
             }
             mustDo.add(label);
             wants.add(new DraftItineraryPlanner.UserWant(label, named.name(), null, null,
-                    accepted.containsKey(nameKey), true, named.dish(), named.meal()));
+                    accepted.containsKey(nameKey), true, named.dish(), named.meal(), intent));
         }
         for (var food : ExplicitWishScope.requiredDishes(request.description())) {
             if (wants.stream().anyMatch(w -> !w.requiresIdentity() && PlaceNames.exactKey(w.text())
@@ -243,8 +247,20 @@ public class DraftRequestFactory {
                         new TripConditions.Endpoints(
                                 explicitEndpoint(arrivalName, request.arrivalTime(), arrivalHub),
                                 explicitEndpoint(departureName, request.departureTime(), departureHub))),
-                reservations, null, explicitWishLists, request.revision() != null);
+                reservations, null, explicitWishLists, request.revision() != null, Map.of(), keptDays(request), Map.of(),
+                request.consultation() == null ? Map.of() : request.consultation().confirmedIntents());
         return new Prepared(draftRequest, input, notices);
+    }
+
+    /** 이전에 직접 선택한 날짜를 새 여행의 일차로 환산한다. 기간 밖의 선택은 저장 관문에서 거부한다. */
+    static Map<Long, Set<Integer>> keptDays(ItineraryGenerateRequest request) {
+        if (request.revision() == null) return Map.of();
+        return request.revision().visits().stream()
+                .filter(SavedTripRevision.Visit::keep)
+                .filter(v -> !v.date().isBefore(request.startDate()) && !v.date().isAfter(request.endDate()))
+                .collect(Collectors.groupingBy(SavedTripRevision.Visit::placeId, Collectors.mapping(
+                        v -> Math.toIntExact(ChronoUnit.DAYS.between(request.startDate(), v.date()) + 1),
+                        Collectors.toUnmodifiableSet())));
     }
 
     /**

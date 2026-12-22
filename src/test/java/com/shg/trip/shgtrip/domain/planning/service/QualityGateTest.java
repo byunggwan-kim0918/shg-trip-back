@@ -19,6 +19,7 @@ import com.shg.trip.shgtrip.global.util.GeoUtils;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
+import com.shg.trip.shgtrip.global.exception.BusinessException;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -46,6 +47,21 @@ class QualityGateTest {
     private final ObjectMapper objectMapper = Jackson2ObjectMapperBuilder.json()
             .featuresToDisable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).build();
     private final QualityGate gate = new QualityGate(objectMapper, mock(PlaceFactsReader.class));
+
+    @Test
+    void brokenContextCannotBecomeAnUnconstrainedEditOrSave() throws Exception {
+        var trip = itinerary(fullDay(), null);
+        var broken = mock(ObjectMapper.class);
+        when(broken.writeValueAsString(org.mockito.ArgumentMatchers.any(QualityGate.PlanContext.class)))
+                .thenThrow(new IllegalStateException("write failed"));
+        var rules = new ItineraryRules.Context("normal", "any", trip.getStartDate(), 1, null);
+        var guarded = new QualityGate(broken, mock(PlaceFactsReader.class));
+        assertThatThrownBy(() -> guarded.admit(trip, new QualityGate.PlanContext(rules, List.of())))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("기록");
+        assertThat(trip.getPlanContext()).isNull();
+        trip.applyQuality(List.of(), "{");
+        assertThatThrownBy(() -> gate.editBlocking(trip)).isInstanceOf(BusinessException.class);
+    }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = VisitFacts.Unavailable.class,

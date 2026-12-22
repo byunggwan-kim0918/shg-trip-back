@@ -1130,4 +1130,26 @@ class ItineraryServiceTest {
     private ItineraryStep stepById(long id) {
         return itinerary.getSteps().stream().filter(st -> st.getId().equals(id)).findFirst().orElseThrow();
     }
+
+    @Test
+    void finalizationReadsLockedRevisionBeforeRecordingOneEvent() {
+        mockFind();
+        var order = org.mockito.Mockito.inOrder(itineraryRepository, editEventRepository);
+        itineraryService.finalizeItinerary(ITINERARY_ID, USER_ID);
+        order.verify(itineraryRepository).findByIdForUpdate(ITINERARY_ID);
+        order.verify(itineraryRepository).findByIdWithDetails(ITINERARY_ID);
+        order.verify(editEventRepository).save(any());
+        itineraryService.finalizeItinerary(ITINERARY_ID, USER_ID);
+        verify(editEventRepository, times(1)).save(any());
+    }
+
+    @Test
+    void staleFinalizationPreservesDraft() {
+        mockFind();
+        assertThatThrownBy(() -> itineraryService.finalizeItinerary(ITINERARY_ID, USER_ID, 9999))
+                .isInstanceOf(BusinessException.class)
+                .extracting("errorCode").isEqualTo(ErrorCode.ITINERARY_VERSION_CONFLICT);
+        verify(editEventRepository, never()).save(any());
+        assertThat(itinerary.getStatus()).isEqualTo(Itinerary.ItineraryStatus.DRAFT);
+    }
 }

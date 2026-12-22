@@ -13,11 +13,13 @@ import com.shg.trip.shgtrip.domain.tripchat.entity.TripChatSession;
 import com.shg.trip.shgtrip.domain.tripchat.repository.TripChatSessionRepository;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
+import com.shg.trip.shgtrip.domain.planning.dto.TripConditions.Intent;
 import com.shg.trip.shgtrip.domain.planning.service.QualityGate;
 import com.shg.trip.shgtrip.domain.tripchat.model.SavedConsultation;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -41,6 +43,26 @@ class SavedTripFollowUp {
         return qualityGate.savedConsultation(itinerary);
     }
 
+    SavedConsultation reuse(long userId, SavedTripRevision revision, SavedConsultation live,
+                            LocalDate start, LocalDate end) {
+        if (revision == null) return live;
+        var original = owned(userId, revision.itineraryId());
+        if (original.getVersion() != revision.version()) {
+            throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT, "원본 일정이 수정됐어요. 최신 일정에서 상담을 다시 열어 주세요.");
+        }
+        if (!start.equals(original.getStartDate()) || !end.equals(original.getEndDate())) return live;
+        var rules = qualityGate.conditionsOf(original);
+        if (rules == null || rules.wants() == null) return live;
+        var intents = new LinkedHashMap<String, Intent>();
+        for (var want : rules.wants()) {
+            var intent = want.intent();
+            if (intent != null && intent.id() != null && intent.scope() != null && intent.scope().startChoices() != null) {
+                intents.put(intent.id(), intent);
+            }
+        }
+        return live.withConfirmed(intents);
+    }
+
     Itinerary owned(long userId, long id) {
         return itineraries.findByIdForUpdate(id).filter(it -> Objects.equals(it.getUserId(), userId))
                 .orElseThrow(() -> new BusinessException(ErrorCode.ITINERARY_NOT_FOUND));
@@ -58,7 +80,16 @@ class SavedTripFollowUp {
         Set<Long> selectedSteps = new LinkedHashSet<>();
         Set<Integer> reordered = new LinkedHashSet<>();
         Set<Long> replacements = new LinkedHashSet<>();
-        for (ItineraryEditEvent e : edits.findByItineraryIdAndUserIdOrderById(it.getId(), it.getUserId())) {
+        var history = edits.findByItineraryIdAndUserIdOrderById(it.getId(), it.getUserId());
+        // 순서를 바꾸지 않은 편집은 이력이 없다. 직전 행을 추측해서 취소하지 않는다.
+        Set<Long> undone = new LinkedHashSet<>();
+        for (var event : history) {
+            if (event.getType() == ItineraryEditEvent.Type.UNDO_STEP && event.getPayload() != null) {
+                addId(undone, event.getPayload().get("editId"));
+            }
+        }
+        for (ItineraryEditEvent e : history) {
+            if (undone.contains(e.getId())) continue;
             switch (e.getType()) {
                 case DELETE_STEP -> addId(removed, e.getPayload().get("placeId"));
                 case SELECT_ALTERNATIVE -> {

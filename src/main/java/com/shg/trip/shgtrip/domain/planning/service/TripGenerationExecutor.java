@@ -16,7 +16,6 @@ import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
-import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -64,6 +63,7 @@ public class TripGenerationExecutor {
     private final GenerationTraceRecorder traceRecorder;
     private final PlanningCountries planningCountries;
     private final TransferReadiness transferReadiness;
+    private final GenerationJobs jobs;
 
     private TransferRecovery recovery;
     private TripRoutes recoveryRoutes;
@@ -77,7 +77,9 @@ public class TripGenerationExecutor {
     @Async("planningExecutor")
     public void execute(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter) {
         if (!emitter.beginExecution(jobId)) return;
-        guarded(jobId, emitter, () -> run(jobId, request, userId, emitter, System.nanoTime()));
+        guarded(jobId, emitter, () -> {
+            if (jobs.begin(jobId, userId)) run(jobId, request, userId, emitter, System.nanoTime());
+        });
     }
 
     private void guarded(String jobId, GenerationStream emitter, Runnable action) {
@@ -85,7 +87,9 @@ public class TripGenerationExecutor {
         try {
             action.run();
         } catch (CancellationException e) {
-            emitter.complete();
+            // 기한 초과나 원격 취소에는 로컬 취소 알림이 없다. 이미 닫힌 스트림은 send를 무시한다.
+            sendError(emitter, ErrorCode.GENERATION_CANCELLED.getCode(),
+                    "생성이 중단되어 저장하지 않았어요. 조건을 확인한 뒤 다시 요청해 주세요.");
         } catch (BusinessException e) {
             log.error("일정 생성 실패 (jobId={}): {}", jobId, e.getMessage());
             sendError(emitter, e.getErrorCode().getCode(), e.userMessage());
@@ -99,7 +103,7 @@ public class TripGenerationExecutor {
 
     private void run(String jobId, ItineraryGenerateRequest request, Long userId, GenerationStream emitter,
                      long started) {
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         var conflict = ItineraryRules.bookingConflict(request.startDate(), request.reservations());
         if (conflict != null) {
             throw new QualityGate.Rejected(new ItineraryRules.Verdict(
@@ -120,7 +124,7 @@ public class TripGenerationExecutor {
             return;
         }
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "SEARCHING", 20, "장소를 검색하고 있습니다...");
         DraftRequestFactory.Prepared prepared = withHeartbeat(emitter,
                 () -> requestFactory.prepare(request, enriched.enrichedInput()));
@@ -131,11 +135,11 @@ public class TripGenerationExecutor {
                 + "순서 유지는 방문 경험이 아니므로 wants에 넣지 마세요. 추가 선호는 별도 항목으로 다루세요.\n"
                 + request.revision().summary());
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "SELECTING", 50, "날짜별 장소를 선택하고 있습니다...");
         DraftCallGenerator.Drafted drafted = withHeartbeat(emitter, () -> modelCall(() -> tripPlanner.draft(base, prompt)));
 
-        if (cancellationRegistry.isCancelled(jobId)) return;
+        if (cancellationRegistry.isCancelled(jobId)) throw new CancellationException();
         sendProgress(emitter, "OPTIMIZING", 65, "동선과 시간을 확정하고 있습니다...");
         TripPlanner.Planned planned;
         try {
@@ -331,16 +335,16 @@ public class TripGenerationExecutor {
             saved = saveHelper.saveResumed(data, legacyInput(input), userId, centers, context, request.revision(),
                     jobId, resumeActive);
         } else {
-            saved = request.revision() == null ? saveHelper.save(data, legacyInput(input), userId, centers, context)
-                    : saveHelper.save(data, legacyInput(input), userId, centers, context, request.revision());
+            saved = saveHelper.saveGenerated(data, legacyInput(input), userId, centers, context, request.revision(), jobId);
         }
         Itinerary itinerary = saved.itinerary();
         // 완료 전송보다 먼저 남긴다. 뒤에 남기면 그 사이 지운 일정의 기록(요청 문장 포함)이 삭제를 피해 남는다.
-        traceRecorder.recordTrip(itinerary, userId, jobId, request, input, timed(traceRun, started), saved.verdict(),
-                null);
-
-        resultStore.save(jobId, itinerary.getId(), userId);
-        generationPolicyService.recordSuccess(userId, jobId);
+        afterSave("trace", () -> traceRecorder.recordTrip(itinerary, userId, jobId, request, input,
+                timed(traceRun, started), saved.verdict(), null));
+        afterSave("result", () -> resultStore.save(jobId, itinerary.getId(), userId));
+        afterSave("quota", () -> {
+            if (generationPolicyService.recordSuccess(userId, jobId)) emitter.markSettled();
+        });
         // 저장 관문을 통과한 일정만 완성 화면에 넘긴다. 거부된 안은 사유와 조건 수정만 안내한다.
         sendStepStream(emitter, steps);
         sendQualityNotices(emitter, itinerary.getQualityNotices());
@@ -358,9 +362,10 @@ public class TripGenerationExecutor {
         try {
             storyGenerationService.generateAndAttach(jobId, emitter, itinerary.getId(), steps,
                     StorySaveHelper.Snapshot.of(itinerary), draftTitle, input, planned.draft().concept());
-        } catch (TaskRejectedException e) {
+        } catch (RuntimeException e) {
             log.warn("설명 작업 제출 거부 (jobId={}, itineraryId={})", jobId, itinerary.getId());
-            storyGenerationService.failStory(emitter, itinerary.getId());
+            afterSave("story", () -> storyGenerationService.failStory(emitter, itinerary.getId()));
+            emitter.complete();
         }
     }
 
@@ -435,6 +440,15 @@ public class TripGenerationExecutor {
 
     private static long elapsedMs(long started) {
         return (System.nanoTime() - started) / 1_000_000;
+    }
+
+    // 커밋한 일정을 후속 기록 실패로 다시 생성하지 않는다.
+    private static void afterSave(String stage, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException failure) {
+            log.warn("저장 후 처리 실패 stage={} type={}", stage, failure.getClass().getSimpleName());
+        }
     }
 
     private void sendProgress(GenerationStream emitter, String stage, int percentage, String message) {

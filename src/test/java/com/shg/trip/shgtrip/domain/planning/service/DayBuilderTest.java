@@ -1315,4 +1315,56 @@ class DayBuilderTest {
         assertThat(WantMatcher.visitScope("16:00 이후 14:00까지 관람", WEDNESDAY, 1).includesTime(900))
                 .isFalse();
     }
+
+    @Test
+    void lastAdmissionLimitsStartWhileClosingLimitsEnd() {
+        var museum = sight("한빛미술관", 35.16, 129.06);
+        for (int start : List.of(959, 960, 961)) {
+            var frame = frame(WINTER_WEDNESDAY, start, 21 * 60, false, List.of(), List.of());
+            var built = DayBuilder.build(frame, List.of(stop(museum, "sight", "afternoon")));
+            assertThat(built.steps().isEmpty()).as("start=%d", start).isEqualTo(start > 960);
+            if (start <= 960) assertThat(built.steps().getFirst().endTime()).isLessThanOrEqualTo("17:00");
+        }
+        var early = place("작은미술관", "Arts and Entertainment > Museum", "SIGHT",
+                35.16, 129.06, "수요일: 09:00 ~ 16:00");
+        var frame = frame(WEDNESDAY, 990, 21 * 60, false, List.of(), List.of());
+        assertThat(DayBuilder.build(frame, List.of(stop(early, "sight", "afternoon"))).steps()).isEmpty();
+    }
+
+    @Test
+    void lastDayDefaultYieldsOnlyToRequiredVisitsOnThatDay() {
+        var gallery = sight("빛공방", 35.16, 129.06);
+        for (String start : List.of("15:29", "15:30", "15:31", "16:30")) {
+            var window = WantMatcher.visitScope("둘째 날 " + start + "에 방문", WEDNESDAY, 2, true);
+            var visit = new DayBuilder.Stop(gallery, "sight", "afternoon", List.of(), true,
+                    null, null, null, null, window, 90);
+            int end = java.time.LocalTime.parse(start).toSecondOfDay() / 60 + 90;
+            assertThat(DayBuilder.defaultDayEnd(List.of(visit), 2, 1, 1020)).isEqualTo(Math.max(end, 1020));
+            assertThat(DayBuilder.defaultDayEnd(List.of(visit), 1, 1, 1020)).isEqualTo(1020);
+            var optional = new DayBuilder.Stop(gallery, "sight", "afternoon", List.of(), false,
+                    null, null, null, null, window, 90);
+            assertThat(DayBuilder.defaultDayEnd(List.of(optional), 2, 1, 1020)).isEqualTo(1020);
+        }
+    }
+
+    @Test
+    void sessionHoursAffectPlacementOnlyWhenTheVisitorLeftTimeOpen() {
+        var facts = new com.shg.trip.shgtrip.domain.place.entity.PlaceAttributes(null, "experience", null,
+                null, null, null, java.util.Map.of("expguide", "초목염색; 오전반 취소; 오후 전 회차 정상 운영"));
+        var studio = new PlaceCandidate(1, nextId++, "빛공방", null, "Museum", List.of(), "Busan", "KR",
+                BigDecimal.valueOf(35.16), BigDecimal.valueOf(129.06), null, null, 0.0, null, null, null, null,
+                false, null, null, null, null, "SIGHT", null, true, null, facts, null, null);
+        var intent = ExplicitWishScope.intent("첫날 초목염색 체험", TripConditions.Intent.Origin.USER_TEXT,
+                TripConditions.Intent.Action.EXPERIENCE, "초목염색", "빛공방", List.of());
+        var flexible = intent.withScope(WantMatcher.visitScope("첫날 관람", WEDNESDAY, 2, true));
+        var hours = DraftItineraryPlanner.placementWindow(flexible, studio, WEDNESDAY, 2);
+        assertThat(hours.includes(1, 719, 809)).isFalse();
+        assertThat(hours.includes(1, 720, 810)).isTrue();
+        assertThat(hours.includes(2, 720, 810)).isFalse();
+        assertThat(flexible.scope().timed()).isFalse();
+        for (String time : List.of("11:59", "12:00", "12:01")) {
+            var fixed = intent.withScope(WantMatcher.visitScope("첫날 " + time + "에 입장", WEDNESDAY, 2, true));
+            assertThat(DraftItineraryPlanner.placementWindow(fixed, studio, WEDNESDAY, 2)).isSameAs(fixed.scope());
+        }
+    }
 }

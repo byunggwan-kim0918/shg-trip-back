@@ -2,6 +2,7 @@ package com.shg.trip.shgtrip.domain.tripchat.service;
 
 import com.shg.trip.shgtrip.domain.itinerary.dto.SavedTripRevision;
 import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
+import com.shg.trip.shgtrip.domain.planning.service.ExplicitWishScope;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft;
 import com.shg.trip.shgtrip.domain.tripchat.model.Draft.Item;
 import com.shg.trip.shgtrip.domain.tripchat.model.DraftField;
@@ -10,6 +11,7 @@ import com.shg.trip.shgtrip.domain.tripchat.model.PlaceMatch;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 
 import java.time.LocalTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -82,6 +84,9 @@ record TimedVisitFix(String place, String wish) {
         List<Item> appointments = TripRequestMapper.userItems(draft, DraftField.BOOKED);
         var wishes = new ArrayList<>(TripRequestMapper.userItems(draft, DraftField.PRIORITIES));
         wishes.addAll(TripRequestMapper.userItems(draft, DraftField.NOTES));
+        var dates = TripRequestMapper.dates(draft);
+        int days = dates.start() == null || dates.end() == null ? 0
+                : (int) ChronoUnit.DAYS.between(dates.start(), dates.end()) + 1;
         for (Item wish : wishes) {
             String raw = Objects.toString(wish.raw(), wish.text());
             if (!CLOCK_IN_WISH.matcher(raw).find()) continue;
@@ -92,6 +97,8 @@ record TimedVisitFix(String place, String wish) {
                         && DAY_IN_WISH.matcher(clause).find() && CLOCK_IN_WISH.matcher(clause).find()
                         && !FLEXIBLE_TIME.matcher(clause).find());
                 if (!timed) continue;
+                // 동일 장소의 확정 일차·시각·체류 조건이 메모와 일치할 때만 질문을 생략한다.
+                if (ExplicitWishScope.sameFixedVisit(place.requiredVisit(), raw, dates.start(), days)) continue;
                 PlaceMatch target = matches.get(PlaceMatcher.key(DraftField.MUST_VISIT, name));
                 if (appointments.stream().anyMatch(a -> {
                     if (a.date() == null || a.time() == null) return false;

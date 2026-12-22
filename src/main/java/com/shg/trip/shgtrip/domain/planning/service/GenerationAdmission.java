@@ -9,6 +9,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
+import org.springframework.scheduling.annotation.Scheduled;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -99,9 +100,29 @@ public class GenerationAdmission {
     private final LlmUsageMeter llmUsageMeter;
     private final Duration guestUsedTtl;
     private final Clock clock;
+    private final GenerationJobs jobs;
+
+    // 확정 횟수는 DB의 누적값을 복제한다. 재시도 순서가 바뀌어도 두 번 더하지 않는다.
+    private static final RedisScript<Long> RELEASE = new DefaultRedisScript<>("""
+            redis.call('ZREM',KEYS[1],ARGV[1])
+            redis.call('ZREM',KEYS[2],ARGV[1])
+            if ARGV[2]=='1' then
+                local used=tonumber(redis.call('GET',KEYS[3]) or '0')
+                if not used or used<=tonumber(ARGV[3]) then
+                    redis.call('SET',KEYS[3],ARGV[3],'PX',ARGV[4])
+                end
+            end
+            if redis.call('GET',KEYS[4])==ARGV[1] then redis.call('DEL',KEYS[4]) end
+            return 1
+            """, Long.class);
+    private static final RedisScript<Long> CLEAR_INTERVAL = new DefaultRedisScript<>("""
+            if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end
+            return 0
+            """, Long.class);
 
     public GenerationAdmission(StringRedisTemplate redis, GenerationLimitProperties limits,
-                               GuestProperties guestProperties, LlmUsageMeter llmUsageMeter, Clock clock) {
+                               GuestProperties guestProperties, LlmUsageMeter llmUsageMeter, Clock clock, GenerationJobs jobs) {
+        this.jobs = jobs;
         this.redis = redis;
         this.limits = limits;
         this.llmUsageMeter = llmUsageMeter;
@@ -171,25 +192,47 @@ public class GenerationAdmission {
      * 생성이 끝났을 때 부른다. 같은 작업을 여러 번 불러도 비회원 횟수는 한 번만 확정된다.
      *
      * @param success 일정을 저장했을 때만 true
+     * @return 원장 정산까지 확인된 경우에만 true. 나머지는 종료 시 다시 확인한다.
      */
-    public void settle(String jobId, boolean success) {
+    public boolean settle(String jobId, boolean success) {
         try {
+            var outcome = jobs.find(jobId);
+            if (outcome != null) {
+                if (outcome.live() || outcome.settled()) return outcome.settled();
+                Long done = redis.execute(RELEASE, List.of(ACTIVE_KEY, GUEST_RESERVED_KEY + outcome.owner(),
+                                GUEST_USED_KEY + outcome.owner(), ACTIVE_USER_KEY + outcome.owner()),
+                        jobId, outcome.guest() ? "1" : "0", Integer.toString(outcome.used()),
+                        Long.toString(guestUsedTtl.toMillis()));
+                if (!Long.valueOf(1L).equals(done)) return false;
+                jobs.settled(jobId);
+                return true;
+            }
+            // 배포 전에 시작된 환승 작업은 Redis 예약만 존재한다.
             String owner = redis.opsForValue().get(ADMISSION_KEY + jobId);
             if (owner == null) {
                 redis.opsForZSet().remove(ACTIVE_KEY, jobId);
-                return;
+                return false;
             }
             String userId = owner.substring(0, owner.indexOf(':'));
             if (success && !owner.endsWith(":1")) {
                 redis.opsForZSet().remove(ACTIVE_KEY, jobId);
-                return;
+                return false;
             }
             redis.execute(SETTLE, List.of(ACTIVE_KEY, GUEST_RESERVED_KEY + userId, GUEST_USED_KEY + userId,
                             COUNTED_KEY + jobId),
                     jobId, success ? "1" : "0", String.valueOf(guestUsedTtl.toMillis()),
                     String.valueOf(limits.reservationTtl().toMillis()));
         } catch (RuntimeException e) {
-            log.warn("생성 예약 정리 실패 (job {}): {}", jobId, e.getMessage());
+            log.warn("생성 예약 정리 지연 type={}", e.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    void closeUncommitted(String jobId) {
+        try {
+            jobs.fail(jobId);
+        } catch (RuntimeException failed) {
+            log.warn("미완료 작업 종료 지연 type={}", failed.getClass().getSimpleName());
         }
     }
 
@@ -197,8 +240,7 @@ public class GenerationAdmission {
     public void abort(String jobId, long userId) {
         settle(jobId, false);
         try {
-            String current = redis.opsForValue().get(INTERVAL_KEY + userId);
-            if (jobId.equals(current)) redis.delete(INTERVAL_KEY + userId);
+            redis.execute(CLEAR_INTERVAL, List.of(INTERVAL_KEY + userId), jobId);
         } catch (RuntimeException e) {
             log.warn("생성 간격 해제 실패 (user {}): {}", userId, e.getMessage());
         }
@@ -210,7 +252,14 @@ public class GenerationAdmission {
         }
     }
 
+    @Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+    void recoverReservations() {
+        for (String job : jobs.pendingSettlements()) settle(job, false);
+    }
+
     public GuestUsage guestUsage(long userId) {
+        var recorded = jobs.usage(userId);
+        if (recorded != null) return recorded;
         String used = redis.opsForValue().get(GUEST_USED_KEY + userId);
         Long reserved = redis.opsForZSet().count(GUEST_RESERVED_KEY + userId, clock.millis(), Double.POSITIVE_INFINITY);
         return new GuestUsage(used == null ? 0 : Integer.parseInt(used), reserved == null ? 0 : reserved.intValue(),

@@ -14,6 +14,14 @@ import java.util.stream.Collectors;
 public record SavedTripRevision(long itineraryId, int version, List<Visit> visits, Map<Long, String> excluded) {
     public record Visit(LocalDate date, long placeId, String name, String start, boolean keep) {}
 
+    /** 상담에서 철회한 필수 방문을 과거의 직접 편집으로 다시 강제하지 않는다. */
+    public SavedTripRevision release(java.util.Set<Long> ids) {
+        if (ids.isEmpty()) return this;
+        var remaining = visits.stream().map(v -> v.keep() && ids.contains(v.placeId())
+                ? new Visit(v.date(), v.placeId(), v.name(), v.start(), false) : v).toList();
+        return new SavedTripRevision(itineraryId, version, remaining, excluded);
+    }
+
     public String summary() {
         StringBuilder text = new StringBuilder();
         visits.forEach(v -> text.append(v.date()).append(' ').append(v.start()).append(' ').append(v.name())

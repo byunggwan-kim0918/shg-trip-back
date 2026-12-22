@@ -105,4 +105,31 @@ class GenerationStreamRelayTest {
 
         assertThat(frame).isEqualTo("event:progress\ndata:{\"progress\":50}\n\n");
     }
+
+    @Test
+    void endWithoutResultRecoversOnlyAfterCommit() throws Exception {
+        when(eventLog.readFrom("job", 0)).thenReturn(List.of(GenerationEventLog.END));
+        when(eventLog.readFrom("job", 1)).thenReturn(List.of());
+        var emitter = mock(SseEmitter.class);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        relay.forwardTo("job", emitter, () -> calls.incrementAndGet() == 1
+                ? new GenerationJobs.Outcome("job", 1L, "RUNNING", null, true, 0, false)
+                : new GenerationJobs.Outcome("job", 1L, "DONE", 71L, true, 1, false));
+
+        verify(emitter, timeout(5_000)).complete();
+        verify(emitter, times(1)).send(any(SseEmitter.SseEventBuilder.class));
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void idleGapAfterCompleteDoesNotDropStoryOrRepeatResult() throws Exception {
+        when(eventLog.readFrom("job", 0)).thenReturn(List.of("event:complete\ndata:{}\n\n"));
+        when(eventLog.readFrom("job", 1)).thenReturn(List.of(),
+                List.of("event:story-ready\ndata:{}\n\n", GenerationEventLog.END));
+        var emitter = mock(SseEmitter.class);
+        relay.forwardTo("job", emitter, () -> { throw new AssertionError("duplicate result"); });
+        verify(emitter, timeout(4_000)).complete();
+        verify(emitter, times(2)).send(anySet());
+        verify(emitter, never()).send(any(SseEmitter.SseEventBuilder.class));
+    }
 }

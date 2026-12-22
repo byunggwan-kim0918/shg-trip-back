@@ -24,21 +24,22 @@ public class CancellationRegistry {
     private final StringRedisTemplate redisTemplate;
 
     /** 진실의 원천은 Redis 키다. */
-    private final ConcurrentHashMap<String, Boolean> localCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> localCache = new ConcurrentHashMap<>();
 
     public void cancel(String jobId) {
         redisTemplate.opsForValue().set(KEY_PREFIX + jobId, "1", TTL);
-        localCache.put(jobId, Boolean.TRUE);
+        localCache.put(jobId, System.nanoTime());
     }
 
     /** 로컬에 없으면 Redis 키로 다른 인스턴스의 취소를 감지해 로컬에도 반영한다. */
     public boolean isCancelled(String jobId) {
-        if (Boolean.TRUE.equals(localCache.get(jobId))) {
+        Long cancelledAt = localCache.get(jobId);
+        if (cancelledAt != null && System.nanoTime() - cancelledAt < TTL.toNanos()) {
             return true;
         }
         boolean cancelled = Boolean.TRUE.equals(redisTemplate.hasKey(KEY_PREFIX + jobId));
         if (cancelled) {
-            localCache.put(jobId, Boolean.TRUE);
+            localCache.put(jobId, System.nanoTime());
         }
         return cancelled;
     }
@@ -46,6 +47,13 @@ public class CancellationRegistry {
     boolean isCurrent(String jobId, Long userId) {
         return !isCancelled(jobId) && jobId.equals(
                 redisTemplate.opsForValue().get(GenerationAdmission.ACTIVE_USER_KEY + userId));
+    }
+
+    // 취소 시 작업 맵에서 먼저 제거되므로 정상 완료 콜백만으로는 캐시를 비울 수 없다.
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60_000)
+    void evictExpired() {
+        long now = System.nanoTime();
+        localCache.entrySet().removeIf(entry -> now - entry.getValue() >= TTL.toNanos());
     }
 
     public void remove(String jobId) {

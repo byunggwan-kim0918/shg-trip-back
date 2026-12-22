@@ -53,7 +53,7 @@ class TripChatControllerTest {
 
     private TripChatResponse sample() {
         return new TripChatResponse(id.toString(), 3, "ASKING", null, null, List.of(),
-                new TripChatResponse.Summary(List.of(), List.of(), false), null, null, null, null, false);
+                new TripChatResponse.Summary(List.of(), List.of(), false), null, null, null, null, null, false);
     }
 
     @Test
@@ -99,7 +99,7 @@ class TripChatControllerTest {
                 .content("{\"expectedVersion\":3,\"slot\":\"DATES\"}")).andExpect(status().isOk());
         mvc.perform(post("/api/trip-chats/{id}/edits/cancel", id).contentType(MediaType.APPLICATION_JSON)
                 .content("{\"expectedVersion\":3}")).andExpect(status().isOk());
-        mvc.perform(post("/api/trip-chats/{id}/confirm", id).contentType(MediaType.APPLICATION_JSON)
+        mvc.perform(post("/api/trip-chats/{id}/confirm", id).header("X-Trip-Chat-Version", "2").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"expectedVersion\":3}")).andExpect(status().isOk());
         mvc.perform(delete("/api/trip-chats/current")).andExpect(status().isOk());
         mvc.perform(delete("/api/trip-chats/{id}", id)).andExpect(status().isOk());
@@ -115,5 +115,15 @@ class TripChatControllerTest {
         mvc.perform(get("/api/trip-chats/current"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.code").value("AUTH_003"));
+    }
+
+    @Test
+    void staleTabCannotConfirmOrDeleteConditions() throws Exception {
+        mvc.perform(post("/api/trip-chats/{id}/confirm", id).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"expectedVersion\":3}")).andExpect(status().isConflict());
+        mvc.perform(post("/api/trip-chats/{id}/remove-condition", id).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"expectedVersion\":3,\"jobId\":\"failure\",\"conditionId\":\"wish\"}"))
+                .andExpect(status().isConflict());
+        org.mockito.Mockito.verifyNoInteractions(service);
     }
 }

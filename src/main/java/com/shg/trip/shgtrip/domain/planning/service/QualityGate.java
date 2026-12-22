@@ -270,6 +270,8 @@ public class QualityGate {
             if (ctx.budgetOption() == null) itinerary.reflectEdit(notices);
             else itinerary.applyQuality(notices, write(new PlanContext(ctx.rules(), ctx.fixedNotices(), ctx.partySize(),
                     ctx.budgetPolicy(), null, ctx.consultation(), ctx.separateWantNotices())));
+        } catch (BusinessException e) {
+            throw e;
         } catch (RuntimeException e) {
             log.error("편집 뒤 판정 실패 itineraryId={} type={}", itinerary.getId(), e.getClass().getSimpleName());
         }
@@ -290,6 +292,9 @@ public class QualityGate {
     /** 예전 일정도 날짜와 장소 사실만으로 확인할 수 있는 제약은 검사한다. */
     public List<ItineraryRules.Violation> editBlocking(Itinerary itinerary) {
         PlanContext ctx = read(itinerary);
+        if (itinerary.getPlanContext() != null && (ctx == null || ctx.rules() == null)) {
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR, "저장된 여행 조건을 확인할 수 없어 변경하지 않았어요.");
+        }
         ItineraryRules.Context rules = ctx == null
                 ? new ItineraryRules.Context(null, null, itinerary.getStartDate(), 0, null) : ctx.rules();
         try {
@@ -404,8 +409,8 @@ public class QualityGate {
         try {
             return objectMapper.writeValueAsString(ctx);
         } catch (Exception e) {
-            log.warn("판정 입력 기록 실패: {}", e.getClass().getSimpleName());
-            return null;
+            log.warn("판정 입력 기록 실패 type={}", e.getClass().getSimpleName());
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR, "여행 조건을 기록할 수 없어 저장하지 않았어요.");
         }
     }
 

@@ -31,6 +31,19 @@ public class PlanningController {
     private final GenerationPolicyService generationPolicyService;
     private final ActiveUserGuard activeUserGuard;
 
+    public record GenerationIntent(String requestKey) {}
+
+    @PostMapping("/generation-intents")
+    public ApiResponse<GenerationIntent> newIntent(@Valid @RequestBody ItineraryGenerateRequest request,
+                                                   @AuthenticationPrincipal UserPrincipal principal,
+                                                   HttpServletRequest httpRequest, HttpServletResponse response) {
+        if (principal == null) throw new BusinessException(ErrorCode.INVALID_TOKEN);
+        activeUserGuard.requireActive(principal.id());
+        response.setHeader("Cache-Control", "no-store");
+        return ApiResponse.success(new GenerationIntent(travelPlannerService.newIntent(request,
+                GenerationRequester.of(principal, ClientIp.resolve(httpRequest)))));
+    }
+
     @PostMapping("/generate")
     public ApiResponse<GenerateJobResponse> generateItinerary(
             @Valid @RequestBody ItineraryGenerateRequest request,

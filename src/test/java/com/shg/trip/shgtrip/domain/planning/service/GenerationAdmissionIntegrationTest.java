@@ -74,7 +74,7 @@ class GenerationAdmissionIntegrationTest {
                                           LlmUsageMeter meter) {
         return new GenerationAdmission(redis,
                 new GenerationLimitProperties(interval, 5, ipDaily, memberDaily, 1000, 1_000_000, reservationTtl),
-                GuestProperties.defaults(), meter, Clock.systemUTC());
+                GuestProperties.defaults(), meter, Clock.systemUTC(), org.mockito.Mockito.mock(GenerationJobs.class));
     }
 
     /** 테스트마다 다른 묶음이라 다른 테스트·로컬 실행의 사용량과 섞이지 않는다. */
