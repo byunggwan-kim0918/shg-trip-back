@@ -302,6 +302,7 @@ class TripGenerationExecutorTest {
         executor.execute("job", request, 1L, stream);
 
         assertThat(stages()).containsExactly("ENRICHING");
+        assertThat(stream.isFinished()).isTrue();
         verifyNoInteractions(tripPlanner, saveHelper);
     }
 

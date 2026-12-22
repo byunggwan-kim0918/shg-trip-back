@@ -96,6 +96,25 @@ class CancellationRegistryTest {
     }
 
     @Test
+    void 작업_목록에서_이미_빠진_취소_플래그도_만료하면_다시_Redis를_확인한다() {
+        registry.cancel("job-1");
+        @SuppressWarnings("unchecked")
+        var local = (java.util.Map<String, Long>) org.springframework.test.util.ReflectionTestUtils
+                .getField(registry, "localCache");
+        assertThat(local).containsKey("job-1");
+        local.put("job-1", System.nanoTime() - Duration.ofMinutes(13).toNanos());
+        registry.cancel("job-2");
+        registry.evictExpired();
+        assertThat(local).doesNotContainKey("job-1").containsKey("job-2");
+        assertThat(registry.isCancelled("job-2")).isTrue();
+        verify(redisTemplate, org.mockito.Mockito.never()).hasKey("cancel:job:job-2");
+        when(redisTemplate.hasKey(KEY)).thenReturn(false);
+
+        assertThat(registry.isCancelled("job-1")).isFalse();
+        verify(redisTemplate).hasKey(KEY);
+    }
+
+    @Test
     @DisplayName("TTL 만료 등으로 Redis 키가 없으면(hasKey=null) 미취소로 처리한다")
     void isCancelled_treatsMissingKeyAsNotCancelled() {
         when(redisTemplate.hasKey(KEY)).thenReturn(null);

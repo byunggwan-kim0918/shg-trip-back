@@ -126,6 +126,49 @@ class OtpRouteProviderTest {
         assertThat(provider(0).graphReady()).isFalse();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "expired, otp deadline before admission",
+            "queue-full, otp queue full",
+            "queue-deadline, otp deadline in queue",
+            "cancelled, otp interrupted in queue",
+            "unexpected-header, http 503"
+    })
+    void 자체_OTP의_503_사유는_이동_불가능으로_바뀌지_않는다(String header, String reason) {
+        when(http.postJson(any(), argThat(body -> body != null && body.contains("serviceTimeRange")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, """
+                        {"data":{"serviceTimeRange":{"start":1,"end":2000000000}}}
+                        """));
+        when(http.postJson(any(), argThat(body -> body != null && body.contains("planConnection")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(503, "", header));
+        var result = provider(0).route(query(TravelMode.TRANSIT));
+        assertThat(result.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(result.reason()).isEqualTo(reason);
+        assertThat(result.itineraries()).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void 정류장_보조_탐색의_거절과_계산_시간초과는_미운행이_아니다(boolean overloaded) {
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("planConnection") && b.contains("coordinate")),
+                anyMap(), any())).thenReturn(new RoutingHttp.Response(200, noItinerary("NO_TRANSIT_CONNECTION", "")));
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("stopsByBbox")), anyMap(), any()))
+                .thenReturn(new RoutingHttp.Response(200, """
+                    {"data":{"stopsByBbox":[
+                      {"gtfsId":"1:A","name":"a","lat":43.0687,"lon":141.3508,"vehicleMode":"AIRPLANE"},
+                      {"gtfsId":"1:B","name":"b","lat":43.199,"lon":141.002,"vehicleMode":"AIRPLANE"}
+                    ]}}
+                    """));
+        when(http.postJson(any(), argThat(b -> b != null && b.contains("stopLocationId")), anyMap(), any()))
+                .thenReturn(overloaded ? new RoutingHttp.Response(503, "", "queue-full")
+                        : new RoutingHttp.Response(200, noItinerary("TIMEOUT", "")));
+
+        var result = provider(2000).route(query(TravelMode.TRANSIT));
+
+        assertThat(result.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(result.reason()).isEqualTo(overloaded ? "otp queue full" : "otp timeout");
+    }
+
     @Test
     void 시간표_경로를_공통_모델로_바꾼다() throws IOException {
         RouteResult r = provider(0).parse(mapper.readTree(fixture("otp-sapporo-otaru.json")), query(TravelMode.TRANSIT));
@@ -654,7 +697,12 @@ class OtpRouteProviderTest {
         serviceRange("2026-08-01T00:00:00Z", "2026-08-30T18:00:00Z");
         String plan = """
                 {"data":{"planConnection":{"edges":[{"node":{"start":"2026-08-28T09:00:00+02:00",
-                "end":"2026-08-28T09:20:00+02:00","duration":1200,"legs":[]}}]}}}
+                "end":"2026-08-28T09:20:00+02:00","duration":1200,"legs":[{
+                "mode":"RAIL","duration":1200,"distance":3500,"realTime":false,"transitLeg":true,
+                "start":{"scheduledTime":"2026-08-28T09:00:00+02:00"},
+                "end":{"scheduledTime":"2026-08-28T09:20:00+02:00"},
+                "from":{"name":"A","lat":52.51,"lon":13.4},"to":{"name":"B","lat":52.52,"lon":13.37},
+                "route":{"gtfsId":"1:R","shortName":"R","agency":{"name":"rail"}}}]}}]}}}
                 """;
         when(http.postJson(any(), argThat(body -> body != null && body.contains("2026-08-28T09:00+02:00")),
                 anyMap(), any())).thenReturn(new RoutingHttp.Response(200, plan));
@@ -666,6 +714,32 @@ class OtpRouteProviderTest {
         RouteItinerary result = otp.route(q).itineraries().getFirst();
         assertThat(result.departure().toString()).isEqualTo("2026-12-04T09:00+01:00");
         assertThat(result.source().basis()).isEqualTo(RouteBasis.ESTIMATED);
+        assertThat(result.arrival().toString()).isEqualTo("2026-12-04T09:20+01:00");
+        assertThat(result.legs()).hasSize(1);
+        var leg = result.legs().getFirst();
+        assertThat(leg.mode()).isEqualTo(LegMode.RAIL);
+        assertThat(leg.departure().toString()).isEqualTo("2026-12-04T09:00+01:00");
+        assertThat(leg.arrival().toString()).isEqualTo("2026-12-04T09:20+01:00");
+    }
+
+    @Test
+    void 빈_구간으로는_빌린_시간표의_근거를_만들지_않는다() {
+        serviceRange("2026-08-01T00:00:00Z", "2026-08-30T18:00:00Z");
+        String plan = """
+                {"data":{"planConnection":{"edges":[{"node":{"start":"2026-08-28T09:00:00+02:00",
+                "end":"2026-08-28T09:20:00+02:00","duration":1200,"legs":[]}}]}}}
+                """;
+        when(http.postJson(any(), argThat(body -> body != null && body.contains("2026-08-28T09:00+02:00")),
+                anyMap(), any())).thenReturn(new RoutingHttp.Response(200, plan));
+        var otp = new OtpRouteProvider("local-rail",
+                settings("otp", Set.of(TravelMode.TRANSIT), 1, null, 0, "Europe/Berlin"), http, mapper, clock);
+        var q = new RouteQuery(new GeoPoint(52.51, 13.4), new GeoPoint(52.52, 13.37),
+                java.time.ZonedDateTime.parse("2026-12-04T09:00:00+01:00[Europe/Berlin]"), TravelMode.TRANSIT);
+
+        var result = otp.route(q);
+        assertThat(result.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+        assertThat(result.itineraries()).isEmpty();
+        assertThat(result.earliestArrival()).isEmpty();
     }
 
     @Test

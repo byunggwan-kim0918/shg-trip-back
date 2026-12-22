@@ -67,6 +67,31 @@ class FeedCoverageTest {
     }
 
     @Test
+    void 시간표_갱신_전환을_다음_파일_확인에서_반영한다(@TempDir Path dir) throws IOException {
+        Path path = dir.resolve("feeds-coverage.json");
+        String digest = "a".repeat(64);
+        String record = "{\"graphSha256\":\"%s\",\"staticTimetable\":%s,\"feeds\":[]}";
+        var coverage = new FeedCoverage.File(path, mapper, clock);
+        assertThat(coverage.hasVersionedStaticTimetable()).isFalse();
+
+        Files.writeString(path, record.formatted(digest, "true"));
+        assertThat(coverage.version()).isEqualTo(digest);
+        assertThat(coverage.hasVersionedStaticTimetable()).isTrue();
+
+        Path live = dir.resolve("live.json");
+        Files.writeString(live, record.formatted(digest, "false"));
+        Files.move(live, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        assertThat(coverage.version()).isEqualTo(digest);
+        assertThat(coverage.hasVersionedStaticTimetable()).isFalse();
+
+        Files.writeString(path, record.formatted(digest, "\"true\""));
+        assertThat(coverage.hasVersionedStaticTimetable()).isFalse();
+
+        Files.writeString(path, record.formatted("invalid", "true"));
+        assertThat(coverage.hasVersionedStaticTimetable()).isFalse();
+    }
+
+    @Test
     void 이어_실은_판의_기간이면_운행_중이고_마지막_판이_끝나면_만료다() throws IOException {
         FeedCoverage c = FeedCoverage.read(mapper.readTree(SENDAI_TWO_EDITIONS));
 

@@ -1,5 +1,6 @@
 package com.shg.trip.shgtrip.domain.routing;
 
+import com.shg.trip.shgtrip.domain.routing.ProviderAttempt.Origin;
 import com.shg.trip.shgtrip.domain.routing.provider.DirectTimetableProvider;
 import com.shg.trip.shgtrip.domain.routing.provider.OtpRouteProvider;
 import com.shg.trip.shgtrip.global.util.GeoUtils;
@@ -22,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -61,13 +61,24 @@ public class RouteEngine {
     private final MeterRegistry meters;
     private final int coordinateDecimals;
     private final boolean enabled;
+    private record Lookup(RouteResult result, Origin origin) {
+        static Lookup cached(RouteResult result) { return new Lookup(result, Origin.CACHE); }
+        static Lookup skipped(RouteProvider provider, String reason) {
+            return new Lookup(RouteResult.of(RouteStatus.UNAVAILABLE, provider.id(), reason), Origin.NOT_SENT);
+        }
+    }
+
     private static final class SharedQuery {
+        // 공급자 작업만 쓴다. 대기자가 중단돼도 진행 중인 호출은 완료 근거가 아니다.
+        volatile Origin origin = Origin.NOT_SENT;
         final FutureTask<RouteResult> task;
+        final java.time.Instant deadline;
         // 등록과 해제는 같은 키의 inFlight.compute 안에서만 한다.
         int waiters;
 
-        SharedQuery(Callable<RouteResult> lookup) {
-            task = new FutureTask<>(lookup);
+        SharedQuery(java.time.Instant deadline, java.util.function.Function<SharedQuery, RouteResult> lookup) {
+            this.deadline = deadline;
+            task = new FutureTask<>(() -> lookup.apply(this));
         }
     }
 
@@ -233,7 +244,8 @@ public class RouteEngine {
                 requested.requireBooking(), requested.requireDispatch());
         var pinned = new RouteQuery(access.from(), access.to(), ready, TravelMode.TRANSIT, false, directOnly, access.pair());
         var cached = cache.get(provider, pinned, version);
-        var result = cached.orElseGet(() -> call(provider, pinned, walkCall, version));
+        var lookup = cached.map(Lookup::cached).orElseGet(() -> call(provider, pinned, walkCall, version));
+        var result = lookup.result();
         var scheduled = result.earliestArrival();
         if (scheduled.isEmpty()) return Optional.empty();
         var window = provider.settings().initialDepartureWindow();
@@ -247,7 +259,7 @@ public class RouteEngine {
                 .filter(it -> version.equals(provider.dataVersion())
                         && q.constraints().accepts(it, q.departAt().toInstant(), clock.instant()))
                 .map(it -> priced(RouteResult.found(provider.id(), List.of(it))).withAttempts(List.of(
-                        new ProviderAttempt(provider.id(), RouteStatus.FOUND, result.reason(), cached.isPresent(), version))));
+                        new ProviderAttempt(provider.id(), RouteStatus.FOUND, result.reason(), cached.isPresent(), version, lookup.origin()))));
     }
 
     private Optional<RouteItinerary> exactWalk(GeoPoint from, GeoPoint to, ZonedDateTime at, Call call) {
@@ -272,21 +284,23 @@ public class RouteEngine {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted").withAttempts(attempts);
             }
             String version = p.dataVersion();
+            boolean bypass = p.bypassRouteCache();
             Optional<RouteResult> cached = cache.get(p, q, version);
             boolean fromCache = cached.isPresent();
-            RouteResult r = cached.orElseGet(() -> call(p, q, c, version));
-            if (!java.util.Objects.equals(version, p.dataVersion())) {
-                attempts.add(new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE, VERSION_CHANGED, false, null));
+            var lookup = cached.map(Lookup::cached).orElseGet(() -> call(p, q, c, version));
+            RouteResult r = lookup.result();
+            if (dataChanged(p, version, bypass)) {
+                attempts.add(new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE, VERSION_CHANGED, fromCache, null, lookup.origin()));
                 continue;
             }
-            attempts.add(new ProviderAttempt(p.id(), r.status(), r.reason(), fromCache, version));
+            attempts.add(new ProviderAttempt(p.id(), r.status(), r.reason(), fromCache, version, lookup.origin()));
             if (r.status() == RouteStatus.FOUND) {
                 fallbackFrom(attempts).ifPresent(a -> fallback(a, p));
                 if (connectStops && p.settings().stopToStop() && q.mode() == TravelMode.TRANSIT) {
                     r = connect(q, p, r, c);
-                    if (!java.util.Objects.equals(version, p.dataVersion())) {
+                    if (dataChanged(p, version, bypass)) {
                         attempts.set(attempts.size() - 1, new ProviderAttempt(p.id(), RouteStatus.UNAVAILABLE,
-                                VERSION_CHANGED, false, null));
+                                VERSION_CHANGED, fromCache, null, lookup.origin()));
                         continue;
                     }
                     if (r.status() != RouteStatus.FOUND) return r.withAttempts(attempts);
@@ -302,7 +316,7 @@ public class RouteEngine {
                             .filter(it -> !q.arriveBy() || !it.arrival().toInstant().isAfter(q.departAt().toInstant())).toList();
                     if (eligible.isEmpty()) {
                         attempts.set(attempts.size() - 1, new ProviderAttempt(p.id(), RouteStatus.NOT_COVERED,
-                                "no verified candidate for constraints", fromCache, version));
+                                "no verified candidate for constraints", fromCache, version, lookup.origin()));
                         continue;
                     }
                     verified = RouteResult.found(p.id(), eligible).withReason(verified.reason());
@@ -337,21 +351,31 @@ public class RouteEngine {
 
     private RouteResult cachedOrCall(RouteProvider p, RouteQuery q, Call c) {
         String version = p.dataVersion();
-        RouteResult result = cache.get(p, q, version).orElseGet(() -> call(p, q, c, version));
-        return java.util.Objects.equals(version, p.dataVersion()) ? result
-                : RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
+        boolean bypass = p.bypassRouteCache();
+        RouteResult result = cache.get(p, q, version).orElseGet(() -> call(p, q, c, version).result());
+        return dataChanged(p, version, bypass) ? RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED)
+                : result;
+    }
+
+    private static boolean dataChanged(RouteProvider provider, String version, boolean bypass) {
+        return !java.util.Objects.equals(version, provider.dataVersion()) || bypass != provider.bypassRouteCache();
     }
 
     /** 같은 조회를 쓰는 마지막 요청이 떠날 때 공급자 작업도 중단한다. */
-    private RouteResult call(RouteProvider p, RouteQuery q, Call c, String version) {
+    private Lookup call(RouteProvider p, RouteQuery q, Call c, String version) {
+        return call(p, q, c, version, true);
+    }
+
+    private Lookup call(RouteProvider p, RouteQuery q, Call c, String version, boolean canRejoin) {
         if (Thread.currentThread().isInterrupted()) {
-            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+            return Lookup.skipped(p, "interrupted");
         }
         if (!clock.instant().isBefore(c.deadline())) {
-            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
+            return Lookup.skipped(p, "route deadline exceeded");
         }
-        String key = RouteCache.key(p, q, version) + "@" + q.departAt();
-        SharedQuery mine = new SharedQuery(() -> callInSlot(p, q, c, version));
+        boolean bypass = p.bypassRouteCache();
+        String key = RouteCache.key(p, q, version) + "@" + q.departAt() + "@" + bypass;
+        SharedQuery mine = new SharedQuery(c.deadline(), execution -> callInSlot(p, q, c, version, bypass, execution));
         SharedQuery shared = inFlight.compute(key, (ignored, current) -> {
             SharedQuery next = current == null ? mine : current;
             next.waiters++;
@@ -360,13 +384,27 @@ public class RouteEngine {
         try {
             if (shared == mine) Thread.startVirtualThread(shared.task);
             long left = Duration.between(clock.instant(), c.deadline()).toNanos();
-            return shared.task.get(Math.max(0, left), TimeUnit.NANOSECONDS);
+            RouteResult answer = shared.task.get(Math.max(0, left), TimeUnit.NANOSECONDS);
+            // 짧은 편집 기한으로 끝난 내부 계산만 남은 요청끼리 한 번 다시 합친다.
+            // 외부 호출은 최초 요청의 예산으로만 실행하고 자동 재시도하지 않는다.
+            if (canRejoin && shared != mine && !p.settings().external()
+                    && answer.status() == RouteStatus.UNAVAILABLE && shared.deadline.isBefore(c.deadline())
+                    && !clock.instant().isBefore(shared.deadline) && clock.instant().isBefore(c.deadline())
+                    && deadlineFailure(answer.reason())) {
+                inFlight.remove(key, shared);
+                return call(p, q, c, version, false);
+            }
+            Origin origin = shared.origin;
+            if (origin == Origin.CALLED && (!clock.instant().isBefore(c.deadline())
+                    || Thread.currentThread().isInterrupted())) origin = Origin.ABORTED;
+            if (shared != mine) origin = origin == Origin.CALLED ? Origin.SHARED : Origin.NOT_SENT;
+            return new Lookup(answer, origin);
         } catch (TimeoutException e) {
             String reason = shared == mine ? "route deadline exceeded" : "route deadline exceeded waiting for shared query";
-            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), reason);
+            return stopped(p, reason, mine);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
+            return stopped(p, "interrupted", mine);
         } catch (ExecutionException e) {
             throw new CompletionException(e.getCause());
         } finally {
@@ -378,10 +416,20 @@ public class RouteEngine {
         }
     }
 
+    private static Lookup stopped(RouteProvider provider, String reason, SharedQuery mine) {
+        return new Lookup(RouteResult.of(RouteStatus.UNAVAILABLE, provider.id(), reason),
+                mine.origin == Origin.NOT_SENT ? Origin.NOT_SENT : Origin.ABORTED);
+    }
+
+    private static boolean deadlineFailure(String reason) {
+        return reason != null && (reason.contains("deadline") || reason.equals("otp timeout") || reason.equals("timeout"));
+    }
+
     /** 지연 중인 공급자를 기다리는 질의는 앱의 실제 실행 자리를 차지하지 않는다. */
-    private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c, String version) {
+    private RouteResult callInSlot(RouteProvider p, RouteQuery q, Call c, String version, boolean bypass, SharedQuery execution) {
         int max = p.settings().maxConcurrent();
         Semaphore provider = max <= 0 ? null : slots.computeIfAbsent(p.id(), k -> new Semaphore(max, true));
+        var slot = provider == null ? null : new RoutingHttp.ProviderSlot();
         boolean providerAcquired = false;
         boolean activeAcquired = false;
         try {
@@ -395,7 +443,7 @@ public class RouteEngine {
             if (!activeAcquired || !clock.instant().isBefore(c.deadline())) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "route deadline exceeded");
             }
-            if (!java.util.Objects.equals(version, p.dataVersion())) {
+            if (dataChanged(p, version, bypass)) {
                 return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
             }
             Runnable releaseProbe = health.claim(p.id());
@@ -403,7 +451,7 @@ public class RouteEngine {
             try {
                 // 엔진 시계는 시험에서 고정될 수 있어 HTTP 기한은 남은 시간으로 넘긴다.
                 java.time.Instant httpDeadline = java.time.Instant.now().plus(Duration.between(clock.instant(), c.deadline()));
-                return RoutingHttp.within(httpDeadline, () -> callOnce(p, q, c.allowance(), c.deadline(), version));
+                return RoutingHttp.within(httpDeadline, slot, () -> callOnce(p, q, c.allowance(), c.deadline(), version, bypass, execution));
             } finally {
                 releaseProbe.run();
             }
@@ -412,7 +460,7 @@ public class RouteEngine {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
         } finally {
             if (activeAcquired) activeCalls.release();
-            if (providerAcquired) provider.release();
+            if (providerAcquired) slot.release(provider::release);
         }
     }
 
@@ -432,7 +480,7 @@ public class RouteEngine {
 
     /** @param deadline 이 조회의 기한. 기한에 걸려 끊겼는데 공급자에 준 시간이 짧으면 공급자 장애로 세지 않는다 */
     private RouteResult callOnce(RouteProvider p, RouteQuery q, CallAllowance allowance, java.time.Instant deadline,
-                                 String version) {
+                                 String version, boolean bypass, SharedQuery execution) {
         if (Thread.currentThread().isInterrupted()) {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
         }
@@ -444,21 +492,30 @@ public class RouteEngine {
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "call budget exhausted");
         }
         long started = System.nanoTime();
-        RouteResult r = callSafely(p, q);
+        RouteResult r = callSafely(p, q, execution);
         long elapsed = System.nanoTime() - started;
         boolean cancelled = Thread.currentThread().isInterrupted();
         Timer.builder("routing.provider.call").tag("provider", p.id()).tag("status", r.status().name())
                 .tag("mode", q.mode().name())
                 .register(meters).record(elapsed, TimeUnit.NANOSECONDS);
         if (cancelled) {
+            execution.origin = Origin.ABORTED;
             meters.counter("routing.provider.cancelled", "provider", p.id()).increment();
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "interrupted");
         }
         // 일정의 조회 기한에 걸려 끊긴 질의는 공급자 장애가 아니라 차단기를 열지 않는다.
         boolean cutByDeadline = r.status() == RouteStatus.UNAVAILABLE && !clock.instant().isBefore(deadline)
                 && Duration.ofNanos(elapsed).compareTo(FAILURE_MIN_WAIT) < 0;
-        if (!cutByDeadline) health.record(p.id(), r.status(), r.reason());
-        if (java.util.Objects.equals(version, p.dataVersion())) cache.put(p, q, r, version);
+        if (dataChanged(p, version, bypass)) return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), VERSION_CHANGED);
+        if (OtpRouteProvider.isAdmissionRejection(r)) {
+            meters.counter("routing.provider.admission.rejected", "provider", p.id(), "reason", r.reason()).increment();
+        } else if (!cutByDeadline) {
+            health.record(p.id(), r.status(), r.reason());
+        }
+        if (!clock.instant().isBefore(deadline)) {
+            execution.origin = Origin.ABORTED;
+        }
+        if (!bypass) cache.put(p, q, r, version);
         return r;
     }
 
@@ -646,10 +703,14 @@ public class RouteEngine {
         return new RouteResult(r.status(), out, r.providerId(), r.reason(), r.attempts());
     }
 
-    private static RouteResult callSafely(RouteProvider p, RouteQuery q) {
+    private static RouteResult callSafely(RouteProvider p, RouteQuery q, SharedQuery execution) {
         try {
-            return p.route(q);
+            execution.origin = Origin.ABORTED;
+            var result = p.route(q);
+            execution.origin = Origin.CALLED;
+            return result;
         } catch (RuntimeException e) {
+            if (!(e instanceof java.util.concurrent.CancellationException)) execution.origin = Origin.CALLED;
             log.warn("route provider failed provider={} cause={}", p.id(), e.getClass().getSimpleName());
             return RouteResult.of(RouteStatus.UNAVAILABLE, p.id(), "provider error " + e.getClass().getSimpleName());
         }

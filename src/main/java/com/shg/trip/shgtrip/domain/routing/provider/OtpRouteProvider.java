@@ -55,7 +55,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                 modes: $modes
                 searchWindow: $window
               ) {
-                routingErrors { code description inputField }
+                routingErrors { code inputField }
                 edges { node {
                   start end duration numberOfTransfers
                   legs {
@@ -142,6 +142,12 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     @Override
     public String dataVersion() {
         return feedCoverage == null ? null : feedCoverage.version();
+    }
+
+    @Override
+    public boolean bypassRouteCache() {
+        // 주문형 태스크의 그래프 판만으로는 해당 주소가 실시간 갱신을 쓰는지 알 수 없다.
+        return managedHost != null || feedCoverage == null || !feedCoverage.hasVersionedStaticTimetable();
     }
 
     private static final String SERVICE_RANGE = "{ serviceTimeRange { start end } }";
@@ -377,6 +383,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
     private RouteResult stopToStopByMode(RouteQuery q) throws IOException {
         Map<String, NamedStop> from = nearestByMode(q.origin());
         Map<String, NamedStop> to = nearestByMode(q.destination());
+        RouteResult failure = null;
         int tried = 0;
         for (String mode : MODE_PREFERENCE) {
             NamedStop a = from.get(mode);
@@ -384,6 +391,10 @@ public class OtpRouteProvider extends AbstractRouteProvider {
             if (a == null || b == null || a.boardingId().equals(b.boardingId())) continue;
             if (tried++ >= MAX_MODE_PAIRS) break;
             RouteResult r = plan(afterWalk(q, meters(q.origin(), a.point())), stop(a), stop(b));
+            if (r.status() == RouteStatus.UNAVAILABLE) {
+                if (failure == null || isAdmissionRejection(failure)) failure = r;
+                continue;
+            }
             if (r.status() != RouteStatus.FOUND) continue;
             List<RouteItinerary> boardable = boardable(q, r.itineraries(), true,
                     new int[]{meters(q.origin(), a.point()), meters(q.destination(), b.point())});
@@ -391,6 +402,8 @@ public class OtpRouteProvider extends AbstractRouteProvider {
             return new RouteResult(RouteStatus.FOUND, boardable, id,
                     "stops " + a.name() + " → " + b.name() + " (" + mode + ")", List.of());
         }
+        // 일부 정류장 쌍을 확인하지 못하면 미운행을 증명할 수 없다.
+        if (failure != null) return failure;
         return status(RouteStatus.NO_CONNECTION, "no connection between nearby stops");
     }
 
@@ -428,6 +441,7 @@ public class OtpRouteProvider extends AbstractRouteProvider {
                         .mapToInt(it -> meters(q.origin(), it.legs().getFirst().from())).max().orElse(0);
                 RouteResult again = plan(afterWalk(new RouteQuery(current.origin(), current.destination(), q.departAt(),
                         q.mode()), farthest), originNode, destinationNode);
+                if (again.status() == RouteStatus.UNAVAILABLE) return again;
                 if (again.status() == RouteStatus.FOUND) withTransit = boardable(q, again.itineraries(), true, snapped);
             }
             // 옮긴 끝점까지 걷기만 하는 경로는 원래 목적지에 닿은 것이 아니다(물 건너 정류장으로 옮긴 경우 등).
@@ -441,6 +455,8 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         if (settings.snapToStopMeters() > 0 && (result.status() == RouteStatus.NO_CONNECTION || longWalkAtEnds(q, result))) {
             try {
                 RouteResult viaStops = stopToStopByMode(q);
+                if (viaStops.status() == RouteStatus.UNAVAILABLE
+                        && result.itineraries().stream().noneMatch(RouteItinerary::usesTransit)) return viaStops;
                 if (viaStops.status() == RouteStatus.FOUND && arrivesEarlier(viaStops, result)) return viaStops;
             } catch (RoutingHttp.CallFailed | IOException failure) {
                 if (Thread.currentThread().isInterrupted() || result.itineraries().stream().noneMatch(RouteItinerary::usesTransit)) {
@@ -507,8 +523,27 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         v.set("origin", origin);
         v.set("destination", destination);
         RoutingHttp.Response r = post(body);
-        if (!r.ok()) return unavailable("http " + r.status());
+        if (!r.ok()) return unavailable(rejectionReason(r));
         return parse(json(r.body()), q);
+    }
+
+    private static final Map<String, String> GUARD_REJECTIONS = Map.of(
+            "starting", "otp starting",
+            "expired", "otp deadline before admission",
+            "queue-full", "otp queue full",
+            "queue-deadline", "otp deadline in queue",
+            "cancelled", "otp interrupted in queue",
+            "interrupted", "otp interrupted in queue");
+
+    private static String rejectionReason(RoutingHttp.Response response) {
+        String fallback = "http " + response.status();
+        return response.otpRejection() == null ? fallback : GUARD_REJECTIONS.getOrDefault(response.otpRejection(), fallback);
+    }
+
+    /** 가드가 명시한 수용 제한은 공급자 장애와 별개다. */
+    public static boolean isAdmissionRejection(RouteResult result) {
+        String reason = result.reason();
+        return result.status() == RouteStatus.UNAVAILABLE && reason != null && GUARD_REJECTIONS.containsValue(reason);
     }
 
     /** 모든 경로가 먼 도보만이거나 처음·끝 도보가 길면 끝점이 정류장과 끊긴 것으로 본다. */
@@ -592,9 +627,15 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         v.put("maxLon", p.lng() + dLng);
         RoutingHttp.Response r = post(body);
         // 정류장 조회 실패를 빈 목록으로 두면 데이터 밖으로 분류돼 캐시된다.
-        if (!r.ok()) throw new RoutingHttp.CallFailed("stops http " + r.status());
+        if (!r.ok()) throw new RoutingHttp.CallFailed(rejectionReason(r));
+        JsonNode root = json(r.body());
+        JsonNode stops = root.path("data").path("stopsByBbox");
+        if (hasErrors(root) || !stops.isArray()) throw new RoutingHttp.CallFailed("invalid stop response");
         List<NamedStop> out = new ArrayList<>();
-        for (JsonNode s : json(r.body()).path("data").path("stopsByBbox")) {
+        for (JsonNode s : stops) {
+            if (!s.path("lat").isNumber() || !s.path("lon").isNumber()) {
+                throw new RoutingHttp.CallFailed("invalid stop coordinates");
+            }
             GeoPoint at = new GeoPoint(s.path("lat").asDouble(), s.path("lon").asDouble());
             if (meters(p, at) <= radius) {
                 out.add(new NamedStop(s.path("gtfsId").asText(), s.path("name").asText(), at, s.path("vehicleMode").asText(),
@@ -621,8 +662,13 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         return body;
     }
 
+    private static boolean hasErrors(JsonNode root) {
+        JsonNode errors = root.path("errors");
+        return !errors.isMissingNode() && (!errors.isArray() || !errors.isEmpty());
+    }
+
     RouteResult parse(JsonNode root, RouteQuery q) {
-        if (root.path("errors").isArray() && !root.path("errors").isEmpty()) {
+        if (hasErrors(root)) {
             for (JsonNode error : root.path("errors")) {
                 if (error.path("message").asText("").contains("TIMEOUT")) return unavailable("otp timeout");
             }
@@ -630,18 +676,26 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         }
         JsonNode plan = root.path("data").path("planConnection");
         if (!plan.path("edges").isArray()) return unavailable("missing itinerary response");
-        for (JsonNode error : plan.path("routingErrors")) {
+        JsonNode errors = plan.path("routingErrors");
+        if (!errors.isMissingNode() && !errors.isArray()) return unavailable("invalid routing errors");
+        for (JsonNode error : errors) {
+            if (!error.path("code").isTextual()) return unavailable("invalid routing error");
             if ("TIMEOUT".equals(error.path("code").asText())) return unavailable("otp timeout");
         }
         List<RouteItinerary> all = new ArrayList<>();
-        for (JsonNode edge : plan.path("edges")) all.add(itinerary(edge.path("node")));
+        for (JsonNode edge : plan.path("edges")) {
+            JsonNode node = edge.path("node");
+            JsonNode legs = node.path("legs");
+            if (!legs.isArray() || legs.isEmpty()) return unavailable("missing itinerary legs");
+            all.add(itinerary(node));
+        }
         List<RouteItinerary> itineraries = q.arriveBy()
                 ? all.stream().filter(it -> !it.arrival().isAfter(q.departAt().toOffsetDateTime())).toList()
                 : q.mode() == TravelMode.TRANSIT ? dropSlowerThanTransit(all) : all;
         if (!itineraries.isEmpty()) return RouteResult.found(id, itineraries);
         // 연결 없음으로 분류하면 데이터 공백인데도 끝점 옮기기가 일어나지 않고 그대로 캐시된다.
         String firstCode = null;
-        for (JsonNode error : plan.path("routingErrors")) {
+        for (JsonNode error : errors) {
             String code = error.path("code").asText("");
             if (DATA_GAP_ERRORS.contains(code)) {
                 return status(RouteStatus.NOT_COVERED, code + "@" + error.path("inputField").asText(""));
