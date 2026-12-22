@@ -27,7 +27,37 @@ import java.util.TreeMap;
  */
 public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, List<PlaceRestriction> avoid,
                              boolean lowMobility, String transport, LocalTime arrival, LocalTime departure,
-                             String pace, Set<Long> chosenPlaceIds, Layout layout) {
+                             String pace, Set<Long> chosenPlaceIds, Layout layout, Confirmation confirmation) {
+
+    public TripConditions(List<Want> wants, Map<String, Integer> cityDays, List<PlaceRestriction> avoid,
+                          boolean lowMobility, String transport, LocalTime arrival, LocalTime departure,
+                          String pace, Set<Long> chosenPlaceIds, Layout layout) {
+        this(wants, cityDays, avoid, lowMobility, transport, arrival, departure, pace, chosenPlaceIds, layout, null);
+    }
+
+    /** 모델 초안과 합치기 전 확정한 요구. 구버전에는 없으며 결과 일정으로 역산하지 않는다. */
+    public record Confirmation(Integer partySize, List<Requirement> required) {
+        public Confirmation {
+            required = List.copyOf(required);
+        }
+
+        public boolean preservedBy(List<Want> wants) {
+            return required.stream().allMatch(r -> wants.stream().anyMatch(r::matches));
+        }
+    }
+
+    public record Requirement(Intent intent, Long placeId, String meal, String food) {
+        private boolean matches(Want want) {
+            return want.required() && !want.accepted() && !want.preference() && intent.equals(want.intent())
+                    && (placeId == null || want.exactPlace() && want.placeIds().contains(placeId))
+                    && java.util.Objects.equals(meal, want.meal()) && java.util.Objects.equals(food, want.food());
+        }
+    }
+
+    public TripConditions withConfirmation(Confirmation value) {
+        return new TripConditions(wants, cityDays, avoid, lowMobility, transport, arrival, departure, pace,
+                chosenPlaceIds, layout, value);
+    }
 
     public TripConditions {
         chosenPlaceIds = chosenPlaceIds == null ? Set.of() : Set.copyOf(chosenPlaceIds);
@@ -166,14 +196,49 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
     public record VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
                              Integer minute, String timeQualifier, Integer earliest, Integer latest,
                              Integer latestEnd, boolean invalidTime, Integer earliestEnd,
-                             Set<Integer> startChoices, boolean anyDay) {
+                             Set<Integer> startChoices, boolean anyDay, TimeState timeState,
+                             Map<Integer, Set<Integer>> startsByDay) {
+        public VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
+                          Integer minute, String timeQualifier, Integer earliest, Integer latest,
+                          Integer latestEnd, boolean invalidTime, Integer earliestEnd, Set<Integer> startChoices,
+                          boolean anyDay, TimeState timeState) {
+            this(days, daily, minimum, maximum, distinct, minute, timeQualifier, earliest, latest, latestEnd,
+                    invalidTime, earliestEnd, startChoices, anyDay, timeState, Map.of());
+        }
+
+        public enum TimeState { UNSPECIFIED, RESOLVED, AMBIGUOUS, CONFLICT, UNPARSED }
+
+        public VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
+                          Integer minute, String timeQualifier, Integer earliest, Integer latest,
+                          Integer latestEnd, boolean invalidTime, Integer earliestEnd, Set<Integer> startChoices,
+                          boolean anyDay) {
+            this(days, daily, minimum, maximum, distinct, minute, timeQualifier, earliest, latest,
+                    latestEnd, invalidTime, earliestEnd, startChoices, anyDay, null);
+        }
+
         public VisitScope(Set<Integer> days, boolean daily, int minimum, Integer maximum, boolean distinct,
                           Integer minute, String timeQualifier, Integer earliest, Integer latest) {
             this(days, daily, minimum, maximum, distinct, minute, timeQualifier, earliest, latest, null, false, null, null, false);
         }
 
         public VisitScope {
+            if (timeState == null) {
+                timeState = invalidTime ? TimeState.UNPARSED
+                        : earliest != null || latest != null || earliestEnd != null || latestEnd != null
+                        ? TimeState.RESOLVED : TimeState.UNSPECIFIED;
+            }
+            invalidTime |= timeState != TimeState.UNSPECIFIED && timeState != TimeState.RESOLVED;
             days = days == null ? Set.of() : Set.copyOf(days);
+            startsByDay = startsByDay == null ? Map.of() : startsByDay.entrySet().stream()
+                    .collect(java.util.stream.Collectors.toUnmodifiableMap(Map.Entry::getKey, e -> Set.copyOf(e.getValue())));
+            if (!startsByDay.isEmpty()) {
+                var union = startsByDay.values().stream().flatMap(Set::stream).collect(java.util.stream.Collectors.toSet());
+                if (!days.equals(startsByDay.keySet()) || !union.equals(startChoices)
+                        || startsByDay.values().stream().anyMatch(Set::isEmpty)
+                        || union.stream().anyMatch(m -> m < 0 || m >= 1440)) {
+                    throw new IllegalArgumentException("일차별 입장 시각 불일치");
+                }
+            }
             // 구형 단일 시각과 확정된 선택지 없음은 구분한다.
             if (startChoices != null) {
                 startChoices = Set.copyOf(startChoices);
@@ -181,8 +246,19 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
             }
         }
 
+        /** 직접 옮긴 일차는 재배치에만 적용한다. 명시한 일차·매일 조건과 시각 범위를 덮어쓰지 않는다. */
+        public VisitScope forPlacement(Set<Integer> keptDays) {
+            if (keptDays == null || keptDays.isEmpty() || !days.isEmpty() || daily || anyDay) return this;
+            return new VisitScope(keptDays, false, minimum, maximum, distinct, minute, timeQualifier,
+                    earliest, latest, latestEnd, invalidTime, earliestEnd, startChoices, false, timeState);
+        }
+
         public boolean permitsDay(int day) {
             return days.isEmpty() || days.contains(day);
+        }
+
+        public boolean requiresDay(int day) {
+            return daily || !anyDay && days.contains(day);
         }
 
         public boolean timed() {
@@ -198,11 +274,26 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
             return !days.isEmpty() || daily || minimum > 1 || maximum != null || timed();
         }
 
+        /** 일차와 시각을 묶어 검사한다. 날짜 없는 호출은 결합 선택을 증명할 수 없다. */
+        public boolean includes(int day, int start, int end) {
+            return permitsDay(day) && inWindow(start, end)
+                    && (startsByDay.isEmpty() || startsByDay.getOrDefault(day, Set.of()).contains(start));
+        }
+
+        public Set<Integer> choicesOn(int day) {
+            return startsByDay.isEmpty() ? (startChoices == null ? Set.of() : startChoices)
+                    : startsByDay.getOrDefault(day, Set.of());
+        }
+
         public boolean includesTime(int start) {
             return includesTime(start, start);
         }
 
         public boolean includesTime(int start, int end) {
+            return startsByDay.isEmpty() && inWindow(start, end);
+        }
+
+        private boolean inWindow(int start, int end) {
             return !invalidTime && end >= start && (earliest == null || start >= earliest)
                     && (latest == null || start <= latest)
                     && (startChoices == null || startChoices.isEmpty() || startChoices.contains(start))
@@ -212,14 +303,31 @@ public record TripConditions(List<Want> wants, Map<String, Integer> cityDays, Li
 
     /** 원문에서 확인한 의미만 저장한다. 장소 ID·메뉴·끼니·수락 여부는 Want의 기존 필드가 소유한다. */
     public record Intent(String id, Origin origin, Action action, String target, String venue,
-                         List<String> alternatives, Integer minimumMinutes, String after, VisitScope scope) {
+                         List<String> alternatives, Integer minimumMinutes, String after, VisitScope scope,
+                         Integer maximumMinutes, Integer preferredMinutes) {
+        public Intent(String id, Origin origin, Action action, String target, String venue,
+                      List<String> alternatives, Integer minimumMinutes, String after, VisitScope scope,
+                      Integer maximumMinutes) {
+            this(id, origin, action, target, venue, alternatives, minimumMinutes, after, scope, maximumMinutes, null);
+        }
+
+        public Intent(String id, Origin origin, Action action, String target, String venue,
+                      List<String> alternatives, Integer minimumMinutes, String after, VisitScope scope) {
+            this(id, origin, action, target, venue, alternatives, minimumMinutes, after, scope, null);
+        }
+
+        public boolean permitsDuration(int minutes) {
+            return (minimumMinutes == null || minutes >= minimumMinutes)
+                    && (maximumMinutes == null || minutes <= maximumMinutes);
+        }
+
         public Intent(String id, Origin origin, Action action, String target, String venue,
                       List<String> alternatives, Integer minimumMinutes, String after) {
             this(id, origin, action, target, venue, alternatives, minimumMinutes, after, null);
         }
 
         public Intent withScope(VisitScope value) {
-            return new Intent(id, origin, action, target, venue, alternatives, minimumMinutes, after, value);
+            return new Intent(id, origin, action, target, venue, alternatives, minimumMinutes, after, value, maximumMinutes, preferredMinutes);
         }
 
         public enum Action { VISIT, EAT, EXPERIENCE, UNRESOLVED }

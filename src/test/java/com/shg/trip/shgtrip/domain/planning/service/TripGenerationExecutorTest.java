@@ -69,6 +69,7 @@ class TripGenerationExecutorTest {
     @Mock private GenerationTraceRecorder traceRecorder;
     @Mock private PlanningCountries planningCountries;
     @Mock private TransferReadiness transferReadiness;
+    @Mock private GenerationJobs jobs;
 
     @InjectMocks
     private TripGenerationExecutor executor;
@@ -83,6 +84,7 @@ class TripGenerationExecutorTest {
 
     @BeforeEach
     void setUp() {
+        when(jobs.begin("job", 1L)).thenReturn(true);
         stream = new GenerationStream("job", () -> { }, new GenerationStream.Mirror() {
             @Override
             public void append(Set<ResponseBodyEmitter.DataWithMediaType> items) {
@@ -120,7 +122,7 @@ class TripGenerationExecutorTest {
     @DisplayName("성공하면 화면이 아는 단계 이름 순서로 진행을 보내고 저장 뒤 complete를 보낸 채 이야기를 이어 간다")
     void success() {
         Itinerary saved = savedItinerary();
-        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString()))
                 .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
 
         executor.execute("job", request, 1L, stream);
@@ -144,7 +146,7 @@ class TripGenerationExecutorTest {
     @DisplayName("설명 큐가 작업을 거절해도 저장된 일정은 성공으로 유지한다")
     void fullStoryQueueOnlyFailsTheStory() {
         Itinerary saved = savedItinerary();
-        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString()))
                 .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
         doThrow(new TaskRejectedException("story queue is full"))
                 .when(storyGenerationService).generateAndAttach(anyString(), any(), anyLong(), any(),
@@ -162,14 +164,14 @@ class TripGenerationExecutorTest {
     @DisplayName("저장할 일정은 인원수만큼 1인 비용을 곱하고, 판정 입력은 짓기 단계가 만든 것을 그대로 쓴다")
     void savedDataUsesPartyCostsAndPlannerContext() {
         Itinerary saved = savedItinerary();
-        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString()))
                 .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
 
         executor.execute("job", request, 1L, stream);
 
         ArgumentCaptor<ItineraryData> data = ArgumentCaptor.forClass(ItineraryData.class);
         ArgumentCaptor<QualityGate.PlanContext> context = ArgumentCaptor.forClass(QualityGate.PlanContext.class);
-        verify(saveHelper).save(data.capture(), any(), eq(1L), any(), context.capture());
+        verify(saveHelper).saveGenerated(data.capture(), any(), eq(1L), any(), context.capture(), isNull(), eq("job"));
         StepData meal = data.getValue().steps().get(0);
         assertThat(meal.estimatedCost()).isEqualByComparingTo("30000");
         assertThat(meal.notes()).isNull();
@@ -236,7 +238,7 @@ class TripGenerationExecutorTest {
     void qualityGateRejected() {
         ItineraryRules.Verdict hard = new ItineraryRules.Verdict(ItineraryRules.VERSION, List.of(
                 new ItineraryRules.Violation(ItineraryRules.Rule.DAY_MISSING, 2, "day2 없음", List.of())), 0, 0);
-        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString()))
                 .thenThrow(new QualityGate.Rejected(hard));
 
         executor.execute("job", request, 1L, stream);
@@ -255,7 +257,7 @@ class TripGenerationExecutorTest {
                 request.endDate(), "기차역 앞 숙소", "출발 공항", "08:20", "09:00", true);
         var reason = new QualityNotices.Rejection("교통편을 확인하지 못해 저장하지 않았어요.",
                 "여행일의 운행을 확인해 주세요.");
-        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString()))
                 .thenThrow(new QualityGate.Rejected(verdict, reason, List.of(review)));
 
         executor.execute("job", request, 1L, stream);
@@ -318,7 +320,7 @@ class TripGenerationExecutorTest {
 
     @Test
     void unexpectedSaveFailureStillRecordsCandidateIds() {
-        when(saveHelper.save(any(), any(), anyLong(), any(), any()))
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString()))
                 .thenThrow(new IllegalStateException("save failed"));
 
         executor.execute("job", request, 1L, stream);
@@ -395,7 +397,7 @@ class TripGenerationExecutorTest {
         var revision = new SavedTripRevision(7L, 2, List.of(), Map.of());
         var revising = mock(ItineraryGenerateRequest.class);
         when(revising.revision()).thenReturn(revision);
-        when(saveHelper.save(any(), any(), eq(1L), any(), any(), eq(revision))).thenThrow(rejection(review));
+        when(saveHelper.saveGenerated(any(), any(), eq(1L), any(), any(), eq(revision), eq("job"))).thenThrow(rejection(review));
         when(transferReadiness.await(eq(List.of(review)), any(), any())).thenReturn(true);
         org.mockito.Mockito.doThrow(new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT))
                 .when(saveHelper).requireCurrentRevision(1L, revision);
@@ -463,7 +465,7 @@ class TripGenerationExecutorTest {
                 new TripPlanner.Built(b.skeleton(), result, b.context(), b.facts(), b.violations(), b.dayNotes(),
                         b.tripNotes()), 100, 50);
         when(tripPlanner.finish(any(), anyString(), any())).thenReturn(planned);
-        when(saveHelper.save(any(), any(), anyLong(), any(), any())).thenThrow(rejection(review));
+        when(saveHelper.saveGenerated(any(), any(), anyLong(), any(), any(), isNull(), anyString())).thenThrow(rejection(review));
         when(transferReadiness.submit(any())).thenAnswer(call -> {
             call.<Runnable>getArgument(0).run();
             return true;
@@ -603,5 +605,38 @@ class TripGenerationExecutorTest {
         when(enrichService.enrichInput(any())).thenReturn(EnrichmentResult.error("TEST_STOP", "확인"));
         executor.execute("job", booked, 1L, stream);
         assertThat(lastEvent()).contains("TEST_STOP");
+    }
+
+    @Test
+    void committedResultSurvivesBothProjectionFailures() {
+        Itinerary saved = savedItinerary();
+        when(saveHelper.saveGenerated(any(), any(), eq(1L), any(), any(), isNull(), eq("job")))
+                .thenReturn(new ItinerarySaveHelper.Saved(saved, null));
+        doThrow(new IllegalStateException()).when(resultStore).save("job", 7L, 1L);
+        doThrow(new IllegalStateException()).when(generationPolicyService).recordSuccess(1L, "job");
+
+        executor.execute("job", request, 1L, stream);
+
+        verify(generationPolicyService).recordSuccess(1L, "job");
+        assertThat(String.join("\n", events)).contains("event:complete").doesNotContain("event:error");
+    }
+
+    @Test
+    void duplicateWorkerCannotStartEnrichment() {
+        when(jobs.begin("job", 1L)).thenReturn(false);
+        executor.execute("job", request, 1L, stream);
+        verifyNoInteractions(enrichService, tripPlanner, saveHelper);
+    }
+
+    @Test
+    void timedOutSaveExplainsInterruptionWithoutSuccess() {
+        when(saveHelper.saveGenerated(any(), any(), eq(1L), any(), any(), isNull(), eq("job")))
+                .thenThrow(new java.util.concurrent.CancellationException());
+        executor.execute("job", request, 1L, stream);
+        assertThat(stream.isFinished()).isTrue();
+        assertThat(lastEvent()).contains("event:error", ErrorCode.GENERATION_CANCELLED.getCode());
+        assertThat(String.join("\n", events)).doesNotContain("event:complete");
+        verifyNoInteractions(resultStore, storyGenerationService);
+        verify(generationPolicyService, never()).recordSuccess(anyLong(), anyString());
     }
 }

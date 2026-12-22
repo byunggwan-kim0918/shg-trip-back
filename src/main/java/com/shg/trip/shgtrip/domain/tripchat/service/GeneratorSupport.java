@@ -222,7 +222,10 @@ public final class GeneratorSupport {
     static String experienceTiming(String text) {
         if (text == null) return null;
         java.util.Set<String> found = new java.util.HashSet<>();
-        for (String token : text.strip().split("\\s+")) found.addAll(splitTiming(token).timings());
+        for (String token : text.strip().split("\\s+")) {
+            String head = token.replaceFirst("(?:에는|에|은|는)$", "");
+            found.addAll(splitTiming(EXPERIENCE_TIMING_WORDS.containsKey(head) ? head : token).timings());
+        }
         return found.size() == 1 ? found.iterator().next() : null;
     }
 

@@ -90,6 +90,15 @@ public class PlaceService {
                 .map(this::searchResult);
     }
 
+    /** 대화에서 도시명까지 합친 지명을 확인할 때는 해당 지역의 활성 대표 명소만 읽는다. */
+    public List<Place> localSights(String key, String country, String region) {
+        if (key.isBlank()) return List.of();
+        var rows = placeRepository.findActiveByCompactName(key, key.length(), List.of(region), List.of("SIGHT"));
+        if (rows.size() >= 200) return List.of();
+        return rows.stream().filter(p -> country.equals(p.getCountry()) && region.equals(p.getRegion())
+                && p.getMergedIntoId() == null && "SIGHT".equals(p.getPlaceRole())).toList();
+    }
+
     public List<PlaceResponse> searchPlacesInRegions(String keyword, Collection<String> regions, int limit) {
         if (regions == null || regions.isEmpty()) return List.of();
         String lowered = keyword.strip().toLowerCase(Locale.ROOT);

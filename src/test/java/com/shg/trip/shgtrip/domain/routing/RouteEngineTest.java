@@ -422,6 +422,7 @@ class RouteEngineTest {
 
         assertThat(r.status()).isEqualTo(RouteStatus.FOUND);
         assertThat(r.attempts().getFirst().fromCache()).isTrue();
+        assertThat(r.attempts().getFirst().origin()).isEqualTo(ProviderAttempt.Origin.CACHE);
         assertThat(p.calls.get()).isZero();
         verify(budget, never()).tryAcquire(anyString(), anyInt(), anyInt(), anyInt(), any());
     }
@@ -632,6 +633,8 @@ class RouteEngineTest {
 
         assertThat(second.status()).isEqualTo(RouteStatus.UNAVAILABLE);
         assertThat(second.reason()).isEqualTo("trip call allowance exhausted");
+        assertThat(second.providerId()).isEqualTo("ext");
+        assertThat(second.attempts().getFirst().origin()).isEqualTo(ProviderAttempt.Origin.NOT_SENT);
         assertThat(ext.calls.get()).isEqualTo(1);
     }
 
@@ -661,6 +664,7 @@ class RouteEngineTest {
             RouteResult expired = shortEdit.get(3, java.util.concurrent.TimeUnit.SECONDS);
             assertThat(expired.status()).isEqualTo(RouteStatus.UNAVAILABLE);
             assertThat(expired.attempts().getFirst().reason()).contains("shared query");
+            assertThat(expired.attempts().getFirst().completedCall()).isFalse();
             assertThat(a.isDone()).isFalse();
 
             var b = pool.submit(() -> e.route(query(TravelMode.TRANSIT)));
@@ -668,11 +672,66 @@ class RouteEngineTest {
             release.countDown();
             assertThat(a.get().status()).isEqualTo(RouteStatus.FOUND);
             assertThat(b.get().status()).isEqualTo(RouteStatus.FOUND);
+            assertThat(a.get().attempts().getFirst().origin()).isEqualTo(ProviderAttempt.Origin.CALLED);
+            assertThat(b.get().attempts().getFirst().origin()).isEqualTo(ProviderAttempt.Origin.SHARED);
             assertThat(slow.calls.get()).isEqualTo(1);
         } finally {
             release.countDown();
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void sharedFailureAndCancelledWaiter() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var slow = new Fake("same", 1, RouteResult.of(RouteStatus.UNAVAILABLE, "same", "temporary")) {
+            @Override public RouteResult route(RouteQuery q) {
+                entered.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                return super.route(q);
+            }
+        };
+        var engine = engine(true, slow);
+        var q = query(TravelMode.TRANSIT);
+        var owner = CompletableFuture.supplyAsync(() -> engine.route(q));
+        var cancelled = new CompletableFuture<RouteResult>();
+        var joined = new CompletableFuture<RouteResult>();
+        try {
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            var waiter = Thread.startVirtualThread(() -> cancelled.complete(engine.route(q)));
+            awaitSharedWait(waiter);
+            waiter.interrupt();
+            var stopped = cancelled.get(3, TimeUnit.SECONDS);
+            assertThat(stopped.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+            assertThat(stopped.attempts().getFirst().origin()).isEqualTo(ProviderAttempt.Origin.NOT_SENT);
+            var follower = Thread.startVirtualThread(() -> joined.complete(engine.route(q)));
+            awaitSharedWait(follower);
+            release.countDown();
+            var result = joined.get(3, TimeUnit.SECONDS);
+            assertThat(result.providerId()).isEqualTo("same");
+            assertThat(result.status()).isEqualTo(RouteStatus.UNAVAILABLE);
+            assertThat(result.attempts().getFirst().origin()).isEqualTo(ProviderAttempt.Origin.SHARED);
+            assertThat(owner.get(3, TimeUnit.SECONDS).attempts().getFirst().origin())
+                    .isEqualTo(ProviderAttempt.Origin.CALLED);
+            assertThat(slow.calls.get()).isOne();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    private static void awaitSharedWait(Thread thread) throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < until) {
+            if (thread.getState() == Thread.State.TIMED_WAITING && java.util.Arrays.stream(thread.getStackTrace())
+                    .anyMatch(f -> f.getClassName().equals(RouteEngine.class.getName()) && f.getMethodName().equals("call"))) return;
+            Thread.sleep(1);
+        }
+        throw new AssertionError("shared lookup did not start");
     }
 
     private static RouteEngine engineWith(List<ScheduleVerifier> verifiers, RouteCache cache, ProviderCallBudget budget,

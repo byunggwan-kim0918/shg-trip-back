@@ -85,10 +85,15 @@ public final class SummaryBuilder {
         LocalDate end = resolved.end();
         if (start != null && end != null) {
             long nights = ChronoUnit.DAYS.between(start, end);
-            String range = md(start) + " ~ " + (end.getMonthValue() != start.getMonthValue() ? md(end)
-                    : end.getDayOfMonth() + "일(" + DateCandidates.weekday(end) + ")");
+            boolean crossesYear = start.getYear() != end.getYear();
+            String from = crossesYear || start.getYear() != today.getYear() ? fullDate(start) : md(start);
+            String to = crossesYear ? fullDate(end) : end.getMonthValue() != start.getMonthValue()
+                    ? md(end) : end.getDayOfMonth() + "일(" + DateCandidates.weekday(end) + ")";
+            String range = from + " ~ " + to;
             return nights > 0 ? range + " · " + nights + "박 " + (nights + 1) + "일" : range;
         }
+        if (start != null) return "출발 " + fullDate(start) + " · 종료일 미정";
+        if (end != null) return "귀가 " + fullDate(end) + " · 출발일 미정";
         Integer nights = TripRequestMapper.parseInt(draft.value(DraftField.NIGHTS), 1, 30);
         DateCandidates.Approx approx = DateCandidates.parseApprox(draft.value(DraftField.DATE_APPROX));
         List<String> parts = new ArrayList<>();
@@ -97,6 +102,10 @@ public final class SummaryBuilder {
         if (parts.isEmpty()) return null;
         parts.add("날짜 미정");
         return String.join(" · ", parts);
+    }
+
+    private static String fullDate(LocalDate date) {
+        return date.getYear() + "년 " + md(date);
     }
 
     private static String md(LocalDate d) {

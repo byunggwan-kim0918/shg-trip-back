@@ -25,6 +25,8 @@ import jakarta.validation.Validation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -112,6 +114,7 @@ class TripChatServiceTest {
         lenient().when(repository.findByIdAndUserId(any(), anyLong())).thenAnswer(inv ->
                 Optional.ofNullable(db.get((UUID) inv.getArgument(0)))
                         .filter(s -> s.getUserId().equals(inv.getArgument(1))));
+        lenient().when(travelPlannerService.availability(any(), anyLong())).thenReturn(TravelPlannerService.JobState.LIVE);
         lenient().when(placeMatcher.match(any())).thenReturn(Map.of());
     }
 
@@ -455,7 +458,7 @@ class TripChatServiceTest {
     }
 
     @Test
-    @DisplayName("생성이 끝난 뒤 다시 불러온 확인 화면에서 확인하면 새 작업을 시작한다")
+    @DisplayName("재접속 후 확정은 같은 작업을 유지하고 실패한 작업만 다시 요청할 수 있다")
     void reconfirmAfterReloadStartsNewJob() {
         TripChatResponse review = toReview();
         given(travelPlannerService.startGeneration(any(), eq(REQUESTER)))
@@ -463,6 +466,10 @@ class TripChatServiceTest {
         service.confirm(REQUESTER, id(review), review.version());
 
         TripChatResponse reloaded = service.current(USER);
+        assertThat(service.confirm(REQUESTER, id(reloaded), reloaded.version()).jobId()).isEqualTo("job-1");
+        given(travelPlannerService.availability("job-1", USER)).willReturn(TravelPlannerService.JobState.FAILED);
+        assertThatThrownBy(() -> service.confirm(REQUESTER, id(review), review.version()))
+                .isInstanceOf(BusinessException.class);
         TripChatResponse retried = service.confirm(REQUESTER, id(reloaded), reloaded.version());
 
         verify(travelPlannerService, times(2)).startGeneration(any(), eq(REQUESTER));
@@ -761,6 +768,34 @@ class TripChatServiceTest {
 
     // ---- 도우미 ----
 
+    @Test
+    void confirmedFailureIsBoundToOneVersionAndOnlyTheSelectedWishCanBeRemoved() {
+        var review = toReview();
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER))).willReturn(new GenerateJobResponse("job-1"));
+        var confirmed = service.confirm(REQUESTER, id(review), review.version());
+        var problem = new com.shg.trip.shgtrip.domain.planning.service.GenerationEventLog.Problem(
+                "WANT_NO_SLOT", "바다 보면서 느긋하게 쉬기", false, true);
+        var connection = new com.shg.trip.shgtrip.domain.planning.service.GenerationEventLog.Problem(
+                "NO_EVIDENCE", problem.text(), true, false);
+        given(travelPlannerService.failure("job-1", USER)).willReturn(
+                new com.shg.trip.shgtrip.domain.planning.service.GenerationEventLog.Failure("PLANNING_011", "조정", List.of(problem, connection)));
+        assertThatThrownBy(() -> service.failure(USER, id(review), "job-0", confirmed.version()))
+                .isInstanceOf(BusinessException.class);
+        var failure = service.failure(USER, id(review), "job-1", confirmed.version());
+        var issue = failure.issues().getFirst();
+        assertThat(failure.issues().getLast().action()).isEqualTo("REVIEW");
+        assertThat(issue.action()).isEqualTo("REMOVE");
+        assertThatThrownBy(() -> service.removeCondition(USER, id(review), "job-1", confirmed.version(), "OTHER"))
+                .isInstanceOf(BusinessException.class);
+        var revised = service.removeCondition(USER, id(review), "job-1", confirmed.version(), issue.id());
+        assertThat(revised.status()).isEqualTo("REVIEW");
+        assertThat(revised.jobId()).isNull();
+        assertThat(row(revised, Slot.DATES)).isEqualTo(row(review, Slot.DATES));
+        assertThat(row(revised, Slot.CITY)).isEqualTo(row(review, Slot.CITY));
+        assertThatThrownBy(() -> service.removeCondition(USER, id(review), "job-1", confirmed.version(), issue.id()))
+                .isInstanceOf(BusinessException.class);
+    }
+
     private TripChatResponse toReview() {
         TripChatResponse start = service.create(USER, "req-1");
         given(interpreter.interpret(anyString(), eq(BUSAN_ALL))).willReturn(result(new Interpretation(List.of(
@@ -880,5 +915,60 @@ class TripChatServiceTest {
         given(interpreter.interpret(anyString(), eq(text))).willReturn(result(new Interpretation(
                 List.of(upd("PACE", "normal", "user", "보통")), "answered", null, "answer", null)));
         assertThat(row(answer(editing, text), Slot.MOOD)).contains("바다 보면서 느긋하게 쉬기");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"START_DATE, 2027-10-21, 출발일은 2027년 10월 21일", "END_DATE, 2027-10-22, 귀가일은 2027년 10월 22일"})
+    void confirmRejectsPartialDatesEvenAfterReload(String field, String date, String answer) {
+        var review = reviewWithoutDates();
+        given(interpreter.interpret(anyString(), eq(answer))).willReturn(result(new Interpretation(
+                List.of(upd(field, date, "user", answer)), "answered", null, "answer", null)));
+        var updated = service.answer(USER, id(review), new TripChatAnswerRequest(
+                "fix:dates_missing", "partial-date", "text", answer));
+        var reloaded = service.current(USER);
+        assertThat(updated.summary().ready()).isFalse();
+        assertThatThrownBy(() -> service.confirm(REQUESTER, id(updated), updated.version()))
+                .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.VALIDATION_FAILED);
+        verify(travelPlannerService, never()).startGeneration(any(), any(GenerationRequester.class));
+        assertThat(row(updated, Slot.DATES)).contains("2027년");
+        assertThat(row(reloaded, Slot.DATES)).isEqualTo(row(updated, Slot.DATES));
+    }
+
+    @Test
+    void onlyProvenFailuresRetainADiagnosticLinkWithoutResuming() {
+        var review = toReview();
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER)))
+                .willReturn(new GenerateJobResponse("original"));
+        var started = service.confirm(REQUESTER, id(review), review.version());
+        assertThat(started.jobId()).isEqualTo("original");
+        assertThat(started.failureJobId()).isNull();
+        for (var state : TravelPlannerService.JobState.values()) {
+            given(travelPlannerService.availability("original", USER)).willReturn(state);
+            var current = service.current(USER);
+            boolean resume = state == TravelPlannerService.JobState.LIVE
+                    || state == TravelPlannerService.JobState.COMPLETED;
+            assertThat(current.jobId()).isEqualTo(resume ? "original" : null);
+            assertThat(current.failureJobId()).isEqualTo(state == TravelPlannerService.JobState.FAILED ? "original" : null);
+            assertThat(current.version()).isEqualTo(started.version());
+            assertThat(current.history()).isEqualTo(started.history());
+        }
+        verify(travelPlannerService).startGeneration(any(), eq(REQUESTER));
+    }
+
+    @Test
+    void missingLinkNeedsAnExplicitFreshRevision() {
+        var review = toReview();
+        given(travelPlannerService.availability("missing", USER)).willReturn(TravelPlannerService.JobState.UNKNOWN);
+        given(travelPlannerService.startGeneration(any(), eq(REQUESTER)))
+                .willReturn(new GenerateJobResponse("missing"), new GenerateJobResponse("fresh"));
+        service.confirm(REQUESTER, id(review), review.version());
+        assertThatThrownBy(() -> service.confirm(REQUESTER, id(review), review.version()))
+                .isInstanceOf(BusinessException.class);
+        var current = service.current(USER);
+        assertThat(current.status()).isEqualTo("REVIEW");
+        assertThat(current.jobId()).isNull();
+        assertThat(current.history()).isEqualTo(review.history());
+        verify(travelPlannerService).startGeneration(any(), eq(REQUESTER));
+        assertThat(service.confirm(REQUESTER, id(review), current.version()).jobId()).isEqualTo("fresh");
     }
 }

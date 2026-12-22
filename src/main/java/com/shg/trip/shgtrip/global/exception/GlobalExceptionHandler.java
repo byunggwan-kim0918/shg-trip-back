@@ -78,9 +78,9 @@ public class GlobalExceptionHandler {
     }
 
     /** 낙관락 충돌과 교착·잠금 대기 실패(PostgreSQL deadlock_detected)는 다시 시도하면 되는 요청이다. */
-    @ExceptionHandler(ConcurrencyFailureException.class)
-    public ResponseEntity<ApiResponse<Void>> handleConcurrencyFailure(ConcurrencyFailureException e) {
-        log.warn("Concurrent update conflict: {}", e.getMessage());
+    @ExceptionHandler({ConcurrencyFailureException.class, jakarta.persistence.OptimisticLockException.class})
+    public ResponseEntity<ApiResponse<Void>> handleConcurrencyFailure(RuntimeException e) {
+        log.warn("Concurrent update conflict: {}", e.getClass().getSimpleName());
         return error(ErrorCode.ITINERARY_VERSION_CONFLICT);
     }
 

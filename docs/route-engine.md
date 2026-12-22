@@ -245,22 +245,32 @@ python3 -I -m unittest discover -s scripts/routing -p 'test_*.py'
 
 ### 정적 OTP 그래프의 요청별 시간표 복사 제한
 
-`scripts/routing/regions.json`의 권역별 `compactTimetable`은 기본값이 `false`다. 계산 슬롯 1개인 정적 그래프에서만 선택할 수 있다. `router-config.json`에 `"updaters": []`가 명시돼야 한다. 기존 실시간 원천을 끄거나 모든 권역에 일괄 적용하지 않는다. 앱·공급자 설정, 그래프 형식, OTP 원본 JAR은 그대로 유지한다.
+`scripts/routing/regions.json`의 권역별 `compactTimetable`은 기본값이 `false`다. 계산 슬롯 1개인 정적 그래프에서만 선택할 수 있다. 선택하려면 같은 권역의 `compactTimetableGraphSha256`에 검증한 `graph.obj`의 SHA-256 소문자 64자를 지정한다. 해시 누락이나 그래프 교체로 불일치하면 기본 구현을 사용한다. `router-config.json`에 `"updaters": []`가 명시돼야 한다. 기존 실시간 원천을 끄거나 모든 권역에 일괄 적용하지 않는다. 앱·공급자 설정, 그래프 형식, OTP 원본 JAR은 그대로 유지한다.
 
-OTP 2.8.1의 `TripPatternForDates`는 요청마다 정류장 수와 운행편 수의 곱만큼 도착·출발 배열을 각각 만든다. 선택 시 원래 정렬된 운행편과 운행일 오프셋만 보관하고 원본 시각과 접근성 정보를 읽는다. 날짜 범위, 탐색 창, 환승 수와 후보 필터는 유지한다. [라우터 설정](https://docs.opentripplanner.org/en/v2.8.1/RouterConfiguration/)의 환승 캐시 크기로 이 배열을 제어할 수 없다.
+OTP 2.8.1의 `TripPatternForDates`는 요청마다 정류장 수와 운행편 수의 곱만큼 도착·출발 배열을 각각 만든다. 선택 시 원래 정렬된 운행편과 운행일 오프셋만 보관하고 원본 시각과 접근성 정보를 읽는다. 정류장별 도착시각 함수는 요청 내부에서만 재사용한다. 날짜 범위, 탐색 창, 환승 수와 후보 필터는 유지한다. [라우터 설정](https://docs.opentripplanner.org/en/v2.8.1/RouterConfiguration/)의 환승 캐시 크기로 이 배열을 제어할 수 없다.
 
 1. [OTP 2.8.1 원본](https://github.com/opentripplanner/OpenTripPlanner/blob/v2.8.1/application/src/main/java/org/opentripplanner/routing/algorithm/raptoradapter/transit/request/TripPatternForDates.java)을 바이트 그대로 `build/otp/bin/otp-2.8.1-src/TripPatternForDates.java`에 준비한다. [원본 및 수정분의 LGPL 고지](https://github.com/opentripplanner/OpenTripPlanner/blob/v2.8.1/LICENSE)를 보존한다. 바이너리 배포 시 대응 소스와 패치 제공 조건을 검토한다.
-2. JDK 21과 `patch`가 필요하다. `otp_region.py`는 기동 전에 JAR과 원본 SHA-256을 확인한다. 새 클래스는 임시 경로에서 패치 결과 해시를 확인한 뒤 보호 모듈과 함께 컴파일한다. 원본과 수정본의 클래스 경로는 분리한다. 원본이 다르면 재시작 전에 중단한다.
+2. JDK 21과 `patch`가 필요하다. `otp_region.py`는 기동 전에 JAR과 원본 SHA-256을 확인한다. 새 클래스는 임시 경로에서 패치 결과 해시를 확인한 뒤 보호 모듈과 함께 컴파일한다. 원본과 수정본의 클래스 경로는 분리한다. 원본이 다르거나 보호 클래스·서비스 등록 파일이 손상되면 재시작 전에 중단한다. 기존 보호 클래스 저장 경로는 신뢰하는 실행 계정만 수정한다.
 3. 같은 입력·그래프에서 기동 후 생존 힙, 요청 할당량, Full GC, 대기시간과 응답을 대조한다. 운행일 전환, 자정 이후, 도착 기한, 승하차 허용, 휠체어 조건 및 정렬 순서가 보존되는지 확인한다. 실시간 갱신이 있거나 이점이 없는 권역은 기본값을 유지한다. 복귀하려면 옵션을 제거하고 해당 프로세스만 재시작한다.
 4. OTP 내부 형식에 의존하므로 업그레이드 시 기본값을 유지하고 공식 구현과 차이를 먼저 확인한다. 같은 측정을 통과하기 전에는 해시만 바꿔 재사용하지 않는다.
+
+이전 실행기로 돌아갈 때는 먼저 `compactTimetable`을 끈다. 이전 실행기는 그래프 고정 해시를 검사하지 않는다. 그래프가 바뀐 채로 이전 옵션을 유지하면 검증하지 않은 판에 최적화가 적용될 수 있다.
+
+직접 실행과 재기동은 그래프 확인부터 JVM의 포트·가드 확인 및 피드 범위 게시까지 빌드 잠금을 유지한다. 게시 전 일반 질의에는 503과 `X-SHG-Guard: starting`을 반환한다. 그래프가 검증 중 바뀌거나 프로세스가 준비되지 않으면 새 판을 게시하지 않는다. 직접 실행에서는 부모 실행기가 종료 신호를 JVM에 전달한다. 재기동 후 대표 경로 검사에 실패하면 새 프로세스를 종료한다. 이전 판으로 돌아갈 때는 `rollback`으로 디스크의 이전 그래프를 복원하고 `restart`로 다시 적재한 뒤 서빙 해시와 대표 경로를 대조한다. 그래프 교체 없이 실행기만 복원할 때는 `rollback`을 생략한다.
+
+### OTP 실행기 진단
+
+서빙 실행기는 검증한 그래프 SHA-256과 정적 시간표 여부를 피드 범위에 게시한다. 구형 백엔드는 추가 필드를 무시한다. 내부 HTTP 503 응답의 `X-SHG-Guard` 값으로 준비 중(`starting`), 접수 전 만료(`expired`), 대기열 포화(`queue-full`), 대기 만료(`queue-deadline`), 취소(`cancelled`), 인터럽트(`interrupted`)를 구분한다. 이 헤더를 해석하지 않는 백엔드는 포화도 장애로 집계할 수 있으므로 백엔드를 먼저 적용한 뒤 실행기를 교체한다.
+
+이 옵션은 지역 스크립트가 실행한 런타임에만 적용된다. 별도 관리형 태스크에서는 동일한 버전·그래프·클래스 경로 및 취소 보호를 검증해야 한다. 고정 해시와 옵션 변경 시 그래프 재구축은 필요 없다.
 
 ### 그래프 전환
 
 OTP 2.8은 기동할 때만 `graph.obj`를 읽고 실행 중 다시 읽는 API가 없다. 교체(`build`)와 롤백은 폴더만 바꾸고, 그 포트에 서버가 떠 있으면 `restart`를 안내한다.
 
 1. `build <지역>`(검사 통과 뒤 교체) 또는 `rollback <지역>`
-2. `restart <지역>`: 그 포트를 듣는 프로세스가 이 지역 `graph/`를 읽은 OTP인지 확인하고(아니면 멈춤) 끄고, `serve`로 다시 띄워 기동 로그를 기다린 뒤 대표 구간을 묻는다. 기동하는 동안(지역별 5~25초) 그 공급자는 `UNAVAILABLE`이고 엔진은 추정으로 둔다
-3. `serve`는 띄울 때 그 그래프의 `feeds-coverage.json`을 `serving/`에 복사한다. 경로 엔진은 `serving/` 사본을 읽으므로 교체 뒤 재기동 전까지도 지금 서버 그래프 기준으로 판정한다
+2. `restart <지역>`: 그 포트를 듣는 프로세스가 이 지역 `graph/`를 읽은 OTP인지 확인하고(아니면 멈춤) 끄고, JVM을 시작해 포트와 가드를 확인한 뒤 대표 구간을 묻는다. 기동하는 동안(지역별 5~25초) 그 공급자는 `UNAVAILABLE`이고 엔진은 추정으로 둔다
+3. `serve`와 `restart`는 준비 확인 후 해당 그래프의 `feeds-coverage.json`에 판 정보를 반영해 `serving/`에 게시한다. 경로 엔진은 `serving/` 사본을 읽으므로 교체 뒤 재기동 전까지도 지금 서버 그래프 기준으로 판정한다
 4. 롤백은 `hold.json`을 남겨 정기 갱신이 같은 입력으로 다시 지어 되돌리기 전 그래프로 바꾸지 않게 한다. 원인을 고친 뒤 `build`(교체되면 해제) 또는 `release`
 
 AWS: 그래프를 `s3://…/<지역>/<입력 digest>/`처럼 판 경로로 올리고, OTP 서비스 태스크 정의의 그래프 경로만 바꿔 ECS 롤링 배포(새 태스크가 health 통과 뒤 옛 태스크 종료)로 바꾸면 중단이 없다. 롤백은 이전 태스크 정의 리비전으로 되돌린다.

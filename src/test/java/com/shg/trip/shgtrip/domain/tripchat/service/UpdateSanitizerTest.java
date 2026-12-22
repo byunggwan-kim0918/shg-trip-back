@@ -9,6 +9,8 @@ import com.shg.trip.shgtrip.domain.tripchat.model.Interpretation;
 import com.shg.trip.shgtrip.domain.tripchat.model.Slot;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -345,6 +347,30 @@ class UpdateSanitizerTest {
             var proposed = new Interpretation.Update("booked", "add", "북쪽별", "known", "user", text, null, "16:20");
             var answer = new Interpretation(List.of(proposed), null, null, "answer", null);
             assertThat(UpdateSanitizer.toEvents(answer, Slot.ANCHORS, text, sequence::incrementAndGet, prior)).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "MUST_VISIT, remove, 리노 공방, '리노 공방 방문을 취소합니다. 아니, 그대로 유지할게요.', false",
+            "MUST_VISIT, remove, 리노 공방, 리노 공방 방문을 취소합니다., true",
+            "MUST_VISIT, remove, 리노 공방, 리노 공방 방문을 취소합니다. 숙소는 그대로 유지할게요., true",
+            "DESTINATION, set, 서울, 서울 말고 대전으로 바꿔 주세요, false",
+            "DESTINATION, set, 대전, 서울 말고 대전으로 바꿔 주세요, true",
+            "START_DATE, set, 2028-10-21, 출발일은 2027년 10월 21일로 바꿔 주세요, false",
+            "START_DATE, set, 2027-10-21, 출발일은 2027년 10월 21일로 바꿔 주세요, true"
+    })
+    void changesRequireTheFinalAffirmedValue(DraftField field, String operation, String value,
+                                            String answer, boolean supported) {
+        var previous = Events.of().user(DraftField.DESTINATION, "부산")
+                .user(DraftField.START_DATE, "2027-10-14").user(DraftField.MUST_VISIT, "리노 공방").draft();
+        var change = u(field.name(), operation, value, "user", answer);
+        var proposal = new Interpretation(List.of(change), null, null, "answer", null);
+        var events = UpdateSanitizer.toEvents(proposal, Slot.EXTRAS, answer, new AtomicLong()::incrementAndGet, previous);
+        assertThat(events.stream().anyMatch(e -> e.field() == field)).isEqualTo(supported);
+        if (field == DraftField.DESTINATION || field == DraftField.START_DATE) {
+            var first = UpdateSanitizer.toEvents(proposal, field.slot(), answer, new AtomicLong()::incrementAndGet, Events.of().draft());
+            assertThat(first.stream().anyMatch(e -> e.field() == field)).isEqualTo(supported);
         }
     }
 }

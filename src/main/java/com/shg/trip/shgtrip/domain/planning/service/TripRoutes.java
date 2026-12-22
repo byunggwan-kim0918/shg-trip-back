@@ -446,9 +446,13 @@ public class TripRoutes {
         /** 오늘 조회 단계마다 가중치 2, 남은 날마다 1을 둔다. 출발 시각이 앞 조회에 달린
          * 도시 간 이동만 두 단계로 계산한다. 총 시간과 개별 공급자 기한은 그대로다. */
         private Duration dayShare(int stages) {
+            return dayShare(remaining(), stages);
+        }
+
+        private Duration dayShare(Duration left, int stages) {
             int later = dayCount - daysRouted.get() - 1;
             int weight = 2 * stages;
-            return later <= 0 ? remaining() : remaining().multipliedBy(weight).dividedBy(later + weight);
+            return later <= 0 ? left : left.multipliedBy(weight).dividedBy(later + weight);
         }
 
         private void end(Instant began) {
@@ -623,13 +627,14 @@ public class TripRoutes {
             if (!enabled() || built.hops().isEmpty()) return new Day(f, built);
             Instant began = begin(dayShare(dependsOnLocalArrival(f, built.hops()) ? 2 : 1));
             try {
-                Day settled = align(f, built, MAX_ROUNDS, true);
+                Instant budgetEnd = began.plus(remaining());
+                Day settled = align(f, built, MAX_ROUNDS, true, budgetEnd);
                 if (intended.isEmpty() || settled.frame() == f || !owner.clock.instant().isBefore(deadline)
                         || !DayBuilder.needsRecovery(settled.frame(), intended, settled.built())) return settled;
                 DayBuilder.Built retry = DayBuilder.build(settled.frame(), intended);
                 retry = DayBuilder.recoverMealSlots(settled.frame(), intended, retry);
                 if (!DayBuilder.recoveryImproves(settled.frame(), intended, settled.built(), retry)) return settled;
-                Day checked = align(settled.frame(), retry, 1, false);
+                Day checked = align(settled.frame(), retry, 1, false, budgetEnd);
                 return DayBuilder.recoveryImproves(checked.frame(), intended, settled.built(), checked.built())
                         ? checked : settled;
             } finally {
@@ -652,14 +657,22 @@ public class TripRoutes {
                     .noneMatch(h -> ScheduleTuning.INTERCITY_LEG_MODES.contains(h.leg().mode()));
         }
 
-        /** 같은 그래프에서 앞선 시내 이동들이 계산 자리를 다 쓰기 전에 출발이 바뀌는 연결을 먼저 맞춘다. */
-        private Day prepareConnection(DayBuilder.Frame frame, DayBuilder.Built built) {
-            var hops = built.hops();
-            var approach = hops.get(hops.size() - 2);
-            var answers = resolve(frame, built, List.of(approach));
-            var answer = answers.get(approach);
-            if (answer == null || unanswered(answer) || answer.unreachable() || agrees(approach, answer)) return null;
-            return retimedConnection(built, withAnswers(frame, built, answers), hops.size() - 1, false);
+        /** 앞 단계가 답을 낸 뒤에만 남은 예산을 뒤 단계와 남은 날에 다시 나눈다.
+         * 앞서 발송한 요청의 기한이나 전체 예산은 바꾸지 않는다. 만료된 묶음은 되살리지 않는다. */
+        private void nextPhase(Instant budgetEnd, int stages) {
+            Instant now = owner.clock.instant();
+            if (!now.isBefore(deadline) || !deadline.isBefore(budgetEnd)
+                    || Thread.currentThread().isInterrupted()) return;
+            Instant next = now.plus(dayShare(Duration.between(now, budgetEnd), stages));
+            if (!next.isAfter(deadline)) return;
+            batch.close();
+            deadline = next;
+            batch = new Batch(next, allowance.until(next));
+        }
+
+        private static boolean confirmed(TransportLeg answer) {
+            return answer != null && answer.route() != null && !answer.route().estimated()
+                    && RouteStatus.FOUND.name().equals(answer.route().status());
         }
 
         private static Day withAnswers(DayBuilder.Frame frame, DayBuilder.Built current,
@@ -679,16 +692,23 @@ public class TripRoutes {
                     || built.stops().stream().anyMatch(s -> s.reservation() != null)) return null;
             var hops = built.hops();
             if (hops.stream().anyMatch(h -> ScheduleTuning.INTERCITY_LEG_MODES.contains(h.leg().mode()))) return null;
+            int previous = -1;
             int first = -1;
             int pending = -1;
             for (int i = 0; i < hops.size(); i++) {
                 var hop = hops.get(i);
                 if (!"BUS".equals(hop.leg().mode()) || hop.leg().route() != null || hop.to() == frame.endAt()) continue;
-                if (first >= 0) {
-                    pending = i;
-                    break;
+                if (previous >= 0) {
+                    // 식사·개장 대기로 앞선 도착 차이를 흡수할 수 있으면, 대기 없이 이어지는 쌍을 우선한다.
+                    // 대기보다 늦게 도착한 경우도 나머지 구간과 동일하게 align에서 다시 확인한다.
+                    boolean coupled = !hasVisitWait(built, previous, i);
+                    if (pending < 0 || coupled) {
+                        first = previous;
+                        pending = i;
+                    }
+                    if (coupled) break;
                 }
-                first = i;
+                previous = i;
             }
             if (pending < 0) return null;
             var independent = new ArrayList<>(hops);
@@ -699,8 +719,17 @@ public class TripRoutes {
             Duration left = Duration.between(owner.clock.instant(), deadline);
             if (!left.isPositive()) return null;
             var arrival = await(dispatched.get(prior), deadline.minus(left.dividedBy(4)));
-            if (arrival == null || unanswered(arrival) || arrival.unreachable() || agrees(hops.get(first), arrival)) return null;
+            if (arrival == null || unanswered(arrival) || arrival.unreachable() || agrees(prior, arrival)) return null;
             return retimedConnection(built, withAnswers(frame, built, Map.of(prior, arrival)), pending, true);
+        }
+
+        private static boolean hasVisitWait(DayBuilder.Built built, int from, int until) {
+            for (int i = from; i < until; i++) {
+                var hop = built.hops().get(i);
+                var start = ScheduleTimes.toMinutesOrNull(built.steps().get(hop.step()).startTime());
+                if (start != null && start > hop.departMin() + hop.leg().durationMin()) return true;
+            }
+            return false;
         }
 
         private static Day retimedConnection(DayBuilder.Built built, Day next, int pending, boolean allowWalkShift) {
@@ -718,12 +747,26 @@ public class TripRoutes {
             return next;
         }
 
-        private Day align(DayBuilder.Frame initialFrame, DayBuilder.Built initial, int rounds, boolean compareEstimate) {
+        private Day align(DayBuilder.Frame initialFrame, DayBuilder.Built initial, int rounds, boolean initialPass,
+                          Instant budgetEnd) {
             DayBuilder.Frame frame = initialFrame;
             DayBuilder.Built current = initial;
             boolean prioritize = rounds > 0 && dependsOnLocalArrival(frame, current.hops());
+            boolean verifiedApproach = false;
             if (rounds > 0) {
-                var adjusted = prioritize ? prepareConnection(frame, current) : prepareLocalTransfer(frame, current);
+                Day adjusted;
+                if (prioritize) {
+                    var hops = current.hops();
+                    var approach = hops.get(hops.size() - 2);
+                    var answers = resolve(frame, current, List.of(approach));
+                    var answer = answers.get(approach);
+                    verifiedApproach = confirmed(answer);
+                    if (verifiedApproach && initialPass) nextPhase(budgetEnd, 2);
+                    adjusted = answer == null || unanswered(answer) || answer.unreachable() || agrees(approach, answer)
+                            ? null : retimedConnection(current, withAnswers(frame, current, answers), hops.size() - 1, false);
+                } else {
+                    adjusted = prepareLocalTransfer(frame, current);
+                }
                 if (adjusted != null) {
                     frame = adjusted.frame();
                     current = adjusted.built();
@@ -734,12 +777,23 @@ public class TripRoutes {
                 var hops = current.hops();
                 Map<DayBuilder.Hop, TransportLeg> answers;
                 if (prioritize && round == 0) {
-                    answers = resolve(frame, current, List.of(hops.getLast()));
-                    answers.putAll(resolve(frame, current, hops.subList(0, hops.size() - 1)));
+                    // 첫 방문에 대기가 있으면 그 출발은 뒤의 열차 응답과 무관하다.
+                    // 접근을 확인한 뒤 열차와 함께 묻고, 대기를 넘긴 도착은 아래 라운드에서 다시 맞춘다.
+                    boolean overlapFirst = verifiedApproach && hops.size() > 2
+                            && "BUS".equals(hops.getFirst().leg().mode()) && hops.getFirst().leg().route() == null
+                            && hasVisitWait(current, 0, 1);
+                    var connection = overlapFirst ? List.of(hops.getLast(), hops.getFirst()) : List.of(hops.getLast());
+                    answers = resolve(frame, current, connection);
+                    // 첫 이동까지 함께 발송했다면 남은 시내 보완에 다음 날 몫을 다시 배분하지 않는다.
+                    if (!overlapFirst && initialPass && verifiedApproach && hops.size() > 2
+                            && confirmed(answers.get(hops.getLast()))) {
+                        nextPhase(budgetEnd, 1);
+                    }
+                    answers.putAll(resolve(frame, current, hops.subList(overlapFirst ? 1 : 0, hops.size() - 1)));
                 } else {
                     answers = resolve(frame, current, hops);
                 }
-                if (compareEstimate && round == 0) answers.forEach(stats::compareEstimate);
+                if (initialPass && round == 0) answers.forEach(stats::compareEstimate);
                 boolean consistent = answers.entrySet().stream().allMatch(e -> agrees(e.getKey(), e.getValue()));
                 if (consistent || round == rounds) return new Day(frame, settled(frame, current, answers));
                 Day next = withAnswers(frame, current, answers);
@@ -763,36 +817,57 @@ public class TripRoutes {
                     && !used.unreachable();
         }
 
-        /**
-         * 구간마다 스텝에 적을 답. 그 출발 시각의 답과 같으면 그 답이다. 다르거나 답을 받지 못했는데 앞 라운드에서 다른 시각에
-         * 물은 근거가 남아 있으면, 쓴 시간은 그대로 두고 근거를 추정으로 낮춰 떠나는 시각을 맞춘다.
-         */
+        /** 재배치 후 같은 조건으로 받은 답을 우선한다. 이전 편은 이동과 방문이 모두 가능할 때만 추정으로 남긴다. */
         DayBuilder.Built settled(DayBuilder.Frame f, DayBuilder.Built built,
-                                         Map<DayBuilder.Hop, TransportLeg> answers) {
+                                 Map<DayBuilder.Hop, TransportLeg> answers) {
             Map<DayBuilder.Hop, TransportLeg> shown = new LinkedHashMap<>();
             answers.forEach((h, answer) -> {
-                ZonedDateTime departAt = TripCalendar.atLocalMinute(f.date(), h.departMin(), zone);
-                boolean checkedThen = departAt != null && h.leg().route() != null && h.leg().route().departAt() != null
-                        && OffsetDateTime.parse(h.leg().route().departAt()).isEqual(departAt.toOffsetDateTime());
                 if (answer != null && agrees(h, answer)) shown.put(h, answer);
                 else if (answer != null && answer.unreachable()) {
                     TransportLeg used = h.leg();
                     shown.put(h, new TransportLeg(used.mode(), used.durationMin(), used.distanceKm(), used.cost(),
                             answer.route()));
-                } else if (h.leg().route() != null && !checkedThen) {
-                    TransportLeg estimate = drifted(h);
-                    shown.put(h, departAt == null ? estimate : restamped(estimate, departAt, false));
+                } else if (h.leg().route() != null) {
+                    var ready = TripCalendar.atLocalMinute(f.date(), h.departMin(), zone);
+                    var previous = h.leg().route();
+                    if (!RouteTiming.sameDeparture(previous, ready))
+                        shown.put(h, afterMove(f, built, h, ready));
                 }
             });
             return withLegs(built, shown);
         }
 
-        /** 지은 시각과 확인한 시각이 다른 구간. 쓴 시간은 그대로 두고 근거를 추정으로 낮춘다. */
-        private static TransportLeg drifted(DayBuilder.Hop hop) {
+        private TransportLeg afterMove(DayBuilder.Frame f, DayBuilder.Built built, DayBuilder.Hop hop,
+                                       ZonedDateTime ready) {
             TransportLeg used = hop.leg();
-            if (used.route() == null) return used;
-            return new TransportLeg(used.mode(), used.durationMin(), used.distanceKm(), used.cost(),
-                    used.route().downgraded("departure moved after check"));
+            TransportRoute previous = used.route();
+            String hold;
+            if (ready == null) hold = "invalid departure";
+            else if (hop.from() == null || hop.to() == null || previous.fromPlaceId() == null
+                    || previous.toPlaceId() == null || !Objects.equals(previous.fromPlaceId(), hop.from().placeId())
+                    || !Objects.equals(previous.toPlaceId(), hop.to().placeId())) hold = "endpoints changed";
+            else if (owner.isRouteEvidenceOutdated(previous)) hold = "outdated route evidence";
+            else {
+                var adjusted = RouteTiming.adjust(used, ready);
+                hold = adjusted.hold();
+                used = adjusted.leg();
+                if (hold == null) {
+                    var start = ScheduleTimes.toMinutesOrNull(built.steps().get(hop.step()).startTime());
+                    int arrival = hop.departMin() + used.durationMin();
+                    if (start == null || arrival > start) hold = "visit starts before arrival";
+                    else if (f.endIsHub() && hop.to() == f.endAt()
+                            && TripHubs.arrivalDelay(arrival, f.hubDeadline(), used.durationMin(), used.route()) > 0)
+                        hold = "missed hub deadline";
+                    else return used;
+                }
+            }
+            // 도착 충돌 검사에 쓸 시간은 유지하되 확인하지 못한 승차권·요금·시각을 전용하지 않는다.
+            var pending = new TransportRoute(RouteConfidence.UNAVAILABLE.name(), null, RouteStatus.UNAVAILABLE.name(),
+                    previous.provider(), null, hop.from() == null ? null : hop.from().placeId(),
+                    hop.to() == null ? null : hop.to().placeId(),
+                    ready == null ? null : ready.toOffsetDateTime().toString(), null, null, null, List.of(),
+                    null, owner.clock.instant().toString(), null, hold);
+            return new TransportLeg(used.mode(), used.durationMin(), used.distanceKm(), null, pending);
         }
 
         /** 구간마다 받은 답을 스텝에 적는다. 시각은 이미 그 답으로 맞춰져 있다. */
@@ -819,9 +894,62 @@ public class TripRoutes {
                     TransportLeg proven = deadline.fromReady(h.departMin());
                     if (proven != null) answer = proven;
                 }
+                if (deadline == null && unanswered(answer)) answer = retainedWalk(f, built, h, answer);
                 out.put(h, answer);
             });
             return out;
+        }
+
+        /** 시내 대중교통 재조회 장애로 같은 배치에서 선택한 도보를 거리 추정으로 덮지 않는다. */
+        private TransportLeg retainedWalk(DayBuilder.Frame f, DayBuilder.Built built, DayBuilder.Hop h,
+                                           TransportLeg failed) {
+            var old = h.leg();
+            var route = old.route();
+            var miss = failed.route();
+            if (!"BUS".equals(failed.mode()) || failed.unreachable() || !"WALK".equals(old.mode())
+                    || h.from() == null || h.to() == null || !old.equals(f.routed(h.from(), h.to()))
+                    || old.durationMin() <= 0 || old.durationMin() > WALK_ONLY_MAX_MINUTES
+                    || old.distanceKm() == null || old.distanceKm().signum() <= 0 || old.cost() == null
+                    || h.step() < 0 || h.step() >= built.steps().size()) return failed;
+            var need = Need.of(f, h);
+            if (!need.walkAllowed() || need.burdened() || need.timeCritical()) return failed;
+
+            // 미발송·다른 공급자·판 변경은 이전 조회와 연결하지 않는다.
+            if (route == null || !RouteBasis.ROAD_NETWORK.name().equals(route.basis())
+                    || !RouteConfidence.ESTIMATED.name().equals(route.confidence()) || route.choice() != null
+                    || route.provider() == null || route.provider().isBlank() || !route.provider().equals(miss.provider())
+                    || !Objects.equals(route.fromPlaceId(), miss.fromPlaceId())
+                    || !Objects.equals(route.toPlaceId(), miss.toPlaceId())
+                    || route.dataVersion() == null || route.dataVersion().isBlank()
+                    || !route.dataVersion().equals(failed.failedCallVersion())
+                    || !route.dataVersion().equals(owner.engine.dataVersion(route.provider()))) return failed;
+
+            var ready = TripCalendar.atLocalMinute(f.date(), h.departMin(), zone);
+            if (ready == null || !ready.toLocalDate().equals(f.date()) || !RouteTiming.sameDeparture(miss, ready)
+                    || RouteTiming.sameDeparture(route, ready) || !completeWalk(route)) return failed;
+            var visit = ScheduleTimes.toMinutesOrNull(built.steps().get(h.step()).startTime());
+            if (visit == null) return failed;
+            var limit = TripCalendar.atLocalMinute(f.date(), visit, zone);
+            if (limit == null || ready.plusMinutes(old.durationMin()).isAfter(limit)) return failed;
+            // 기존 재배치 검사가 만료·시간 역전·방문 충돌을 거부하면 실패 결과를 그대로 둔다.
+            var adjusted = afterMove(f, built, h, ready);
+            if (!RouteStatus.FOUND.name().equals(adjusted.route().status())) return failed;
+            return new TransportLeg(old.mode(), old.durationMin(), old.distanceKm(), old.cost(),
+                    adjusted.route().withNote("transit recheck unavailable"));
+        }
+
+        private static boolean completeWalk(TransportRoute route) {
+            String previousEnd = route.departAt();
+            for (var leg : route.legs()) {
+                if (!"WALK".equals(leg.mode()) || !Boolean.FALSE.equals(leg.realtime())
+                        || leg.polyline6() == null || leg.polyline6().isBlank()
+                        || leg.distanceMeters() == null || leg.distanceMeters() <= 0
+                        || leg.durationSeconds() == null || leg.durationSeconds() <= 0
+                        || leg.minutes() != Math.ceil(leg.durationSeconds() / 60.0)
+                        || !Objects.equals(previousEnd, leg.departAt())) return false;
+                previousEnd = leg.arriveAt();
+            }
+            return !route.legs().isEmpty();
         }
 
         private Map<DayBuilder.Hop, CompletableFuture<TransportLeg>> dispatch(
@@ -1101,7 +1229,7 @@ public class TripRoutes {
             String where = (dayNumber > 0 ? dayNumber + "일차 " : "") + from.name() + " → " + to.name();
             var asked = memoLeg(memoKey, issued, retry, () -> ask(a, b, fromId, toId, departAt, mode, base,
                     where, need, issued));
-            return mode == TravelMode.TRANSIT ? asked : asked.thenApply(l -> restamped(l, departAt, true));
+            return mode == TravelMode.TRANSIT ? asked : asked.thenApply(l -> roadAt(l, departAt));
         }
 
         private CompletableFuture<TransportLeg> memoLeg(String key, Batch issued, boolean retry,
@@ -1129,23 +1257,16 @@ public class TripRoutes {
             return unconfirmed(estimate, RouteStatus.UNAVAILABLE, null, BUDGET_EXCEEDED, fromId, toId, departAt);
         }
 
-        /**
-         * 근거의 출발·도착 시각을 이 구간이 실제로 떠나는 시각으로 옮긴다. 도로 경로는 소요 시간이 출발 시각과 무관해 같은 답을
-         * 다른 시각에 다시 쓴다.
-         *
-         * @param legs 토막 시각도 옮길지. 대중교통 토막은 시간표 시각이라 옮기지 않는다
-         */
-        private static TransportLeg restamped(TransportLeg leg, ZonedDateTime departAt, boolean legs) {
+        /** 시간표가 없는 도로 조회 메모에만 사용한다. */
+        private static TransportLeg roadAt(TransportLeg leg, ZonedDateTime departAt) {
             TransportRoute r = leg == null ? null : leg.route();
             if (r == null || r.departAt() == null) return leg;
             Duration shift = Duration.between(OffsetDateTime.parse(r.departAt()), departAt.toOffsetDateTime());
             if (shift.isZero()) return leg;
-            if (r.legs().stream().anyMatch(TransportRoute.Leg::requiresBoardingCheck)) {
-                return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(),
-                        r.downgraded("boarding time changed"));
-            }
+            if (r.legs().stream().anyMatch(l -> !("WALK".equals(l.mode()) || "CAR".equals(l.mode())
+                    || "TAXI".equals(l.mode()) || "BICYCLE".equals(l.mode())))) return null;
             String arrive = departAt.plusMinutes(leg.durationMin()).toOffsetDateTime().toString();
-            List<TransportRoute.Leg> moved = !legs ? r.legs() : r.legs().stream()
+            List<TransportRoute.Leg> moved = r.legs().stream()
                     .map(l -> l.movedTo(plus(l.departAt(), shift, departAt.getZone()),
                             plus(l.arriveAt(), shift, departAt.getZone()))).toList();
             return new TransportLeg(leg.mode(), leg.durationMin(), leg.distanceKm(), leg.cost(),
@@ -1217,7 +1338,15 @@ public class TripRoutes {
                 return noTransit(a, b, fromId, toId, departAt, estimate, where, r.providerId(),
                         "no transit connection: " + Objects.toString(r.reason(), ""), taxiInCity, issued);
             }
-            return unconfirmed(estimate, r.status(), r.providerId(), r.reason(), fromId, toId, departAt);
+            var failed = unconfirmed(estimate, r.status(), r.providerId(), r.reason(), fromId, toId, departAt);
+            if (mode != TravelMode.TRANSIT || r.status() != RouteStatus.UNAVAILABLE || r.providerId() == null
+                    || Thread.currentThread().isInterrupted() || !owner.clock.instant().isBefore(issued.until())) return failed;
+            // summarize가 선택한 첫 실패만 인정한다. 뒤의 다른 시도에서 근거를 빌리지 않는다.
+            return r.attempts().stream().filter(a1 -> a1.status() == r.status()).findFirst()
+                    .filter(attempt -> r.providerId().equals(attempt.providerId()) && attempt.completedCall())
+                    .map(ProviderAttempt::dataVersion)
+                    .map(version -> new TransportLeg(failed.mode(), failed.durationMin(), failed.distanceKm(),
+                            failed.cost(), failed.route(), version)).orElse(failed);
         }
 
         static boolean substantialDetour(TransportLeg leg, TransportLeg estimate) {
@@ -1409,12 +1538,11 @@ public class TripRoutes {
         private TransportLeg found(RouteResult r, TransportLeg estimate, TravelMode asked, Long fromId, Long toId,
                                    ZonedDateTime departAt) {
             RouteItinerary best = r.earliestArrival().orElseThrow();
-            long elapsed = (long) Math.ceil(Duration.between(departAt.toInstant(), best.arrival().toInstant())
-                    .toSeconds() / 60.0);
-            int minutes = (int) Math.max(best.durationMinutes(), elapsed)
+            int elapsed = RouteTiming.minutes(departAt.toOffsetDateTime(), best.arrival());
+            int minutes = Math.max(best.durationMinutes(), elapsed)
                     + (int) Math.ceil(best.endpointGapMeters() / GAP_WALK_METERS_PER_MINUTE);
-            int moving = best.legs().stream().mapToInt(RouteLeg::durationSeconds).sum() / 60;
-            Integer wait = best.usesTransit() && best.endpointGapMeters() == 0 ? Math.max(0, minutes - moving) : null;
+            long moving = best.legs().stream().mapToLong(RouteLeg::durationSeconds).sum();
+            Integer wait = best.usesTransit() && best.endpointGapMeters() == 0 ? RouteTiming.waiting(minutes, moving) : null;
             BigDecimal km = distanceKm(best, estimate);
             RouteSource src = best.source();
             String validUntil = src.validity() != null && src.validity().until() != null
@@ -1702,6 +1830,8 @@ public class TripRoutes {
         void record(RouteResult r) {
             statuses.computeIfAbsent(r.status().name(), k -> new AtomicLong()).incrementAndGet();
             for (ProviderAttempt a : r.attempts()) {
+                if (!a.fromCache() && a.origin() != ProviderAttempt.Origin.CALLED
+                        && a.origin() != ProviderAttempt.Origin.ABORTED) continue;
                 (a.fromCache() ? cacheHits : providerCalls).computeIfAbsent(a.providerId(), k -> new AtomicLong())
                         .incrementAndGet();
             }

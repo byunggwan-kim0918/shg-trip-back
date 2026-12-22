@@ -33,7 +33,10 @@ class FeedLifecycleTest(unittest.TestCase):
         otp_region.regions = lambda: {"kr": {"feeds": ["kr-ktdb", "kr-korail"]}}
 
     def test_guarded_runtime_uses_pinned_jar_and_reserves_a_cancellation_worker(self):
-        with mock.patch.object(otp_region.subprocess, "run") as compile_guard:
+        def compile_stub(cmd, **kwargs):
+            pathlib.Path(cmd[cmd.index("-d") + 1], "OtpGuard.class").write_bytes(b"guard")
+
+        with mock.patch.object(otp_region.subprocess, "run", side_effect=compile_stub) as compile_guard:
             command = otp_region.guarded_server({"heap": "6200m"}, "/graph", 8090)
             self.assertEqual(command, otp_region.guarded_server({"heap": "6200m"}, "/graph", 8090))
             compile_guard.assert_called_once()
@@ -52,7 +55,10 @@ class FeedLifecycleTest(unittest.TestCase):
     def test_compact_timetable_requires_explicit_static_configuration_and_pinned_inputs(self):
         graph = pathlib.Path(self.root, "kr/graph")
         config = graph / "router-config.json"
-        region = {"heap": "6200m", "compactTimetable": True}
+        binary = graph / "graph.obj"
+        binary.write_bytes(b"validated")
+        region = {"heap": "6200m", "compactTimetable": True,
+                  "compactTimetableGraphSha256": otp_region.sha256(binary)}
         for enabled in ("true", 1, None):
             with self.assertRaises(ValueError):
                 otp_region.guarded_server(dict(region, compactTimetable=enabled), graph, 8090)
@@ -79,7 +85,10 @@ class FeedLifecycleTest(unittest.TestCase):
         source = pathlib.Path(self.root, "bin/otp-2.8.1-src/TripPatternForDates.java")
         source.parent.mkdir(parents=True)
         source.write_bytes(pathlib.Path(original).read_bytes())
-        region = {"heap": "6200m", "compactTimetable": True}
+        binary = graph / "graph.obj"
+        binary.write_bytes(b"validated")
+        region = {"heap": "6200m", "compactTimetable": True,
+                  "compactTimetableGraphSha256": otp_region.sha256(binary)}
         with mock.patch.object(otp_region, "OTP_JAR", jar):
             command = otp_region.guarded_server(region, graph, 8090)
             stock = otp_region.guarded_server({"heap": "6200m"}, graph, 8090)
@@ -88,6 +97,18 @@ class FeedLifecycleTest(unittest.TestCase):
                 return list(directory.rglob("TripPatternForDates.class"))
             self.assertEqual(len(timetable_classes(command)), 1)
             self.assertFalse(timetable_classes(stock))
+            binary.write_bytes(b"replacement")
+            self.assertEqual(stock, otp_region.guarded_server(region, graph, 8090))
+            binary.write_bytes(b"validated")
+            unpinned = dict(region)
+            del unpinned["compactTimetableGraphSha256"]
+            self.assertEqual(stock, otp_region.guarded_server(unpinned, graph, 8090))
+            with self.assertRaisesRegex(ValueError, "invalid compact"):
+                otp_region.guarded_server(dict(region, compactTimetableGraphSha256="*"), graph, 8090)
+            timetable_classes(command)[0].write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "classpath checksum"):
+                otp_region.guarded_server(region, graph, 8090)
+            self.assertEqual(stock, otp_region.guarded_server({"heap": "6200m"}, graph, 8090))
             source.write_bytes(b"modified")
             with self.assertRaisesRegex(ValueError, "checksum"):
                 otp_region.guarded_server(region, graph, 8090)
@@ -96,11 +117,22 @@ class FeedLifecycleTest(unittest.TestCase):
                 otp_region.guarded_server(region, graph, 8090)
 
     def test_restart_preserves_current_server_when_guard_cannot_compile(self):
-        with mock.patch.object(otp_region, "regions", return_value={"r": {"port": 8020}}), \
+        with mock.patch.object(otp_region, "config", return_value={"regions": {"r": {"port": 8020}}}), \
                 mock.patch.object(otp_region, "guarded_server", side_effect=OSError), \
                 mock.patch.object(otp_region, "listening_pids") as pids:
             with self.assertRaises(OSError):
                 otp_region.restart("r")
+            pids.assert_not_called()
+
+    def test_restart_releases_lock_and_does_not_stop_running_graph_when_identity_fails(self):
+        backup = mock.MagicMock()
+        with mock.patch.object(otp_region, "config", return_value={"regions": {"r": {"port": 8020}}}), \
+                mock.patch.object(otp_region, "build_lock", return_value=backup), \
+                mock.patch.object(otp_region, "verify_graph", side_effect=ValueError("graph digest mismatch")), \
+                mock.patch.object(otp_region, "listening_pids") as pids:
+            with self.assertRaisesRegex(ValueError, "graph digest mismatch"):
+                otp_region.restart("r")
+            backup.__exit__.assert_called_once()
             pids.assert_not_called()
 
     def test_real_jersey_guard_when_local_otp_jar_is_available(self):
@@ -112,6 +144,80 @@ class FeedLifecycleTest(unittest.TestCase):
         cp = command[command.index("-cp") + 1]
         subprocess.run(["java", "-ea", "-XX:ActiveProcessorCount=2", "-Xmx160m", "-cp", cp,
                         os.path.join(HERE, "OtpGuardCheck.java")], timeout=30, check=True)
+
+    def test_certifying_serving_optimization_keeps_existing_graph_inputs(self):
+        cfg = {"regions": {"kr": {"heap": "6200m"}}}
+        current = otp_region.build_inputs("kr", cfg, None, {}, {})
+        cfg["regions"]["kr"].update(compactTimetable=True, compactTimetableGraphSha256="a" * 64)
+        self.assertEqual(current, otp_region.build_inputs("kr", cfg, None, {}, {}))
+
+    def test_serving_coverage_matches_verified_graph_and_runtime_mode(self):
+        graph = pathlib.Path(self.root, "kr/graph")
+        path = graph / "feeds-coverage.json"
+        path.write_text(json.dumps({"feeds": [], "graphSha256": "a" * 64, "staticTimetable": True}))
+        router = graph / "router-config.json"
+        region = {"port": 8090}
+        cfg = {"regions": {"kr": region}}
+        metrics = {"graphSha256": "a" * 64}
+        serving = graph.parent / "serving" / "feeds-coverage.json"
+        with mock.patch.object(otp_region, "config", return_value=cfg), \
+                mock.patch.object(otp_region, "verify_graph", return_value=metrics), \
+                mock.patch.object(otp_region, "guarded_server", return_value=["java"]), \
+                mock.patch.object(otp_region.subprocess, "Popen") as launch, \
+                mock.patch.object(otp_region, "guard_failures", return_value=[]), \
+                mock.patch.object(otp_region, "listening_pids", side_effect=[[], [42], [], [42]]):
+            server = launch.return_value
+            server.pid, server.wait.return_value, server.poll.return_value = 42, 0, None
+            router.write_text('{"updaters":[]}')
+            otp_region.serve("kr")
+            static = json.loads(serving.read_text())
+            self.assertTrue(static["staticTimetable"])
+            self.assertEqual(static["graphSha256"], metrics["graphSha256"])
+            router.write_text('{"updaters":[{}]}')
+            otp_region.serve("kr")
+            self.assertFalse(json.loads(serving.read_text()).get("staticTimetable"))
+            with mock.patch.object(otp_region, "listening_pids", return_value=[123]), self.assertRaises(SystemExit):
+                otp_region.serve("kr")
+            self.assertFalse(json.loads(serving.read_text()).get("staticTimetable"))
+
+    def test_coverage_for_a_different_graph_cannot_be_relabelled(self):
+        graph = pathlib.Path(self.root, "kr/graph")
+        (graph / "feeds-coverage.json").write_text(json.dumps({"graphSha256": "b" * 64}))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            otp_region.publish_serving("kr", graph, {"regions": {"kr": {}}}, {"graphSha256": "a" * 64})
+
+    def test_direct_serve_blocks_swapped_graph_before_selecting_optimization(self):
+        region = {"port": 8090}
+        graph = pathlib.Path(self.root, "kr/graph")
+        def exchange(folder):
+            with self.assertRaises(SystemExit):
+                otp_region.build_lock()
+            graph.rename(graph.with_name("previous"))
+            graph.mkdir()
+            return {"graphSha256": "a" * 64}
+
+        with mock.patch.object(otp_region, "config", return_value={"regions": {"kr": region}}), \
+                mock.patch.object(otp_region, "verify_graph", side_effect=exchange), \
+                mock.patch.object(otp_region, "guarded_server") as guard:
+            with self.assertRaisesRegex(ValueError, "graph changed"):
+                otp_region.serve("kr")
+            guard.assert_not_called()
+            self.assertFalse((graph.parent / "serving").exists())
+
+    def test_dead_child_keeps_previous_metadata_and_releases_lock(self):
+        serving = pathlib.Path(self.root, "kr/serving")
+        serving.mkdir()
+        target = serving / "feeds-coverage.json"
+        target.write_text("previous")
+        with mock.patch.object(otp_region, "config", return_value={"regions": {"kr": {"port": 8090}}}), \
+                mock.patch.object(otp_region, "guarded_server", return_value=["java"]), \
+                mock.patch.object(otp_region, "listening_pids", return_value=[]), \
+                mock.patch.object(otp_region.subprocess, "Popen") as launch:
+            launch.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(SystemExit, "did not start"):
+                otp_region.serve("kr")
+        with otp_region.build_lock():
+            self.assertEqual(target.read_text(), "previous")
 
     def test_graph_identity_uses_content_and_original_build_date(self):
         osm = os.path.join(self.root, "a.pbf")

@@ -298,12 +298,12 @@ class DraftEvalRunner implements CommandLineRunner {
     }
 
     /** 평가 요청에 적어 둔 정답 조건. */
-    private static TripConditions conditionsOf(JsonNode expect, JsonNode req) {
+    static TripConditions conditionsOf(JsonNode expect, JsonNode req) {
         List<TripConditions.Want> wants = new ArrayList<>();
         expect.path("wanted").forEach(w -> wants.add(new TripConditions.Want(w.asText(), null, List.of(), null)));
         JsonNode required = expect.path("required");
         if (required.isArray()) required.forEach(node -> wants.add(expectedWant(node)));
-        else if (required.hasNonNull("text")) wants.add(expectedWant(required));
+        else if (!required.isMissingNode() && !required.isNull()) wants.add(expectedWant(required));
         Map<String, Integer> cityDays = new LinkedHashMap<>();
         expect.path("cityDays").fields().forEachRemaining(e -> cityDays.put(e.getKey(), e.getValue().asInt()));
         List<PlaceRestriction> avoid = new ArrayList<>();

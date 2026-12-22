@@ -98,13 +98,14 @@ public class GenerationPolicyService {
     }
 
     /** 일정을 저장한 생성. 비회원 예약을 확정한다. best-effort라 Redis 오류가 critical path를 깨지 않는다. */
-    public void recordSuccess(Long userId, String jobId) {
-        admission.settle(jobId, true);
+    public boolean recordSuccess(Long userId, String jobId) {
+        boolean settled = admission.settle(jobId, true);
         try {
             redisTemplate.delete(FAIL_KEY_PREFIX + userId);
         } catch (Exception e) {
             log.warn("recordSuccess best-effort 실패 (user {}): {}", userId, e.getMessage());
         }
+        return settled;
     }
 
     /**
@@ -232,29 +233,29 @@ public class GenerationPolicyService {
     }
 
     /**
-     * Redis 장애 시 배지가 UI를 500으로 깨지 않게 기본값을 돌려준다(fail-open).
+     * 간격 정보를 못 읽어도 비회원의 확정 횟수는 별도로 조회한다.
      * 비회원 남은 횟수는 진행 중 예약을 뺀 값이라 동시에 연 두 탭이 같은 횟수를 보지 않는다.
      */
     public GenerationQuotaResponse getStatus(Long userId, boolean guest) {
+        OffsetDateTime blockedUntil = null;
+        OffsetDateTime nextAllowedAt = null;
         try {
-            OffsetDateTime blockedUntil = null;
             if (getCount(FAIL_KEY_PREFIX + userId) >= MAX_FAILURES) {
                 blockedUntil = ttlToInstant(getTtlSeconds(FAIL_KEY_PREFIX + userId));
             }
             long wait = admission.secondsUntilNextAllowed(userId);
-            OffsetDateTime nextAllowedAt = wait > 0 ? OffsetDateTime.now().plusSeconds(wait) : null;
-            if (!guest) {
-                return GenerationQuotaResponse.member(blockedUntil, 0, 0, null,
-                        nextAllowedAt);
-            }
+            if (wait > 0) nextAllowedAt = OffsetDateTime.now().plusSeconds(wait);
+        } catch (RuntimeException unavailable) {
+            log.warn("생성 간격 조회 지연 type={}", unavailable.getClass().getSimpleName());
+        }
+        if (!guest) return GenerationQuotaResponse.member(blockedUntil, 0, 0, null, nextAllowedAt);
+        try {
             GenerationAdmission.GuestUsage usage = admission.guestUsage(userId);
             return GenerationQuotaResponse.guest(usage.used(), usage.limit(), usage.remaining(), blockedUntil,
                     0, 0, null, nextAllowedAt);
-        } catch (Exception e) {
-            log.warn("getStatus 조회 실패 — 기본값 반환(fail-open, user {}): {}", userId, e.getMessage());
-            return guest ? GenerationQuotaResponse.guest(0, admission.guestLimit(), admission.guestLimit(), null, 0,
-                    0, null, null)
-                    : GenerationQuotaResponse.member(null, 0, 0, null, null);
+        } catch (RuntimeException unavailable) {
+            log.warn("비회원 정산 조회 지연 type={}", unavailable.getClass().getSimpleName());
+            return GenerationQuotaResponse.guest(0, admission.guestLimit(), 0, blockedUntil, 0, 0, null, nextAllowedAt);
         }
     }
 

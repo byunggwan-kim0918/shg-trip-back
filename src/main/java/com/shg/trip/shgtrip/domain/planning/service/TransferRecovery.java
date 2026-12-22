@@ -213,6 +213,7 @@ final class TransferRecovery {
                         GenerationResultStore.key(job), GenerationEventLog.eventsKey(job)), job, resultValue, frame,
                 Long.toString(GenerationResultStore.TTL.toSeconds()), Long.toString(GenerationEventLog.TTL.toSeconds()));
         if (Long.valueOf(1).equals(released)) {
+            if (itineraryId == null) admission.closeUncommitted(job);
             admission.settle(job, itineraryId != null);
         }
     }
@@ -227,9 +228,10 @@ final class TransferRecovery {
             return;
         }
         var stream = new GenerationStream(job, () -> {
+            admission.closeUncommitted(job);
+            admission.settle(job, false);
             redis.execute(new DefaultRedisScript<>("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end", Long.class),
                     List.of(GenerationAdmission.ACTIVE_USER_KEY + user),job);
-            admission.settle(job, false);
         }, events.mirrorFor(job));
         try {
             var s = codec.readValue(raw, Snapshot.class);

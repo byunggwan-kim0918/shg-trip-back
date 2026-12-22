@@ -9,6 +9,26 @@ checks = runpy.run_path(str(Path(__file__).with_name("traveler-checks.py")))
 
 
 class TravelerChecksTest(unittest.TestCase):
+    def test_missing_required_is_not_a_pass_and_unavailable_is_not_verified(self):
+        score = runpy.run_path(str(Path(__file__).with_name("replay-traveler.py")))["score_one"]
+        leg = runpy.run_path(str(Path(__file__).with_name("trip-evidence.py")))["leg_evidence"]
+        step = dict(day=1, start="13:00", end="13:20", role="SIGHT", name="gallery")
+        arrival = dict(step, start="14:00", end="14:30", route=dict(status="UNAVAILABLE"), minutes=10)
+        row = dict(request=dict(startDate="2027-07-08", endDate="2027-07-08"), steps=[step, arrival],
+                   actualViolations=[], violations=[])
+        for expected in ({}, dict(required=None), dict(required=[])):
+            result = score(dict(row, expect=expected), [], {})
+            explicit = expected.get("required") == []
+            self.assertEqual(result["fixed_expectations"], int(explicit))
+            self.assertEqual(result["requirements_unverified"], int(not explicit))
+            self.assertEqual(result["explicit_no_requirements"], int(explicit))
+            self.assertEqual((result["route_UNAVAILABLE"], result["route_FOUND"]), (1, 0))
+        self.assertEqual(leg(arrival), "UNAVAILABLE")
+        self.assertEqual(leg(dict(route=dict(status="FOUND", confidence="UNAVAILABLE"))), "UNCONFIRMED_FOUND")
+        for bad in ({}, dict(placeIds=9), [dict(placeIds=9)], False):
+            with self.assertRaises(ValueError):
+                score(dict(row, expect=dict(required=bad)), [], {})
+
     def test_authored_ids_and_absent_evidence(self):
         replay = runpy.run_path(str(Path(__file__).with_name("replay-traveler.py")))
         hits = replay["expected_identity_hits"]

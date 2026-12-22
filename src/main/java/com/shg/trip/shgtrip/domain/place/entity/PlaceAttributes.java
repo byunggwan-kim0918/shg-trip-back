@@ -9,10 +9,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Pattern;
+import java.time.LocalDate;
 import java.util.stream.Collectors;
 
-import com.shg.trip.shgtrip.domain.place.name.PlaceNames;
 import java.util.stream.Stream;
 
 /**
@@ -52,66 +51,67 @@ public record PlaceAttributes(
         this(venue, subType, visitStyle, hikeLevel, lodgingType, breakfast, official, null);
     }
 
+    /** 메뉴 자체가 아니라 상차림 단위를 붙인 공식 표기. 재료·조리법의 부분 일치는 제외한다. */
+    public static boolean menuLabel(String key, String item) {
+        return key.equals(item) || key.length() >= 2 && item.startsWith(key)
+                && Set.of("정식", "백반", "한상", "세트").contains(item.substring(key.length()));
+    }
+
     public enum Provision { AVAILABLE, UNAVAILABLE, CONDITIONAL, UNKNOWN, CONFLICT }
 
-    private static final Pattern STOPPED = Pattern.compile(
-            "중단|중지|종료|폐지|휴업|휴무|미운영|불가|(?:제공|운영|진행)\\s*(?:안|하지|없)|과거|예전|休止|中止|終了|closed|discontinued",
-            Pattern.CASE_INSENSITIVE);
-    private static final Pattern RESTRICTED = Pattern.compile(
-            "예정|한정|에만|한함|필수|예약|신청|전용|만\\s*참여|(?:봄|여름|가을|겨울)철|[0-9]+월|限定|only", Pattern.CASE_INSENSITIVE);
-    private static final Pattern PROGRAM = Pattern.compile(
-            "(?:\\s+(?:만들기|체험|교실|프로그램|수업|워크숍))+(?:\\s*\\([0-9]+\\s*분(?:[,，]\\s*매일\\s*진행)?\\))?");
-    private static final Pattern ACTIVE = Pattern.compile(
-            "(?:매일|상시|평일과\\s*주말\\s*모두)\\s*(?:현장\\s*)?(?:참여\\s*가능|운영|진행|제공)(?:합니다)?[.]?");
-    private static final Pattern GENERAL_NOTICE = Pattern.compile("^(?:전체|모든|전 프로그램|전 시설)");
-    private static final Pattern CONTINUATION = Pattern.compile("^(?:현재|당분간|운영|일시|성인만|우천|문의|사전)");
-    private static final Pattern ACTIVITIES = Pattern.compile("[\\n;；|]+|[,，]\\s*(?![^()]*\\))");
-    private static final Pattern MENUS = Pattern.compile("[\\n,;/；|·、，]+");
-
-    /** 근거의 단위는 동일 장소의 개별 제공 항목이다. 전역 공지와 항목 간 충돌은 확정하지 않는다. */
     public Provision provision(String field, String target) {
-        String key = PlaceNames.exactKey(target);
+        return provision(field, target, null);
+    }
+
+    private Provision provision(String field, String target, LocalDate date) {
         String guide = official == null ? null : official.get(field);
-        if (key.isEmpty() || guide == null) return Provision.UNKNOWN;
-        boolean activity = "expguide".equals(field);
-        boolean found = false;
-        boolean selected = false;
-        Provision limitation = null;
-        for (String line : (activity ? ACTIVITIES : MENUS).split(guide)) {
-            String entry = line.strip();
-            if (entry.isEmpty()) continue;
-            String normalized = PlaceNames.exactKey(entry);
-            boolean named = normalized.startsWith(key);
-            var stopped = STOPPED.matcher(entry);
-            var restricted = RESTRICTED.matcher(entry);
-            boolean general = GENERAL_NOTICE.matcher(entry).find();
-            boolean continuation = CONTINUATION.matcher(entry).find() || stopped.lookingAt() || restricted.lookingAt();
-            if (named || !continuation) selected = named;
-            if (!selected && !general) continue;
-            if (stopped.reset().find()) {
-                limitation = Provision.UNAVAILABLE;
-                continue;
-            }
-            if (restricted.reset().find()) {
-                if (limitation == null) limitation = Provision.CONDITIONAL;
-                continue;
-            }
-            if (!named) continue;
-            if (key.equals(normalized)) found = true;
-            if (!activity) continue;
-            var label = PROGRAM.matcher(entry);
-            if (label.find() && label.end() == entry.length()
-                    && key.equals(PlaceNames.exactKey(entry.substring(0, label.start())))) found = true;
-            var parts = entry.split("[:：]", 2);
-            if (parts.length == 2 && key.equals(PlaceNames.exactKey(parts[0]))
-                    && ACTIVE.matcher(parts[1].strip()).matches()) found = true;
-        }
-        if (limitation != null) return found && limitation == Provision.UNAVAILABLE ? Provision.CONFLICT : limitation;
-        return found ? Provision.AVAILABLE : Provision.UNKNOWN;
+        return OfficialProvision.evaluate(guide, target, "expguide".equals(field), date);
     }
 
     public boolean confirmsExperience(String activity) {
-        return provision("expguide", activity) == Provision.AVAILABLE;
+        return confirmsExperience(activity, null);
+    }
+
+    public boolean confirmsExperience(String activity, LocalDate date) {
+        return confirmsExperience(activity, date, null);
+    }
+
+    public boolean confirmsExperience(String activity, LocalDate date, Integer partySize) {
+        return confirmsExperience(activity, date, partySize, null);
+    }
+
+    public boolean confirmsExperience(String activity, LocalDate date, Integer partySize, Integer startMinute) {
+        return confirmsExperience(activity, date, partySize, startMinute, null);
+    }
+
+    public boolean confirmsExperience(String activity, LocalDate date, Integer partySize, Integer startMinute, Integer endMinute) {
+        String guide = official == null ? null : official.get("expguide");
+        return OfficialProvision.evaluate(guide, activity, true, date, partySize, startMinute, endMinute) == Provision.AVAILABLE;
+    }
+
+    /** 양 끝을 포함하는 당일 입장 가능 시각. 확정 요구나 DB 필드로 직렬화하지 않는다. */
+    public record SessionWindow(int first, int last, Integer endBy) {
+        public SessionWindow(int first, int last) {
+            this(first, last, null);
+        }
+
+        public boolean fits(int start, int end) {
+            return contains(start) && (endBy == null || end <= endBy);
+        }
+
+        public boolean contains(int minute) {
+            return first <= minute && minute <= last;
+        }
+    }
+
+    public List<SessionWindow> sessionWindows(String activity, LocalDate date, Integer partySize) {
+        return official == null ? List.of()
+                : OfficialProvision.sessionWindows(official.get("expguide"), activity, date, partySize);
+    }
+
+    public Integer firstSessionMinute(String activity, LocalDate date, Integer partySize) {
+        var windows = sessionWindows(activity, date, partySize);
+        return windows.isEmpty() || windows.getFirst().first() == 0 ? null : windows.getFirst().first();
     }
 
     private static final ObjectMapper JSON = new ObjectMapper();

@@ -282,4 +282,13 @@ class GenerationPolicyServiceTest {
         verify(redisTemplate).delete("tripchat:abuse:7");
         verify(valueOps, never()).get("generation:unbilled:7");
     }
+
+    @Test
+    void redisFailureDoesNotResetCommittedQuota() {
+        when(valueOps.get(FAIL_KEY)).thenThrow(new IllegalStateException("redis"));
+        when(admission.guestUsage(USER)).thenReturn(new GenerationAdmission.GuestUsage(4, 1, 5));
+        var status = service.getStatus(USER, true);
+        assertThat(status.used()).isEqualTo(4);
+        assertThat(status.remaining()).isZero();
+    }
 }

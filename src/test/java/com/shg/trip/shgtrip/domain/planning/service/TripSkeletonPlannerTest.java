@@ -78,6 +78,21 @@ class TripSkeletonPlannerTest {
     }
 
     @Test
+    void plainAliasDoesNotCompeteWithAVisitOnTheRequestedDay() {
+        var site = mock(PlaceCandidate.class);
+        given(site.placeId()).willReturn(31L);
+        var alias = new DraftItineraryPlanner.UserWant("정원", "정원", null, site);
+        var next = new DraftItineraryPlanner.UserWant("둘째 날 아침에 정원 걷기", "빛의 정원", "morning", site);
+        var first = new DraftItineraryPlanner.UserWant("첫날 저녁에 정원 야경", "빛의 정원", "evening", site);
+        var draft = new DraftPlan("", List.of(), List.of());
+        for (var pair : List.of(List.of(alias, next), List.of(next, alias), List.of(first, next))) {
+            var actual = TripSkeletonPlanner.withUserWants(draft, pair, new HashMap<>(), new HashMap<>(), new ArrayList<>());
+            assertThat(actual.wants()).extracting(DraftPlan.Want::text)
+                    .containsExactlyElementsOf(pair.contains(alias) ? List.of(next.text()) : List.of(first.text(), next.text()));
+        }
+    }
+
+    @Test
     void distinctPinsAndApprovedOmissionsKeepTheirOwnIdentity() {
         var garden = mock(PlaceCandidate.class);
         var annex = mock(PlaceCandidate.class);
@@ -1033,9 +1048,13 @@ class TripSkeletonPlannerTest {
         var draft = new DraftPlan("관광", List.of(wish), List.of(
                 new DraftPlan.Day(1, "시내", "시내", List.of(), List.of()),
                 new DraftPlan.Day(2, "시내", null, List.of(breakfast, lunch), List.of())));
-        var result = planDraft("다음 날 아침은 호텔 조식으로 해결할게요.", draft);
-        assertThat(result.request().draft().days().getLast().items()).containsExactly(lunch);
-        assertThat(result.conditions().wants()).isEmpty();
+        for (String text : List.of("다음 날 아침은 호텔 조식으로 해결할게요.",
+                "다음 날 아침 호텔 조식 먹기 / 이동: 대중교통", "숙소 조식 먹기/ 이동: 도보")) {
+            var result = planDraft(text, draft);
+            assertThat(result.request().draft().days().getLast().items()).containsExactly(lunch);
+            assertThat(result.conditions().wants()).isEmpty();
+        }
+        assertThat(ExplicitWishScope.lodgingBreakfast("호텔 조식당에서 먹기 / 이동: 도보")).isFalse();
     }
 
     @Test

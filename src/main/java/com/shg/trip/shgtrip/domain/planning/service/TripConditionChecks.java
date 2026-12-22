@@ -88,6 +88,10 @@ final class TripConditionChecks {
             if (c == null || start == null || end == null) continue;
             days.computeIfAbsent(s.dayNumber(), k -> new ArrayList<>()).add(new Visit(s, c, start, end));
         }
+        if (conditions.confirmation() != null && !conditions.confirmation().preservedBy(conditions.wants())) {
+            out.add(new Violation(Rule.REQUIRED_NOT_FOUND, 1, "확정된 방문 조건이 누락되거나 변경됨",
+                    List.of("요청한 장소와 방문 조건을 다시 확인해 주세요.")));
+        }
         wants(conditions, days, ctx, facts, out);
         cityDays(conditions, days, ctx.cities(), out);
         layout(conditions.layout(), conditions.chosenPlaceIds(), days, out);
@@ -116,7 +120,7 @@ final class TripConditionChecks {
             pace(day, d, first, last, conditions, out);
             movement(day, d, conditions, out);
         }
-        duplicates(days, facts, ctx.cities().stream().map(ItineraryRules.City::nameKo).toList(), out);
+        duplicates(conditions, days, facts, ctx.cities().stream().map(ItineraryRules.City::nameKo).toList(), out);
         avoid(conditions, days, out);
     }
 
@@ -181,7 +185,10 @@ final class TripConditionChecks {
                     .filter(conditions.chosenPlaceIds()::contains).collect(java.util.stream.Collectors.toSet());
             List<Visit> hits = new ArrayList<>();
             boolean roleBasedCafe = WantMatcher.roleBasedCafe(want.text());
+            boolean timeOfVisit = meal == null && areaMeal == null && want.food() == null && want.meal() == null;
+            var scope = WantMatcher.scopeOf(want, startDate, ctx.dayCount(), timeOfVisit);
             boolean missingEvidence = false;
+            boolean unverifiedAtVenue = false;
             for (List<Visit> day : days.values()) {
                 for (Visit v : activities(day)) {
                     PlaceFactsReader.PlaceFact fact = facts.get(v.place().placeId());
@@ -194,11 +201,22 @@ final class TripConditionChecks {
                         continue;
                     }
                     if (want.intent() != null && areaMeal == null) {
-                        var evidence = WantMatcher.evidence(want, place, selected);
-                        if (evidence == WantMatcher.Evidence.UNKNOWN) missingEvidence = true;
+                        LocalDate visitDate = startDate == null ? null : startDate.plusDays(v.step().dayNumber() - 1L);
+                        var evidence = WantMatcher.evidence(want, place, selected, visitDate,
+                                conditions.confirmation() == null ? null : conditions.confirmation().partySize(), v.start(), v.end());
+                        if (evidence == WantMatcher.Evidence.UNKNOWN) {
+                            missingEvidence = true;
+                            // 장소와 일시가 맞아도 체험이 취소될 수 있다. 이후 방문까지 없어진 경우와 구분한다.
+                            if (want.intent().action() == TripConditions.Intent.Action.EXPERIENCE
+                                    && (want.intent().venue() != null || exactWantPlace(want, place))
+                                    && scope.includes(v.step().dayNumber(), v.start(), v.end())
+                                    && want.intent().permitsDuration(v.end() - v.start())) {
+                                unverifiedAtVenue = true;
+                            }
+                        }
                         if (evidence != WantMatcher.Evidence.CONFIRMED) continue;
                         if (want.intent().after() != null && !follows(want, v, days, conditions)) continue;
-                        if (want.intent().minimumMinutes() != null && v.end() - v.start() < want.intent().minimumMinutes()) continue;
+                        if (!want.intent().permitsDuration(v.end() - v.start())) continue;
                         if (want.meal() != null && (!place.mealEligible()
                                 || v.end() - v.start() < DayBuilder.MIN_MEAL_MINUTES || !requestedMeal(want.meal(), v.start()))) continue;
                         String dish = want.food() != null ? want.food()
@@ -228,12 +246,11 @@ final class TripConditionChecks {
                 List<Visit> exactHits = hits.stream().filter(v -> exactWantPlace(want, v.place())).toList();
                 if (!exactHits.isEmpty()) hits = exactHits;
             }
-            boolean timeOfVisit = meal == null && areaMeal == null && want.food() == null && want.meal() == null;
-            var scope = WantMatcher.scopeOf(want, startDate, ctx.dayCount(), timeOfVisit);
             if (missingEvidence && hits.isEmpty() && scope.minimum() > 0 && want.required()) {
                 int day = scope.days().size() == 1 ? scope.days().iterator().next() : 0;
                 out.add(new Violation(missingRule(want), day > 0 && day <= ctx.dayCount() ? day : 0,
-                        "요청한 장소 또는 제공 항목의 근거 부족", List.of(want.text()),
+                        "요청한 장소 또는 제공 항목의 근거 부족",
+                        unverifiedAtVenue ? List.of(want.text(), "지정 방문의 체험 제공 미확인") : List.of(want.text()),
                         "제공이 확인된 장소를 선택하거나 다른 조건으로 조정해 주세요."));
                 continue;
             }
@@ -314,8 +331,8 @@ final class TripConditionChecks {
                 if (v.step().dayNumber() > visit.step().dayNumber()
                         || v.step().dayNumber() == visit.step().dayNumber() && v.end() > visit.start()) continue;
                 var scope = prior.intent().scope();
-                if (scope != null && (!scope.includesTime(v.start(), v.end()) || !scope.permitsDay(v.step().dayNumber()))) continue;
-                if (prior.intent().minimumMinutes() != null && v.end() - v.start() < prior.intent().minimumMinutes()) continue;
+                if (scope != null && !scope.includes(v.step().dayNumber(), v.start(), v.end())) continue;
+                if (!prior.intent().permitsDuration(v.end() - v.start())) continue;
                 if (WantMatcher.matches(prior, v.place())) return true;
             }
         }
@@ -324,7 +341,11 @@ final class TripConditionChecks {
 
     private static List<Visit> judgeVisitScope(TripConditions.Want want, TripConditions.VisitScope scope,
                                                List<Visit> hits, Context ctx, List<Violation> out) {
-        var timed = hits.stream().filter(v -> scope.permitsDay(v.step().dayNumber()) && scope.includesTime(v.start(), v.end())
+        if (scope.invalidTime() && want.required()) {
+            missingScopedVisit(want, 0, out);
+            return List.of();
+        }
+        var timed = hits.stream().filter(v -> scope.includes(v.step().dayNumber(), v.start(), v.end())
                 && timingMet(want, v, ctx)).toList();
         if (!scope.days().isEmpty() && !scope.anyDay() || scope.daily()) {
             var requestedDays = scope.days().isEmpty()
@@ -682,7 +703,8 @@ final class TripConditionChecks {
         }
     }
 
-    private static void duplicates(Map<Integer, List<Visit>> days, Map<Long, PlaceFactsReader.PlaceFact> facts,
+    private static void duplicates(TripConditions conditions, Map<Integer, List<Visit>> days,
+                                   Map<Long, PlaceFactsReader.PlaceFact> facts,
                                    List<String> cityNames, List<Violation> out) {
         Map<String, List<Integer>> seen = new HashMap<>();
         for (Map.Entry<Integer, List<Visit>> e : days.entrySet()) {
@@ -692,13 +714,22 @@ final class TripConditionChecks {
                 String name = f != null && f.partOf() != null && !f.partOf().isBlank() ? f.partOf() : v.name();
                 String k = DraftPlaceResolver.queryKey(WantMatcher.BRACKETS.matcher(name).replaceAll(" "), cityNames);
                 List<Integer> where = seen.computeIfAbsent(k, x -> new ArrayList<>());
-                if (!where.isEmpty()) {
+                Long id = v.place().placeId();
+                boolean requested = !where.isEmpty() && !where.contains(e.getKey()) && id != null
+                        && requiredOn(conditions, id, e.getKey())
+                        && where.stream().allMatch(day -> requiredOn(conditions, id, day));
+                if (!where.isEmpty() && !requested) {
                     out.add(new Violation(Rule.DUPLICATE, e.getKey(),
                             v.name() + "은(는) " + where.get(0) + "일차에 간 곳과 같음", List.of(v.name())));
                 }
                 where.add(e.getKey());
             }
         }
+    }
+
+    private static boolean requiredOn(TripConditions conditions, Long id, int day) {
+        return conditions.wants().stream().anyMatch(w -> w.required() && !w.accepted() && w.placeIds().contains(id)
+                && w.intent() != null && w.intent().scope() != null && w.intent().scope().requiresDay(day));
     }
 
     private static void avoid(TripConditions conditions, Map<Integer, List<Visit>> days, List<Violation> out) {

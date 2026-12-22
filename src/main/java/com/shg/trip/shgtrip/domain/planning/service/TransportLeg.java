@@ -9,7 +9,12 @@ import java.math.BigDecimal;
  *
  * @param route 경로 엔진에 물어 본 근거. 거리 추정만 했으면 null
  */
-public record TransportLeg(String mode, int durationMin, BigDecimal distanceKm, BigDecimal cost, TransportRoute route) {
+public record TransportLeg(String mode, int durationMin, BigDecimal distanceKm, BigDecimal cost, TransportRoute route,
+                           @com.fasterxml.jackson.annotation.JsonIgnore String failedCallVersion) {
+
+    public TransportLeg(String mode, int durationMin, BigDecimal distanceKm, BigDecimal cost, TransportRoute route) {
+        this(mode, durationMin, distanceKm, cost, route, null);
+    }
 
     public TransportLeg(String mode, int durationMin, BigDecimal distanceKm, BigDecimal cost) {
         this(mode, durationMin, distanceKm, cost, null);

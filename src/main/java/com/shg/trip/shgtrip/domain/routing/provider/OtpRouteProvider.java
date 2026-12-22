@@ -628,8 +628,14 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         RoutingHttp.Response r = post(body);
         // 정류장 조회 실패를 빈 목록으로 두면 데이터 밖으로 분류돼 캐시된다.
         if (!r.ok()) throw new RoutingHttp.CallFailed(rejectionReason(r));
+        JsonNode root = json(r.body());
+        JsonNode stops = root.path("data").path("stopsByBbox");
+        if (hasErrors(root) || !stops.isArray()) throw new RoutingHttp.CallFailed("invalid stop response");
         List<NamedStop> out = new ArrayList<>();
-        for (JsonNode s : json(r.body()).path("data").path("stopsByBbox")) {
+        for (JsonNode s : stops) {
+            if (!s.path("lat").isNumber() || !s.path("lon").isNumber()) {
+                throw new RoutingHttp.CallFailed("invalid stop coordinates");
+            }
             GeoPoint at = new GeoPoint(s.path("lat").asDouble(), s.path("lon").asDouble());
             if (meters(p, at) <= radius) {
                 out.add(new NamedStop(s.path("gtfsId").asText(), s.path("name").asText(), at, s.path("vehicleMode").asText(),
@@ -656,8 +662,13 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         return body;
     }
 
+    private static boolean hasErrors(JsonNode root) {
+        JsonNode errors = root.path("errors");
+        return !errors.isMissingNode() && (!errors.isArray() || !errors.isEmpty());
+    }
+
     RouteResult parse(JsonNode root, RouteQuery q) {
-        if (root.path("errors").isArray() && !root.path("errors").isEmpty()) {
+        if (hasErrors(root)) {
             for (JsonNode error : root.path("errors")) {
                 if (error.path("message").asText("").contains("TIMEOUT")) return unavailable("otp timeout");
             }
@@ -665,18 +676,26 @@ public class OtpRouteProvider extends AbstractRouteProvider {
         }
         JsonNode plan = root.path("data").path("planConnection");
         if (!plan.path("edges").isArray()) return unavailable("missing itinerary response");
-        for (JsonNode error : plan.path("routingErrors")) {
+        JsonNode errors = plan.path("routingErrors");
+        if (!errors.isMissingNode() && !errors.isArray()) return unavailable("invalid routing errors");
+        for (JsonNode error : errors) {
+            if (!error.path("code").isTextual()) return unavailable("invalid routing error");
             if ("TIMEOUT".equals(error.path("code").asText())) return unavailable("otp timeout");
         }
         List<RouteItinerary> all = new ArrayList<>();
-        for (JsonNode edge : plan.path("edges")) all.add(itinerary(edge.path("node")));
+        for (JsonNode edge : plan.path("edges")) {
+            JsonNode node = edge.path("node");
+            JsonNode legs = node.path("legs");
+            if (!legs.isArray() || legs.isEmpty()) return unavailable("missing itinerary legs");
+            all.add(itinerary(node));
+        }
         List<RouteItinerary> itineraries = q.arriveBy()
                 ? all.stream().filter(it -> !it.arrival().isAfter(q.departAt().toOffsetDateTime())).toList()
                 : q.mode() == TravelMode.TRANSIT ? dropSlowerThanTransit(all) : all;
         if (!itineraries.isEmpty()) return RouteResult.found(id, itineraries);
         // 연결 없음으로 분류하면 데이터 공백인데도 끝점 옮기기가 일어나지 않고 그대로 캐시된다.
         String firstCode = null;
-        for (JsonNode error : plan.path("routingErrors")) {
+        for (JsonNode error : errors) {
             String code = error.path("code").asText("");
             if (DATA_GAP_ERRORS.contains(code)) {
                 return status(RouteStatus.NOT_COVERED, code + "@" + error.path("inputField").asText(""));

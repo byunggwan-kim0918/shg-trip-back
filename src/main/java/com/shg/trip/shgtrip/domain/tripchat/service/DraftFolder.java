@@ -38,6 +38,8 @@ public final class DraftFolder {
                 else if (e.status() != null) outcomes.put(e.slot(), e.status());
                 continue;
             }
+            if (e.field() == DraftField.MUST_VISIT && e.source() == FieldSource.USER
+                    && outcomes.get(Slot.ANCHORS) == FieldStatus.NEEDS_VISIT_TARGET) outcomes.remove(Slot.ANCHORS);
             if (e.field().isList()) applyList(lists, e);
             else applyValue(values, e);
         }

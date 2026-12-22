@@ -35,6 +35,7 @@ class ItinerarySaveHelperTest {
     @Mock private com.shg.trip.shgtrip.domain.user.service.ActiveUserGuard activeUserGuard;
     @Mock private PlaceRepository placeRepository;
     @Mock private QualityGate qualityGate;
+    @Mock private GenerationJobs jobs;
     @InjectMocks private ItinerarySaveHelper saveHelper;
 
     @Test
@@ -94,6 +95,7 @@ class ItinerarySaveHelperTest {
                 .steps(new ArrayList<>(List.of(step(1, "Nagoya")))).build();
         when(itineraryDataMapper.toEntity(any(), any(), anyLong(), any())).thenReturn(itinerary);
         when(itineraryRepository.save(any())).thenReturn(itinerary);
+        org.springframework.test.util.ReflectionTestUtils.setField(itinerary, "id", 1L);
         var active = new AtomicBoolean(true);
         TransactionSynchronizationManager.initSynchronization();
         try {

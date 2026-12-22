@@ -78,14 +78,43 @@ public class TripChatController {
         return ApiResponse.success(tripChatService.cancelEdit(userId(principal), id, request.expectedVersion()));
     }
 
+    @GetMapping("/{id}/failure")
+    public ApiResponse<TripChatService.Failure> failure(@PathVariable UUID id, @RequestParam String jobId,
+                                                       @RequestParam long expectedVersion,
+                                                       @AuthenticationPrincipal UserPrincipal principal) {
+        return ApiResponse.success(tripChatService.failure(userId(principal), id, jobId, expectedVersion));
+    }
+
+    public record Removal(@jakarta.validation.constraints.NotNull Long expectedVersion,
+                          @jakarta.validation.constraints.NotBlank String jobId,
+                          @jakarta.validation.constraints.NotBlank String conditionId) {}
+
+    @PostMapping("/{id}/remove-condition")
+    public ApiResponse<TripChatResponse> removeCondition(@PathVariable UUID id, @Valid @RequestBody Removal request,
+                                                        @AuthenticationPrincipal UserPrincipal principal,
+                                                        HttpServletRequest httpRequest) {
+        Long owner = userId(principal);
+        requireCurrentClient(httpRequest);
+        return ApiResponse.success(tripChatService.removeCondition(owner, id, request.jobId(),
+                request.expectedVersion(), request.conditionId()));
+    }
+
     @PostMapping("/{id}/confirm")
     public ApiResponse<TripChatResponse> confirm(@PathVariable UUID id,
                                                  @Valid @RequestBody TripChatVersionRequest request,
                                                  @AuthenticationPrincipal UserPrincipal principal,
                                                  HttpServletRequest httpRequest) {
         userId(principal);
+        requireCurrentClient(httpRequest);
         return ApiResponse.success(tripChatService.confirm(
                 GenerationRequester.of(principal, ClientIp.resolve(httpRequest)), id, request.expectedVersion()));
+    }
+
+    private static void requireCurrentClient(HttpServletRequest request) {
+        if (!"2".equals(request.getHeader("X-Trip-Chat-Version"))) {
+            throw new BusinessException(ErrorCode.TRIP_CHAT_CONFLICT,
+                    "이 화면은 이전 버전입니다. 작성한 조건을 확인하고 새 탭에서 여행 메모를 다시 열어 주세요.");
+        }
     }
 
     private static Long userId(UserPrincipal principal) {

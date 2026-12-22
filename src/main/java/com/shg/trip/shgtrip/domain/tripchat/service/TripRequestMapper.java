@@ -126,6 +126,18 @@ public final class TripRequestMapper {
         Set<Long> placeIds = new LinkedHashSet<>();
         List<ItineraryGenerateRequest.RequiredExperience> required = requiredExperiences(draft, matches, destination);
         anchors(draft, matches, required, placeIds, notes, fragments, priorityTexts);
+        if (draft.outcomes().get(Slot.ANCHORS) == FieldStatus.NEEDS_VISIT_TARGET) {
+            blockers.add(new Blocker("visit_target", Slot.ANCHORS, "어느 장소로 바꿀까요?",
+                    "기존 방문을 유지했어요. 뺄 장소와 새로 넣을 장소를 함께 알려 주세요.",
+                    "기존 장소와 새 장소", List.of()));
+        }
+        if (userItems(draft, DraftField.MUST_VISIT).stream()
+                .anyMatch(item -> ExplicitWishScope.needsTimeClarification(item.raw()))
+                || mandatory.stream().anyMatch(ExplicitWishScope::needsTimeClarification)) {
+            blockers.add(new Blocker("visit_bounds", Slot.ANCHORS, "방문 시각을 다시 확인해 주세요.",
+                    "입장과 퇴장 시각, 체류시간을 함께 지킬 수 있는지 확인해 주세요.",
+                    "장소명과 입장·퇴장 시각", List.of()));
+        }
         // 같은 발화를 필수 상호와 메뉴로 동시에 해석할 때 임의의 동명 식당을 확정하지 않는다.
         userItems(draft, DraftField.MUST_VISIT).stream().filter(i -> needsMealClarification(draft, matches, i))
                 .findFirst().ifPresent(i -> blockers.add(new Blocker("dish_or_venue", Slot.ANCHORS,
@@ -276,7 +288,12 @@ public final class TripRequestMapper {
 
     public static Blocker dateBlocker(Draft draft, LocalDate start, LocalDate end, LocalDate today) {
         Integer nights = parseInt(draft.value(DraftField.NIGHTS), 1, 30);
-        if (start == null || end == null) {
+        if ((start == null) != (end == null)) {
+            String missing = start == null ? "출발" : "귀가";
+            return new Blocker("dates_missing", Slot.DATES, missing + "일은 언제인가요?",
+                    "남은 날짜를 알려 주시면 여행 기간을 확인할게요.", missing + "일 입력", List.of());
+        }
+        if (start == null) {
             DateCandidates.Approx approx = DateCandidates.parseApprox(draft.value(DraftField.DATE_APPROX));
             List<DateCandidates.Range> ranges = approx != null
                     ? DateCandidates.forApprox(approx, nights, today) : DateCandidates.upcoming(nights, today);
