@@ -50,10 +50,11 @@ public class ItineraryController {
 
     @PostMapping("/{id}/finalize")
     public ApiResponse<ItineraryResponse> finalizeItinerary(
+            @RequestParam(required = false) Integer expectedVersion,
             @PathVariable Long id,
             @AuthenticationPrincipal UserPrincipal principal) {
         verifyPrincipal(principal);
-        return ApiResponse.success(itineraryService.finalizeItinerary(id, principal.id()));
+        return ApiResponse.success(itineraryService.finalizeItinerary(id, principal.id(), expectedVersion));
     }
 
     @DeleteMapping("/{id}")

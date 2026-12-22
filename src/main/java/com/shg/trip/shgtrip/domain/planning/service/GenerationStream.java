@@ -27,6 +27,21 @@ public class GenerationStream {
     private SseEmitter current;
     private boolean finished;
     private boolean started;
+    private boolean completion;
+    private boolean error;
+    private volatile boolean settled;
+
+    void markSettled() { settled = true; }
+    boolean settled() { return settled; }
+
+    synchronized boolean canReplay(TravelPlannerService.JobState state) {
+        return switch (state) {
+            case LIVE -> !finished || completion || error;
+            case COMPLETED -> completion;
+            case FAILED -> error && !completion;
+            default -> false;
+        };
+    }
 
     public GenerationStream(String jobId) {
         this(jobId, () -> { });
@@ -93,9 +108,25 @@ public class GenerationStream {
     public synchronized void send(SseEmitter.SseEventBuilder event) throws IOException {
         if (finished) return;
         Set<DataWithMediaType> items = event.build();
-        if (history.size() < MAX_HISTORY) {
-            history.add(items);
+        Object header = items.isEmpty() ? null : items.iterator().next().getData();
+        boolean completeEvent = header instanceof String text && text.startsWith("event:complete\n");
+        boolean errorEvent = header instanceof String text && text.startsWith("event:error\n");
+        completion |= completeEvent;
+        error |= errorEvent;
+        // 긴 대기의 진행 프레임이 최종 결과의 재전송을 막지 않도록 한다.
+        if (history.size() == MAX_HISTORY) {
+            boolean terminal = completeEvent || errorEvent;
+            if (!terminal) {
+                deliver(items);
+                return;
+            }
+            history.removeFirst();
+        }
+        history.add(items);
+        try {
             mirror.append(items);
+        } catch (RuntimeException failure) {
+            log.warn("SSE 복제 실패 type={}", failure.getClass().getSimpleName());
         }
         deliver(items);
     }
@@ -104,7 +135,11 @@ public class GenerationStream {
         synchronized (this) {
             if (finished) return;
             finished = true;
-            mirror.end();
+            try {
+                mirror.end();
+            } catch (RuntimeException failure) {
+                log.warn("SSE 종료 복제 실패 type={}", failure.getClass().getSimpleName());
+            }
             if (current != null) {
                 completeQuietly(current);
                 current = null;
@@ -128,7 +163,7 @@ public class GenerationStream {
         try {
             current.send(items);
             return true;
-        } catch (IOException | IllegalStateException e) {
+        } catch (IOException | RuntimeException e) {
             log.debug("SSE 전송 실패 — 연결 해제 (jobId={}): {}", jobId, e.getMessage());
             current = null;
             return false;

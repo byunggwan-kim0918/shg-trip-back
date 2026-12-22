@@ -878,6 +878,32 @@ class TripConditionChecksTest {
     }
 
     @Test
+    void anUnavailableWorkshopCannotHideTheLossOfItsRequiredVisit() {
+        String text = "첫날 14:00에 산들관에서 자개연마 체험을 꼭 하고 싶어";
+        var intent = ExplicitWishScope.experienceIntent(ExplicitWishScope.experiences(text).getFirst())
+                .withScope(WantMatcher.visitScope(text, START, 2, true));
+        var want = new TripConditions.Want(text, null, List.of(), null, TripConditions.Reach.PLACEABLE,
+                true, false, List.of(), List.of(), java.util.Set.of(72L), true, null, false, intent);
+        var conditions = conditions(List.of(want), null, null, List.of());
+        var venue = candidate(72, "산들관", "Arts and Entertainment > Art Museum", "SIGHT", null);
+        var steps = List.of(step(1, 1, "14:00", "15:30", venue), step(2, 1, "16:00", "17:00", BEACH_SPOT));
+        var candidates = withAll(venue);
+        var before = evaluate(steps, 2, conditions, candidates).stream()
+                .filter(v -> v.rule() == Rule.WANT_MISSING).findFirst().orElseThrow();
+        assertThat(before.day()).isEqualTo(1);
+        assertThat(before.evidence().getFirst()).isEqualTo(text);
+        assertThat(evaluate(List.of(steps.getFirst()), 2, conditions, candidates))
+                .filteredOn(v -> v.rule() == Rule.WANT_MISSING).extracting(Violation::evidence)
+                .containsExactly(before.evidence());
+        for (var edited : List.of(List.of(steps.getLast()),
+                List.of(step(1, 1, "14:01", "15:31", venue)),
+                List.of(step(1, 2, "14:00", "15:30", venue)))) {
+            assertThat(evaluate(edited, 2, conditions, candidates)).filteredOn(v -> v.rule() == Rule.WANT_MISSING)
+                    .singleElement().satisfies(v -> assertThat(v.evidence()).isNotEqualTo(before.evidence()));
+        }
+    }
+
+    @Test
     void visitingAFacilityIsNotEvidenceForItsWorkshop() {
         String text = "둘째 날에 산들관에서 Noma92를 꼭 체험하고 싶어요";
         var intent = ExplicitWishScope.experienceIntent(ExplicitWishScope.experiences(text).getFirst());

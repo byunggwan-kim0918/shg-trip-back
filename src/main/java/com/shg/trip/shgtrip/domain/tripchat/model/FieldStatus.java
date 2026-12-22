@@ -6,5 +6,6 @@ public enum FieldStatus {
     UNDECIDED,
     ANY,
     DELEGATED,
+    NEEDS_VISIT_TARGET,
     NONE
 }

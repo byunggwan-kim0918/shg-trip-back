@@ -142,7 +142,7 @@ public class ItineraryService {
 
     @Transactional
     public ItineraryResponse updateItinerary(Long itineraryId, Long userId, ItineraryUpdateRequest request) {
-        Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
+        Itinerary itinerary = findEditableForUpdate(itineraryId, userId);
         itinerary.updateInfo(request.title(), request.tags(), request.totalBudget());
         if (request.totalBudget() != null) qualityGate.enforceBudgetAfterEdit(itinerary);
         entityManager.flush();
@@ -151,9 +151,17 @@ public class ItineraryService {
 
     @Transactional
     public ItineraryResponse finalizeItinerary(Long itineraryId, Long userId) {
-        Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
+        return finalizeItinerary(itineraryId, userId, null);
+    }
+
+    @Transactional
+    public ItineraryResponse finalizeItinerary(Long itineraryId, Long userId, Integer expectedVersion) {
+        Itinerary itinerary = findEditableForUpdate(itineraryId, userId);
         if (itinerary.getStatus() == Itinerary.ItineraryStatus.FINALIZED) {
             return toResponse(itinerary);
+        }
+        if (expectedVersion != null && !expectedVersion.equals(itinerary.getVersion())) {
+            throw new BusinessException(ErrorCode.ITINERARY_VERSION_CONFLICT);
         }
         if (itinerary.getSteps().isEmpty()) {
             throw new BusinessException(ErrorCode.ITINERARY_EMPTY);
@@ -167,7 +175,7 @@ public class ItineraryService {
 
     @Transactional
     public void deleteItinerary(Long itineraryId, Long userId) {
-        Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
+        Itinerary itinerary = findEditableForUpdate(itineraryId, userId);
         recordEdit(itinerary, userId, ItineraryEditEvent.Type.DELETE_ITINERARY, null, null,
                 payload("stepCount", itinerary.getSteps().size(),
                         "finalized", itinerary.getStatus() == Itinerary.ItineraryStatus.FINALIZED));
@@ -179,7 +187,7 @@ public class ItineraryService {
 
     @Transactional
     public ShareLinkResponse generateShareLink(Long itineraryId, Long userId) {
-        Itinerary itinerary = findAndVerifyOwner(itineraryId, userId);
+        Itinerary itinerary = findEditableForUpdate(itineraryId, userId);
         // 다시 누를 때마다 새로 발급하면 이미 보낸 링크가 죽으므로 유효한 토큰은 그대로 돌려준다.
         if (itinerary.getShareToken() != null
                 && (itinerary.getShareExpiresAt() == null || itinerary.getShareExpiresAt().isAfter(OffsetDateTime.now()))) {
@@ -248,7 +256,7 @@ public class ItineraryService {
         for (ItineraryStep night : nights) {
             if (night != step) night.stayAt(step.getPlace(), step.getNotes(), step.getEstimatedCost(), step.getCostBasis());
         }
-        recordEdit(itinerary, userId, ItineraryEditEvent.Type.SELECT_ALTERNATIVE, step.getDayNumber(), stepId,
+        routes.editId = recordEdit(itinerary, userId, ItineraryEditEvent.Type.SELECT_ALTERNATIVE, step.getDayNumber(), stepId,
                 payload("fromPlaceId", fromPlaceId, "toPlaceId", placeIdOf(step), "stepOrder", step.getStepOrder(),
                         "days", nights.stream().map(ItineraryStep::getDayNumber).toList()));
 
@@ -393,7 +401,7 @@ public class ItineraryService {
                 .toList();
         List<Long> placesAfter = orderedStepIds.stream().map(id -> placeIdOf(byId.get(id))).toList();
         if (!placesBefore.equals(placesAfter)) {
-            recordEdit(itinerary, userId, ItineraryEditEvent.Type.REORDER, dayNumber, null,
+            routes.editId = recordEdit(itinerary, userId, ItineraryEditEvent.Type.REORDER, dayNumber, null,
                     payload("before", placesBefore, "after", placesAfter));
         }
         for (int i = 0; i < orderedStepIds.size(); i++) {
@@ -433,7 +441,7 @@ public class ItineraryService {
         if (dayStepCount <= 1) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "해당 날짜의 마지막 일정은 삭제할 수 없습니다.");
         }
-        recordEdit(itinerary, userId, ItineraryEditEvent.Type.DELETE_STEP, dayNumber, stepId,
+        routes.editId = recordEdit(itinerary, userId, ItineraryEditEvent.Type.DELETE_STEP, dayNumber, stepId,
                 payload("placeId", placeIdOf(target), "stepOrder", target.getStepOrder()));
         TransferLeg transfer = transferLegOf(itinerary.getSteps().stream()
                 .filter(s -> dayNumber.equals(s.getDayNumber())).toList());
@@ -507,7 +515,7 @@ public class ItineraryService {
         ordered.add(at, added);
         renumber(itinerary, Map.of(dayNumber, ordered));
         entityManager.flush();
-        recordEdit(itinerary, userId, ItineraryEditEvent.Type.ADD_STEP, dayNumber, added.getId(),
+        routes.editId = recordEdit(itinerary, userId, ItineraryEditEvent.Type.ADD_STEP, dayNumber, added.getId(),
                 payload("placeId", place.getId(), "position", at));
 
         recalculateDayTransportation(routes, dayNumber, transfer);
@@ -563,7 +571,7 @@ public class ItineraryService {
         if (mealStart == null) routes.keepStarts.remove(step.getId());
         else routes.keepStarts.put(step.getId(), mealStart);
         target.add(at, step);
-        recordEdit(itinerary, userId, ItineraryEditEvent.Type.MOVE_STEP, fromDay, stepId,
+        routes.editId = recordEdit(itinerary, userId, ItineraryEditEvent.Type.MOVE_STEP, fromDay, stepId,
                 payload("placeId", placeIdOf(step), "toDay", toDay, "position", at));
         step.moveTo(toDay, step.getStepOrder());
         renumber(itinerary, Map.of(fromDay, source, toDay, target));
@@ -775,7 +783,7 @@ public class ItineraryService {
             qualityGate.enforceBudgetAfterEdit(routes.itinerary);
             qualityGate.reflectEdit(routes.itinerary);
             advanceEditVersion(routes.itinerary);
-            if (routes.snapshot != null) StepUndo.remember(entityManager, routes.itinerary, routes.snapshot);
+            if (routes.snapshot != null) StepUndo.remember(entityManager, routes.itinerary, routes.snapshot, routes.editId);
             return toResponse(routes.itinerary);
         });
     }
@@ -802,7 +810,7 @@ public class ItineraryService {
     public ItineraryResponse undo(Long itineraryId, Long userId, Integer expectedVersion) {
         if (expectedVersion == null) throw StepUndo.conflict();
         EditRoutes routes = new EditRoutes(itineraryId, userId, expectedVersion);
-        StepUndo.restore(entityManager, routes.lock());
+        Long undoneEdit = StepUndo.restore(entityManager, routes.lock());
         Itinerary restored = findEditableForUpdate(itineraryId, userId);
         routes.itinerary = restored;
         routes.checkVersion();
@@ -812,7 +820,7 @@ public class ItineraryService {
         rejectNewBlocking(routes);
         qualityGate.enforceBudgetAfterEdit(restored);
         recordEdit(restored, userId, ItineraryEditEvent.Type.UNDO_STEP, null, null,
-                payload("revision", expectedVersion));
+                payload("revision", expectedVersion, "editId", undoneEdit));
         advanceEditVersion(restored);
         return toResponse(restored);
     }
@@ -961,6 +969,7 @@ public class ItineraryService {
 
         private boolean captureUndo;
         private String snapshot;
+        private Long editId;
 
         void checkVersion() {
             originalVersion = itinerary.getVersion();
@@ -1377,9 +1386,11 @@ public class ItineraryService {
         return itinerary;
     }
 
-    private void recordEdit(Itinerary itinerary, Long userId, ItineraryEditEvent.Type type, Integer dayNumber,
+    private Long recordEdit(Itinerary itinerary, Long userId, ItineraryEditEvent.Type type, Integer dayNumber,
                             Long stepId, Map<String, Object> payload) {
-        editEventRepository.save(ItineraryEditEvent.of(itinerary.getId(), userId, type, dayNumber, stepId, payload));
+        var event = ItineraryEditEvent.of(itinerary.getId(), userId, type, dayNumber, stepId, payload);
+        editEventRepository.save(event);
+        return event.getId();
     }
 
     /** 키·값 쌍 → payload. 값에 null이 올 수 있어 Map.of를 쓰지 않는다. */
