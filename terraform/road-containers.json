@@ -45,7 +45,7 @@
       "-ec"
     ],
     "command": [
-      "set -eu\numask 077\ntest \"$(id -u)\" = 999\ncd /routing/road\nmkdir incoming\ncd incoming\nexport HOME=/tmp AWS_MAX_ATTEMPTS=1 AWS_PAGER=\"\" AWS_REGION=ap-northeast-2\nwhile read -r name version bytes digest; do\n  t=$(date +%s)\n  aws s3api get-object --bucket shgtrip-data-136497099467 --expected-bucket-owner 136497099467 --key \"$PREFIX$name\" --version-id \"$version\" --checksum-mode ENABLED --cli-connect-timeout 4 --cli-read-timeout 20 --query VersionId --output text \"$name\" > .result\n  test \"$(cat .result)\" = \"$version\"\n  test \"$(stat -c %s \"$name\")\" = \"$bytes\"\n  printf '%s  %s\\n' \"$digest\" \"$name\" | sha256sum -c -\n  chmod 0444 \"$name\"\n  echo \"ROAD_STAGE $name $bytes seconds=$(($(date +%s)-t))\"\ndone <<MANIFEST\n$FILES\nMANIFEST\nrm -f .result\ntest \"$(ls -1|wc -l)\" -eq 5\ncd ..\nchmod 0555 incoming\nmv -T incoming \"$TILES\"\nchmod 0555 /routing/road\ndf -k /routing\n"
+      "set -eu\nset -o pipefail\numask 077\ntest \"$(id -u)\" = 999\ncd /routing/road\nmkdir incoming\ncd incoming\nexport HOME=/tmp AWS_MAX_ATTEMPTS=1 AWS_PAGER=\"\" AWS_REGION=ap-northeast-2\nfetch() {\n  aws s3api get-object --bucket shgtrip-data-886472606781 --expected-bucket-owner 886472606781 --key \"$PREFIX$1\" --version-id \"$2\" $3 --cli-connect-timeout 4 --cli-read-timeout 20 --query VersionId --output text \"$4\" > \"$5\"\n  test \"$(cat \"$5\")\" = \"$2\"\n}\nwhile read -r name version bytes digest; do\n  t=$(date +%s)\n  if test \"$bytes\" -le \"$PART_BYTES\"; then\n    fetch \"$name\" \"$version\" \"--checksum-mode ENABLED\" \"$name\" .result\n  else\n    : > \"$name\"\n    i=0\n    pids=\"\"\n    while test $((i * PART_BYTES)) -lt \"$bytes\"; do\n      s=$((i * PART_BYTES))\n      e=$((s + PART_BYTES - 1))\n      test \"$e\" -lt \"$bytes\" || e=$((bytes - 1))\n      (fetch \"$name\" \"$version\" \"--range bytes=$s-$e\" /dev/fd/3 \".result$i\" 3>&1 | dd of=\"$name\" bs=1M oflag=seek_bytes seek=\"$s\" conv=notrunc iflag=fullblock status=none) < /dev/null &\n      pids=\"$pids $!\"\n      i=$((i + 1))\n    done\n    for p in $pids; do wait \"$p\"; done\n    rm -f .result?*\n  fi\n  test \"$(stat -c %s \"$name\")\" = \"$bytes\"\n  printf '%s  %s\\n' \"$digest\" \"$name\" | sha256sum -c -\n  chmod 0444 \"$name\"\n  echo \"ROAD_STAGE $name $bytes seconds=$(($(date +%s)-t))\"\ndone <<MANIFEST\n$FILES\nMANIFEST\nrm -f .result\ntest \"$(ls -1|wc -l)\" -eq 5\ncd ..\nchmod 0555 incoming\nmv -T incoming \"$TILES\"\nchmod 0555 /routing/road\ndf -k /routing\n"
     ],
     "environment": [
       {
@@ -54,11 +54,15 @@
       },
       {
         "name": "FILES",
-        "value": "valhalla_tiles.tar rcLPU5H0zPQZomX2JahuzqeawYaaHqgs 4353013760 524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6\nadmins.sqlite oUcKyQgOKCf_EtXD7nK3Wu4myGu6KyWp 18993152 04a61261a5f109a07c930a7f747857068062787cdb854905a3f5d97f253b3a01\ntimezones.sqlite hyu1ZY3rmFGCTLx75lyFh3tnzSoQtcsk 123133952 ba7b06e0ef82ddfd7064409b8b1cefd73bae3fbc601569dc4b331126ac9c90bd\ndefault_speeds.json 2zIuSbfoZjFxu_qrj1f9j71LzINYZWRb 2740486 9953f78c2407b8d2e3701fce6cc93c6a91b207a365a5d2f5564a6d1c231e5ba7\nroad.json Vo0jASyinfR5sPscrZB0PcQxkjdMYLH0 7702 1fe62a48ac75c8dd30f4439ec36c417aae88747d574b5dbf061f1ade402ea5ec"
+        "value": "valhalla_tiles.tar wQ6PJpf0r_6y_5ggMjDX2vYdcRDOGCll 4353013760 524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6\nadmins.sqlite ygBNL0pNddRBsbZZiK2rnws3.Sv2T4h8 18993152 04a61261a5f109a07c930a7f747857068062787cdb854905a3f5d97f253b3a01\ntimezones.sqlite MpPWTZgugzkP1JOxaQ8vKEEArKKaJZuS 123133952 ba7b06e0ef82ddfd7064409b8b1cefd73bae3fbc601569dc4b331126ac9c90bd\ndefault_speeds.json UCipvAOBWobO_6Z6GMCNOLDBLbUJPyiC 2740486 9953f78c2407b8d2e3701fce6cc93c6a91b207a365a5d2f5564a6d1c231e5ba7\nroad.json bSUJVoNPxffuImkduVnRN6u7k4pRd6aP 7702 1fe62a48ac75c8dd30f4439ec36c417aae88747d574b5dbf061f1ade402ea5ec"
       },
       {
         "name": "TILES",
         "value": "524f5a24678a87b30d770ee6d69b671926a220e212bf030267c1d5afbe78a3e6"
+      },
+      {
+        "name": "PART_BYTES",
+        "value": "1090519040"
       }
     ],
     "mountPoints": [
@@ -89,7 +93,7 @@
   },
   {
     "name": "app",
-    "image": "136497099467.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip/app:0b8839e52a04a73117593231c05f45b421d8b98f",
+    "image": "886472606781.dkr.ecr.ap-northeast-2.amazonaws.com/shgtrip/app:63901524eb8dc82d23bda5705448f3f0d2e0a60f",
     "cpu": 0,
     "portMappings": [
       {
@@ -109,7 +113,7 @@
     "environment": [
       {
         "name": "S3_BUCKET",
-        "value": "shgtrip-data-136497099467"
+        "value": "shgtrip-data-886472606781"
       },
       {
         "name": "AWS_REGION",
@@ -121,7 +125,7 @@
       },
       {
         "name": "CLOUDFRONT_DOMAIN",
-        "value": "d8j0xn1ecs8d0.cloudfront.net"
+        "value": "d3p5exp1er8cn1.cloudfront.net"
       },
       {
         "name": "PLANNING_ENABLED_COUNTRIES",
@@ -161,7 +165,7 @@
       },
       {
         "name": "ROUTING_DIRECT_INDEX_URI",
-        "value": "s3://shgtrip-data-136497099467/routing/direct/kr-tago-land/current.json"
+        "value": "s3://shgtrip-data-886472606781/routing/direct/kr-tago-land/current.json"
       },
       {
         "name": "ROUTING_DIRECT_COVERAGE_AREAS",
@@ -177,11 +181,11 @@
       },
       {
         "name": "ROUTING_DIRECT_REFRESH_BUCKET",
-        "value": "shgtrip-data-136497099467"
+        "value": "shgtrip-data-886472606781"
       },
       {
         "name": "SPRING_APPLICATION_JSON",
-        "value": "{\"routing\":{\"providers\":{\"direct-gtfs\":{\"enabled\":false},\"kr-tago-rail\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-rail/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-express\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-express/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-intercity\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/kr-tago-intercity/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"jp-hiroshima-hiroden-bus\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-136497099467/routing/direct/jp-hiroshima-hiroden-bus/current.json\",\"coverage-areas\":[\"JP-34\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"official-data\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"}}}}"
+        "value": "{\"routing\":{\"providers\":{\"direct-gtfs\":{\"enabled\":false},\"kr-tago-rail\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-886472606781/routing/direct/kr-tago-rail/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-express\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-886472606781/routing/direct/kr-tago-express/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"kr-tago-intercity\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-886472606781/routing/direct/kr-tago-intercity/current.json\",\"coverage-areas\":[\"KR\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"},\"jp-hiroshima-hiroden-bus\":{\"type\":\"direct-gtfs\",\"enabled\":true,\"priority\":1,\"base-url\":\"s3://shgtrip-data-886472606781/routing/direct/jp-hiroshima-hiroden-bus/current.json\",\"coverage-areas\":[\"JP-34\"],\"modes\":[\"TRANSIT\"],\"commercial-use\":true,\"official-data\":true,\"transfer-minutes\":3,\"initial-departure-window\":\"20m\",\"cache-ttl\":\"1h\",\"no-connection-ttl\":\"0s\"}}}}"
       }
     ],
     "mountPoints": [

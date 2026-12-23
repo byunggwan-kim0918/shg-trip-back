@@ -41,11 +41,6 @@ removed {
   }
 }
 
-import {
-  to = aws_ecs_task_definition.road_national
-  id = "arn:aws:ecs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:task-definition/shgtrip-app:34"
-}
-
 resource "aws_ecs_task_definition" "road_national" {
   family                   = "shgtrip-app"
   requires_compatibilities = ["FARGATE"]

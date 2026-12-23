@@ -63,7 +63,7 @@ resource "aws_s3_bucket_policy" "data" {
         Principal = "*"
         Action    = "s3:PutObject"
         Resource  = local.road_arn
-        Condition = { ArnNotEquals = { "aws:PrincipalArn" = "arn:aws:iam::136497099467:role/shgtrip-road-publisher" } }
+        Condition = { ArnNotEquals = { "aws:PrincipalArn" = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/shgtrip-road-publisher" } }
       },
       {
         Sid       = "RoadCreateOnly"

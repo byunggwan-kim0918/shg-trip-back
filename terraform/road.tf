@@ -8,7 +8,7 @@ resource "aws_vpc_endpoint" "road_s3" {
   vpc_id            = aws_vpc.main.id
   service_name      = "com.amazonaws.ap-northeast-2.s3"
   vpc_endpoint_type = "Gateway"
-  route_table_ids   = ["rtb-002b3dc18ef2a2db4"]
+  route_table_ids   = [for rt in aws_route_table.private : rt.id]
   tags              = { Name = "shgtrip-private-s3", Project = var.project, Env = var.env }
 }
 
@@ -18,7 +18,7 @@ resource "aws_iam_role" "road_publisher" {
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { AWS = "arn:aws:iam::136497099467:user/bgkim-dev-01" }
+      Principal = { AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/bgkim-dev-01" }
       Action    = "sts:AssumeRole"
     }]
   })
