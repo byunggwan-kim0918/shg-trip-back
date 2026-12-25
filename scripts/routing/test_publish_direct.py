@@ -9,7 +9,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
-from publish_direct import (approved_catalog, boarding_places, collect_gtfs_sources, compile_scope,
+from publish_direct import (approved_catalog, boarding_places, collect_gtfs_sources, compile_scope, direct_rows,
                             gtfs_catalog_expired, gtfs_source_key, publish, reviewed_stop_locations, withdraw_expired_gtfs)
 
 
@@ -76,7 +76,7 @@ class DirectPublishTest(TestCase):
             with self.assertRaisesRegex(ValueError, 'same-day'):
                 compile_scope({'tago': [dict(spec, days=2)]}, Path(tmp), now, None, timetable)
 
-    def test_nameless_tago_intercity_requires_the_exact_requested_pair_and_route_id(self):
+    def test_intercity_checks_each_terminal_and_requires_proof_for_missing_names(self):
         now = datetime(2026, 12, 10, 6, tzinfo=ZoneInfo('Asia/Seoul'))
         spec = {'mode': 'intercity', 'feed': 'tago-intercity-tested', 'days': 1,
                 'origin': {'id': 'A', 'name': '서울남부', 'lat': 37.484, 'lng': 127.014},
@@ -95,13 +95,59 @@ class DirectPublishTest(TestCase):
         with TemporaryDirectory() as tmp:
             service, = compile_capture(tmp, row, pair)
             self.assertEqual((service['origin'], service['destination']), ('A', 'B'))
+            for names in ({'arrPlaceNm': '태안'}, {'depPlaceNm': '서울남부'},
+                          {'depTerminalNm': '서울남부'}, {'arrTerminalNm': '태안'},
+                          {'depPlaceNm': '서울남부', 'arrPlaceNm': '태안'}):
+                with self.subTest(names=names):
+                    self.assertEqual([service], compile_capture(tmp, dict(row, **names), pair))
+            partial = dict(row, arrPlaceNm='태안')
             for schedule, requested in [(row, None), (row, {'origin': 'B', 'destination': 'A'}),
                                         (dict(row, routeId=''), pair), (dict(row, depPlaceNm='다른 터미널'), pair),
-                                        (dict(row, arrPlaceNm='다른 터미널'), pair)]:
+                                        (dict(row, arrPlaceNm='다른 터미널'), pair),
+                                        (partial, None), (partial, {'origin': 'B', 'destination': 'A'}),
+                                        (dict(partial, routeId='   '), pair), (dict(partial, routeId=None), pair),
+                                        (dict(partial, depPlaceNm=None), pair), (dict(partial, depPlaceNm=''), pair),
+                                        (dict(partial, arrTerminalNm='다른 터미널'), pair),
+                                        (dict(partial, depterminalnm='다른 터미널'), pair),
+                                        (dict(partial, depTerminalId='B'), pair),
+                                        (dict(partial, arrTerminalId='A'), pair)]:
                 with self.subTest(schedule=schedule, requested=requested), self.assertRaisesRegex(ValueError, 'boarding'):
                     compile_capture(tmp, schedule, requested)
             with self.assertRaisesRegex(ValueError, 'invalid service day'):
                 compile_capture(tmp, dict(row, depPlandTime='20261209115000'), pair)
+            with self.assertRaisesRegex(ValueError, 'time order'):
+                compile_capture(tmp, dict(partial, arrPlandTime='20261210100000'), pair)
+
+    def test_intercity_response_retains_direction_times_fares_and_does_not_relax_express(self):
+        now = datetime(2026, 12, 25, 6, tzinfo=ZoneInfo('Asia/Seoul'))
+        a = {'id': 'A', 'name': '터미널 A', 'lat': 37.4, 'lng': 127.0}
+        b = {'id': 'B', 'name': '터미널 B', 'lat': 36.7, 'lng': 126.3}
+        spec = {'mode': 'intercity', 'feed': 'tago-intercity-test', 'days': 1, 'origin': a, 'destination': b,
+                'rights': {'evidence': 'https://www.data.go.kr/data/15098541/openapi.do', 'attribution': 'TAGO',
+                           'license': 'portal', 'uses': ['fetch', 'store', 'derive', 'serve']}}
+        reverse = dict(spec, feed='tago-intercity-test-return', origin=b, destination=a)
+
+        def fetch(kind, origin, destination, day):
+            names = {'arrPlaceNm': b['name']} if origin == 'A' else {'depPlaceNm': b['name']}
+            row = dict(names, routeId='route', depPlandTime=day + '115000', arrPlandTime=day + '143100', charge=11000)
+            payload = {'header': {'resultCode': '00'}, 'body': {'totalCount': 1, 'items': {'item': row}}}
+            with patch('publish_direct.urlopen', return_value=BytesIO(json.dumps({'response': payload}).encode())):
+                return direct_rows(kind, origin, destination, day, 'test')
+
+        with TemporaryDirectory() as tmp:
+            bundle = compile_scope({'tago': [spec, reverse]}, Path(tmp), now, None, fetch)
+            services = [edition['services'][0] for edition in json.loads(bundle.read_bytes())]
+            self.assertEqual([(s['origin'], s['destination']) for s in services], [('A', 'B'), ('B', 'A')])
+            for service in services:
+                self.assertEqual(service['end'] - service['start'], 161 * 60)
+                self.assertEqual(service['fare']['amount'], 11000)
+                self.assertEqual(service['service'], 'INTERCITY_BUS')
+            express = dict(spec, mode='express', feed='tago-express-test',
+                           rights=dict(spec['rights'], evidence='https://www.data.go.kr/data/15098522/openapi.do'))
+            with self.assertRaisesRegex(ValueError, 'boarding'):
+                compile_scope({'tago': [express]}, Path(tmp), now, None, fetch)
+            with self.assertRaisesRegex(ValueError, 'no TAGO departures'):
+                compile_scope({'tago': [spec]}, Path(tmp), now, None, lambda *_: {'rows': []})
 
     def test_rail_rows_with_unordered_times_do_not_discard_valid_services(self):
         now = datetime(2026, 12, 8, 10, tzinfo=ZoneInfo('Asia/Seoul'))

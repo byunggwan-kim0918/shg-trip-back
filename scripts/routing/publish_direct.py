@@ -10,13 +10,14 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 from direct_index import build as build_gtfs, bundle, write_index
-from tago_direct_index import build as build_tago, MIN_RAIL_COVERAGE_PERCENT, SEARCH_OPERATIONS
+from tago_direct_index import build as build_tago, MIN_RAIL_COVERAGE_PERCENT, SEARCH_OPERATIONS, TagoError
 
 SEOUL = ZoneInfo('Asia/Seoul')
 ROOT = 'routing/direct'
@@ -125,14 +126,25 @@ def direct_rows(kind, a, b, day, token=None):
         try:
             with urlopen(f'https://apis.data.go.kr/1613000/{path}?{params}', timeout=8) as response:
                 data = json.loads(response.read(2 << 20))['response']
-        except (OSError, ValueError, KeyError):
-            raise ValueError('TAGO request failed') from None
-        if str(data['header']['resultCode']) not in {'0', '00'}:
-            raise ValueError('TAGO rejected the request')
-        body = data['body']
-        total = int(body['totalCount'])
-        items = body.get('items')
+            result = str(data['header']['resultCode'])
+        except HTTPError as error:
+            error.close()
+            raise TagoError('http_error', 'TAGO HTTP request failed') from None
+        except OSError:
+            raise TagoError('transport_error', 'TAGO request failed') from None
+        except (ValueError, KeyError, TypeError):
+            raise TagoError('invalid_response', 'invalid TAGO response') from None
+        if result not in {'0', '00'}:
+            raise TagoError('source_rejected', 'TAGO rejected the request')
+        try:
+            body = data['body']
+            total = int(body['totalCount'])
+            items = body.get('items')
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise TagoError('invalid_response', 'invalid TAGO response body') from None
         page_rows = items.get('item', []) if isinstance(items, dict) else []
+        if not isinstance(page_rows, (dict, list)):
+            raise TagoError('invalid_response', 'invalid TAGO response items')
         rows.extend([page_rows] if isinstance(page_rows, dict) else page_rows)
         if len(rows) == total:
             capture = {'date': day, 'total': total, 'rows': rows}
@@ -141,7 +153,7 @@ def direct_rows(kind, a, b, day, token=None):
             return capture
         if not page_rows or len(rows) > total:
             break
-    raise ValueError('incomplete TAGO pagination')
+    raise TagoError('incomplete_pages', 'incomplete TAGO pagination')
 
 
 def dates(now, zone, days):
@@ -274,6 +286,8 @@ def compile_scope(scope, work, now, load_gtfs, load_tago):
             if places:
                 index['boardingPlaces'] = places
             editions.append(write_index(index, work))
+    if not editions and scope.get('tago') and not scope.get('gtfs'):
+        raise TagoError('no_departures', 'no TAGO departures to publish')
     return bundle(editions, work)
 
 
