@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import publish_direct as publisher
+from tago_direct_index import TagoError
 
 UTC = timezone.utc
 SLOT_MAX_AGE = timedelta(minutes=30)
@@ -71,7 +72,7 @@ def publish_scopes(client, bucket, slot, scopes, refresh, sleep=time.sleep):
             if not publish_scope(client, bucket, slot, scope, refresh, sleep):
                 failures.append(scope)
         except (ClientError, KeyError, OSError, TypeError, ValueError) as error:
-            print(f'{scope} publication failed: {type(error).__name__}', flush=True)
+            print(f'{scope} publication failed: {type(error).__name__} slot={slot}', flush=True)
             failures.append(scope)
     return failures
 
@@ -90,16 +91,26 @@ def publish_scope(client, bucket, slot, scope, refresh, sleep):
         return state == 'complete'
     state = 'failed'
     outcome = None
+    failure = None
     for attempt in range(2):
         try:
             outcome = refresh(scope)
             state = 'complete'
             break
         except (KeyError, OSError, TypeError, ValueError) as error:
-            print(f'{scope} refresh attempt {attempt + 1} failed: {type(error).__name__}', flush=True)
+            failure = {'type': type(error).__name__, 'attempt': attempt + 1}
+            if isinstance(error, TagoError):
+                failure['reason'] = error.reason
+                if error.row is not None:
+                    failure['row'] = error.row
+            fields = ''.join(f' {name}={failure[name]}' for name in ('reason', 'row') if name in failure)
+            print(f'{scope} refresh attempt {attempt + 1} failed: {type(error).__name__} slot={slot}{fields}', flush=True)
             if attempt == 0:
                 sleep(4)
-    client.put_object(Bucket=bucket, Key=key, Body=json.dumps({'state': state, 'outcome': outcome}).encode(), IfMatch=claim)
+    record = {'state': state, 'outcome': outcome}
+    if state == 'failed':
+        record['failure'] = failure
+    client.put_object(Bucket=bucket, Key=key, Body=json.dumps(record).encode(), IfMatch=claim)
     return state == 'complete'
 
 

@@ -1,11 +1,16 @@
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from unittest import TestCase
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from botocore.exceptions import ClientError
 
 from scheduled_direct import publish_scopes, slot_key
+from publish_direct import direct_rows
+from tago_direct_index import check_intercity_terminals, TagoError
 
 SCOPES = ('kr-tago-rail', 'kr-tago-express', 'kr-tago-intercity', 'jp-hiroshima-hiroden-bus')
 
@@ -56,6 +61,67 @@ class ScheduledDirectTest(TestCase):
         self.assertEqual(publish_scopes(store, 'bucket', 'slot', SCOPES, calls.append), [])
         self.assertEqual(calls, [SCOPES[0], *SCOPES])
         self.assertTrue(all(json.loads(body)['state'] == 'complete' for _, body in store.objects.values()))
+        self.assertTrue(all('failure' not in json.loads(body) for _, body in store.objects.values()))
+
+    def test_intercity_failure_records_safe_reason_and_keeps_other_scopes_independent(self):
+        store = Ledger()
+        calls, delays = [], []
+        slot = '20261225T0323Z'
+        secret = 'sensitive-input'
+
+        def refresh(scope):
+            calls.append(scope)
+            if scope == 'kr-tago-intercity':
+                check_intercity_terminals({'arrPlaceNm': secret, 'routeId': 'route'},
+                                          {'id': 'A', 'name': 'First'}, {'id': 'B', 'name': 'Last'},
+                                          {'origin': 'A', 'destination': 'B'}, 3)
+            return 'checked'
+
+        log = StringIO()
+        with redirect_stdout(log):
+            for _ in range(2):
+                failed = publish_scopes(store, 'bucket', slot, SCOPES, refresh, delays.append)
+                self.assertEqual(failed, ['kr-tago-intercity'])
+        self.assertEqual(delays, [4])
+        self.assertEqual(calls, [*SCOPES[:3], SCOPES[2], SCOPES[3]])
+        self.assertEqual(log.getvalue().count('reason=destination_name_mismatch'), 2)
+        self.assertIn('slot=' + slot, log.getvalue())
+        self.assertNotIn(secret, log.getvalue())
+        for scope in SCOPES:
+            _, body = store.objects[f'routing/direct/execution/{slot}/{scope}.json']
+            self.assertNotIn(secret.encode(), body)
+            record = json.loads(body)
+            if scope == 'kr-tago-intercity':
+                self.assertEqual(record['state'], 'failed')
+                self.assertEqual(record['failure'], {'type': 'TagoError', 'attempt': 2,
+                                                     'reason': 'destination_name_mismatch', 'row': 3})
+            else:
+                self.assertEqual(record, {'state': 'complete', 'outcome': 'checked'})
+
+    def test_request_errors_are_classified_without_urls_payloads_or_credentials(self):
+        private = 'sensitive-input'
+        url = 'https://example.invalid/?serviceKey=' + private
+        for error, reason in [(HTTPError(url, 503, private, {}, BytesIO()), 'http_error'),
+                              (OSError(url), 'transport_error'), (ValueError(private), 'invalid_response')]:
+            store, log = Ledger(), StringIO()
+            with self.subTest(reason=reason), patch('publish_direct.urlopen', side_effect=error), redirect_stdout(log):
+                def fetch(_):
+                    direct_rows('intercity', 'A', 'B', '20261225', private)
+
+                failed = publish_scopes(store, 'bucket', 'slot', ('bus',), fetch, lambda _: None)
+                self.assertEqual(failed, ['bus'])
+                self.assertIn('reason=' + reason, log.getvalue())
+                self.assertNotIn(private, log.getvalue())
+                self.assertNotIn(private.encode(), next(iter(store.objects.values()))[1])
+
+    def test_source_error_and_incomplete_page_are_not_a_confirmed_empty_schedule(self):
+        for result, body, reason in [('30', {}, 'source_rejected'), ('00', {}, 'invalid_response'),
+                                     ('00', {'totalCount': 1, 'items': ''}, 'incomplete_pages')]:
+            payload = json.dumps({'response': {'header': {'resultCode': result}, 'body': body}}).encode()
+            with self.subTest(reason=reason), patch('publish_direct.urlopen', return_value=BytesIO(payload)):
+                with self.assertRaises(TagoError) as raised:
+                    direct_rows('intercity', 'A', 'B', '20261225', 'unused')
+                self.assertEqual(raised.exception.reason, reason)
 
     def test_failed_supplier_does_not_delay_other_publications(self):
         store = Ledger()

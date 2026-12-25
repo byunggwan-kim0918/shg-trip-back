@@ -28,6 +28,33 @@ SEARCH_OPERATIONS = {
 }
 
 
+class TagoError(ValueError):
+    """원천 응답과 예외 본문을 노출하지 않고 수집·검증 실패를 구분한다."""
+
+    def __init__(self, reason, message, row=None):
+        super().__init__(message)
+        self.reason = reason
+        self.row = row
+
+
+def check_intercity_terminals(row, origin, destination, requested, position):
+    pair = {'origin': origin['id'], 'destination': destination['id']}
+    if requested is not None and requested != pair:
+        raise TagoError('terminal_pair_mismatch', 'TAGO requested boarding points differ', position)
+    route = row.get('routeId')
+    # 양 끝의 이름은 독립적으로 생략된다. 명시된 값은 조회 쌍으로 덮어쓰지 않는다.
+    for prefix, side, stop in (('dep', 'origin', origin), ('arr', 'destination', destination)):
+        names = (prefix + 'PlaceNm', prefix + 'TerminalNm', prefix + 'placenm', prefix + 'terminalnm')
+        ids = (prefix + 'TerminalId', prefix + 'terminalid')
+        if any(row[key] != stop['id'] for key in ids if key in row):
+            raise TagoError(side + '_id_mismatch', 'TAGO boarding point ID differs', position)
+        present = [row[key] for key in names if key in row]
+        if any(name != stop['name'] for name in present):
+            raise TagoError(side + '_name_mismatch', 'TAGO boarding point name differs', position)
+        if not present and (requested != pair or not isinstance(route, str) or not route.strip()):
+            raise TagoError(side + '_unconfirmed', 'TAGO boarding point lacks route evidence', position)
+
+
 def as_time(value):
     text = str(value).ljust(14, '0') if re.fullmatch(r'[0-9]{12}', str(value)) else str(value)
     if not re.fullmatch(r'[0-9]{14}', text):
@@ -37,6 +64,18 @@ def as_time(value):
     encoded = text[:8] + '000000' if midnight else text
     parsed = datetime.strptime(encoded, '%Y%m%d%H%M%S').replace(tzinfo=SEOUL)
     return parsed + timedelta(days=1) if midnight else parsed
+
+
+def service_times(row, day, position):
+    stamp = row.get('depPlandTime', row.get('depplandtime'))
+    try:
+        departure = as_time(stamp)
+        arrival = as_time(row.get('arrPlandTime', row.get('arrplandtime')))
+    except (ValueError, OverflowError):
+        raise TagoError('invalid_timestamp', 'invalid TAGO timetable timestamp', position) from None
+    if str(stamp)[:8] != day or not departure < arrival:
+        raise TagoError('invalid_service_time', 'TAGO row has an invalid service day or time order', position)
+    return departure, arrival
 
 
 def build(source, approval, *, allow_no_sailings=False, skip_invalid_rail_times=False):
@@ -73,28 +112,21 @@ def build(source, approval, *, allow_no_sailings=False, skip_invalid_rail_times=
     services = {}
     rejected_rail_times = 0
     quarantine = kind == 'rail' and skip_invalid_rail_times
-    intercity_pair_confirmed = (kind == 'intercity'
-                                and snapshot.get('requestedTerminals') == {
-                                    'origin': origin['id'], 'destination': destination['id']})
-    intercity_name_fields = {dep_name, arr_name, 'depTerminalNm', 'arrTerminalNm', 'depplacenm', 'arrplacenm',
-                             'depterminalnm', 'arrterminalnm'}
-    for row in rows:
+    for position, row in enumerate(rows, 1):
         try:
-            # The point-to-point TAGO response can omit both names while retaining its route ID.
-            names_omitted = (intercity_pair_confirmed and row.keys().isdisjoint(intercity_name_fields)
-                             and isinstance(row.get('routeId'), str) and bool(row['routeId'].strip()))
-            if dep_name and not names_omitted and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
-                raise ValueError('TAGO origin differs from reviewed boarding point')
-            actual_destination = row.get(arr_name, row.get('arrTerminalNm'))
-            if arr_name and not names_omitted and actual_destination != destination['name']:
-                if kind == 'ship' and actual_destination:
-                    continue  # 선박은 출발항으로 조회하므로 서로 다른 도착항이 섞인다.
-                raise ValueError('TAGO destination differs from reviewed boarding point')
-            departure_stamp = row.get('depPlandTime', row.get('depplandtime'))
-            departure = as_time(departure_stamp)
-            arrival = as_time(row.get('arrPlandTime', row.get('arrplandtime')))
-            if str(departure_stamp)[:8] != day or not departure < arrival:
-                raise ValueError('TAGO row has an invalid service day or time order')
+            if not isinstance(row, dict):
+                raise TagoError('invalid_row', 'invalid TAGO row', position)
+            if kind == 'intercity':
+                check_intercity_terminals(row, origin, destination, snapshot.get('requestedTerminals'), position)
+            else:
+                if dep_name and row.get(dep_name, row.get('depTerminalNm')) != origin['name']:
+                    raise TagoError('origin_name_mismatch', 'TAGO origin differs from reviewed boarding point', position)
+                actual_destination = row.get(arr_name, row.get('arrTerminalNm'))
+                if arr_name and actual_destination != destination['name']:
+                    if kind == 'ship' and actual_destination:
+                        continue  # 선박은 출발항으로 조회하므로 서로 다른 도착항이 섞인다.
+                    raise TagoError('destination_name_mismatch', 'TAGO destination differs from reviewed boarding point', position)
+            departure, arrival = service_times(row, day, position)
             if kind == 'rail' and arrival.date() > departure.date() + timedelta(days=1):
                 raise ValueError('TAGO rail arrival is outside the departure or following day')
         except (AttributeError, ValueError):
@@ -118,7 +150,7 @@ def build(source, approval, *, allow_no_sailings=False, skip_invalid_rail_times=
             record['fare'] = dict(amount=int(charge), currency='KRW', source=evidence['attribution'],
                                   kind='TICKET_TABLE' if kind in {'air', 'ship'} else 'TICKET_OFFICIAL')
         if trip in services and services[trip] != record:
-            raise ValueError('conflicting duplicate TAGO service')
+            raise TagoError('conflicting_service', 'conflicting duplicate TAGO service', position)
         services[trip] = record
     if rejected_rail_times:
         print(f'{feed} {day}: quarantined {rejected_rail_times}/{len(rows)} rail rows with invalid times or stations')
