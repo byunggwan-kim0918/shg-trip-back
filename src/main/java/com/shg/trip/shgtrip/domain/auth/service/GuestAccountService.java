@@ -20,6 +20,7 @@ import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.exception.RateLimitedException;
 import com.shg.trip.shgtrip.global.ratelimit.AbuseSignals;
 import com.shg.trip.shgtrip.global.security.JwtTokenProvider;
+import com.shg.trip.shgtrip.global.security.LoginSessions;
 import com.shg.trip.shgtrip.global.security.WithdrawnUserRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -55,6 +56,7 @@ public class GuestAccountService {
     private final GenerationTraceRepository traceRepository;
     private final TripChatSessionRepository chatRepository;
     private final JwtTokenProvider jwtTokenProvider;
+    private final LoginSessions sessions;
     private final WithdrawnUserRegistry withdrawnUserRegistry;
     private final GenerationPolicyService generationPolicyService;
     private final AbuseSignals abuseSignals;
@@ -68,7 +70,8 @@ public class GuestAccountService {
                                ItineraryRepository itineraryRepository,
                                ItineraryEditEventRepository editEventRepository,
                                GenerationTraceRepository traceRepository, TripChatSessionRepository chatRepository,
-                               JwtTokenProvider jwtTokenProvider, WithdrawnUserRegistry withdrawnUserRegistry,
+                               JwtTokenProvider jwtTokenProvider, LoginSessions sessions,
+                               WithdrawnUserRegistry withdrawnUserRegistry,
                                GenerationPolicyService generationPolicyService, AbuseSignals abuseSignals,
                                ActiveUserGuard activeUserGuard, GenerationAdmission generationAdmission,
                                StringRedisTemplate redisTemplate, GuestProperties properties, Clock clock) {
@@ -79,6 +82,7 @@ public class GuestAccountService {
         this.traceRepository = traceRepository;
         this.chatRepository = chatRepository;
         this.jwtTokenProvider = jwtTokenProvider;
+        this.sessions = sessions;
         this.withdrawnUserRegistry = withdrawnUserRegistry;
         this.generationPolicyService = generationPolicyService;
         this.abuseSignals = abuseSignals;
@@ -119,6 +123,7 @@ public class GuestAccountService {
 
     /** 회전된 토큰은 동시 갱신 유예 안에서만 소유 증명으로 받는다. 유출된 옛 토큰으로 남의 일정을 옮기지 못하게 한다. */
     private boolean currentOrJustRotated(RefreshToken token) {
+        if (token.getSessionId() != null && !sessions.active(token.getUserId(), token.getSessionId())) return false;
         return !token.isRevoked() || clock.millis() - token.getRevokedAt() <= AuthService.REUSE_GRACE_MS;
     }
 
@@ -140,6 +145,10 @@ public class GuestAccountService {
         activeUserGuard.lockActive(memberId);
         User guest = userRepository.findByIdForUpdate(guestId).orElse(null);
         if (guest == null || !guest.isGuest() || guest.isWithdrawn()) return Optional.empty();
+        if (refreshTokenRepository.findByToken(guestRefreshToken)
+                .filter(t -> guestId.equals(t.getUserId())).filter(this::currentOrJustRotated).isEmpty()) {
+            return Optional.empty();
+        }
         if (guest.getMergedIntoUserId() != null) {
             if (!guest.getMergedIntoUserId().equals(memberId)) {
                 log.warn("이미 다른 회원에 합친 비회원 토큰 guest={} member={}", guestId, memberId);
@@ -190,20 +199,12 @@ public class GuestAccountService {
     }
 
     private OAuthLoginResult tokensFor(User guest) {
-        String accessToken = jwtTokenProvider.createAccessToken(guest.getId(), guest.getRole().name());
         String refreshToken = jwtTokenProvider.createRefreshToken();
         long lifetime = refreshLifetimeMs(guest);
-        try {
-            refreshTokenRepository.save(RefreshToken.builder()
-                    .token(refreshToken)
-                    .userId(guest.getId())
-                    .revoked(false)
-                    .expiration(lifetime)
-                    .build());
-        } catch (RuntimeException e) {
-            log.error("비회원 refresh token 저장 실패 user={}: {}", guest.getId(), e.getMessage());
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-        }
+        String id = sessions.open(guest.getId(), lifetime);
+        String accessToken = jwtTokenProvider.createAccessToken(guest.getId(), guest.getRole().name(), id, lifetime);
+        RefreshTokenWriter.issue(refreshTokenRepository, sessions, RefreshToken.builder()
+                .token(refreshToken).userId(guest.getId()).sessionId(id).expiration(lifetime).build());
         return new OAuthLoginResult(accessToken, refreshToken, false, lifetime, ProfileResponse.from(guest));
     }
 
@@ -217,7 +218,7 @@ public class GuestAccountService {
             try {
                 action.run();
             } catch (RuntimeException e) {
-                log.warn("비회원 합치기 뒤 {} 실패: {}", step, e.getMessage());
+                log.warn("비회원 합치기 뒤 {} 실패", step);
             }
         };
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {

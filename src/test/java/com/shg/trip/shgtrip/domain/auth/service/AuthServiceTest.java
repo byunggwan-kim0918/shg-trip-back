@@ -16,6 +16,7 @@ import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.security.JwtTokenProvider;
+import com.shg.trip.shgtrip.global.security.LoginSessions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -42,6 +43,7 @@ class AuthServiceTest {
     @Mock private UserAuthProviderRepository authProviderRepository;
     @Mock private RefreshTokenRepository refreshTokenRepository;
     @Mock private JwtTokenProvider jwtTokenProvider;
+    @Mock private LoginSessions sessions;
     @Mock private OAuthProviderStrategy oAuthProviderStrategy;
     @Mock private WithdrawnIdentityHasher identityHasher;
     @Mock private GenerationPolicyService generationPolicyService;
@@ -94,13 +96,13 @@ class AuthServiceTest {
         org.springframework.test.util.ReflectionTestUtils.setField(user, "id", 1L);
         user.withdraw();
         given(refreshTokenRepository.findByToken("t")).willReturn(Optional.of(token));
-        given(userRepository.findById(1L)).willReturn(Optional.of(user));
+        given(userRepository.findByIdForUpdate(1L)).willReturn(Optional.of(user));
 
         assertThatThrownBy(() -> authService.refreshAccessToken("t"))
                 .isInstanceOf(BusinessException.class)
                 .hasMessageContaining(ErrorCode.USER_WITHDRAWN.getMessage());
         verify(refreshTokenRepository).deleteByUserId(1L);
-        verify(jwtTokenProvider, never()).createAccessToken(any(), any());
+        verify(jwtTokenProvider, never()).createAccessToken(any(), any(), any(), anyLong());
     }
 
     @Test
@@ -117,7 +119,7 @@ class AuthServiceTest {
                 .willReturn(Optional.empty());
         given(userRepository.save(any(User.class))).willReturn(newUser);
         given(authProviderRepository.save(any(UserAuthProvider.class))).willReturn(mock(UserAuthProvider.class));
-        given(jwtTokenProvider.createAccessToken(any(), any())).willReturn("access-token");
+        given(jwtTokenProvider.createAccessToken(any(), any(), any(), anyLong())).willReturn("access-token");
         given(jwtTokenProvider.createRefreshToken()).willReturn("refresh-token");
         given(jwtTokenProvider.getRefreshExpiration()).willReturn(604800000L);
         given(refreshTokenRepository.save(any(RefreshToken.class))).willReturn(mock(RefreshToken.class));
@@ -146,8 +148,8 @@ class AuthServiceTest {
         given(oAuthProviderStrategy.getUserInfo("auth-code")).willReturn(userInfo);
         given(authProviderRepository.findByProviderAndProviderId(OAuthProvider.KAKAO, "kakao-123"))
                 .willReturn(Optional.of(existingAuth));
-        given(userRepository.findById(1L)).willReturn(Optional.of(existingUser));
-        given(jwtTokenProvider.createAccessToken(any(), any())).willReturn("access-token");
+        given(userRepository.findByIdForShare(1L)).willReturn(Optional.of(existingUser));
+        given(jwtTokenProvider.createAccessToken(any(), any(), any(), anyLong())).willReturn("access-token");
         given(jwtTokenProvider.createRefreshToken()).willReturn("refresh-token");
         given(jwtTokenProvider.getRefreshExpiration()).willReturn(604800000L);
         given(refreshTokenRepository.save(any(RefreshToken.class))).willReturn(mock(RefreshToken.class));
@@ -177,6 +179,7 @@ class AuthServiceTest {
         // given
         RefreshToken revokedToken = RefreshToken.builder()
                 .token("revoked-token").userId(1L).revoked(true).expiration(604800000L).build();
+        given(userRepository.findByIdForUpdate(1L)).willReturn(Optional.of(User.builder().build()));
         given(refreshTokenRepository.findByToken("revoked-token")).willReturn(Optional.of(revokedToken));
 
         // when & then
@@ -191,20 +194,23 @@ class AuthServiceTest {
     @DisplayName("회전 직후 10초 안의 재사용은 세션을 지우지 않고 이미 발급된 새 토큰을 돌려준다")
     void refreshAccessToken_reuseWithinGrace_returnsReplacement() {
         // given
-        RefreshToken old = RefreshToken.builder().token("old").userId(1L).expiration(604800000L).build();
+        RefreshToken old = RefreshToken.builder().token("old").sessionId("sid").userId(1L).expiration(604800000L).build();
         old.revoke("new");
-        RefreshToken next = RefreshToken.builder().token("new").userId(1L).expiration(604800000L).build();
+        RefreshToken next = RefreshToken.builder().token("new").sessionId("sid").userId(1L).expiration(604800000L).build();
         User user = User.builder().email("a@b.c").nickname("닉네임").build();
+        given(sessions.active(1L, "sid")).willReturn(true);
+        given(sessions.remaining("sid", 1L, 604800000L, false)).willReturn(30_000L);
         given(refreshTokenRepository.findByToken("old")).willReturn(Optional.of(old));
         given(refreshTokenRepository.findByToken("new")).willReturn(Optional.of(next));
-        given(userRepository.findById(1L)).willReturn(Optional.of(user));
-        given(jwtTokenProvider.createAccessToken(any(), any())).willReturn("access");
+        given(userRepository.findByIdForUpdate(1L)).willReturn(Optional.of(user));
+        given(jwtTokenProvider.createAccessToken(any(), any(), any(), anyLong())).willReturn("access");
 
         // when
         OAuthLoginResult result = authService.refreshAccessToken("old");
 
         // then
         assertThat(result.refreshToken()).isEqualTo("new");
+        assertThat(result.refreshMaxAge()).isEqualTo(30_000L);
         verify(refreshTokenRepository, never()).deleteByUserId(any());
     }
 
@@ -248,12 +254,106 @@ class AuthServiceTest {
         given(oAuthProviderStrategy.getUserInfo("auth-code")).willReturn(userInfo);
         given(authProviderRepository.findByProviderAndProviderId(OAuthProvider.KAKAO, "kakao-123"))
                 .willReturn(Optional.of(link));
-        given(userRepository.findById(9L)).willReturn(Optional.of(member));
-        given(jwtTokenProvider.createAccessToken(any(), any())).willReturn("access");
+        given(userRepository.findByIdForShare(9L)).willReturn(Optional.of(member));
+        given(jwtTokenProvider.createAccessToken(any(), any(), any(), anyLong())).willReturn("access");
         given(jwtTokenProvider.createRefreshToken()).willReturn("refresh");
 
         authService.processOAuthCallback(request);
 
         verify(guestAccountService).mergeInto("guest-refresh", 9L);
+    }
+
+    @Test
+    void logoutAfterRotationClosesOneSession() {
+        RefreshToken old = RefreshToken.builder().token("previous").sessionId("here").userId(1L).build();
+        RefreshToken next = RefreshToken.builder().token("current").sessionId("here").userId(1L).build();
+        old.revoke("current");
+        given(refreshTokenRepository.findByToken("previous")).willReturn(Optional.of(old));
+        given(refreshTokenRepository.findByToken("current")).willReturn(Optional.of(next));
+
+        authService.logout("previous");
+
+        verify(userRepository).findByIdForUpdate(1L);
+        verify(sessions, atLeastOnce()).close("here");
+        verify(refreshTokenRepository).delete(old);
+        verify(refreshTokenRepository).delete(next);
+        verify(refreshTokenRepository, never()).deleteByUserId(any());
+    }
+
+    @Test
+    void logoutWhileWaitingForLockDoesNotReopenSession() {
+        RefreshToken first = RefreshToken.builder().token("previous").userId(1L).build();
+        given(refreshTokenRepository.findByToken("previous")).willReturn(Optional.of(first)).willReturn(Optional.empty());
+        given(userRepository.findByIdForUpdate(1L)).willReturn(Optional.of(User.builder().build()));
+
+        assertThatThrownBy(() -> authService.refreshAccessToken("previous"))
+                .extracting("errorCode").isEqualTo(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+        verifyNoInteractions(sessions);
+        verify(refreshTokenRepository, never()).save(any());
+    }
+
+    @Test
+    void legacyMemberKeepsOnlyExistingTtl() {
+        User user = User.builder().email("member@invalid").nickname("회원").build();
+        org.springframework.test.util.ReflectionTestUtils.setField(user, "id", 7L);
+        RefreshToken legacy = RefreshToken.builder().token("old").userId(7L).expiration(23_000).build();
+        given(refreshTokenRepository.findByToken("old")).willReturn(Optional.of(legacy));
+        given(userRepository.findByIdForUpdate(7L)).willReturn(Optional.of(user));
+        given(guestAccountService.refreshLifetimeMs(user)).willReturn(604800000L);
+        given(sessions.migrateMember(7L, 23_000)).willReturn("legacy-session");
+        given(sessions.remaining("legacy-session", 7L, 604800000L, false)).willReturn(22_000L);
+        given(jwtTokenProvider.createRefreshToken()).willReturn("next");
+
+        assertThat(authService.refreshAccessToken("old").refreshMaxAge()).isEqualTo(22_000L);
+        verify(jwtTokenProvider).createAccessToken(eq(7L), any(), eq("legacy-session"), eq(22_000L));
+        verify(refreshTokenRepository).save(argThat(t -> "next".equals(t.getToken())
+                && t.getExpiration() == 22_000 && t.getSessionId().equals("legacy-session")));
+        verify(sessions, never()).openMember(any());
+    }
+
+    @Test
+    void logoutWithBothCredentialsOnlyClosesTheVerifiedLoginOnce() {
+        var token = RefreshToken.builder().userId(1L).sessionId("one").token("current").build();
+        given(refreshTokenRepository.findByToken("current")).willReturn(Optional.of(token));
+        authService.logout("current", "one");
+        verify(sessions, times(1)).close("one");
+        verify(refreshTokenRepository).delete(token);
+        verify(refreshTokenRepository, never()).findByUserId(any());
+    }
+
+    @Test
+    void mismatchedRefreshCookieCannotCloseAnotherLogin() {
+        var other = RefreshToken.builder().userId(1L).sessionId("other").token("later").build();
+        given(refreshTokenRepository.findByToken("later")).willReturn(Optional.of(other));
+        authService.logout("later", "here");
+        verify(sessions).close("here");
+        verify(sessions, never()).close("other");
+        verify(refreshTokenRepository, never()).delete(any());
+    }
+
+    @Test
+    void partialWriteFailureStillAttemptsBothCleanupSteps() {
+        var issued = RefreshToken.builder().userId(3L).sessionId("issued").token("new").build();
+        given(refreshTokenRepository.save(issued)).willThrow(new IllegalStateException());
+        doThrow(new IllegalStateException()).when(sessions).close("issued");
+        assertThatThrownBy(() -> RefreshTokenWriter.issue(refreshTokenRepository, sessions, issued))
+                .extracting("errorCode").isEqualTo(ErrorCode.INTERNAL_SERVER_ERROR);
+        verify(sessions).close("issued");
+        verify(refreshTokenRepository).delete(issued);
+    }
+
+    @Test
+    void existingLoginChecksWithdrawalUnderTheMemberLock() {
+        var member = User.builder().nickname("회원").build();
+        member.withdraw();
+        given(oAuthStrategyFactory.getStrategy(OAuthProvider.KAKAO)).willReturn(oAuthProviderStrategy);
+        given(oAuthProviderStrategy.getUserInfo("code")).willReturn(new OAuthUserInfo("account", null, null, null));
+        given(authProviderRepository.findByProviderAndProviderId(OAuthProvider.KAKAO, "account"))
+                .willReturn(Optional.of(UserAuthProvider.builder().userId(9L).build()));
+        given(userRepository.findByIdForShare(9L)).willReturn(Optional.of(member));
+        assertThatThrownBy(() -> authService.processOAuthCallback(new OAuthCallbackRequest("kakao", "code")))
+                .extracting("errorCode").isEqualTo(ErrorCode.USER_WITHDRAWN);
+        verifyNoInteractions(sessions);
+        verify(refreshTokenRepository, never()).save(any());
     }
 }

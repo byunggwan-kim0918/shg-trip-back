@@ -16,9 +16,7 @@ import io.jsonwebtoken.io.Decoders;
 import io.jsonwebtoken.security.Keys;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 
-@Slf4j
 @Component
 @RequiredArgsConstructor
 public class JwtTokenProvider {
@@ -31,13 +29,14 @@ public class JwtTokenProvider {
         this.key = Keys.hmacShaKeyFor(Decoders.BASE64URL.decode(jwtProperties.secret()));
     }
 
-    public String createAccessToken(Long userId, String role) {
+    public String createAccessToken(Long userId, String role, String sessionId, long remainingMs) {
         Date now = new Date();
-        Date expiry = new Date(now.getTime() + jwtProperties.accessExpiration());
+        Date expiry = new Date(now.getTime() + Math.min(jwtProperties.accessExpiration(), remainingMs));
 
         return Jwts.builder()
                 .subject(String.valueOf(userId))
                 .claim("role", role)
+                .claim("sid", sessionId)
                 .issuedAt(now)
                 .expiration(expiry)
                 .signWith(key)
@@ -48,18 +47,6 @@ public class JwtTokenProvider {
         return UUID.randomUUID().toString();
     }
 
-    public boolean validateToken(String token) {
-        try {
-            Jwts.parser().verifyWith(key).build().parseSignedClaims(token);
-            return true;
-        } catch (ExpiredJwtException e) {
-            log.warn("만료된 JWT 토큰");
-        } catch (JwtException e) {
-            log.warn("유효하지 않은 JWT 토큰: {}", e.getMessage());
-        }
-        return false;
-    }
-
     public Claims getClaims(String token) {
         return Jwts.parser()
                 .verifyWith(key)
@@ -68,8 +55,7 @@ public class JwtTokenProvider {
                 .getPayload();
     }
 
-    public Authentication getAuthentication(String token) {
-        Claims claims = getClaims(token);
+    public Authentication getAuthentication(Claims claims) {
         Long userId = Long.parseLong(claims.getSubject());
         String role = claims.get("role", String.class);
 

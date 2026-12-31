@@ -16,6 +16,7 @@ import com.shg.trip.shgtrip.domain.user.repository.UserRepository;
 import com.shg.trip.shgtrip.global.exception.BusinessException;
 import com.shg.trip.shgtrip.global.exception.ErrorCode;
 import com.shg.trip.shgtrip.global.security.JwtTokenProvider;
+import com.shg.trip.shgtrip.global.security.LoginSessions;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -36,6 +37,7 @@ public class AuthService {
     private final UserAuthProviderRepository authProviderRepository;
     private final RefreshTokenRepository refreshTokenRepository;
     private final JwtTokenProvider jwtTokenProvider;
+    private final LoginSessions sessions;
     private final WithdrawnIdentityHasher identityHasher;
     private final GenerationPolicyService generationPolicyService;
     private final GuestAccountService guestAccountService;
@@ -61,7 +63,7 @@ public class AuthService {
         boolean isNewUser;
 
         if (existingAuth.isPresent()) {
-            user = userRepository.findById(existingAuth.get().getUserId())
+            user = userRepository.findByIdForShare(existingAuth.get().getUserId())
                     .orElseThrow(() -> new BusinessException(ErrorCode.USER_NOT_FOUND));
             if (user.isWithdrawn()) {
                 throw new BusinessException(ErrorCode.USER_WITHDRAWN);
@@ -87,92 +89,96 @@ public class AuthService {
         }
         guestAccountService.mergeInto(request.guestRefreshToken(), user.getId());
 
-        String accessToken = jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name());
-        String refreshToken = jwtTokenProvider.createRefreshToken();
-        long refreshExpirationMs = jwtTokenProvider.getRefreshExpiration();
+        String id = sessions.openMember(user.getId());
+        long lifetime = sessions.remaining(id, user.getId(), jwtTokenProvider.getRefreshExpiration(), false);
+        String access = accessToken(user, id, lifetime);
+        String token = saveToken(user, id, lifetime, null);
+        return new OAuthLoginResult(access, token, isNewUser, lifetime, ProfileResponse.from(user, provider));
+    }
 
-        // Redis 저장은 JPA 트랜잭션 밖이라 커밋이 실패해도 남은 토큰은 TTL(7일)로 만료된다.
-        try {
-            refreshTokenRepository.save(RefreshToken.builder()
-                    .token(refreshToken)
-                    .userId(user.getId())
-                    .revoked(false)
-                    .expiration(refreshExpirationMs)
-                    .build());
-        } catch (Exception e) {
-            log.error("Redis refresh token 저장 실패. userId={}, error={}", user.getId(), e.getMessage(), e);
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-        }
+    private String accessToken(User user, String id, long lifetime) {
+        return jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name(), id, lifetime);
+    }
 
-        return new OAuthLoginResult(accessToken, refreshToken, isNewUser, refreshExpirationMs, ProfileResponse.from(user, provider));
+    private String saveToken(User user, String id, long lifetime, String previous) {
+        String token = jwtTokenProvider.createRefreshToken();
+        RefreshTokenWriter.issue(refreshTokenRepository, sessions, RefreshToken.builder()
+                .token(token).userId(user.getId()).sessionId(id).previousToken(previous).expiration(lifetime).build());
+        return token;
+    }
+
+    private RefreshToken token(String value) {
+        return refreshTokenRepository.findByToken(value)
+                .orElseThrow(() -> new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND));
     }
 
     @Transactional
-    public OAuthLoginResult refreshAccessToken(String refreshTokenValue) {
-        RefreshToken refreshToken = refreshTokenRepository.findByToken(refreshTokenValue)
-                .orElseThrow(() -> new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND));
-
-        if (refreshToken.isRevoked()) {
-            Optional<OAuthLoginResult> concurrent = reuseWithinGrace(refreshToken);
-            if (concurrent.isPresent()) return concurrent.get();
-            // 유예 밖의 재사용은 탈취로 보고 해당 유저의 전체 세션을 무효화한다.
-            log.warn("Refresh Token 재사용 감지 (탈취 의심). userId={}", refreshToken.getUserId());
-            refreshTokenRepository.deleteByUserId(refreshToken.getUserId());
-            throw new BusinessException(ErrorCode.REFRESH_TOKEN_REUSE_DETECTED);
-        }
-
-        User user = userRepository.findById(refreshToken.getUserId())
+    public OAuthLoginResult refreshAccessToken(String value) {
+        Long owner = token(value).getUserId();
+        // Redis 토큰 회전과 로그아웃은 같은 사용자 행을 잠근 뒤 최신 상태로 판단한다.
+        User user = userRepository.findByIdForUpdate(owner)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER_NOT_FOUND));
-        if (user.isWithdrawn()) {
-            refreshTokenRepository.deleteByUserId(user.getId());
-            throw new BusinessException(ErrorCode.USER_WITHDRAWN);
-        }
-        // 회원에 합친 비회원 토큰은 커밋 뒤 정리가 실패해 남아 있어도 더 쓰지 않는다.
-        if (user.getMergedIntoUserId() != null) {
-            refreshTokenRepository.deleteByUserId(user.getId());
-            throw new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+        RefreshToken current = token(value);
+        if (!owner.equals(current.getUserId())) throw new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+        if (user.isWithdrawn() || user.getMergedIntoUserId() != null) {
+            invalidateAll(owner);
+            throw new BusinessException(user.isWithdrawn() ? ErrorCode.USER_WITHDRAWN : ErrorCode.REFRESH_TOKEN_NOT_FOUND);
         }
 
+        if (current.isRevoked()) return reuseWithinGrace(user, current);
+
+        long ttl = guestAccountService.refreshLifetimeMs(user);
+        String id = bindLegacy(user, current, ttl);
+        long lifetime = sessions.remaining(id, owner, ttl, user.isGuest());
         guestAccountService.recordActivity(user);
-        String newAccessToken = jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name());
-        String newRefreshToken = jwtTokenProvider.createRefreshToken();
-        long refreshExpirationMs = guestAccountService.refreshLifetimeMs(user);
-
+        String access = accessToken(user, id, lifetime);
+        String replacement = saveToken(user, id, lifetime, current.getToken());
+        current.revoke(replacement);
         try {
-            refreshTokenRepository.save(RefreshToken.builder()
-                    .token(newRefreshToken)
-                    .userId(user.getId())
-                    .revoked(false)
-                    .expiration(refreshExpirationMs)
-                    .build());
-        } catch (Exception e) {
-            log.error("Redis refresh token 저장 실패 (rotation). userId={}, error={}", user.getId(), e.getMessage(), e);
-            throw new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+            refreshTokenRepository.save(current);
+        } catch (RuntimeException failure) {
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
         }
-
-        refreshToken.revoke(newRefreshToken);
-        refreshTokenRepository.save(refreshToken);
-
-        return new OAuthLoginResult(newAccessToken, newRefreshToken, false, refreshExpirationMs, ProfileResponse.from(user));
+        return new OAuthLoginResult(access, replacement, false, lifetime, ProfileResponse.from(user));
     }
 
-    /**
-     * 동시에 보낸 refresh 중 첫 요청만 회전에 성공하므로, 나머지를 탈취로 보면 정상 사용자가 로그아웃된다.
-     * 유예 안이면 이미 발급된 새 refresh 토큰을 새로 회전하지 않고 돌려준다.
-     */
-    private Optional<OAuthLoginResult> reuseWithinGrace(RefreshToken revoked) {
-        if (revoked.getReplacedBy() == null
-                || System.currentTimeMillis() - revoked.getRevokedAt() > REUSE_GRACE_MS) {
-            return Optional.empty();
+    /** 최초 로그인 시각이 없는 구판 회원은 기존 토큰의 남은 기간만 인정한다. */
+    private String bindLegacy(User user, RefreshToken token, long ttl) {
+        if (token.getSessionId() == null) {
+            token.bindSession(user.isGuest() ? sessions.open(token.getUserId(), ttl)
+                    : sessions.migrateMember(token.getUserId(), Math.min(ttl, token.getExpiration())));
         }
-        return refreshTokenRepository.findByToken(revoked.getReplacedBy())
-                .filter(next -> !next.isRevoked())
-                .flatMap(next -> userRepository.findById(next.getUserId()))
-                .filter(user -> !user.isWithdrawn())
-                .map(user -> new OAuthLoginResult(
-                        jwtTokenProvider.createAccessToken(user.getId(), user.getRole().name()),
-                        revoked.getReplacedBy(), false, guestAccountService.refreshLifetimeMs(user),
-                        ProfileResponse.from(user)));
+        return token.getSessionId();
+    }
+
+    private OAuthLoginResult reuseWithinGrace(User user, RefreshToken old) {
+        Long owner = old.getUserId();
+        if (old.getSessionId() != null && !sessions.active(owner, old.getSessionId())) {
+            throw new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+        }
+        if (old.getReplacedBy() == null || System.currentTimeMillis() - old.getRevokedAt() > REUSE_GRACE_MS) {
+            invalidateAll(owner);
+            throw new BusinessException(ErrorCode.REFRESH_TOKEN_REUSE_DETECTED);
+        }
+        RefreshToken next = token(old.getReplacedBy());
+        if (next.isRevoked() || !owner.equals(next.getUserId())
+                || (old.getSessionId() != null && !old.getSessionId().equals(next.getSessionId()))) {
+            throw new BusinessException(ErrorCode.REFRESH_TOKEN_NOT_FOUND);
+        }
+        if (next.getSessionId() == null) {
+            bindLegacy(user, next, guestAccountService.refreshLifetimeMs(user));
+            refreshTokenRepository.save(next);
+        }
+        String id = next.getSessionId();
+        long lifetime = sessions.remaining(id, owner, next.getExpiration(), false);
+        return new OAuthLoginResult(accessToken(user, id, lifetime), next.getToken(), false,
+                lifetime, ProfileResponse.from(user));
+    }
+
+    private void invalidateAll(Long userId) {
+        refreshTokenRepository.findByUserId(userId).stream()
+                .map(RefreshToken::getSessionId).distinct().forEach(sessions::close);
+        refreshTokenRepository.deleteByUserId(userId);
     }
 
     /** 제공자 닉네임이 기준에 안 맞거나 이미 쓰이면 비워 두고 온보딩에서 정하게 한다. */
@@ -199,8 +205,41 @@ public class AuthService {
     }
 
     @Transactional
-    public void logout(String refreshTokenValue) {
-        refreshTokenRepository.findByToken(refreshTokenValue)
-                .ifPresent(refreshTokenRepository::delete);
+    public void logout(String value) {
+        logout(value, null);
+    }
+
+    @Transactional
+    public void logout(String value, String verifiedSession) {
+        if (verifiedSession != null) sessions.close(verifiedSession);
+        if (value == null || value.isBlank()) return;
+        RefreshToken initial = refreshTokenRepository.findByToken(value).orElse(null);
+        if (initial == null) return;
+        Long owner = initial.getUserId();
+        userRepository.findByIdForUpdate(owner);
+        RefreshToken current = refreshTokenRepository.findByToken(value).orElse(null);
+        if (current == null || !owner.equals(current.getUserId())) return;
+
+        String sid = current.getSessionId();
+        // 다른 탭에서 교체된 쿠키로 별도 로그인까지 종료하지 않는다.
+        if (verifiedSession != null && sid != null && !verifiedSession.equals(sid)) return;
+        if (sid != null && verifiedSession == null) sessions.close(sid);
+        if (current.getReplacedBy() != null) {
+            refreshTokenRepository.findByToken(current.getReplacedBy())
+                    .filter(next -> owner.equals(next.getUserId()))
+                    .filter(next -> sid == null || sid.equals(next.getSessionId()))
+                    .filter(next -> verifiedSession == null || verifiedSession.equals(next.getSessionId()))
+                    .ifPresent(next -> {
+                        if (sid == null && verifiedSession == null) sessions.close(next.getSessionId());
+                        refreshTokenRepository.delete(next);
+                    });
+        }
+        if (current.getPreviousToken() != null) {
+            refreshTokenRepository.findByToken(current.getPreviousToken())
+                    .filter(previous -> owner.equals(previous.getUserId()) && value.equals(previous.getReplacedBy()))
+                    .filter(previous -> sid != null && sid.equals(previous.getSessionId()))
+                    .ifPresent(refreshTokenRepository::delete);
+        }
+        refreshTokenRepository.delete(current);
     }
 }
