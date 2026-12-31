@@ -5,6 +5,7 @@ import com.shg.trip.shgtrip.domain.auth.service.AuthService;
 import com.shg.trip.shgtrip.domain.auth.service.GuestAccountService;
 import com.shg.trip.shgtrip.global.config.CookieProperties;
 import com.shg.trip.shgtrip.global.response.ApiResponse;
+import com.shg.trip.shgtrip.global.security.LoginSessions;
 import com.shg.trip.shgtrip.global.util.ClientIp;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -64,11 +65,10 @@ public class AuthController {
     @PostMapping("/logout")
     public ResponseEntity<ApiResponse<Void>> logout(
             @CookieValue(name = "refresh_token", required = false) String refreshToken,
+            @RequestAttribute(name = LoginSessions.REQUEST_SESSION, required = false) String sessionId,
             HttpServletResponse response) {
 
-        if (refreshToken != null) {
-            authService.logout(refreshToken);
-        }
+        authService.logout(refreshToken, sessionId);
         clearRefreshTokenCookie(response);
         return ResponseEntity.ok(ApiResponse.success(null));
     }
